@@ -39,6 +39,7 @@ test("the fixed Agent order preserves WorkBuddy as default and puts Antigravity 
     FIXED_AGENT_OPTIONS.map((agent) => agent.id),
     [
       "workbuddy",
+      "magpie",
       "codex",
       "deepseek-harness",
       "mimocode",
@@ -52,7 +53,7 @@ test("the fixed Agent order preserves WorkBuddy as default and puts Antigravity 
   assert.deepEqual(
     FIXED_AGENT_OPTIONS.map((agent) => agent.label),
     [
-      "WorkBuddy", "ChatGPT（Codex）", "DeepSeek Harness", "MiMo Desktop / MiMoCode",
+      "WorkBuddy", "Magpie", "ChatGPT（Codex）", "DeepSeek Harness", "MiMo Desktop / MiMoCode",
       "Antigravity", "Claude", "OpenClaw", "Hermes Agent", "Devin",
     ],
   );

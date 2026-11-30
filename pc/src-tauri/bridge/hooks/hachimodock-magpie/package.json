@@ -1,0 +1,7 @@
+{
+  "name": "hachimodock-magpie",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Send local Magpie gateway activity to HachimoDock",
+  "magpie": { "hooks": "./hooks.mjs" }
+}

@@ -35,7 +35,7 @@ const SPEECH_EXPIRES_MS = 30000;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const STATUS_VALUES = new Set(["idle", "working", "speaking", "done", "reply_complete", "error", "waiting_user", "sleeping"]);
 const LEGACY_WORKING_STATUS_VALUES = new Set(["thinking", "tool_running"]);
-const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy", "devin", "deepseek-harness"];
+const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "magpie", "workbuddy", "devin", "deepseek-harness"];
 
 function requireOptional(name) {
   try {
@@ -2354,6 +2354,7 @@ async function main() {
     publisher,
     onState: (payload) => {
       if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled
+          || (normalizeAgentId(payload.agent_id) === "magpie" && config.localPublisher.enabledSources.includes("magpie"))
           || normalizeAgentId(payload.agent_id) === "devin") {
         publishClawdState({
           publisher,

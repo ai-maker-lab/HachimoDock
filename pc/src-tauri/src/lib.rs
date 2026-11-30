@@ -705,6 +705,7 @@ fn agent_streams_voice_draft(agent_id: &str) -> bool {
 }
 
 fn device_voice_platform_block_reason(agent_id: &str, is_macos: bool) -> Option<&'static str> {
+    if agent_id == "magpie" { return Some("Magpie 渠道支持状态跟随。"); }
     if agent_id == "antigravity" && !is_macos {
         return Some("Antigravity 按键语音输入目前支持 macOS 桌面版。");
     }
@@ -4054,10 +4055,11 @@ const BRIDGE_LAUNCH_AGENT_LABEL: &str = "com.petmanager.status-bridge";
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
-const KNOWN_USB_STATE_SOURCES: [&str; 8] = [
+const KNOWN_USB_STATE_SOURCES: [&str; 9] = [
     "claude-code",
     "codex",
     "openclaw",
+    "magpie",
     "mimocode",
     "deepseek-harness",
     "workbuddy",
@@ -6249,6 +6251,7 @@ fn ensure_bridge_runtime_blocking(
     drop(_profile_gate); // Never hold a file transaction during process startup or shutdown.
 
     let bridge_assets = resolve_bridge_assets(&app_handle)?;
+    sync_magpie_plugin(&bridge_assets.resource_root, &runtime_paths.config_dir, profile.selected_agent_id == "magpie")?;
     let node_path = resolve_node_path(&app_handle)?;
 
     // Best-effort: write the launch script for manual debugging; don't block
@@ -7520,6 +7523,99 @@ fn find_mimo_desktop(home: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+fn magpie_cli() -> Option<String> {
+    find_executable(
+        "magpie",
+        &["/Applications/magpie.app/Contents/MacOS/magpie"],
+    )
+}
+
+fn detect_magpie() -> DetectedAgent {
+    let cli = magpie_cli();
+    let detected = cli.is_some();
+    DetectedAgent {
+        id: "magpie".into(),
+        label: "Magpie".into(),
+        detected,
+        ready: detected,
+        status: if detected { "ready" } else { "missing" }.into(),
+        detail: if detected {
+            "启用后跟随 Magpie 本地模型请求"
+        } else {
+            "未检测到 Magpie"
+        }
+        .into(),
+        command_path: cli.unwrap_or_default(),
+        config_path: String::new(),
+        activity_path: String::new(),
+        can_sync_hook: detected,
+    }
+}
+
+fn sync_magpie_plugin(root: &Path, config: &Path, enabled: bool) -> Result<(), String> {
+    let plugin = root.join("hooks/hachimodock-magpie");
+    let marker = config.join("magpie-plugin-path");
+    let previous = std::fs::read_to_string(&marker).ok();
+    if !enabled && previous.is_none() {
+        return Ok(());
+    }
+    let Some(cli) = magpie_cli() else {
+        return if enabled {
+            Err("找不到 Magpie CLI".into())
+        } else {
+            Ok(())
+        };
+    };
+    let run = |action: &str, target: &Path| -> Result<(), String> {
+        let result = Command::new(&cli)
+            .args(["plugin", action])
+            .arg(target)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if result.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Magpie 插件操作失败: {}",
+                String::from_utf8_lossy(&result.stderr)
+            ))
+        }
+    };
+    let installed = |target: &Path| -> Result<bool, String> {
+        let list = Command::new(&cli)
+            .args(["plugin", "list", "--json"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !list.status.success() {
+            return Err("无法读取 Magpie 插件清单".into());
+        }
+        let data: serde_json::Value =
+            serde_json::from_slice(&list.stdout).map_err(|e| e.to_string())?;
+        Ok(data["plugins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|p| p["spec"].as_str().is_some_and(|s| Path::new(s) == target)))
+    };
+    if let Some(old) = previous.as_deref() {
+        let path = Path::new(old);
+        if installed(path)? {
+            if enabled && path == plugin {
+                return Ok(());
+            }
+            run("rm", path)?;
+        }
+        std::fs::remove_file(&marker).map_err(|e| e.to_string())?;
+    }
+    if enabled {
+        if !installed(&plugin)? {
+            run("add", &plugin)?;
+        }
+        write_private_file(&marker, plugin.to_string_lossy().as_bytes())?;
+    }
+    Ok(())
+}
+
 fn detect_mimocode() -> DetectedAgent {
     let home = get_home_dir().ok();
     let desktop = find_mimo_desktop(home.as_deref());
@@ -7990,6 +8086,7 @@ fn detect_local_agents_inner(devin_cloud_enabled: bool) -> Result<AgentDiscovery
         detect_claude_code(),
         detect_codex(),
         detect_openclaw(),
+        detect_magpie(),
         detect_mimocode(),
         detect_dsh(),
         detect_workbuddy(),
@@ -11272,6 +11369,7 @@ fn normalize_agent_id(value: &str) -> Option<String> {
         "codex" => Some("codex".to_string()),
         "claude" | "claude-code" => Some("claude-code".to_string()),
         "openclaw" => Some("openclaw".to_string()),
+        "magpie" => Some("magpie".into()),
         "mimo" | "mimo-code" | "mimocode" => Some("mimocode".to_string()),
         "deepseek-harness" | "deepseek" | "dsh" => Some("deepseek-harness".to_string()),
         "workbuddy" | "work-buddy" => Some("workbuddy".to_string()),
@@ -11760,7 +11858,7 @@ fn score_usb_source(source: &str) -> i32 {
         "codex" => 30,
         "deepseek-harness" => 25,
         "claude-code" => 20,
-        "mimocode" => 15,
+        "magpie" | "mimocode" => 15,
         "workbuddy" => 15,
         "openclaw" => 10,
         "antigravity" => 5,
@@ -11795,6 +11893,7 @@ fn usb_source_display_name(source: &str) -> String {
         "codex" => "ChatGPT（Codex）".to_string(),
         "claude" | "claude-code" => "Claude".to_string(),
         "openclaw" => "OpenClaw".to_string(),
+        "magpie" => "Magpie".into(),
         "mimo" | "mimo-code" | "mimocode" => "MiMoCode".to_string(),
         "deepseek-harness" | "deepseek" | "dsh" => "DeepSeek Harness".to_string(),
         "workbuddy" | "work-buddy" => "WorkBuddy".to_string(),
@@ -13306,6 +13405,7 @@ fn build_bridge_profile_response(
 
 fn selected_agent_to_channel_id(value: &str) -> String {
     match value {
+        "magpie" => "magpie".into(),
         "claude-code" => "claude".to_string(),
         "codex" => "codex".to_string(),
         "openclaw" => "openclaw".to_string(),
@@ -13321,6 +13421,7 @@ fn selected_agent_to_channel_id(value: &str) -> String {
 
 fn normalize_pet_channel_id(value: String) -> String {
     match value.trim().to_lowercase().as_str() {
+        "magpie" => "magpie".into(),
         "codex" => "codex".to_string(),
         "claude" => "claude".to_string(),
         "openclaw" => "openclaw".to_string(),

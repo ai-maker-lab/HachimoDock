@@ -18,6 +18,11 @@ export const FIXED_AGENT_OPTIONS = [
     detail: "WorkBuddy 状态与气泡跟随；向当前可见对话追加语音草稿",
   },
   {
+    id: "magpie",
+    label: "Magpie",
+    detail: "跟随本机 Magpie 网关的模型请求状态",
+  },
+  {
     id: "codex",
     label: "ChatGPT（Codex）",
     detail: "ChatGPT 客户端的 Codex 任务与状态渠道",
