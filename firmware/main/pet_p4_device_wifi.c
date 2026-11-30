@@ -475,7 +475,8 @@ static bool wait_for_station_address(const pet_wifi_station_t *station, bool int
       continue;
     }
     // A lease or association can disappear while the Hosted RPC is in flight.
-    if ((xEventGroupGetBits(events) & (WIFI_GOT_IP | WIFI_DISCONNECTED)) != WIFI_GOT_IP) continue;
+    if (revision != atomic_load(&association_revision) ||
+        (xEventGroupGetBits(events) & (WIFI_GOT_IP | WIFI_DISCONNECTED)) != WIFI_GOT_IP) continue;
     if (!associated_ap_matches(&ap, station->ssid, station->security)) {
       stage = PET_WIFI_JOIN_AP_MISMATCH;
       break;
@@ -646,13 +647,18 @@ static bool connected_link_lost(void) {
   const EventBits_t bits = xEventGroupClearBits(events, WIFI_DISCONNECTED | WIFI_LOST_IP |
                                                         WIFI_TRANSPORT_FAILURE);
   if (bits & (WIFI_DISCONNECTED | WIFI_LOST_IP)) return true;
-  if (!(bits & WIFI_TRANSPORT_FAILURE)) return false;
+  const uint32_t revision = atomic_load(&association_revision);
+  if (!(bits & WIFI_TRANSPORT_FAILURE) && revision == atomic_load(&verified_association))
+    return false;
 
-  // SDIO can report a failed transfer without a station disconnect event.
-  // Query the coprocessor once per batch so a recovered transfer preserves the link.
+  // Re-attest a recovered lease without reviving requests from the old association.
   wifi_ap_record_t ap;
-  return esp_wifi_sta_get_ap_info(&ap) != ESP_OK ||
-         !associated_ap_matches(&ap, view.connected, connected_security);
+  if (!(bits & WIFI_GOT_IP) || esp_wifi_sta_get_ap_info(&ap) != ESP_OK ||
+      !associated_ap_matches(&ap, view.connected, connected_security)) return true;
+  if (revision != atomic_load(&association_revision) ||
+      (xEventGroupGetBits(events) & (WIFI_GOT_IP | WIFI_DISCONNECTED)) != WIFI_GOT_IP) return true;
+  atomic_store(&verified_association, revision);
+  return false;
 }
 
 static void wifi_task(void *arg) {

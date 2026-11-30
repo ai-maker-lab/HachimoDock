@@ -1382,6 +1382,7 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
         let mut next_discovery = Instant::now();
         let mut failures = 0u8;
         let mut last_address = None;
+        let mut rediscover = None;
         loop {
             std::thread::sleep(Duration::from_millis(800));
             if usb.status().connected {
@@ -1397,6 +1398,12 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
                 last_sent = None;
                 continue;
             };
+            if let Some(previous) = rediscover.take() {
+                if widget_data::same_peer(&peer, &previous) {
+                    let _ = recover_pairing(&previous);
+                    continue;
+                }
+            }
             let press_polled = presses.tick(&app, &usb, &peer);
             let Ok(_follow) = FOLLOW.try_lock() else {
                 continue;
@@ -1419,7 +1426,7 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
                 } else {
                     failures = failures.saturating_add(1);
                     if failures >= 2 && Instant::now() >= next_discovery {
-                        let _ = recover_pairing(&peer);
+                        rediscover = Some(peer.clone());
                         next_discovery = Instant::now() + REDISCOVER_INTERVAL;
                     }
                 }

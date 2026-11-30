@@ -74,6 +74,14 @@ int main(void) {
   memset(reply, 0, sizeof(reply));
   lan_voice_status(generation, reply);
   assert(!reply[3] && reply[7] == 1);
+  now += LAN_VOICE_PEEK_MS + 500;
+  memset(reply, 0, sizeof(reply));
+  lan_voice_status(generation, reply);
+  assert(reply[7] == 1);
+  now += LAN_VOICE_CONFIRM_MS;
+  memset(reply, 0, sizeof(reply));
+  lan_voice_status(generation, reply);
+  assert(!reply[7]);
   pet_p4_lan_voice_button(1, true);
   assert(pet_p4_lan_voice_press(&state, 1, ++now));
   assert(!lan_voice_released(1));

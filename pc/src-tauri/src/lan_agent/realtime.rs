@@ -56,6 +56,11 @@ impl AudioTarget {
         else { Err("Wi-Fi 配对已变化，请重新长按开始".into()) }
     }
 
+    pub(super) fn verify_voice_boot(&self) -> bool {
+        query_status(&self.peer).is_ok_and(|status| status.control_trusted && status.wifi_connected
+            && status.wireless_voice_input && status.board_device_id == self.board_id && status.boot_id == self.boot)
+    }
+
     pub(crate) fn is_idle(&self) -> bool {
         let validate = |status: super::LanDeviceStatus| {
             status.control_trusted

@@ -31,16 +31,21 @@ pub(crate) struct Route {
     // not permanently disable the pressed-card check.
     session_selection: Arc<AtomicBool>,
     navigation_poll: bool,
+    uncertain: Arc<AtomicBool>,
+    pairing_revision: u64,
     valid: Arc<AtomicBool>,
 }
 
 impl Route {
     fn active_link(&self) -> bool {
-        self.valid.load(Ordering::Acquire) && !self.usb.status().connected
+        self.valid.load(Ordering::Acquire) && !self.usb.link_status().connected
+            && self.pairing_revision == super::component_events::pairing_revision()
     }
 
     pub(crate) fn is_current(&self) -> bool {
         self.active_link() && self.target.ensure_current_pair().is_ok()
+            && (!self.uncertain.load(Ordering::Acquire) || self.target.verify_voice_boot())
+            && self.active_link()
     }
 
     fn retire(&self) {
@@ -80,6 +85,7 @@ fn read_record(
 struct Capture {
     token: u32,
     utterance_id: String,
+    until: Instant,
 }
 
 fn capture(
@@ -140,7 +146,7 @@ fn capture(
             }
             Some((Record::Close, _)) if route.is_current() => {
                 finish_device_voice_capture(&context, sequence > 0);
-                return Some(Capture { token, utterance_id });
+                return Some(Capture { token, utterance_id, until: Instant::now() + Duration::from_secs(20) });
             }
             _ => break,
         }
@@ -150,8 +156,10 @@ fn capture(
 }
 
 fn probe(peer: &Peer, usb: &UsbSerialManager) -> Option<Route> {
+    let pairing_revision = super::component_events::pairing_revision();
     let status = query_status(peer).ok()?;
-    if !status.wireless_voice_input || usb.status().connected {
+    if !status.wireless_voice_input || usb.link_status().connected
+        || pairing_revision != super::component_events::pairing_revision() {
         return None;
     }
     // Selector 5 answering proves the device supports pending-card selection.
@@ -164,6 +172,8 @@ fn probe(peer: &Peer, usb: &UsbSerialManager) -> Option<Route> {
         target: AudioTarget::from_status(peer.clone(), status, "").ok()?,
         usb: usb.clone(),
         valid: Arc::new(AtomicBool::new(true)),
+        uncertain: Arc::new(AtomicBool::new(false)),
+        pairing_revision,
     })
 }
 
@@ -178,7 +188,11 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
         let mut next_selection_retry = Instant::now();
         loop {
             thread::sleep(POLL_INTERVAL);
-            let Some(peer) = load_peer().filter(|_| !usb.status().connected) else {
+            if completed.as_ref().is_some_and(|capture| Instant::now() >= capture.until) {
+                completed = None;
+            }
+            let Some(peer) = (!usb.link_status().connected).then(load_peer).flatten() else {
+                completed = None;
                 if let Some(old) = route.take() {
                     old.retire();
                 }
@@ -186,20 +200,30 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
                 next_selection_check = Instant::now();
                 continue;
             };
-            if route.as_ref().is_some_and(|route| !route.target.matches_peer(Some(&peer))) {
+            if route.as_ref().is_some_and(|route| !route.active_link() || !route.target.matches_peer(Some(&peer))) {
+                completed = None;
                 if let Some(old) = route.take() {
                     old.retire();
                 }
                 next_probe = Instant::now();
                 next_selection_check = Instant::now();
             }
-            if route.is_none() && Instant::now() >= next_probe {
-                route = probe(&peer, &usb);
+            if route.as_ref().is_none_or(|r| r.uncertain.load(Ordering::Acquire)) {
+                if Instant::now() < next_probe { continue; }
                 next_probe = Instant::now() + STATUS_INTERVAL;
+                let Some(new) = probe(&peer, &usb) else { continue };
+                if let Some(old) = route.as_mut().filter(|old| old.active_link()
+                    && old.target.board_id() == new.target.board_id()
+                    && old.target.boot_matches(new.target.boot_id())) {
+                    old.uncertain.store(false, Ordering::Release);
+                    old.navigation_poll = new.navigation_poll;
+                } else {
+                    if let Some(old) = route.replace(new) { old.retire(); }
+                    completed = None;
+                    last_offer = 0;
+                    last_navigation = 0;
+                }
                 next_selection_check = Instant::now() + STATUS_INTERVAL;
-                completed = None;
-                last_offer = 0;
-                last_navigation = 0;
             }
             let Some(current) = route.as_ref() else { continue };
             let mut request = current.target.boot_id().as_bytes().to_vec();
@@ -217,8 +241,7 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
                     decode_controls(&reply[..8])
                 });
             let Some(controls) = controls.filter(|_| current.active_link()) else {
-                current.retire();
-                route = None;
+                current.uncertain.store(true, Ordering::Release);
                 next_probe = Instant::now() + POLL_INTERVAL;
                 next_selection_check = Instant::now();
                 continue;

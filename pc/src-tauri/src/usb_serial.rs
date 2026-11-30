@@ -8254,9 +8254,9 @@ fn prepared_p4_summary(
     })
 }
 
-fn load_p4_pack_from_profile_root(
+fn p4_ready_manifest(
     profile_root: &Path,
-) -> Result<(Vec<AppearanceAssetEntry>, PreparedP4Appearance), String> {
+) -> Result<serde_json::Value, String> {
     let manifest_path = profile_root.join("p4").join("manifest.json");
     let manifest_bytes = std::fs::read(&manifest_path).map_err(|error| {
         format!(
@@ -8284,6 +8284,20 @@ fn load_p4_pack_from_profile_root(
         ));
     }
 
+    Ok(manifest)
+}
+
+pub(crate) fn prepared_p4_pack_identity(appearance_dir: &Path) -> Result<String, String> {
+    let manifest = p4_ready_manifest(&p4_ready_profile_root(appearance_dir))?;
+    manifest["packId"].as_str().filter(|id| id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_owned).ok_or_else(|| "形象素材缺少有效的设备版本标识，请重新保存或导入。".to_owned())
+}
+
+fn load_p4_pack_from_profile_root(
+    profile_root: &Path,
+) -> Result<(Vec<AppearanceAssetEntry>, PreparedP4Appearance), String> {
+    let manifest_path = profile_root.join("p4").join("manifest.json");
+    let manifest = p4_ready_manifest(profile_root)?;
     let families = manifest
         .get("families")
         .and_then(|value| value.as_array())

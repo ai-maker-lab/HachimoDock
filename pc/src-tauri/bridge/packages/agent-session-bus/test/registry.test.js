@@ -64,3 +64,18 @@ test("statusAll returns one entry per adapter", async () => {
   assert.deepEqual(out.map((s) => s.agentId).sort(), ["a", "b"]);
   assert.ok(out.every((s) => s.ready === true));
 });
+
+test("concurrent refreshes share a probe and ordinary snapshots keep the last result", async () => {
+  const a = new MockAdapter({ agentId: "slow" });
+  const registry = new AdapterRegistry({ adapters: [a] });
+  await registry.statusAll();
+  let finish, calls = 0;
+  a.isAvailable = () => { calls++; return new Promise(resolve => { finish = resolve; }); };
+  const first = registry.statusOne("slow", { fresh: true });
+  const second = registry.statusOne("slow", { fresh: true });
+  assert.equal((await registry.statusAll({ ttlMs: 0 }))[0].ready, true);
+  assert.equal(calls, 1);
+  finish({ ready: false });
+  assert.equal((await first).ready, false);
+  assert.deepEqual(await second, await first);
+});

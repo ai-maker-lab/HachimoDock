@@ -1,6 +1,6 @@
 "use strict";
 
-const { spawn, spawnSync } = require("child_process");
+const { spawn, execFile } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
@@ -71,8 +71,15 @@ class CursorAgentAdapter extends BaseAdapter {
   async isAvailable() {
     const now = Date.now();
     if (this._cachedAvailability && now - this._cachedAt < 5000) return this._cachedAvailability;
+    if (!this._availabilityProbe) {
+      this._availabilityProbe = this._probeVersion().finally(() => { this._availabilityProbe = null; });
+    }
+    return this._availabilityProbe;
+  }
+
+  async _probeVersion() {
     const bin = this._resolveBinary();
-    const version = bin && this._runCli(bin, ["--version"]);
+    const version = bin && await this._runCli(bin, ["--version"]);
     let value;
     if (!bin) {
       value = { ready: false, reason: "未找到 Cursor Agent CLI（安装后可设置 CURSOR_AGENT_BIN）" };
@@ -82,7 +89,7 @@ class CursorAgentAdapter extends BaseAdapter {
       value = { ready: true, reason: null };
     }
     this._cachedAvailability = value;
-    this._cachedAt = now;
+    this._cachedAt = Date.now();
     return value;
   }
 
@@ -94,7 +101,7 @@ class CursorAgentAdapter extends BaseAdapter {
     const probe = await this.isAvailable();
     if (!probe.ready) throw new Error(probe.reason || "cursor agent unavailable");
     const bin = this._resolveBinary();
-    const result = this._runCli(bin, ["create-chat"]);
+    const result = await this._runCli(bin, ["create-chat"]);
     const id = String(result.stdout || "").trim();
     if (result.status !== 0 || !SESSION_ID.test(id)) throw new Error("Cursor 未返回新会话标识");
     return { id, lastModified: Date.now(), cwd: "", summary: "Cursor" };
@@ -215,8 +222,11 @@ class CursorAgentAdapter extends BaseAdapter {
 
   _runCli(bin, args) {
     const command = this._cliCommand(bin, args);
-    return spawnSync(command.file, command.args, {
-      ...command.options, cwd: this._cwd, encoding: "utf8", timeout: 8000,
+    return new Promise(resolve => {
+      const child = execFile(command.file, command.args, {
+        ...command.options, cwd: this._cwd, encoding: "utf8", timeout: 8000, maxBuffer: 64 * 1024,
+      }, (error, stdout) => resolve({ status: error ? 1 : 0, stdout }));
+      child.stdin?.end();
     });
   }
 

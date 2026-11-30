@@ -8,7 +8,7 @@ use crate::usb_serial::{
         parse_p4_appearance_slot_state, verified_p4_payload_snapshot, P4AppearanceSlot,
         P4AppearanceSlotState, P4_BUILTIN_APPEARANCE_SLOT, P4_RAW_APPEARANCE_SLOT,
     },
-    prepared_p4_lan_files, sync_global_cues, transfer_log, GlobalCuePhase, UsbSerialManager,
+    prepared_p4_lan_files, prepared_p4_pack_identity, sync_global_cues, transfer_log, GlobalCuePhase, UsbSerialManager,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -360,13 +360,11 @@ impl Transfer<'_> {
         builtin: bool,
         emit_progress: impl Fn(Value),
     ) -> Result<AppearanceSyncOutcome, String> {
-        let prepared = if builtin {
-            None
-        } else {
-            Some(prepared_p4_lan_files(dir)?)
-        };
         let slots = self.slots()?;
-        let plan = appearance_plan(&slots, prepared.as_ref().map(|(pack, _)| pack.pack_id.as_str()))?;
+        // The locally published manifest and the valid device slot name the same
+        // content by digest. Only an upload needs the original media files.
+        let identity = if builtin { None } else { Some(prepared_p4_pack_identity(dir)?) };
+        let plan = appearance_plan(&slots, identity.as_deref())?;
         let reason = match &plan {
             AppearancePlan::Keep => "already_active",
             AppearancePlan::Activate(_) => "activate_cached",
@@ -384,9 +382,12 @@ impl Transfer<'_> {
             AppearancePlan::Upload => {}
         }
 
-        let (pack, files) = prepared.ok_or(NOT_READY)?;
         p4_builtin_slot(&slots)?;
         emit_progress(json!({ "stage": "preparing", "reason": reason }));
+        let (pack, files) = prepared_p4_lan_files(dir)?;
+        if identity.as_deref() != Some(pack.pack_id.as_str()) {
+            return Err("本机形象已更改，请重新切换。".into());
+        }
         let capacity = u64::from(self.capacity);
         let mut total = 0_u64;
         let mut raw = 0_u64;

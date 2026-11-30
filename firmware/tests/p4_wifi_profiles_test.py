@@ -66,6 +66,7 @@ static const char *auto_order[] = {"eligible-a", "eligible-b"};
 static pet_wifi_link_status_t link;
 static void clear_memory(void *bytes, size_t size) { memset(bytes, 0, size); }
 
+static void accepted_lease(void);
 static bool connect_station(const pet_wifi_station_t *station, const pet_wifi_ap_t *hint,
                             bool interactive, bool legacy_phy) {
   assert(station->ssid[0]);
@@ -88,6 +89,7 @@ static bool connect_station(const pet_wifi_station_t *station, const pet_wifi_ap
     assert(!hint && !legacy_phy && auto_joins < 2 && !strcmp(station->ssid, auto_order[auto_joins]));
     if (++auto_joins == 1) return false;
   }
+  accepted_lease();
   memcpy(view.connected, station->ssid, sizeof(view.connected));
   connected_security = station->security;
   return true;
@@ -202,6 +204,10 @@ static EventBits_t xEventGroupWaitBits(int group, unsigned bits, int clear, int 
 }
 static void vTaskDelay(unsigned ticks_to_wait) { assert(ticks_to_wait == 250); }
 ''' + association + callback + r'''
+static void accepted_lease(void) {
+  event_bits = WIFI_GOT_IP;
+  atomic_store(&verified_association, atomic_fetch_add(&association_revision, 1)+1);
+}
 static wifi_ap_record_t associated;
 static unsigned ap_queries;
 static int ap_result;
@@ -432,13 +438,15 @@ static void test_link_events(void) {
   lose_ip_during_query = false;
   wifi_event(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, NULL);
   assert(wait_for_station_address(&original, true) && note == PET_WIFI_JOIN_OK);
-  assert(pet_device_wifi_association() != 0);
-  assert(!connected_link_lost());
+  const uint32_t first = pet_device_wifi_association();
+  assert(first != 0 && !connected_link_lost());
 
   wifi_event(NULL, IP_EVENT, IP_EVENT_STA_LOST_IP, NULL);
   assert(pet_device_wifi_association() == 0);
   wifi_event(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, NULL);
   assert(!connected_link_lost());
+  const uint32_t recovered = pet_device_wifi_association();
+  assert(recovered != 0 && recovered != first);
   wifi_event(NULL, IP_EVENT, IP_EVENT_STA_LOST_IP, NULL);
   assert(connected_link_lost());
   wifi_event(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
@@ -450,6 +458,7 @@ static void test_link_events(void) {
     wifi_event(NULL, ESP_HOSTED_EVENT, ESP_HOSTED_EVENT_TRANSPORT_FAILURE, NULL);
   assert(transport_failures == 3 && !ap_queries);
   assert(!connected_link_lost() && !connected_link_lost() && ap_queries == 1);
+  assert(pet_device_wifi_association() != 0 && pet_device_wifi_association() != recovered);
   associated.authmode = PET_WIFI_OPEN;
   wifi_event(NULL, ESP_HOSTED_EVENT, ESP_HOSTED_EVENT_TRANSPORT_FAILURE, NULL);
   assert(connected_link_lost());

@@ -9,6 +9,7 @@ class AdapterRegistry {
   constructor({ adapters = [], log } = {}) {
     this._byId = new Map();
     this._statusCache = new Map();
+    this._statusProbes = new Map();
     this.log = log || (() => {});
     for (const a of adapters) this.register(a);
   }
@@ -46,11 +47,19 @@ class AdapterRegistry {
    * @param {{fresh?: boolean, ttlMs?: number}} [opts]
    */
   async statusAll({ fresh = false, ttlMs = 5000 } = {}) {
-    const out = [];
-    for (const [agentId, adapter] of this._byId.entries()) {
-      out.push(await this._statusOne(agentId, adapter, { fresh, ttlMs }));
-    }
-    return out;
+    return Promise.all(Array.from(this._byId, async ([agentId, adapter]) => {
+      const result = this._statusOne(agentId, adapter, { fresh, ttlMs });
+      if (fresh || this._statusCache.has(agentId)) return result;
+      // A cold CLI can take seconds. Let its probe finish for the next snapshot.
+      let timer;
+      try {
+        return await Promise.race([result, new Promise(resolve => {
+          timer = setTimeout(() => resolve({ agentId, ready: false, reason: "正在检测客户端" }), 1200);
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }));
   }
 
   async statusOne(agentId, opts = {}) {
@@ -65,6 +74,15 @@ class AdapterRegistry {
     if (!fresh && cached && now - cached.checkedAt < ttlMs) {
       return cached.value;
     }
+    let pending = this._statusProbes.get(agentId);
+    if (!pending) {
+      pending = this._probe(agentId, adapter).finally(() => this._statusProbes.delete(agentId));
+      this._statusProbes.set(agentId, pending);
+    }
+    return !fresh && cached ? cached.value : pending;
+  }
+
+  async _probe(agentId, adapter) {
     let value;
     try {
       const probe = await adapter.isAvailable();
@@ -80,7 +98,7 @@ class AdapterRegistry {
         reason: `isAvailable() threw: ${error && error.message ? error.message : String(error)}`,
       };
     }
-    this._statusCache.set(agentId, { checkedAt: now, value });
+    this._statusCache.set(agentId, { checkedAt: Date.now(), value });
     return value;
   }
 }

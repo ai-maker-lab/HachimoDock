@@ -146,7 +146,7 @@ static void lan_voice_status(uint32_t pair_generation, uint8_t reply[LAN_VOICE_S
   if (lan_voice.generation == pair_generation) {
     if (lan_voice.held && !lan_voice.claimed && now - lan_voice.pressed < LAN_VOICE_PEEK_MS)
       ota_wire_put_u32(reply, lan_voice.token);
-    if (lan_voice.confirmed && now - lan_voice.confirmed < LAN_VOICE_PEEK_MS)
+    if (lan_voice.confirmed && now - lan_voice.released < LAN_VOICE_CONFIRM_MS)
       ota_wire_put_u32(reply + 4, lan_voice.token);
   }
   portEXIT_CRITICAL(&voice_mux);
