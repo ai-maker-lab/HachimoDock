@@ -63,6 +63,7 @@ function normalizeLower(value) {
 
 function isNewTurnStartSignal(payload) {
   const event = normalizeLower(payload?.event);
+  if (payload?.source === "magpie" && event === "magpierequest") return true;
   const reason = normalizeLower(payload?.reason);
   return [
     "userpromptsubmit",

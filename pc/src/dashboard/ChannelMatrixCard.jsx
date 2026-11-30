@@ -44,6 +44,7 @@ const AGENT_ICONS = {
   "claude-code": Code,
   codex: Terminal,
   openclaw: Zap,
+  magpie: Braces,
   mimocode: Braces,
   workbuddy: Code,
   devin: Code,
