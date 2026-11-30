@@ -15,13 +15,22 @@ function syncAllHooks(options = {}) {
       const { registerGeminiHooks } = require("./gemini-install.js");
       return registerGeminiHooks({ silent: true });
     });
+    run("codebuddy", () => {
+      const { registerCodeBuddyHooks } = require("./codebuddy-install.js");
+      return registerCodeBuddyHooks({ silent: true });
+    });
+  }
+  if (options.syncLegacyHooks !== false || options.syncCursor) {
     run("cursor", () => {
       const { registerCursorHooks } = require("./cursor-install.js");
       return registerCursorHooks({ silent: true });
     });
-    run("codebuddy", () => {
-      const { registerCodeBuddyHooks } = require("./codebuddy-install.js");
-      return registerCodeBuddyHooks({ silent: true });
+  }
+  if (options.syncTrae === true) run("trae", () => require("./trae-install").registerTraeHooks());
+  if (options.syncKiro === true) {
+    run("kiro", () => {
+      const { registerKiroHooks } = require("./kiro-install.js");
+      return registerKiroHooks({ silent: true });
     });
   }
   if (options.syncMiMoCode === true) {

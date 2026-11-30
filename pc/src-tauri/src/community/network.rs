@@ -65,7 +65,7 @@ fn retry_status(response:&Response)->bool{
     matches!(response.status().as_u16(),502|503|504)&&!response.headers().contains_key(reqwest::header::RETRY_AFTER)
 }
 fn send_with(home:&Path,url:&str,body:Option<Value>,headers:HeaderMap,mut get_client:impl FnMut(bool)->Result<Client,String>,delay:Duration)->Result<Response,String>{
-    let read=body.is_none();let binary=url.contains("/api/v1/images/")||url.contains("/api/v1/packages/");
+    let read=body.is_none();let binary=url.contains("/api/v1/images/")||url.contains("/api/v1/packages/")||url.contains("/api/v1/appearances/media/");
     for attempt in 1..=2{
         let c=get_client(attempt>1)?;
         let request=if let Some(body)=&body{c.post(url).json(body)}else{c.get(url)}

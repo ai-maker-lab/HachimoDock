@@ -1,6 +1,10 @@
 "use strict";
 
-const { spawn } = require("child_process");
+const { spawn, execFile } = require("child_process");
+const { promisify } = require("node:util");
+const { existsSync } = require("node:fs");
+const { homedir } = require("node:os");
+const runCli = promisify(execFile);
 const path = require("path");
 
 const { BaseAdapter } = require("./base");
@@ -90,8 +94,33 @@ class OpenClawAdapter extends BaseAdapter {
   }
 
   async listSessions({ limit = 20 } = {}) {
-    const sessions = listOpenClawSessions({ agentId: this._agentId(), env: this._env });
-    return sessions.slice(0, limit);
+    const agent = this._agentId();
+    const home = this._env.HOME || this._env.USERPROFILE || homedir();
+    const state = this._env.OPENCLAW_STATE_DIR || path.join(home, ".openclaw");
+    const db = path.join(state, "agents", agent, "agent", "openclaw-agent.sqlite");
+    if (existsSync(db)) {
+      const found = locateOpenClaw({ env: this._env });
+      const cli = found && path.join(found.packageRoot, "openclaw.mjs");
+      if (cli && existsSync(cli)) {
+        const count = Math.max(1, Math.min(1000, Math.trunc(limit) || 20));
+        const key = JSON.stringify([state, agent, count]);
+        if (this._sessionQuery?.key !== key || Date.now() >= this._sessionQuery.expires) {
+          const query = runCli(this._nodeBin, [cli, "sessions", "--agent", agent, "--json", "--limit", String(count)],
+            { env: this._env, timeout: 10000, maxBuffer: 2 * 1024 * 1024, windowsHide: true })
+            .then(({ stdout }) => JSON.parse(stdout).sessions
+              .filter(row => row.agentId === agent && typeof row.sessionId === "string" && row.sessionId)
+              .map(row => ({ id: row.sessionId, lastModified: Number(row.updatedAt) || 0 }))
+              .sort((a, b) => b.lastModified - a.lastModified));
+          this._sessionQuery = { key, expires: Date.now() + 15000, query };
+        }
+        try {
+          return (await this._sessionQuery.query).slice(0, limit);
+        } catch {
+          this.log("warn", "OpenClaw session index unavailable");
+        }
+      }
+    }
+    return listOpenClawSessions({ agentId: agent, env: this._env }).slice(0, limit);
   }
 
   async openNew(/* opts */) {

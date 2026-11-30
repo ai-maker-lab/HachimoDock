@@ -13,6 +13,14 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+#if defined(CONFIG_ESP32P4_REV_MIN_FULL) && CONFIG_ESP32P4_REV_MIN_FULL >= 300
+/* ESP-SR's P4 vector copy can fault on its initial 128-bit load of an
+ * AEC FFT buffer. Use the IDF libc copy for these buffers on revision 3. */
+void *__wrap_dl_esp32p4_sr_memcpy(void *dst, const void *src, size_t bytes) {
+  return memcpy(dst, src, bytes);
+}
+#endif
+
 /* DeskBot V2's microphone/reference topology and cancel boundaries, adapted to
  * ESP-IDF P4 codecs. Standalone ESP-SR DSP avoids unused neural/offline models
  * that do not fit the existing 2.5 MiB OTA application slot. */

@@ -13,6 +13,7 @@
  * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
  */
 
+import { navigateTabs } from "./lib/tab-navigation.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
 import { useDialogFocus } from "./component-center/use-dialog-focus.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
@@ -40,6 +41,9 @@ import {
   saveUploadedVideoAppearance,
 } from "./lib/appearance-store.js";
 import { listBuiltinAppearances } from "./lib/builtin-appearances.js";
+import "./component-center/community.css";
+import "./appearance-community.css";
+import AppearanceCommunity, { PublishAppearance } from "./AppearanceCommunity.jsx";
 import AppearancePreview from "./AppearancePreview.jsx";
 import GenerationDiagnostics from "./GenerationDiagnostics.jsx";
 import { listGenerationHistory } from "./lib/avatar-pipeline/session.js";
@@ -107,6 +111,8 @@ async function readFileAsBytes(file) {
   return new Uint8Array(await file.arrayBuffer());
 }
 
+const GALLERY_TABS = [["local", "我的形象"], ["browse", "社区广场"], ["favorites", "我的收藏"], ["mine", "我的创作"]];
+
 export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail, onOpenApiSettings }) {
   const {
     currentDisplay,
@@ -120,6 +126,9 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
 
   const [items, setItems] = useState(() => getCachedAppearances() || null);
   const [error, setError] = useState("");
+  const [galleryTab, setGalleryTab] = useState("local");
+  const [communityRefresh, setCommunityRefresh] = useState(0);
+  const [publishTarget, setPublishTarget] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
 
   // ── Codex import modal ──
@@ -349,10 +358,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     try {
       if (isActiveOnDevice) {
         const builtinAppearance = listBuiltinAppearances()[0];
-        if (!currentDisplay.agentId) {
-          throw new Error("当前没有可更新的 Agent 跟随主体，无法安全恢复设备默认形象。");
-        }
-        await applyDesktopPet(currentDisplay.agentId, builtinAppearance, {
+        await applyDesktopPet(builtinAppearance, {
           initialProgress: {
             text: "正在把设备恢复为内置默认形象…",
             percent: 0,
@@ -407,7 +413,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
       key="refresh"
       type="button"
       className="btn-secondary btn-sm"
-      onClick={() => reload({ force: true })}
+      onClick={() => galleryTab==="local" ? reload({ force: true }) : setCommunityRefresh(n=>n+1)}
       disabled={refreshing}
     >
       <RefreshCw size={14} className={refreshing ? "spin" : undefined} />
@@ -462,6 +468,18 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
         ]}
       />
 
+      <div className="community-toolbar appearance-toolbar">
+        <div className="community-tabs" role="tablist" aria-label="形象画廊栏目">
+          {GALLERY_TABS.map(([id, label]) => (
+            <button key={id} type="button" role="tab" aria-selected={galleryTab === id}
+              tabIndex={galleryTab === id ? 0 : -1}
+              onKeyDown={event => navigateTabs(event, GALLERY_TABS.map(([key]) => key), id, setGalleryTab)}
+              onClick={() => setGalleryTab(id)}>{label}</button>
+          ))}
+        </div>
+      </div>
+      {galleryTab !== "local" ? <AppearanceCommunity key={galleryTab+communityRefresh} tab={galleryTab} settings={ttsSettings} localItems={items || []}
+        refreshLocal={async()=>{await reload({force:true});await refreshAppearances();}}/> : <>
       {error && (
         <div className="message-banner message-banner--error">
           <AlertCircle size={14} /> 读取形象失败：{error}
@@ -520,7 +538,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
           </div>
         </div>
       ) : (
-        <div className="appearance-grid">
+        <div className="appearance-grid region-card">
           {items.map((row) => (
             <AppearanceCard
               key={row.id}
@@ -530,11 +548,15 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
               onOpenDetail={onOpenDetail}
               onRequestDelete={requestAppearanceDelete}
               onOpenPersona={openPersonaEditor}
+              onPublish={setPublishTarget}
             />
           ))}
         </div>
       )}
 
+      </>}
+      {publishTarget && <PublishAppearance row={publishTarget} settings={ttsSettings} onClose={()=>setPublishTarget(null)}
+        onSubmitted={result=>{setPublishTarget(null);setGalleryTab("mine");push({tone:"success",title:result.status==="published" ? "该版本已上架" : "已提交形象审核"});}}/>}
       {personaTarget && (
         <PersonaVoiceModal
           appearance={personaTarget.appearance}
@@ -636,7 +658,7 @@ function CreationSourceModal({
     {
       key: "community",
       icon: <Globe size={18} />,
-      title: "从社区导入",
+      title: "从 Codex 社区导入",
       desc: "打开社区或粘贴安装命令，再导入到本地形象库。",
       action: onCommunityImport,
     },
@@ -661,7 +683,7 @@ function CreationSourceModal({
               <button
                 key={option.key}
                 type="button"
-                className="creation-source-card"
+                data-card-surface="" className="creation-source-card"
                 onClick={option.action}
               >
                 <span className="creation-source-card__icon">{option.icon}</span>
@@ -1056,10 +1078,10 @@ function CommunityImportModal({ importingId, importError, onClose, onImport }) {
   const dialogRef = useDialogFocus(onClose, !!importingId);
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="从社区导入形象" tabIndex={-1} className="modal-card modal-card--wide" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="从 Codex 社区导入形象" tabIndex={-1} className="modal-card modal-card--wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div>
-            <h3 className="modal-title">从社区导入形象</h3>
+            <h3 className="modal-title">从 Codex 社区导入形象</h3>
             <div className="modal-subtitle">
               先去社区选择形象，再按一种方式导入。
             </div>
@@ -1114,7 +1136,7 @@ function CommunityImportModal({ importingId, importError, onClose, onImport }) {
                         <button
                           key={src.id}
                           type="button"
-                          className="community-source"
+                          data-card-surface="" className="community-source"
                           onClick={() => openSource(src.url)}
                         >
                           <div className="community-source__icon">
@@ -1492,6 +1514,7 @@ function AppearanceCard({
   onOpenDetail,
   onRequestDelete,
   onOpenPersona,
+  onPublish,
 }) {
   const [previewActive, setPreviewActive] = useState(false);
   const [nearViewport, setNearViewport] = useState(false);
@@ -1515,7 +1538,7 @@ function AppearanceCard({
       }}
     >
       <div
-        className={"appearance-channel-preview appearance-card-preview" + (isCodex ? " appearance-card-preview--codex" : "")}
+        data-card-surface="" className={"appearance-channel-preview appearance-card-preview" + (isCodex ? " appearance-card-preview--codex" : "")}
         role="button"
         aria-label={`查看${row.name}的形象详情`}
         tabIndex={0}
@@ -1536,21 +1559,23 @@ function AppearanceCard({
       </div>
       <div className="appearance-card-body">
         <div
-          className="appearance-card-main"
+          data-card-surface="" className="appearance-card-main"
           role="button"
           tabIndex={0}
           onClick={() => onOpenDetail?.(row.id)}
           onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpenDetail?.(row.id); } }}
         >
-          <h4>{row.name}</h4>
+          <div className="appearance-card-heading">
+            <h4 title={row.name}>{row.name}</h4>
+            <div className="appearance-card-tags">
+              <span className="appearance-thumb__badge">
+                {isBuiltin ? "内置" : isCodex ? "Codex" : "自定义"}
+              </span>
+            </div>
+          </div>
           <p>{row.description || (row.provider + " / " + (row.model || "未知模型"))}</p>
           <div className="muted small">
             {okCount}/{totalCount} 个动画可用 · {new Date(row.created_at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}
-          </div>
-          <div className="appearance-card-tags">
-            <span className="appearance-thumb__badge">
-              {isBuiltin ? "内置" : isCodex ? "Codex" : "自定义"}
-            </span>
           </div>
           <div
             className={"appearance-card__persona" + (row.personaVoice?.configured ? "" : " appearance-card__persona--missing")}
@@ -1559,23 +1584,32 @@ function AppearanceCard({
             <Mic size={12} /> {personaSummaryLabel(row.personaVoice, ttsSettings)}
           </div>
         </div>
-        <div className="appearance-card-actions">
+        <div className="appearance-card-actions local-pet-actions">
           <button
             type="button"
-            className="btn-ghost btn-sm persona-voice-btn"
+            className="btn-secondary btn-sm persona-voice-btn"
             aria-label={`人设与声音 ${row.name}`}
             onClick={() => onOpenPersona?.(row)}
           >
             <Mic size={14} /> 人设与声音
           </button>
+          {!isBuiltin && !row.communityId && (
+            <button
+              type="button"
+              className="btn-secondary btn-sm local-pet-share"
+              onClick={() => onPublish(row)}
+            >
+              <UploadCloud size={14} /> 发布到社区
+            </button>
+          )}
           {!isBuiltin && (
             <button
               type="button"
               className="btn-ghost btn-sm danger"
-              aria-label={`删除形象 ${row.name}`}
+              title="删除形象" aria-label={`删除形象 ${row.name}`}
               onClick={() => onRequestDelete?.(row)}
             >
-              <Trash2 size={14} /> 删除
+              <Trash2 size={15} />
             </button>
           )}
         </div>

@@ -15,6 +15,7 @@ const SDK_BASE = "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi
 const SDK = {
   "macos-arm64": ["wasi-sdk-27.0-arm64-macos.tar.gz", "055c3dc2766772c38e71a05d353e35c322c7b2c6458a36a26a836f9808a550f8"],
   "macos-x64": ["wasi-sdk-27.0-x86_64-macos.tar.gz", "163dfd47f989b1a682744c1ae1f0e09a83ff5c4bbac9dcd8546909ab54cda5a1"],
+  "linux-x64": ["wasi-sdk-27.0-x86_64-linux.tar.gz", "b7d4d944c88503e4f21d84af07ac293e3440b1b6210bfd7fe78e0afd92c23bc2"],
   "windows-x64": ["wasi-sdk-27.0-x86_64-windows.tar.gz", "4a576c13125c91996d8cc3b70b7ea0612c2044598d2795c9be100d15f874adf6"],
 };
 const CRT = [
@@ -28,17 +29,31 @@ const WAMR = [
 ];
 const firmware = fileURLToPath(new URL("../../firmware/", import.meta.url));
 const checkerSource = join(firmware, "tools/wasm-host-check");
+const miruiTargets = {
+  "linux-x64": "x86_64-unknown-linux-gnu",
+  "macos-arm64": "aarch64-apple-darwin",
+  "macos-x64": "x86_64-apple-darwin",
+  "windows-x64": process.platform === "win32" ? "x86_64-pc-windows-msvc" : "x86_64-pc-windows-gnu",
+};
 const checkerInputs = [
   fileURLToPath(import.meta.url),
   join(checkerSource, "CMakeLists.txt"), join(checkerSource, "main.c"),
-  ...["hachi_runtime.c", "hachi_runtime.h", "wamr-options.cmake"].map((name) =>
+  ...["hachi_runtime.c", "hachi_runtime.h", "hachi_sprite_stack.h", "wamr-options.cmake"].map((name) =>
     join(firmware, "components/hachi_wamr", name)),
 ];
-const checkerDigest = createHash("sha256").update(WAMR_REVISION);
-for (const input of checkerInputs) checkerDigest.update(readFileSync(input));
-const VERSION = `wasi27-v4-${checkerDigest.digest("hex").slice(0, 12)}`;
+function prepareMirui(cache, target) {
+  if (process.env.PETUI_MIRUI_STACK !== "1") return "";
+  const override = process.env.PETUI_MIRUI_STACK_HOST_ARCHIVE;
+  if (override) return resolve(override);
+  const python = process.env.PETUI_PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const native = join(firmware, "native/sprite-stack/build.py");
+  const archiveCache = resolve(process.env.PETUI_MIRUI_CACHE || join(cache, "mirui-stack"));
+  return execFileSync(python, [native, "--ensure", archiveCache, "--host", "--host-target", miruiTargets[target]], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 300_000,
+  }).trim();
+}
 
-async function buildChecker(cache, scratch, stage, target, name) {
+async function buildChecker(cache, scratch, stage, target, name, stackArchive) {
   const source = await archive(cache, ...WAMR);
   // The archive is content-pinned above. Extract outside the runtime bundle.
   execFileSync("tar", ["--exclude", "*/language-bindings/python/LICENSE", "-xf", source, "-C", scratch], { stdio: "inherit" });
@@ -58,21 +73,37 @@ async function buildChecker(cache, scratch, stage, target, name) {
       'if (WAMR_BUILD_PLATFORM STREQUAL "windows")\n    enable_language (ASM_MASM)',
       'if (WAMR_BUILD_PLATFORM STREQUAL "windows" AND NOT MINGW)\n    enable_language (ASM_MASM)',
     ));
+  } else if (target === "linux-x64") {
+    if (process.platform !== "linux" || process.arch !== "x64") {
+      throw new Error("Linux x64 的 WASM 检查器须在 Linux x64 构建环境中生成");
+    }
+    options.push("-DWAMR_BUILD_TARGET=X86_64");
   } else {
     const arm = target.endsWith("arm64");
     options.push(`-DCMAKE_OSX_ARCHITECTURES=${arm ? "arm64" : "x86_64"}`,
       `-DWAMR_BUILD_TARGET=${arm ? "AARCH64" : "X86_64"}`);
   }
   execFileSync("cmake", ["-S", checkerSource, "-B", build, ...options], {
-    env: { ...process.env, WAMR_ROOT: wamr }, stdio: "inherit", timeout: 120_000,
+    env: { ...process.env, WAMR_ROOT: wamr, PET_P4_MIRUI_STACK_ARCHIVE: stackArchive },
+    stdio: "inherit", timeout: 120_000,
   });
   execFileSync("cmake", ["--build", build, "--config", "Release", "--parallel", "4"], {
     stdio: "inherit", timeout: 180_000,
   });
   const candidate = [join(build, name), join(build, "Release", name)].find(existsSync);
   if (!candidate) throw new Error("找不到构建完成的固件同源 WASM 检查器");
-  copyFileSync(candidate, join(stage, "bin", name));
+  const stagedChecker = join(stage, "bin", name);
+  copyFileSync(candidate, stagedChecker);
+  if (target.startsWith("macos-")) {
+    // Mach-O debug-map entries include absolute paths to linked archive members.
+    execFileSync("/usr/bin/strip", ["-S", stagedChecker]);
+  }
   copyFileSync(join(wamr, "LICENSE"), join(stage, "WAMR-LICENSE.txt"));
+  if (stackArchive) {
+    copyFileSync(join(dirname(stackArchive), "MIRUI-LICENSE.txt"), join(stage, "MIRUI-LICENSE.txt"));
+    const exporter = windows ? "mirui-pack-stack.exe" : "mirui-pack-stack";
+    copyFileSync(join(dirname(stackArchive), exporter), join(stage, "bin", exporter));
+  }
 }
 
 async function sha(path) {
@@ -128,16 +159,21 @@ async function prepare(target, output) {
   const suffix = windows ? ".exe" : "";
   const binaries = [`bin/clang${suffix}`, `bin/wasm-ld${suffix}`];
   const checker = `petui-wasm-check${suffix}`;
+  const cache = resolve(process.env.PETUI_AUTHORING_CACHE || join(homedir(), ".cache/petui-build"));
+  const stackArchive = prepareMirui(cache, target);
+  const checkerDigest = createHash("sha256").update(WAMR_REVISION);
+  for (const input of checkerInputs) checkerDigest.update(readFileSync(input));
+  if (stackArchive) checkerDigest.update(await sha(stackArchive));
+  const version = `wasi27-v4-${checkerDigest.digest("hex").slice(0, 12)}`;
   try {
     const manifest = JSON.parse(readFileSync(join(output, "manifest.json"), "utf8"));
-    if (manifest.version === VERSION && manifest.target === target
+    if (manifest.version === version && manifest.target === target
       && !existsSync(join(output, "python")) && [...binaries, `bin/${checker}`].every((name) => manifest.files[name])
       && JSON.stringify(await fingerprints(output)) === JSON.stringify(manifest.files)) return;
   } catch {
     // Missing, old or invalid stages are replaced only after a complete new stage.
   }
 
-  const cache = resolve(process.env.PETUI_AUTHORING_CACHE || join(homedir(), ".cache/petui-build"));
   mkdirSync(cache, { recursive: true });
   const sdk = await archive(cache, sdkUrl, sdkHash);
   const crt = windows ? await archive(cache, ...CRT) : null;
@@ -152,7 +188,10 @@ async function prepare(target, output) {
       && /^lib\/clang\/[\w.-]+\/include\/[\w./+-]+$/.test(name.slice(root.length + 1))
       && !name.endsWith("/") && !name.split("/").includes(".."));
     if (!headers.some((name) => name.endsWith("/stdint.h"))) throw new Error("PetUI 工具归档缺少 Clang 头文件");
-    const libraries = windows ? [] : ["lib/libclang-cpp.dylib", "lib/libLLVM.dylib"];
+    const libraries = {
+      "linux-x64": ["lib/libclang-cpp.so.20.1-wasi-sdk", "lib/libLLVM.so.20.1-wasi-sdk"],
+      "windows-x64": [],
+    }[target] ?? ["lib/libclang-cpp.dylib", "lib/libLLVM.dylib"];
     const toolMembers = windows ? binaries : ["bin/clang-20", "bin/lld"];
     const selected = [...toolMembers, ...libraries, ...headers.map((name) => name.slice(root.length + 1))];
     extract(sdk, selected.map((name) => `${root}/${name}`), scratch);
@@ -169,10 +208,10 @@ async function prepare(target, output) {
       extract(crt, dlls, scratch);
       for (const name of dlls) copyFileSync(join(scratch, name), join(stage, "bin", name));
     }
-    await buildChecker(cache, scratch, stage, target, checker);
+    await buildChecker(cache, scratch, stage, target, checker, stackArchive);
     writeFileSync(join(stage, "UPSTREAM.txt"), [sdkUrl, WAMR[0], ...(crt ? [CRT[0]] : [])].join("\n") + "\n");
     copyFileSync(fileURLToPath(new URL("./petui-llvm-LICENSE.txt", import.meta.url)), join(stage, "LLVM-LICENSE.txt"));
-    writeFileSync(join(stage, "manifest.json"), JSON.stringify({ version: VERSION, target, files: await fingerprints(stage) }));
+    writeFileSync(join(stage, "manifest.json"), JSON.stringify({ version, target, files: await fingerprints(stage) }));
     if (existsSync(output)) renameSync(output, join(scratch, "old"));
     try {
       renameSync(stage, output);

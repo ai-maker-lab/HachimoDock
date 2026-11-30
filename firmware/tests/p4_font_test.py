@@ -50,3 +50,11 @@ def test_native32_subset_retains_gray_ink_and_fallback_layout_advances():
         offset,_,w,h,_,_=glyphs[codes[cp]]
         pixels=[(bitmap[offset+i//4]>>(6-i%4*2))&3 for i in range(w*h)]
         assert {0,3}<=set(pixels) and set(pixels)&{1,2} and h>20
+
+def test_petui_coverage_matches_the_official_device_font():
+    contract = json.loads((ROOT.parent / 'pc/skills/petui/contracts/device-text-coverage.json').read_text())
+    _, _, glyphs, _ = font('pet_p4_font_cn.c')
+    declared = {code for lo, hi in contract['ranges'] for code in range(lo, hi + 1)}
+    assert declared == glyphs.keys()
+    assert not {ord(c) for c in '①⇧⌃'} & (declared | set(contract['appSymbols']))
+    assert {ord(c) for c in '1. 复制 Shift+TAB Ctrl+C'} <= declared

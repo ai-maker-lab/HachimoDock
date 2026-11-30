@@ -5,7 +5,7 @@
  * [Sync] If this file changes, update this header. Supports the M06.3 "custom provider" advanced settings.
  */
 
-import { downloadBinary, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
+import { downloadVideoWithRetry, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
 
 function joinUrl(baseUrl, path) {
   const trimmed = (baseUrl || "").replace(/\/+$/, "");
@@ -157,10 +157,7 @@ export async function runCustomFamily({ config, prompt, imageDataUrl, signal, on
 
   onStage?.({ stage: "downloading", detail: { videoUrl } });
   // Rust-side download bypasses plugin-http Headers TypeError on CDN responses.
-  const videoBytes = await withRetry(() => downloadBinary(videoUrl, signal), {
-    retries: 3,
-    signal,
-  });
+  const videoBytes = await downloadVideoWithRetry(videoUrl, signal);
   onStage?.({ stage: "done", detail: { taskId } });
   return {
     taskId: taskId || "",

@@ -173,6 +173,7 @@ static request_t queued_request;
 static TickType_t ticks;
 static jmp_buf worker_exit;
 static void pet_wifi_clock_load_offset(void) {}
+static void refresh_requested_details(void) {}
 static void pet_wifi_clock_service(bool online) { (void)online; }
 bool pet_device_wifi_online(void) { return view.connected[0] != 0; }
 static void publish(void) {}

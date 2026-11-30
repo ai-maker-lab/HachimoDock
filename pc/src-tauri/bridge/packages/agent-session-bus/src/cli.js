@@ -20,6 +20,9 @@ const {
   WorkBuddyAdapter,
   DevinAdapter,
   DshAdapter,
+  CursorAgentAdapter,
+  DesktopComposerAdapter,
+  KiroAdapter,
 } = require("./index");
 const { defaultLog, withScope } = require("./log");
 const { readBool } = require("./env");
@@ -43,6 +46,9 @@ async function main() {
   adapters.push(new WorkBuddyAdapter({ log: withScope(defaultLog, "workbuddy") }));
   adapters.push(new DevinAdapter({ log: withScope(defaultLog, "devin") }));
   adapters.push(new DshAdapter({ log: withScope(defaultLog, "dsh") }));
+  adapters.push(new CursorAgentAdapter({ log: withScope(defaultLog, "cursor-agent") }));
+  for (const agentId of ["trae","doubao-work"]) adapters.push(new DesktopComposerAdapter({agentId,log:withScope(defaultLog,agentId)}));
+  adapters.push(new KiroAdapter({ log: withScope(defaultLog, "kiro") }));
 
   const bus = createAgentSessionBus({ adapters, log: withScope(defaultLog, "bus") });
   const port = await bus.start();

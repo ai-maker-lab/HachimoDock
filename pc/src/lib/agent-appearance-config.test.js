@@ -44,16 +44,20 @@ test("the fixed Agent order preserves WorkBuddy as default and puts Antigravity 
       "mimocode",
       "antigravity",
       "claude-code",
+      "doubao-work",
+      "trae",
+      "cursor-agent",
       "openclaw",
       "hermes",
       "devin",
+      "kiro",
     ],
   );
   assert.deepEqual(
     FIXED_AGENT_OPTIONS.map((agent) => agent.label),
     [
       "WorkBuddy", "ChatGPT（Codex）", "DeepSeek Harness", "MiMo Desktop / MiMoCode",
-      "Antigravity", "Claude", "OpenClaw", "Hermes Agent", "Devin",
+      "Antigravity", "Claude", "豆包工作", "TRAE", "Cursor", "OpenClaw", "Hermes Agent", "Devin", "Kiro",
     ],
   );
   assert.equal(
@@ -143,6 +147,22 @@ test("loadEnabledAgents keeps legacy values to a single active channel", () => {
   assert.deepEqual([...loadEnabledAgents()], ["claude-code"]);
 });
 
+test("loadEnabledAgents preserves multiple enabled Agents for the PC-only focus queue", () => {
+  installStorage({
+    [ENABLED_AGENTS_STORAGE_KEY]: JSON.stringify(["codex", "claude-code", "codex"]),
+  });
+
+  assert.deepEqual([...loadEnabledAgents()], ["codex", "claude-code"]);
+  assert.deepEqual(
+    activeDesktopAssignment(
+      { codex: "builtin-terrier", "claude-code": "custom-cloud" },
+      new Set(["codex", "claude-code"]),
+      "claude-code",
+    ),
+    { agentId: "claude-code", appearanceId: "custom-cloud" },
+  );
+});
+
 test("normalizeDetectedAgents keeps display order across scans and marks unavailable channels", () => {
   const agents = normalizeDetectedAgents([
     { id: "devin", detected: false },
@@ -196,4 +216,12 @@ test("Antigravity is available for explicit follow after detection", () => {
   assert.equal(pickFirstDetectedAgentId(normalizeDetectedAgents(), "antigravity"), "");
   assert.deepEqual(assignedAgentIds({}, "workbuddy"), ["workbuddy"]);
   assert.equal(activeDesktopAssignment({ antigravity: "fixture" }).agentId, "");
+});
+
+test("Linux excludes unavailable desktop agents and keeps native CLI channels", async () => {
+  const { agentAvailableOnPlatform } = await import("./agent-appearance-config.js");
+  assert.equal(agentAvailableOnPlatform("workbuddy", "Linux x86_64"), false);
+  assert.equal(agentAvailableOnPlatform("workbuddy", "MacIntel"), true);
+  assert.equal(agentAvailableOnPlatform("workbuddy", "Win32"), true);
+  assert.equal(agentAvailableOnPlatform("mimocode", "Linux x86_64"), true);
 });

@@ -11,6 +11,8 @@ use std::{
 const STALE_MS: i64 = 300_000;
 #[path = "local_telemetry/accounts.rs"]
 pub mod accounts;
+#[path = "local_telemetry/token_history.rs"]
+mod token_history;
 const PROVIDERS: &str = include_str!("../../skills/petui/scripts/local_telemetry_sources.json");
 
 #[derive(serde::Deserialize)]
@@ -98,6 +100,11 @@ pub fn snapshot(source: &str, selection: &mut u8, now: i64, action: Option<&str>
         return Err("本机数据源不支持此动作".into());
     }
     match source {
+        "agent.usage" => Ok(match crate::local_widget_data::agent_usage_counts() {
+            Some((today, recent)) => json!({"available":true,"today":today,"last60s":recent}),
+            None => json!({"available":false,"today":null,"last60s":null}),
+        }),
+        "codex.history" => accounts::history_snapshot(selection, now, action),
         "codex.accounts" if !cfg!(target_os = "macos") => Err("Codex 额度账号管理需要 macOS".into()),
         "codex.accounts" => {
             if !(1..=accounts::settings::MAX_ACCOUNTS).contains(selection) {

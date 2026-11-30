@@ -40,17 +40,36 @@ pub async fn read_text_bounded(mut response: reqwest::Response, diagnostic: &mut
     Ok(text)
 }
 
-/// Only known result GETs opt into this short body-idle budget. Never applied
-/// to synchronous image generation while the model may still be computing.
-pub async fn read_image_bytes_bounded(mut response: reqwest::Response, diagnostic: &mut Record, limit: usize) -> Result<Vec<u8>, String> {
-    if response.content_length().is_some_and(|size| size > limit as u64) { return Err(limit_error(diagnostic)); }
+/// Bound both image and video GETs. Only image callers request the short idle
+/// timeout. Videos retain the request client's total deadline.
+pub async fn read_download_bytes(
+    mut response: reqwest::Response,
+    diagnostic: &mut Record,
+    requested_limit: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let limit = requested_limit.unwrap_or(MAX_RESPONSE_BYTES as u64)
+        .clamp(1, MAX_RESPONSE_BYTES as u64) as usize;
+    let too_large = |diagnostic: &mut Record| {
+        diagnostic.outcome = "invalid_output".into();
+        format!("素材超过下载字节上限（{limit} 字节），请使用较小的素材。")
+    };
+    if response.content_length().is_some_and(|size| size > limit as u64) {
+        return Err(too_large(diagnostic));
+    }
     let mut bytes = Vec::new();
     loop {
-        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), response.chunk()).await
-            .map_err(|_| { diagnostic.outcome="timeout".into(); "已知图片结果下载连续10秒无数据；结果链接已保留，不会重新生成".to_owned() })?
-            .map_err(|error| diagnostic.transport_error(&error))?;
-        let Some(chunk) = chunk else { break; };
-        if bytes.len().checked_add(chunk.len()).is_none_or(|size| size > limit) { return Err(limit_error(diagnostic)); }
+        let read = response.chunk();
+        let chunk = if requested_limit.is_some() {
+            tokio::time::timeout(std::time::Duration::from_secs(10), read).await
+                .map_err(|_| {
+                    diagnostic.outcome = "timeout".into();
+                    "图片下载连续 10 秒无数据，已保留结果链接。".to_owned()
+                })?
+        } else {
+            read.await
+        }.map_err(|error| diagnostic.transport_error(&error))?;
+        let Some(chunk) = chunk else { break };
+        if chunk.len() > limit - bytes.len() { return Err(too_large(diagnostic)); }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)

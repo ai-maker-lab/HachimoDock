@@ -27,6 +27,7 @@ pub fn root() -> Option<PathBuf> {
         })
 }
 struct Identity {
+    user: Option<String>,
     id: String,
     email: String,
     key: String,
@@ -62,7 +63,9 @@ fn identity(home: &Path) -> Option<Identity> {
         "{:x}",
         Sha256::digest(serde_json::to_vec(&auth["tokens"]).ok()?)
     );
-    Some(Identity { id, email, key })
+    let user = claims["https://api.openai.com/auth"]["chatgpt_user_id"].as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 128).map(str::to_owned);
+    Some(Identity { id, email, key, user })
 }
 struct Entry {
     attempt: Instant,
@@ -342,6 +345,50 @@ where
     }
     render(slot, Some(&account), Some(e), now)
 }
+/// Read aggregate counters for a user-visible slot. No component can supply a
+/// filesystem path, account ID, user ID or credential.
+pub fn history_snapshot(slot: &mut u8, now: i64, operation: Option<&str>) -> Result<Value, String> {
+    use super::token_history;
+    let root = root().ok_or("账号目录不可用")?;
+    let unmanaged = !cfg!(target_os = "macos") || (!root.join("display-settings.json").try_exists()
+        .map_err(|_| "无法读取账号设置")? && !root.join("1").exists() && !root.join("2").exists());
+    if unmanaged {
+        *slot = 1;
+        return Ok(render_history(token_history::codex_home().as_deref().and_then(identity), 1, 1, now, operation));
+    }
+    let settings = settings::load(&root)?;
+    let shown = settings.displayed();
+    let direction = match operation { Some("next") => 1, Some("previous") => -1, _ => 0 };
+    let Some(next) = settings.selected(*slot, direction) else {
+        return Ok(render_history(None, 0, 0, now, operation));
+    };
+    *slot = next;
+    let index = shown.iter().position(|s| *s == next).unwrap() + 1;
+    Ok(render_history(identity(&root.join(next.to_string())), index, shown.len(), now, operation))
+}
+
+fn render_history(account: Option<Identity>, index: usize, count: usize, now: i64, operation: Option<&str>) -> Value {
+    use super::token_history::{self, Breakdown, Owner};
+    let mut out = json!({"available":false,"updating":false,"accountIndex":index,"accountCount":count});
+    let Some(account) = account else { return out; };
+    let Some(user) = account.user else { return out; };
+    let (usage, busy) = token_history::read(&Owner { account: account.id, user }, now, operation == Some("refresh"));
+    out["updating"] = busy.into();
+    if let Some(usage) = usage {
+        let counts = |b: &Breakdown| {
+            let t = b.counts;
+            json!({"total":t.total(),"input":t.input,"uncachedInput":t.input.saturating_sub(t.cached),
+                "cachedInput":t.cached,"output":t.output,"reasoning":t.reasoning,"recorded":b.recorded,
+                "models":b.models})
+        };
+        out["available"] = true.into();
+        out["days"] = usage.days.iter().map(|(date,b)| json!({"date":date.to_string(),"total":b.counts.total(),"recorded":b.recorded})).collect();
+        out["today"] = counts(&usage.days[6].1);
+        for (key, b) in ["hour","day","week","month"].into_iter().zip(&usage.periods) { out[key] = counts(b); }
+    }
+    out
+}
+
 /// Display-only selection is shared by the PC manager and the device feed.
 pub fn managed_snapshot(slot: &mut u8, now: i64, operation: Option<&str>) -> Result<Value, String> {
     let root = root().ok_or("账号目录不可用")?;
@@ -450,11 +497,13 @@ mod tests {
     fn selected_account_keeps_its_own_plan_and_marks_stale_data() {
         let now = 1794816000000;
         let first = Identity {
+            user: None,
             id: "first".into(),
             email: "one@example.com".into(),
             key: "a".into(),
         };
         let second = Identity {
+            user: None,
             id: "second".into(),
             email: "two@example.com".into(),
             key: "b".into(),
@@ -492,6 +541,7 @@ mod tests {
     fn prolite_pro_and_promax_are_distinct_official_tiers() {
         let now = 1794816000000;
         let id = Identity {
+            user: None,
             id: "ok".into(),
             email: "member@example.com".into(),
             key: "k".into(),

@@ -254,45 +254,70 @@ export async function downloadBinary(url, signal, options = {}) {
       throw safeError;
     }
   }
-  // Keep the same bounded contract in web development; legacy video callers
-  // without image options retain their existing download path.
-  const bounded = options.timeoutMs !== undefined || options.maxBytes !== undefined;
-  const controller = bounded ? new AbortController() : null;
-  const relay = () => controller?.abort();
-  signal?.addEventListener("abort", relay, {once:true});
+  const controller = new AbortController();
+  const relay = () => controller.abort();
+  signal?.addEventListener("abort", relay, { once: true });
+  if (signal?.aborted) controller.abort();
+  const timeoutMs = Math.min(120000, Math.max(1, options.timeoutMs ?? 120000));
+  const ceiling = 64 * 1024 * 1024;
+  const limit = Math.min(ceiling, Math.max(1, options.maxBytes ?? ceiling));
+  const tooLarge = () => Object.assign(new Error(`素材超过下载字节上限（${limit} 字节）`), {
+    diagnostic: { outcome: "invalid_output" },
+  });
   let expired = false;
-  const timer = bounded ? setTimeout(() => {expired=true;controller.abort();}, Math.min(120000,Math.max(1,options.timeoutMs ?? 120000))) : null;
+  const timer = setTimeout(() => { expired = true; controller.abort(); }, timeoutMs);
   let response;
   try {
-    response = await pipelineFetch(url, { method: "GET", signal:controller?.signal || signal, diagnosticStage: "download" });
+    response = await pipelineFetch(url, { method: "GET", signal: controller.signal, diagnosticStage: "download" });
     if (!response.ok) {
-      const error=new Error(`素材下载失败（HTTP ${response.status}）`);error.status=response.status;throw error;
+      throw Object.assign(new Error(`素材下载失败（HTTP ${response.status}）`), { status: response.status });
     }
-    if (!bounded) return new Uint8Array(await response.arrayBuffer());
-    const limit=Math.min(64*1024*1024,Math.max(1,options.maxBytes ?? 64*1024*1024));
-    const tooLarge=()=>Object.assign(new Error('图片下载超过安全字节上限'),{diagnostic:{outcome:'invalid_output'}});
-    if(Number(response.headers.get('content-length'))>limit)throw tooLarge();
-    if(!response.body) return new Uint8Array();
-    const reader=response.body.getReader();const chunks=[];let count=0;
+    if (Number(response.headers.get("content-length")) > limit) throw tooLarge();
+    if (!response.body) return new Uint8Array();
+    const reader = response.body.getReader();
+    const chunks = [];
+    let count = 0;
     try {
-      while(true){const {done,value}=await reader.read();if(done)break;
-        if(value.byteLength>limit-count)throw tooLarge();count+=value.byteLength;chunks.push(value);
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value.byteLength > limit - count) throw tooLarge();
+        count += value.byteLength;
+        chunks.push(value);
       }
-    } finally {await reader.cancel().catch(()=>{});reader.releaseLock();}
-    const bytes=new Uint8Array(count);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}return bytes;
-  } catch(error) {
-    if(signal?.aborted)throw new DOMException('aborted','AbortError');
-    if(expired)throw Object.assign(new Error('已知图片下载超时，结果链接已保留'),{diagnostic:{outcome:'timeout'}});
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    const bytes = new Uint8Array(count);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return bytes;
+  } catch (error) {
+    if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    if (expired) throw Object.assign(new Error("素材下载超时，已保留结果链接。"), { diagnostic: { outcome: "timeout" } });
     throw error;
   } finally {
-    if(timer!==null)clearTimeout(timer);
-    signal?.removeEventListener('abort',relay);
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", relay);
     // Header/status rejection happens before a reader exists. Dispose its body
     // as well; cleanup failures must not replace the original download outcome.
     if (response?.body && !response.body.locked) {
       try { await response.body.cancel(); } catch { /* best-effort cleanup */ }
     }
   }
+}
+
+export function downloadVideoWithRetry(url, signal) {
+  return withRetry(() => downloadBinary(url, signal), {
+    retries: 3,
+    signal,
+    shouldRetry: (error) => error?.diagnostic?.outcome !== "invalid_output"
+      && (error?.status == null || shouldRetryTransientHttp(error)),
+  });
 }
 
 /** Treat non-2xx as throw-with-body for clearer error reporting. */

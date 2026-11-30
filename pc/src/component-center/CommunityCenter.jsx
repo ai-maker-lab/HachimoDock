@@ -32,6 +32,7 @@ import {commentStorage,readCommentIdentity,saveCommentName} from './comment-iden
 import {
   COMMUNITY_TABS,
   COMMUNITY_CATEGORIES,
+  publicationFormFields,
   FAVORITES_KEY,
   NAME_KEY,
   CONTACT_URL,
@@ -194,8 +195,8 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
     [prepared, setPrepared] = useState(null);
   const [form, setForm] = useState({
     author: displayName(),
-    summary: "",
     description: "",
+    summary: "",
     category: "tool",
     license: "",
     releaseNotes: "",
@@ -249,11 +250,8 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
             ...f,
             author: old?.author || displayName(),
             sourceUrl: old?.sourceUrl || '',
-            summary: old?.summary || value.description?.slice(0, 160) || "",
-            description: old?.description || value.description || "",
+            ...publicationFormFields(value, old),
             license: old?.license || "",
-            category: old?.category || (value.kind === "game" ? "game" : "tool"),
-            releaseNotes: "",
           }));
         },
         (error) => seq === prepareSeq.current && setPrepareError(errorText(error)),
@@ -336,7 +334,7 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
       localStorage.setItem(key, JSON.stringify(pending.current));
       const result = await request("publish", {
         path,
-        metadata: form,
+        metadata: { ...form, summary: form.summary?.trim() || Array.from(form.description.trim()).slice(0, 160).join("") },
         covers: (selectedCovers || []).map((url) => url.split(",")[1]),
         expectedContentHash: currentPackage.contentHash,
         requestId: pending.current.requestId,
@@ -421,6 +419,7 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
                 {currentPackage.files.length} 个文件
               </p>
               <small role="status">{currentPackage.warning || "社区预检通过，可以提交审核。"}</small>
+              {currentPackage.warnings?.map(warning => <p key={warning}>{warning}</p>)}
               <details>
                 <summary>查看将公开的文件</summary>
                 <ul>
@@ -451,8 +450,8 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
             </select>
           </label>
         </div>
-        {field("summary", "一句话介绍", 160)}
-        {field("description", "玩法与使用说明", 3000, true)}
+        {field("summary", "一句话介绍", 160, false, false)}
+        {field("description", "组件介绍与玩法", 3162, true)}
         {field("releaseNotes", "本次更新说明（选填）", 2000, true, false)}
         {field("sourceUrl", "来源链接（选填，派生作品请注明公开来源）", 500, false, false)}
         <label>
@@ -552,19 +551,22 @@ export default function CommunityCenter({
   const unpublished = publicationItems.filter(item => !Object.hasOwn(owned, item.id));
   return (
     <div className="community-center">
-      <div className="community-tabs" role="tablist" aria-label="组件中心栏目">
-        {COMMUNITY_TABS.map(([id, label]) => (
-          <button
-            key={id}
-            role="tab"
-            aria-selected={tab === id}
-            tabIndex={tab === id ? 0 : -1}
-            onKeyDown={event => navigateTabs(event, COMMUNITY_TABS.map(([key]) => key), id, setTab)}
-            onClick={() => setTab(id)}
-          >
-            {label}
-          </button>
-        ))}
+      <div className="community-toolbar">
+        <div className="community-tabs" role="tablist" aria-label="组件中心栏目">
+          {COMMUNITY_TABS.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
+              onKeyDown={event => navigateTabs(event, COMMUNITY_TABS.map(([key]) => key), id, setTab)}
+              onClick={() => setTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <Button variant="secondary" size="small" onClick={() => setPublish({})}>
           <Upload size={14} />
           发布作品
@@ -584,7 +586,7 @@ export default function CommunityCenter({
           </Button>
         </div>
       )}
-      {["discover","favorites"].includes(tab) && <CommunityWeb capabilityTarget={capabilityTarget} key={tab} view={tab} localItems={localItems} inventory={inventory} deviceInstallTargetKey={deviceInstallTargetKey} onImported={onImported} onOpenLocal={onOpenLocal}/>}
+      {["discover","favorites"].includes(tab) && <div className="region-card"><CommunityWeb capabilityTarget={capabilityTarget} key={tab} view={tab} localItems={localItems} inventory={inventory} deviceInstallTargetKey={deviceInstallTargetKey} onImported={onImported} onOpenLocal={onOpenLocal}/></div>}
       {tab === "local" && (
         <section role="tabpanel" aria-label="我的组件">
           <div className="community-section-title">
@@ -610,7 +612,7 @@ export default function CommunityCenter({
             </Button>
           </div>
           <Notice resource={created}>
-            <div className="community-creations">
+            <div className="community-creations region-card">
               {created.data?.items?.filter(work => !isWithdrawnComponent(work)).map((work) => {
                 const local = publicationItems.find(
                   (item) => item.id === work.id && item.libraryPath,

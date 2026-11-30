@@ -181,3 +181,16 @@ json-get 只允许无需鉴权的 HTTPS GET、443 端口、1–4 个精确 DNS �
 修改立即保存；全部隐藏时清空设备旧账号显示。新邮箱须被组件的字体覆盖，否则拒绝投影其额度。
 使用通用 composition 与既有 USB 管理器，不增加设备专用协议或固件分支。
 本地事务不能调用此联网来源。原 `widget/data` 的 `codex.usage` 占位提供器仍保持未启用。
+
+### 按账号读取 Codex 历史用量
+
+在组合组件的 sources 中声明 `{"usage":{"kind":"local-telemetry","source":"codex.history"}}`。
+组件使用普通标量绑定，例如 `/today/total`、`/week/cachedInput`、`/days/6/total`。
+`days` 按本地日期从旧到新列出七天。`hour`、`day`、`week`、`month` 分别为滚动的 1 小时、24 小时、7 天和 30 天。
+每个窗口提供 total、input、uncachedInput、cachedInput、output、reasoning、recorded 和按模型汇总的 models。
+total 为 input 加 output，cachedInput 已计入 input，reasoning 已计入 output。
+通过 refresh 刷新，previous 和 next 在本机用户勾选的账号中切换。
+available 为 false 时显示等待数据；updating 表示后台扫描中。
+账号管理目前需要 macOS。没有明确账号和用户归属的记录不会计入。组件只能读取统计结果。
+
+默认读取当前 Codex 登录账号的本地用量。在 macOS 上配置独立账号后，按勾选顺序切换。全部取消勾选后，组件返回无可用账号。

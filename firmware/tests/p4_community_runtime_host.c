@@ -7,6 +7,11 @@
 #define UNEXPECTED(name) int name(void) { abort(); }
 UNEXPECTED(hachi_module_host_profile)
 UNEXPECTED(hachi_module_network_profile)
+bool hachi_module_stack_profile(const uint8_t *module,size_t size,bool *stack,bool *terrain,
+                                bool *world,bool *scene) {
+  (void)module; (void)size; (void)stack; (void)terrain; (void)world; (void)scene;
+  abort();
+}
 UNEXPECTED(pet_app_host_action)
 UNEXPECTED(pet_app_host_confirmed_action)
 UNEXPECTED(pet_app_host_context)

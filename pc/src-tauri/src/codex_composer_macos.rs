@@ -126,16 +126,20 @@ pub(super) enum MacosAgent {
     WorkBuddy,
     DeepSeekHarness,
     Antigravity,
+    DoubaoWork,
+    Trae,
 }
 
 impl MacosAgent {
-    fn current_electron(self) -> bool { matches!(self, Self::WorkBuddy | Self::DeepSeekHarness | Self::Antigravity) }
+    fn current_electron(self) -> bool { matches!(self, Self::WorkBuddy | Self::DeepSeekHarness | Self::Antigravity | Self::DoubaoWork | Self::Trae) }
     fn label(self) -> &'static str {
         match self {
             Self::Codex => "ChatGPT（Codex）",
             Self::Claude => "Claude",
             Self::WorkBuddy => "WorkBuddy",
             Self::DeepSeekHarness => "DeepSeek Harness",
+            Self::DoubaoWork => "豆包工作",
+            Self::Trae => "TRAE",
             Self::Antigravity => "Antigravity",
         }
     }
@@ -156,6 +160,59 @@ pub(super) fn activate_agent(agent: MacosAgent) {
     }
 }
 
+// Query the window server on the voice worker. AppKit foreground notifications
+// are run-loop driven and can still describe the previous app on this thread.
+fn foreground_process_id() -> Option<i32> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessSerialNumber { high: u32, low: u32 }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn GetFrontProcess(process: *mut ProcessSerialNumber) -> i16;
+        fn GetProcessPID(process: *const ProcessSerialNumber, pid: *mut i32) -> i32;
+    }
+    let mut process = ProcessSerialNumber::default();
+    let mut pid = 0;
+    let found = unsafe { GetFrontProcess(&mut process) == 0 && GetProcessPID(&process, &mut pid) == 0 };
+    (found && pid > 0).then_some(pid)
+}
+
+fn foreground_pid_is(pid: i32) -> bool {
+    foreground_process_id() == Some(pid)
+}
+
+/// A device press has no AppKit activation event. Wait on the same running
+/// process while the receiver buffers this utterance, then let Begin pin the
+/// actual conversation window and editor before it admits any text.
+pub(super) fn wake_for_device_voice(agent: MacosAgent, current: impl Fn() -> bool) -> bool {
+    for bundle in agent_bundle_identifiers(agent) {
+        let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+            &NSString::from_str(bundle));
+        let mut live = apps.iter().filter(|app| !app.isTerminated());
+        let Some(app) = live.next() else { continue };
+        if live.next().is_some() || !current() { return false; }
+        let pid = app.processIdentifier();
+        if pid <= 0 { return false; }
+        let ax = AXUIElement::application(pid);
+        let _ = ax.set_messaging_timeout(0.4);
+        if app.isHidden() { let _ = app.unhide(); }
+        #[allow(deprecated)]
+        let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        if current() && unsafe { AXIsProcessTrusted() } {
+            let _ = ax.set_frontmost(CFBoolean::true_value());
+            if let Ok(window) = ax.main_window() { let _ = window.raise(); }
+        }
+        let deadline = Instant::now() + AGENT_FRONTMOST_TIMEOUT;
+        while current() && !app.isTerminated() {
+            if foreground_pid_is(pid) { return true; }
+            if Instant::now() >= deadline { break; }
+            thread::sleep(ACCESSIBILITY_TREE_RETRY_DELAY);
+        }
+        return false;
+    }
+    false
+}
+
 pub(super) fn agent_is_frontmost(agent: MacosAgent) -> bool {
     for bundle_identifier in agent_bundle_identifiers(agent) {
         let applications = NSRunningApplication::runningApplicationsWithBundleIdentifier(
@@ -163,14 +220,14 @@ pub(super) fn agent_is_frontmost(agent: MacosAgent) -> bool {
         );
         if applications
             .iter()
-            .any(|application| application.isActive())
+            .any(|application| foreground_pid_is(application.processIdentifier()))
         {
             return true;
         }
     }
     agent_application_pids(agent).into_iter().any(|pid| {
         NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-            .is_some_and(|application| application.isActive())
+            .is_some_and(|application| foreground_pid_is(application.processIdentifier()))
     })
 }
 
@@ -180,6 +237,8 @@ fn agent_bundle_identifiers(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::Claude => &["com.anthropic.claudefordesktop", "com.anthropic.claude"],
         MacosAgent::WorkBuddy => &["com.tencent.workbuddy.mac"],
         MacosAgent::DeepSeekHarness => &["com.deepseek.dsh"],
+        MacosAgent::DoubaoWork => &["com.work.pc.doubao"],
+        MacosAgent::Trae => &["cn.trae.app", "com.trae.app"],
         MacosAgent::Antigravity => &["com.google.antigravity"],
     }
 }
@@ -190,6 +249,8 @@ fn agent_application_names(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::Claude => &["Claude"],
         MacosAgent::WorkBuddy => &["WorkBuddy"],
         MacosAgent::DeepSeekHarness => &["DeepSeek Harness"],
+        MacosAgent::DoubaoWork => &["DoubaoWork", "豆包工作"],
+        MacosAgent::Trae => &["Trae CN", "Trae"],
         MacosAgent::Antigravity => &["Antigravity"],
     }
 }
@@ -1546,6 +1607,8 @@ fn is_agent_primary_window_title(agent: MacosAgent, title: &str) -> bool {
         MacosAgent::Claude => title == "claude",
         MacosAgent::WorkBuddy => title == "workbuddy",
         MacosAgent::DeepSeekHarness => title == "deepseek harness",
+        MacosAgent::DoubaoWork => matches!(title.as_str(), "豆包工作" | "doubaowork"),
+        MacosAgent::Trae => matches!(title.as_str(), "trae" | "trae cn"),
         MacosAgent::Antigravity => title == "antigravity",
     }
 }
@@ -1558,6 +1621,14 @@ fn window_area(window: &AXUIElement) -> f64 {
 
 fn primary_agent_window(agent: MacosAgent) -> Result<CodexWindow, String> {
     let windows = agent_windows(agent)?;
+    if matches!(agent, MacosAgent::Trae | MacosAgent::DoubaoWork) {
+        let metadata = windows.iter().map(|w| (
+            ax_string_attribute(&w.window, "AXSubrole"), task_window_is_blocked(&w.window)
+        )).collect::<Vec<_>>();
+        let index = current_task_window_index(&metadata)
+            .map_err(|_| format!("请在 {} 保留一个可见的对话窗口，关闭弹窗后重试。", agent.label()))?;
+        return Ok(windows[index].clone());
+    }
     if agent == MacosAgent::Codex {
         let metadata = windows.iter().map(|target| (
             cf_string(target.window.title())
@@ -1748,7 +1819,7 @@ fn focus_window(target: &CodexWindow) -> Result<(), String> {
         let appkit_frontmost = running_application
             .as_ref()
             .is_some_and(|application| application.isActive());
-        if ax_frontmost || appkit_frontmost {
+        if ax_frontmost || appkit_frontmost || (pid_result == kAXErrorSuccess && foreground_pid_is(pid)) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -2092,6 +2163,18 @@ fn normalize_element_composer_value(element: &AXUIElement, raw: &str) -> String 
         .ok().and_then(|value: CFType| value.downcast::<CFNumber>())
         .and_then(|value| value.to_i64());
     let value = composer_value_with_placeholder(raw, placeholder.as_deref(), characters);
+    if raw == "\n" && composer_dom_metadata(element).iter().any(|class| class == "chat-input-v2-input-box-editable") {
+        let paragraphs = walk_elements(element, |node| composer_dom_metadata(node).iter().any(|class| class == "chat-input-v2__paragraph"));
+        if paragraphs.len() == 1 && walk_elements(&paragraphs[0], |child|
+            element_role(child) == "AXStaticText" && !element_value(child).is_empty()).is_empty() {
+            return String::new();
+        }
+    }
+    if raw.trim() == "发消息或创建任务... / 使用技能 @ 添加资料"
+        && composer_dom_metadata(element).iter().any(|class| class == "tiptap")
+        && ancestors(element).iter().take(7).any(|parent| ax_string_attribute(parent, "AXDOMIdentifier") == "input-engine-container") {
+        return String::new();
+    }
     // Generic rule: text that only mirrors one of the editor's own hints is the
     // gray placeholder, not a draft. Chromium-based editors may count the hint
     // in AXNumberOfCharacters, so the character count cannot vouch for it here.
@@ -2225,8 +2308,28 @@ fn valid_antigravity_conversation_url(url: &str) -> bool {
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
+fn antigravity_editor_web_area<T: Clone + PartialEq>(
+    editor: &T,
+    parent: impl Fn(&T) -> Option<T>,
+    role: impl Fn(&T) -> String,
+) -> Option<T> {
+    // Chromium can place 25 AXGroups between Message input and its web area.
+    const MAX_PARENT_HOPS: usize = 64;
+    let mut chain = vec![editor.clone()];
+    for _ in 0..MAX_PARENT_HOPS {
+        let next = parent(chain.last()?)?;
+        if chain.contains(&next) { return None; }
+        match role(&next).as_str() {
+            "AXWebArea" => return Some(next),
+            "" | "AXWindow" | "AXApplication" => return None,
+            _ => chain.push(next),
+        }
+    }
+    None
+}
+
 fn antigravity_conversation(editor: &AXUIElement) -> Option<String> {
-    let web = ancestors(editor).into_iter().find(|element| element_role(element) == "AXWebArea")?;
+    let web = antigravity_editor_web_area(editor, |element| element.parent().ok(), element_role)?;
     let attribute = AXAttribute::new(&CFString::new("AXURL"));
     let value: CFType = web.attribute(&attribute).ok()?;
     let url = value.downcast::<core_foundation::url::CFURL>().map(|url| url.get_string().to_string())
@@ -2288,6 +2391,17 @@ fn candidate_exposure(window: &CodexWindow, candidate: &AXUIElement) -> composer
 }
 
 fn select_window_composer(agent: MacosAgent, window: &CodexWindow, mut candidates: Vec<(AXUIElement, String)>) -> Result<(AXUIElement, String), String> {
+    if matches!(agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
+        candidates.retain(|(element,_)| {
+            let metadata = std::iter::once(element.clone()).chain(ancestors(element).into_iter().take(7))
+                .flat_map(|el| composer_dom_metadata(&el)).collect::<Vec<_>>().join(" ").to_lowercase();
+            composer_is_visible(element, window) && if agent == MacosAgent::DoubaoWork {
+                metadata.contains("input-engine-container") || metadata.contains("guidance-input")
+            } else {
+                metadata.split_whitespace().any(|token| token.starts_with("chat-input-") || token == "messageinputeditorwrapper")
+            }
+        });
+    }
     if agent == MacosAgent::Codex {
         candidates.retain(|(element,_)| composer_is_visible(element, window));
     }
@@ -2809,6 +2923,8 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
          * makes the append guard reject the write instead of corrupting it. */
         let value = if state.agent == MacosAgent::DeepSeekHarness {
             LAST_DSH_WRITTEN.lock().ok().and_then(|v| v.clone())
+        } else if matches!(state.agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
+            Some(current_electron_value(&pinned_composer)?)
         } else {
             state.last_written_value.clone()
         }
@@ -3074,7 +3190,7 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
     }
     if target.agent == MacosAgent::DeepSeekHarness {
         replace_current_electron_without_clipboard(target, &text)?;
-    } else if target.agent == MacosAgent::WorkBuddy {
+    } else if matches!(target.agent, MacosAgent::WorkBuddy | MacosAgent::DoubaoWork | MacosAgent::Trae) {
         // Its rich-text editor can expose writable AXValue while bypassing the
         // editor's input events. Use a guarded native paste, never mutate AXValue.
         let mut snapshot = PasteboardSnapshot::capture()?;
@@ -3084,7 +3200,7 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
                     || ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer)
                     || composer_value(&target.composer) != target.value
                 {
-                    return Err("WorkBuddy 焦点或草稿已变化，已停止写入".into());
+                    return Err(format!("{} 焦点或草稿已变化，已停止写入", target.agent.label()));
                 }
                 Ok(())
             };
@@ -3128,16 +3244,8 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
                         selection_deadline = Instant::now() + COMPOSER_READBACK_TIMEOUT;
                         continue;
                     }
-                    // Bounded diagnostics: which text the editor exposed and what
-                    // it reported as selected, so a mismatch can be attributed.
-                    let raw = element_value(&target.composer);
-                    let characters = target.composer
-                        .attribute(&AXAttribute::new(&CFString::new("AXNumberOfCharacters")))
-                        .ok().and_then(|value: CFType| value.downcast::<CFNumber>()).and_then(|value| value.to_i64());
-                    let clip = |text: &str| text.chars().take(40).collect::<String>();
                     return Err(format!(
-                        "WorkBuddy 未确认选中输入框原文，本次语音未粘贴，请重新长按（原文 {:?}，AX 值 {:?}，字符数 {:?}，选中 {:?}）",
-                        clip(&target.value), clip(&raw), characters, selected.as_deref().map(clip)
+                        "{} 未确认选中输入框原文，请重新长按。", target.agent.label()
                     ));
                 }
                 thread::sleep(Duration::from_millis(25));
@@ -3161,7 +3269,7 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
                 }
                 thread::sleep(Duration::from_millis(25));
             }
-            Err("WorkBuddy 未确认语音文字写入；已停止操作，请检查当前草稿".into())
+            Err(format!("{} 未确认语音文字写入，请检查当前草稿", target.agent.label()))
         })();
         snapshot.restore();
         result?;
@@ -3390,7 +3498,7 @@ fn prepare_existing_workbuddy_for_voice_begin(agent: MacosAgent) -> Result<(), S
         if application.isHidden() && !application.unhide() {
             return Err("WorkBuddy 现有应用无法取消隐藏，未创建新窗口".into());
         }
-        if !application.isActive() {
+        if !foreground_pid_is(pid) {
             let requested=application.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
             // An explicit device voice press has no AppKit key event. Activate
             // the exact existing AX application too, before asking for windows.
@@ -3402,7 +3510,7 @@ fn prepare_existing_workbuddy_for_voice_begin(agent: MacosAgent) -> Result<(), S
         let deadline = Instant::now() + AGENT_FRONTMOST_TIMEOUT;
         loop {
             still_same()?;
-            if application.isActive() { return Ok(()); }
+            if foreground_pid_is(pid) { return Ok(()); }
             if Instant::now() >= deadline {
                 return Err("WorkBuddy 现有应用尚未确认激活，未重新打开应用".into());
             }
@@ -3420,7 +3528,7 @@ fn prepare_existing_workbuddy_for_voice_begin(agent: MacosAgent) -> Result<(), S
         let deadline = ready_started + AGENT_FRONTMOST_TIMEOUT;
         loop {
             still_same()?;
-            if !application.isActive() {
+            if !foreground_pid_is(pid) {
                 return Err("WorkBuddy 准备期间前台已变化，未继续唤起".into());
             }
             let foreground = ax_element_attribute(&AXUIElement::system_wide(), "AXFocusedApplication");
@@ -3435,7 +3543,7 @@ fn prepare_existing_workbuddy_for_voice_begin(agent: MacosAgent) -> Result<(), S
             let (window_count,window_read_ok)=match app.windows() {
                 Ok(windows)=>(windows.iter().count(),true),Err(_)=>(0,false),
             };
-            let ready=workbuddy_voice_wake::windows_ready(pid,application.isActive(),focused_pid,window_count);
+            let ready=workbuddy_voice_wake::windows_ready(pid,foreground_pid_is(pid),focused_pid,window_count);
             if ready || Instant::now() >= deadline {
                 crate::realtime_chat_log::record("", "workbuddy_wake",serde_json::json!({
                     "stage":"window_readiness","ok":ready,"elapsedMs":ready_started.elapsed().as_millis(),
@@ -3515,14 +3623,14 @@ fn recover_window_after_failed_voice_begin(agent: MacosAgent) -> Option<String> 
     let mut live = applications.iter().filter(|app| !app.isTerminated());
     let application = live.next()?;
     let pid = application.processIdentifier();
-    if live.next().is_some() || pid <= 0 || !application.isActive() {
+    if live.next().is_some() || pid <= 0 || !foreground_pid_is(pid) {
         return None;
     }
     let path = application.bundleURL()?.path()?.to_string();
     let ax = AXUIElement::application(pid);
     let _ = ax.set_messaging_timeout(1.5);
     if !matches!(ax.windows(), Ok(windows) if windows.iter().next().is_none())
-        || application.isTerminated() || !application.isActive()
+        || application.isTerminated() || !foreground_pid_is(pid)
     {
         return None;
     }
@@ -3846,6 +3954,29 @@ fn send_button_label_score(agent: MacosAgent, labels: &[String]) -> Option<u8> {
     None
 }
 
+fn desktop_editor_container(agent: MacosAgent, editor: &AXUIElement) -> Option<AXUIElement> {
+    let marker = match agent {
+        MacosAgent::DoubaoWork => "guidance-input-content",
+        MacosAgent::Trae => "chat-input-v2-editor-part",
+        _ => return None,
+    };
+    ancestors(editor).into_iter().find(|node| composer_dom_metadata(node).iter().any(|class| class == marker))
+}
+
+fn desktop_send_control(agent: MacosAgent, node: &AXUIElement) -> bool {
+    if element_role(node) != "AXButton" { return false; }
+    let labels = element_labels(node);
+    if labels.iter().any(|label| matches!(label.to_lowercase().as_str(),
+        "停止" | "停止生成" | "stop" | "stop generating" | "cancel" | "取消")) { return false; }
+    match agent {
+        MacosAgent::DoubaoWork => send_button_label_score(agent, &labels) == Some(0)
+            && node.parent().ok().is_some_and(|parent| composer_dom_metadata(&parent).iter().any(|class| class == "send-btn-wrapper")),
+        MacosAgent::Trae => composer_dom_metadata(node).iter().any(|class| class == "chat-input-v2-send-button")
+            && (labels.iter().all(|label| label.trim().is_empty()) || send_button_label_score(agent, &labels).is_some()),
+        _ => false,
+    }
+}
+
 fn send_button_score(agent: MacosAgent, element: &AXUIElement) -> Option<u8> {
     send_button_label_score(agent, &element_labels(element))
 }
@@ -3966,6 +4097,16 @@ fn press_unique_submission(target: &ComposerTarget, allow_queue: bool) -> Result
 
 fn press_native_submission(target: &ComposerTarget, allow_queue: bool, check_value: bool) -> Result<Option<&'static str>, String> {
     focus_composer(target)?;
+    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
+        let container = desktop_editor_container(target.agent, &target.composer)
+            .ok_or("发送前无法确认当前对话输入区")?;
+        let candidates = walk_elements(&container, |node|
+            desktop_send_control(target.agent, node) && element_is_enabled(node) && element_supports_press(node));
+        let [button] = candidates.as_slice() else { return Err("当前对话的发送按钮不可用或无法唯一确认".into()); };
+        assert_submission_target(target)?;
+        button.press().map_err(|err| format!("COMPOSER_SUBMIT_UNCONFIRMED: 发送按钮执行结果未确认：{err}"))?;
+        return Ok(Some("send"));
+    }
     let mut buttons = walk_elements(&target.window, |element| {
         element_role(element) == "AXButton"
             && element_is_enabled(element)
@@ -4122,6 +4263,16 @@ fn observe_submit_readback(target:&ComposerTarget, submitted:&str, identity:&[St
     let raw=editor.value().ok().and_then(|v|v.downcast::<CFString>()).map(|v|v.to_string());
     let characters=editor.attribute(&AXAttribute::new(&CFString::new("AXNumberOfCharacters")))
         .ok().and_then(|v:CFType|v.downcast::<CFNumber>()).and_then(|v|v.to_i64());
+    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
+        let value = raw.as_deref().map(|text| normalize_element_composer_value(&editor, text));
+        let status = match value.as_deref() {
+            Some("") => PostSubmitValue::Clear,
+            Some(text) if text == submitted => PostSubmitValue::Unchanged,
+            Some(_) => PostSubmitValue::Changed,
+            None => PostSubmitValue::Unproven,
+        };
+        return Ok((editor, status));
+    }
     let buttons=walk_elements(&window.window,|button|element_role(button)=="AXButton"
         && send_button_score(target.agent, button).is_some() && send_button_matches_composer(button,&editor));
     // Missing AXEnabled is not disabled; ambiguous controls prove nothing.
@@ -4560,6 +4711,25 @@ pub(super) fn debug_dump_codex_tree() -> Result<Vec<String>, String> {
 mod tests {
 
     #[test]
+    #[ignore = "Requires an empty, dedicated conversation in the signed-in official desktop app"]
+    fn desktop_agent_native_voice_roundtrip() {
+        use super::*;
+        let agent = match std::env::var("HACHIMI_LIVE_VOICE_AGENT").as_deref() {
+            Ok("trae") => MacosAgent::Trae,
+            Ok("doubao-work") => MacosAgent::DoubaoWork,
+            _ => panic!("Select a test Agent explicitly"),
+        };
+        assert!(wake_for_device_voice(agent, || true), "wake the target app");
+        let mut state = begin_current_voice(agent).expect("pin current chat input");
+        assert!(state.draft.base.trim().is_empty(), "test requires an empty draft");
+        let sample = "输入验证，请回复 OK。";
+        update_voice(&mut state, sample).expect("write transcript");
+        let target = find_voice_target(&mut state).expect("verify editor");
+        assert_eq!(current_electron_value(&target.composer).unwrap(), sample);
+        confirm_voice(&mut state, sample).expect("verify submission to the same conversation");
+    }
+
+    #[test]
     fn antigravity_voice_selects_only_the_owned_message_input_and_exact_send_control() {
         use super::{antigravity_editor_label, antigravity_send_label};
         assert!(antigravity_editor_label("AXTextArea", &["Message input".into()]));
@@ -4572,6 +4742,48 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_uses_the_editors_nearest_web_area_even_in_a_deep_group_tree() {
+        use super::antigravity_editor_web_area;
+        let next = |n: &usize| Some(n + 1);
+        let web_at = |n: &usize| match *n {
+            26 | 33 => "AXWebArea",
+            35 => "AXWindow",
+            _ => "AXGroup",
+        }.to_owned();
+        assert_eq!(antigravity_editor_web_area(&0, next, web_at), Some(26));
+        for depth in [64, 65] {
+            let role = |n: &usize| if *n == depth { "AXWebArea" } else { "AXGroup" }.to_owned();
+            assert_eq!(antigravity_editor_web_area(&0, next, role), (depth == 64).then_some(depth));
+        }
+        for boundary in ["AXWindow", "AXApplication", ""] {
+            let role = |n: &usize| if *n == 1 { boundary } else { "AXWebArea" }.to_owned();
+            assert_eq!(antigravity_editor_web_area(&0, next, role), None);
+        }
+        assert_eq!(antigravity_editor_web_area(&0, |n| Some(1 - n), |_| "AXGroup".into()), None);
+        assert_eq!(antigravity_editor_web_area(&0, |_| None, |_| "AXGroup".into()), None);
+    }
+
+    #[test]
+    #[ignore = "Read-only AX lookup; requires an authorized Mac and a visible Antigravity conversation"]
+    fn antigravity_live_editor_conversation_identity_is_stable() {
+        use super::*;
+        assert!(unsafe { AXIsProcessTrusted() }, "AX access required");
+        let pids = agent_application_pids(MacosAgent::Antigravity);
+        let [pid] = pids.as_slice() else { panic!("expected one Antigravity process"); };
+        let app = AXUIElement::application(*pid);
+        let window = ax_element_attribute(&app, "AXFocusedWindow").expect("Antigravity window");
+        let editors = walk_elements(&window, |e| {
+            element_role(e) == "AXTextArea" && element_is_enabled(e)
+                && antigravity_editor_label("AXTextArea", &composer_metadata(e))
+        });
+        let [editor] = editors.as_slice() else { panic!("expected one message editor"); };
+        assert!(ax_element_attribute(editor, "AXWindow").as_ref() == Some(&window));
+        let identity = antigravity_conversation(editor).expect("editor must have a local conversation route");
+        assert!(antigravity_conversation(editor).as_ref() == Some(&identity));
+        assert!(ax_element_attribute(&app, "AXFocusedWindow").as_ref() == Some(&window));
+    }
+
+    #[test]
     fn antigravity_voice_accepts_the_local_blank_and_pinned_conversation_routes() {
         use super::valid_antigravity_conversation_url;
         assert!(valid_antigravity_conversation_url("http://127.0.0.1:61190/"));
@@ -4579,6 +4791,7 @@ mod tests {
             "http://127.0.0.1:61190/c/01234567-89ab-cdef-0123-456789abcdef?project=outside-of-project"
         ));
         for url in [
+            "data:text/html,outer-shell",
             "https://example.com:61190/c/01234567-89ab-cdef-0123-456789abcdef",
             "http://127.0.0.1:61190/settings",
             "http://127.0.0.1:61190/c/abc",
@@ -5042,6 +5255,21 @@ mod tests {
         assert!(again.window == target.window);
         // No focus, text write, keypress, submit, or editor contents in output.
         println!("standard_window=1 enabled_composer=1 stable=true writes=0 sends=0");
+    }
+
+    #[test]
+    #[ignore = "Requires an authorized Mac and a background WorkBuddy conversation; focuses the editor without writing"]
+    fn background_workbuddy_first_voice_press_prepares_editor() {
+        assert!(unsafe { AXIsProcessTrusted() }, "test process needs Accessibility access");
+        let agent = MacosAgent::WorkBuddy;
+        assert!(!agent_is_frontmost(agent), "WorkBuddy must start in the background");
+        let original = foreground_process_id().and_then(|pid| NSRunningApplication::runningApplicationWithProcessIdentifier(pid));
+        let result = wake_for_device_voice(agent, || true).then(|| begin_current_voice(agent));
+        if let Some(app) = original {
+            let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+        }
+        let state = result.expect("target must reach foreground").expect("first press should pin the editor");
+        assert!(state.current_visible_target.is_some());
     }
 
     #[test]

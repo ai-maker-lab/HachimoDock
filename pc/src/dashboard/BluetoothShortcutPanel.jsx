@@ -211,9 +211,11 @@ export default function BluetoothShortcutPanel({ usb, wifi, board, active = true
       if (config.conditionalUpdate === "keyboard-cas-v1" && !supportsConditional) {
         throw new Error("设备的条件更新能力已变化，请重新核对配置。");
       }
+      if (change.confirmPairAttempt && latest.pairAttempt !== change.confirmPairAttempt)
+        throw new Error("蓝牙连接请求已变化，请重新核对。");
       let conditional;
       if (supportsConditional) {
-        conditional = "slot" in change
+        conditional = change.pairAction ? {pairAction: change.pairAction} : change.confirmPairAttempt ? { confirmPairAttempt: change.confirmPairAttempt } : "slot" in change
           ? { slot: change.slot, setChord: change.chord, expectedChord: latest.keys[change.slot] }
           : { setEnabled: change.enabled, expectedEnabled: latest.enabled };
       }
@@ -249,8 +251,13 @@ export default function BluetoothShortcutPanel({ usb, wifi, board, active = true
     <form className="api-settings__form" onSubmit={event => { event.preventDefault(); void save({ slot, chord }); }}>
       {canEdit && <>
         <p role="status">{pending ? "正在等待设备确认…" : connectionLabel(config)}</p>
+        {config.pairAttempt > 0 && <div role="group" aria-label="确认蓝牙连接">
+          <p>请核对系统蓝牙窗口中的数字 {String(config.comparison).padStart(6, "0")}。一致时在电脑上确认即可，无需输入。</p>
+          <Button type="button" disabled={pending} onClick={() => void save({ confirmPairAttempt: config.pairAttempt })}>确认连接</Button>
+        </div>}
         {config.passkey > 0 && <p>配对码 <strong>{String(config.passkey).padStart(6, "0")}</strong></p>}
-        {config.enabled && !config.connected && !config.paired && !config.pairing && config.radioState >= 0 &&
+        {config.pcPairing && !config.pairing && !config.paired && <Button type="button" disabled={pending} onClick={() => void save({pairAction:"open"})}>连接电脑蓝牙</Button>}
+        {!config.pcPairing && config.enabled && !config.connected && !config.paired && !config.pairing && config.radioState >= 0 &&
           <Button disabled={pending} onClick={() => void save({ enabled: true })}>重新进入配对</Button>}
       </>}
         <div className="board-button-panel__workspace board-button-panel__workspace--p4">
@@ -284,9 +291,9 @@ export default function BluetoothShortcutPanel({ usb, wifi, board, active = true
                   </div>
                   <div className={`board-button-control-group__rows board-button-control-group__rows--${group.gestures.length}`}>
                     {group.gestures.map(gesture => (
-                      <div className={`board-button-control-field${slot === gesture.slot ? " is-hovered" : ""}`} key={gesture.slot}>
+                      <div className={`board-button-control-field${slot === gesture.slot ? " is-selected" : ""}`} key={gesture.slot}>
                         <span className="board-button-control-field__head"><strong>{gesture.label}</strong></span>
-                        <Button size="small" aria-expanded={canEdit && slot === gesture.slot}
+                        <Button className="bluetooth-shortcut-trigger" size="small" aria-expanded={canEdit && slot === gesture.slot}
                           disabled={pending || ((dirty || capture) && slot !== gesture.slot)}
                           onClick={() => { if (slot !== gesture.slot) { setSlot(gesture.slot); setEdit(null); } }}>
                           {chordLabel(visibleKeys?.[gesture.slot])}
@@ -307,7 +314,7 @@ export default function BluetoothShortcutPanel({ usb, wifi, board, active = true
                               </label>)}
                             </div>
                             <label>主键
-                              <select aria-label="主键" value={usage} onChange={event => draft((mask << 8) | Number(event.target.value))}>
+                              <select className="ui-control" aria-label="主键" value={usage} onChange={event => draft((mask << 8) | Number(event.target.value))}>
                                 <option value={0}>{extended ? "空（只发送修饰键）" : "选择一个键"}</option>
                                 {keyOptions.map(key => <option key={key.usage} value={key.usage}>{key.label}</option>)}
                               </select>

@@ -17,6 +17,8 @@ bool pet_ble_shortcut_pairing(void) {return ble_pairing;}
 int pet_ble_shortcut_available(void) {return 1;}
 int pet_ble_shortcut_paired(void) {return ble_paired;}
 void pet_ble_shortcut_forget(void) {ble_paired=false;}
+unsigned pet_ble_pair_attempt(void) { return 0; }
+bool pet_ble_pair_confirm(unsigned id) { (void)id; return false; }
 unsigned pet_ble_shortcut_code(void) {return 0;}
 
 static void test_av_ble(void) {
@@ -177,6 +179,9 @@ bool pet_p4_is_wifi6_hardware(void) { return true; }
 bool pet_p4_ota_transfer_active(void) { return false; }
 bool pet_p4_audio_active(void) { return false; }
 void pet_device_wifi_cancel(void) { ++cancels; }
+void pet_device_wifi_details(pet_wifi_details_t *details) {
+  *details=(pet_wifi_details_t){.ap_valid=true,.rssi=-51,.channel=36,.address="192.0.2.8"};
+}
 void pet_device_wifi_snapshot(pet_wifi_snapshot_t *snapshot) {
   *snapshot = wifi;
   if (replace_snapshot_after_read) {
@@ -459,6 +464,21 @@ int main(void) {
   assert(strcmp(submitted, "!qqqqqqq") == 0);
   pet_settings_snapshot(&view);
   assert(view.screen == PET_SETTINGS_WIFI && view.password_length == 0);
+
+  const unsigned before_details=requests;
+  pet_settings_touch(&state,500,88,16);
+  pet_settings_snapshot(&view);
+  assert(view.screen==PET_SETTINGS_WIFI_DETAILS && view.details.ap_valid &&
+         view.details.channel==36 && view.details.rssi==-51 && !strcmp(view.details.address,"192.0.2.8"));
+  pet_settings_input(&state,PET_SETTINGS_ENTER,16);
+  pet_settings_input(&state,PET_SETTINGS_BACK,16);
+  pet_settings_snapshot(&view);
+  assert(view.screen==PET_SETTINGS_WIFI && requests==before_details);
+  for (unsigned i=0;i<wifi.count+2u;i++) pet_settings_input(&state,PET_SETTINGS_DOWN,16);
+  pet_settings_input(&state,PET_SETTINGS_ENTER,16);
+  pet_settings_snapshot(&view);
+  assert(view.screen==PET_SETTINGS_WIFI_DETAILS);
+  pet_settings_input(&state,PET_SETTINGS_BACK,16);
 
   // Swipe changes pages without selecting a network or sending a request.
   wifi.count = 9;

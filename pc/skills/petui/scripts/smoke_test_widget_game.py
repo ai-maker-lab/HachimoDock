@@ -870,7 +870,8 @@ def run_smoke_test(
         result = smoke_test_game(widget_dir)
     except (KeyError, TypeError, ValueError) as error:
         result = {"ok": False, "errors": [f"玩法模拟失败: {error}"]}
-    return {"path": str(widget_dir), **result}
+    from device_text import device_text_warnings
+    return {"path": str(widget_dir), "warnings": device_text_warnings(widget_dir), **result}
 
 
 def main() -> int:

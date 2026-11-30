@@ -255,6 +255,9 @@ def test_platformio_applies_compatible_linker_only_to_wifi6_v1(tmp_path, monkeyp
         return env
 
     monkeypatch.setattr(atexit, 'register', lambda *args: None)
+    # This fixture only supplies the legacy linker, not the renderer toolchain.
+    monkeypatch.setenv('PET_P4_MIRUI_STACK', '0')
+    monkeypatch.setenv('PET_P4_MIRUI_STACK_ARCHIVE', '')
     monkeypatch.delenv('PET_P4_PRE_V3_LINKER_DIR', raising=False)
     legacy = 'esp32_p4_wifi6_system_settings_v1'
     with pytest.raises(RuntimeError, match='PET_P4_PRE_V3_LINKER_DIR'):

@@ -6,6 +6,17 @@ import re
 SOURCE = (Path(__file__).resolve().parents[1] / "main/pet_p4_audio_frontend.c").read_text()
 
 
+def test_shipping_v3_boards_route_esp_sr_fft_copy_through_libc():
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(Path(__file__).resolve().parents[1] / "platformio.ini")
+    parent = "env:esp32_p4_program_public_candidate_v3"
+    flag = "-Wl,--wrap=dl_esp32p4_sr_memcpy"
+    assert flag in config[parent]["build_flags"].split()
+    for board in ("esp32_p4_wifi6_system_settings_v3", "esp32_p4_pico_v3"):
+        assert "${" + parent + ".build_flags}" in config["env:" + board]["build_flags"].split()
+    assert flag not in config["env:esp32_p4_program_public_candidate"]["build_flags"].split()
+
+
 def test_fd_benchmark_is_explicitly_isolated_from_shipping_firmware():
     config = (Path(__file__).resolve().parents[1] / "platformio.ini").read_text()
     assert "#ifdef PET_P4_AEC_BENCH_FD" in SOURCE

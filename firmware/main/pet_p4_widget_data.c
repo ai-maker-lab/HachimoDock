@@ -8,6 +8,7 @@
 #if PET_P4_DATA_ROWS
 #include "pet_p4_data_rows.h"
 #endif
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -26,7 +27,9 @@ typedef struct {
   uint8_t count;
   pet_p4_data_row_t rows[PET_P4_DATA_MAX_ROWS];
 } data_snapshot_t;
-static EXT_RAM_BSS_ATTR data_snapshot_t g_sources[PET_P4_DATA_MAX_SOURCES];
+/* Telemetry must not displace component-owned data sources. */
+enum { USAGE_SLOT = PET_P4_DATA_MAX_SOURCES, TOTAL_SLOTS };
+static EXT_RAM_BSS_ATTR data_snapshot_t g_sources[TOTAL_SLOTS];
 static portMUX_TYPE g_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool snapshot_stale(const data_snapshot_t *s,uint64_t now_ms){
   return s->restored||now_ms<s->received_ms||now_ms-s->received_ms>s->ttl_ms;
@@ -51,7 +54,7 @@ static data_snapshot_t *local_slot(const char *source) {
  * Keep the most recent cache if both sources have expired. */
 static const data_snapshot_t *snapshot_for(const char *source, uint64_t now_ms) {
   const data_snapshot_t *pc = NULL;
-  for (int i = 0; i < PET_P4_DATA_MAX_SOURCES; i++) {
+  for (int i = 0; i < TOTAL_SLOTS; i++) {
     if (g_sources[i].used && !strcmp(g_sources[i].source, source)) {
       pc = &g_sources[i];
       break;
@@ -110,6 +113,25 @@ static bool safe_source(const char *s) {
   for (; *s; s++) if (!((*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9') || *s == '.' || *s == '_' || *s == '-')) return false;
   return true;
 }
+static struct { uint64_t today, recent, seen; uint32_t ttl; } usage;
+
+static bool token_count(const pet_p4_data_row_t *row, const char *key, uint64_t *out) {
+  if (strcmp(row->id, key) || !row->value[0]) return false;
+  for (const char *p = row->value; *p; ++p) if (*p < '0' || *p > '9') return false;
+  errno = 0;
+  *out = strtoull(row->value, NULL, 10);
+  return errno == 0;
+}
+
+bool pet_p4_widget_agent_usage(uint64_t now, uint64_t *today, uint64_t *recent) {
+  portENTER_CRITICAL(&g_lock);
+  bool fresh = usage.ttl && now >= usage.seen && now - usage.seen <= usage.ttl;
+  *today = fresh ? usage.today : 0;
+  *recent = fresh ? usage.recent : 0;
+  portEXIT_CRITICAL(&g_lock);
+  return fresh;
+}
+
 static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t watchlist_revision,
                   bool restored, bool via_lan) {
   int schema, ttl;
@@ -163,6 +185,11 @@ static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t wa
     for (int j = 0; j < i; j++) if (!strcmp(next->rows[j].id, r->id)) goto done;
     r->tone = tone;
   }
+  bool token_source = strcmp(next->source, "agent.usage") == 0;
+  uint64_t today = 0, recent = 0;
+  if (token_source && !strcmp(next->status, "ok") &&
+      (next->count != 2 || !token_count(&next->rows[0], "today", &today) ||
+       !token_count(&next->rows[1], "last60s", &recent))) goto done;
   next->used = true; next->ttl_ms = ttl; next->received_ms = now_ms;
   next->clear_on_expire = cJSON_IsTrue(clear_on_expire);
   next->restored = restored;
@@ -178,7 +205,7 @@ static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t wa
   } else
 #endif
   {
-    int slot = -1;
+    int slot = token_source ? USAGE_SLOT : -1;
     for (int i = 0; i < PET_P4_DATA_MAX_SOURCES; i++) if (g_sources[i].used && !strcmp(g_sources[i].source, next->source)) { slot = i; break; }
     if (slot < 0) for (int i = 0; i < PET_P4_DATA_MAX_SOURCES; i++) if (!g_sources[i].used) { slot = i; break; }
     if (slot >= 0) {
@@ -187,6 +214,12 @@ static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t wa
       uint32_t *count = via_lan ? &next->wifi_count : &next->usb_count;
       if (*count < UINT32_MAX) ++*count;
       g_sources[slot] = *next;
+      if (token_source) {
+        usage.today = today;
+        usage.recent = recent;
+        usage.seen = now_ms;
+        usage.ttl = strcmp(next->status, "ok") == 0 ? next->ttl_ms : 0;
+      }
       ok = true;
     }
   }
@@ -219,14 +252,14 @@ cJSON *pet_p4_widget_data_diagnostics(uint64_t now_ms) {
     char source[48];
     bool fresh;
     uint32_t usb_count, wifi_count;
-  } streams[PET_P4_DATA_MAX_SOURCES];
+  } streams[TOTAL_SLOTS];
   size_t count = 0;
   portENTER_CRITICAL(&g_lock);
 #if PET_P4_SYSTEM_WIFI
   int local_rows = g_local_feed.used && !snapshot_stale(&g_local_feed, now_ms)
     ? g_local_feed.count : -1;
 #endif
-  for (size_t i = 0; i < PET_P4_DATA_MAX_SOURCES; ++i) {
+  for (size_t i = 0; i < TOTAL_SLOTS; ++i) {
     const data_snapshot_t *s = &g_sources[i];
     if (!s->used) continue;
     strcpy(streams[count].source, s->source);

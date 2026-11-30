@@ -16,6 +16,7 @@
 // Stdin: a single JSON document
 //   { message, agentId, sessionId, model, provider, runId? }
 
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -97,6 +98,28 @@ function normaliseEvent(event) {
   return null;
 }
 
+// Newer OpenClaw releases expose the local turn through their public CLI.
+async function runLocalCli(modulePath, input) {
+  if (input.extraSystemPrompt) throw new Error("当前 OpenClaw CLI 不支持附加系统提示。");
+  const cli = path.resolve(path.dirname(modulePath), "..", "..", "openclaw.mjs");
+  const args = [cli, "agent", "--local", "--json", "--agent", input.agentId || "main", "--message-file", "-"];
+  if (input.sessionId) args.push("--session-id", input.sessionId);
+  const stop = new AbortController();
+  const cancel = () => stop.abort();
+  process.once("SIGTERM", cancel);
+  try {
+    const output = await new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, args, { signal: stop.signal, timeout: 120000, maxBuffer: 8 * 1024 * 1024 },
+        (error, stdout) => error ? reject(new Error("OpenClaw 本地会话调用未完成。")) : resolve(stdout));
+      child.stdin.on("error", () => {}); // The process callback reports an early exit.
+      child.stdin.end(input.message);
+    });
+    return JSON.parse(output);
+  } finally {
+    process.removeListener("SIGTERM", cancel);
+  }
+}
+
 async function main() {
   const agentRuntimeModule = process.env.OPENCLAW_RUNTIME_MODULE_RESOLVED;
   if (!agentRuntimeModule) {
@@ -112,7 +135,7 @@ async function main() {
   const runId = input.runId || `bus-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   const { agentCommand } = await import(pathToFileURL(agentRuntimeModule).href);
-  const onAgentEvent = await resolveOnAgentEvent(agentRuntimeModule);
+  const onAgentEvent = typeof agentCommand === "function" ? await resolveOnAgentEvent(agentRuntimeModule) : null;
 
   const runtime = {
     log: () => {},
@@ -150,7 +173,7 @@ async function main() {
 
   let result;
   try {
-    result = await agentCommand({
+    result = typeof agentCommand !== "function" ? await runLocalCli(agentRuntimeModule, input) : await agentCommand({
       message: input.message,
       agentId: input.agentId || "main",
       sessionId: input.sessionId,
@@ -178,6 +201,7 @@ async function main() {
         .trim()
     : "";
   const finalSid =
+    (typeof result?.meta?.agentMeta?.sessionId === "string" && result.meta.agentMeta.sessionId) ||
     (result?.meta && typeof result.meta.sessionId === "string" && result.meta.sessionId) ||
     (typeof result?.sessionId === "string" && result.sessionId) ||
     "";

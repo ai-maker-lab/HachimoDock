@@ -6,6 +6,7 @@ import {
   readFavorites,
   updateFavorites,
   publicationStatus,
+  publicationDescription,
   publicationCandidates,
   publicationReceiptError,
   COMMUNITY_CATEGORIES,
@@ -94,4 +95,18 @@ test("only an affirmative server receipt for the selected identity can enable su
   assert.equal(check({canPublish:false,warning:"版本必须递增"}), "版本必须递增");
   for (const change of [{canPublish:undefined},
     {id:"other"}, {version:"1.0.3"}, {contentHash:"short"}, {files:[]}]) assert.ok(check(change));
+});
+
+test("editing an old publication preserves distinct text and removes repeated previews", () => {
+  assert.equal(publicationDescription({summary: "落子", description: "落子连五获胜"}), "落子连五获胜");
+  assert.equal(publicationDescription({summary: "五子棋", description: "落子"}), "五子棋\n\n落子");
+  assert.equal(publicationDescription({description: "落子"}), "落子");
+});
+
+test("first publication uses authored copy and category; updates use this version's notes", async () => {
+  const { publicationFormFields } = await import("./community-model.js");
+  const fields = { summary:"钓取鱼群", description:"摇杆上下移动选项", category:"relax", releaseNotes:"增加鱼潮" };
+  assert.deepEqual(publicationFormFields({...fields,kind:"game"}), fields);
+  assert.deepEqual(publicationFormFields(fields, {...fields,summary:"作者编辑过的介绍",releaseNotes:"上次更新"}),
+    {...fields,summary:"作者编辑过的介绍"});
 });

@@ -67,6 +67,7 @@ export function detectDesktopPlatform(navigatorLike) {
   ].filter(Boolean).join(" ").toLowerCase();
   if (descriptor.includes("win")) return "windows";
   if (descriptor.includes("mac")) return "macos";
+  if (descriptor.includes("linux")) return "linux";
   return "other";
 }
 
@@ -156,6 +157,7 @@ function voicePhaseLabel(phase) {
 }
 
 export default function VoiceAssistantPanel({
+  panelOpen = true,
   state,
   dispatch,
   toggleAudioBridge,
@@ -186,6 +188,7 @@ export default function VoiceAssistantPanel({
   });
 
   useEffect(() => {
+    if (!panelOpen) return;
     let cancelled = false;
     const loadAsrState = () => {
       invoke("load_device_asr_settings")
@@ -220,7 +223,7 @@ export default function VoiceAssistantPanel({
       cancelled = true;
       window.removeEventListener(API_CONFIGURATION_UPDATED_EVENT, handleApiConfigurationUpdated);
     };
-  }, [dispatch]);
+  }, [panelOpen]);
 
   const agents = Array.isArray(state.busStatus?.agents) ? state.busStatus.agents : [];
   const selectedAgent = agents.find((agent) => agent.agentId === state.selectedAgentId) || null;
@@ -284,7 +287,7 @@ export default function VoiceAssistantPanel({
             : `通过 ${voiceTransport} 接收设备麦克风音频`;
 
   useEffect(() => {
-    if (!showAccessibilityGuidance || desktopPlatform !== "macos") {
+    if (!panelOpen || !showAccessibilityGuidance || desktopPlatform !== "macos") {
       return undefined;
     }
     let cancelled = false;
@@ -314,6 +317,7 @@ export default function VoiceAssistantPanel({
       cancelled = true;
     };
   }, [
+    panelOpen,
     desktopPlatform,
     showAccessibilityGuidance,
     state.deviceVoiceFlow?.updatedAt,
@@ -465,7 +469,7 @@ export default function VoiceAssistantPanel({
       <div className="voice-panel__advanced-grid">
         <button
           type="button"
-          className="voice-panel__advanced voice-panel__api-settings"
+          data-card-surface="" className="voice-panel__advanced voice-panel__api-settings"
           onClick={onOpenApiSettings}
         >
           <span className="voice-panel__advanced-summary">

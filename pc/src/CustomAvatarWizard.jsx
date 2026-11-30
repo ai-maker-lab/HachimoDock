@@ -472,10 +472,10 @@ export function AvatarWizardStep1({
   const imageImport = useReferenceImageImport(onFileChange);
   const pickFile = () => imageImport.native ? imageImport.action("file") : onPickClick();
   return (
-    <div className="ca-card">
+    <div className="ca-card region-card">
       <h3>{title}</h3>
       <div
-        className="dropzone"
+        data-card-surface="" className="dropzone"
         ref={imageImport.zoneRef}
         role="button"
         tabIndex={0}
@@ -600,13 +600,13 @@ export function AvatarWizardStep2({
   const [modelReady, setModelReady] = useState(false);
 
   return (
-    <div className="ca-card">
+    <div className="ca-card region-card">
       <h3>{title}</h3>
       <div className="provider-grid">
         {VIDEO_PROVIDERS.map((item) => (
           <button
             key={item.id}
-            className={`provider-card ${item.id === providerId ? "active" : ""}`}
+            data-card-surface="" className={`provider-card ${item.id === providerId ? "active" : ""}`}
             onClick={() => onPickProvider(item.id)}
             type="button"
           >

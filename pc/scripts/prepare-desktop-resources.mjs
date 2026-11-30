@@ -149,6 +149,10 @@ function assertRuntimeMatchesTarget(runtimePath, target, arch) {
     throw new Error(`${basename(runtimePath)} 不是 ${target} 可执行文件，拒绝生成错误平台安装包`);
   }
 
+  if (target === "linux" && (bytes.length < 64 || bytes[4] !== 2 || bytes[5] !== 1 ||
+      bytes.readUInt16LE(18) !== (arch === "x64" ? 62 : 183))) {
+    throw new Error(`${basename(runtimePath)} 不是 Linux ${arch} ELF 可执行文件`);
+  }
   if (target === "windows" && arch === "x64" && bytes.length > 0x40) {
     const peOffset = bytes.readUInt32LE(0x3c);
     const machine = peOffset + 6 <= bytes.length
@@ -470,7 +474,10 @@ if (target === "windows") {
   if (result.error || result.status !== 0) throw new Error("Windows ACL 校验工具构建失败");
 }
 
-const ffmpegRuntimeName = ensureBundledFfmpeg(target, targetArch);
+// Debian resolves and updates FFmpeg as an OS package dependency.
+const ffmpegResource = target === "linux"
+  ? "system ffmpeg (deb dependency)"
+  : `generated-runtime/${ensureBundledFfmpeg(target, targetArch)} (LGPL-only system H.264)`;
 
 const buildHostFfmpeg = process.env.PET_MANAGER_BUILD_FFMPEG_BIN || "ffmpeg";
 const p4Ready = prepareBuiltInP4Ready({
@@ -481,5 +488,5 @@ const p4Ready = prepareBuiltInP4Ready({
 });
 
 console.log(
-  `desktop resources ready: ${target}-${targetArch}, legacy-voice=${voiceRuntime.enabled ? voiceRuntime.manifestSha256 : "not-included (P4 native ASR)"}, generated-runtime/${runtimeName}, generated-runtime/${ffmpegRuntimeName} (LGPL-only system H.264), p4-ready/${p4Ready.profile} (${p4Ready.bytes} bytes), firmware/${p4Firmware.buildId} (${p4Firmware.bytes} bytes, sha256 ${p4Firmware.sha256})`,
+  `desktop resources ready: ${target}-${targetArch}, legacy-voice=${voiceRuntime.enabled ? voiceRuntime.manifestSha256 : "not-included (P4 native ASR)"}, generated-runtime/${runtimeName}, ${ffmpegResource}, p4-ready/${p4Ready.profile} (${p4Ready.bytes} bytes), firmware/${p4Firmware.buildId} (${p4Firmware.bytes} bytes, sha256 ${p4Firmware.sha256})`,
 );

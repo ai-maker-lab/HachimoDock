@@ -1,17 +1,19 @@
 /**
  * [Input] Detected local coding agents, persisted appearance records, and localStorage bridge assignment state.
- * [Output] Fixed Agent display ordering including read-only Antigravity, explicit first-run selection, shared per-channel appearance mapping, and single active desktop-channel helpers used by setup, dashboard, and gallery.
+ * [Output] Fixed Agent display ordering including Cursor Agent and read-only Antigravity, explicit first-run selection, shared per-channel appearance mapping, and single active desktop-channel helpers used by setup, dashboard, and gallery.
  * [Pos] lib node in pc/src/lib
  * [Sync] If this file changes, update `pc/src/.folder.md` and consumers that persist agent assignments.
  */
 
+import linuxExclusions from "./linux-agent-exclusions.json" with { type: "json" };
 import { BUILTIN_TERRIER_APPEARANCE_ID } from "./builtin-appearances.js";
 
 export const AGENT_APPEARANCE_MAP_STORAGE_KEY = "pet-manager.agent-appearance-map";
 export const ENABLED_AGENTS_STORAGE_KEY = "pet-manager.enabled-agents";
-export const DEFAULT_AGENT_ID = "workbuddy";
+const platform = globalThis.window?.navigator?.platform || "";
+export const DEFAULT_AGENT_ID = /linux/i.test(platform) ? "codex" : "workbuddy";
 
-export const FIXED_AGENT_OPTIONS = [
+const AGENT_OPTIONS = [
   {
     id: "workbuddy",
     label: "WorkBuddy",
@@ -29,7 +31,7 @@ export const FIXED_AGENT_OPTIONS = [
   },
   {
     id: "mimocode",
-    label: "MiMo Desktop / MiMoCode",
+    label: /linux/i.test(platform) ? "MiMoCode" : "MiMo Desktop / MiMoCode",
     detail: "跟随小米 MiMo 桌面应用和 MiMoCode 的会话状态",
   },
   {
@@ -41,6 +43,13 @@ export const FIXED_AGENT_OPTIONS = [
     id: "claude-code",
     label: "Claude",
     detail: "Claude 客户端与本地 CLI 渠道",
+  },
+  { id: "doubao-work", label: "豆包工作", detail: "跟随当前工作会话，长按 1 键向对话输入语音" },
+  { id: "trae", label: "TRAE", detail: "跟随 TRAE 会话与工具状态，长按 1 键向聊天框输入语音" },
+  {
+    id: "cursor-agent",
+    label: "Cursor",
+    detail: "跟随 Cursor 会话状态；设备指令和语音通过本机 agent CLI 写入当前会话",
   },
   {
     id: "openclaw",
@@ -57,12 +66,23 @@ export const FIXED_AGENT_OPTIONS = [
     label: "Devin",
     detail: "Devin 云端会话状态与气泡；向 Devin Desktop 当前对话追加语音草稿",
   },
+  {
+    id: "kiro",
+    label: "Kiro",
+    detail: "通过 Kiro hooks 跟随 Kiro IDE / CLI 会话状态与气泡；暂不支持语音输入",
+  },
 ];
+
+export function agentAvailableOnPlatform(id, host = platform) {
+  return !/linux/i.test(host) || !linuxExclusions.includes(id);
+}
+
+export const FIXED_AGENT_OPTIONS = AGENT_OPTIONS.filter(agent => agentAvailableOnPlatform(agent.id));
 
 export function loadEnabledAgents() {
   try {
     const raw = localStorage.getItem(ENABLED_AGENTS_STORAGE_KEY);
-    if (raw) return toSingleAgentSet(JSON.parse(raw));
+    if (raw) return toMultiAgentSet(JSON.parse(raw));
   } catch {}
   return null;
 }
@@ -92,14 +112,21 @@ export function toSingleAgentSet(value) {
   return first ? new Set([first]) : new Set();
 }
 
+// Multi-Agent focus keeps every enabled Agent in insertion order. The first
+// entry remains the focused Agent for the existing single-focus UI.
+export function toMultiAgentSet(value) {
+  const values = typeof value === "string" ? [value] : Array.isArray(value) ? value : [...(value || [])];
+  return new Set(values.map((id) => String(id || "").trim()).filter(id => id && agentAvailableOnPlatform(id)));
+}
+
 export function pickFirstDetectedAgentId(agents = [], preferredAgentId = "") {
   if (preferredAgentId) {
     const preferred = agents.find(
-      (agent) => agent.id === preferredAgentId && agent.detected,
+      (agent) => agent.id === preferredAgentId && agent.detected && agentAvailableOnPlatform(agent.id),
     );
     if (preferred) return preferred.id;
   }
-  return agents.find((agent) => agent.detected && agent.id !== "antigravity")?.id || "";
+  return agents.find((agent) => agent.detected && agentAvailableOnPlatform(agent.id) && agent.id !== "antigravity")?.id || "";
 }
 
 export function defaultAgentAppearanceMap(records = []) {
@@ -139,6 +166,8 @@ export function saveAgentAppearanceMap(map) {
 }
 
 export function assignedAgentIds(agentAppearanceMap, enabledAgents = null) {
+  const enabled = enabledAgentIds(enabledAgents);
+  if (enabled.length > 0) return enabled;
   const active = activeDesktopAssignment(agentAppearanceMap, enabledAgents);
   return active.agentId ? [active.agentId] : [];
 }
@@ -155,18 +184,26 @@ export function firstAgentIdForAppearance(agentAppearanceMap, appearanceId) {
   return Object.entries(agentAppearanceMap || {}).find(([, id]) => id === appearanceId)?.[0] || "";
 }
 
-function firstEnabledAgentId(enabledAgents) {
-  if (!enabledAgents) return "";
+export function enabledAgentIds(enabledAgents) {
+  if (!enabledAgents) return [];
   const values = typeof enabledAgents === "string"
     ? [enabledAgents]
     : Array.isArray(enabledAgents)
       ? enabledAgents
       : [...enabledAgents];
-  return values[0] || "";
+  return [...new Set(values.map((id) => String(id || "").trim()).filter(id => id && agentAvailableOnPlatform(id)))];
 }
 
-export function activeDesktopAssignment(agentAppearanceMap, enabledAgents = null) {
-  const enabledAgentId = firstEnabledAgentId(enabledAgents);
+function firstEnabledAgentId(enabledAgents) {
+  return enabledAgentIds(enabledAgents)[0] || "";
+}
+
+export function activeDesktopAssignment(agentAppearanceMap, enabledAgents = null, activeAgentId = "") {
+  const enabled = enabledAgentIds(enabledAgents);
+  const requested = String(activeAgentId || "").trim();
+  const enabledAgentId = requested && enabled.includes(requested)
+    ? requested
+    : firstEnabledAgentId(enabledAgents);
   if (enabledAgentId) {
     return {
       agentId: enabledAgentId,

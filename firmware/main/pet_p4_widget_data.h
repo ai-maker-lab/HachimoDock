@@ -23,6 +23,7 @@ typedef struct {
 typedef struct {uint8_t page,pages;} pet_p4_data_paging_t;
 /* Optional JSON bool clearOnExpire defaults false. When true, stale views
  * expose an empty list and a generic expiry message, without prior row/date text. */
+bool pet_p4_widget_agent_usage(uint64_t now, uint64_t *today, uint64_t *recent);
 bool pet_p4_widget_data_apply(const cJSON *payload, uint64_t now_ms);
 bool pet_p4_widget_data_apply_lan(const cJSON *payload, uint64_t now_ms);
 /* Desktop streams received this boot, with freshness and accepted frame counts only. */

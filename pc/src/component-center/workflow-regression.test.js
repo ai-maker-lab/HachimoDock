@@ -27,7 +27,7 @@ function publicationHarness({license='',canPublish=true}={}){
   const community=source('CommunityCenter.jsx');
   const handler=community.slice(community.indexOf('  async function submit(event)'),community.indexOf('  const field =',community.indexOf('  async function submit(event)')));
   const calls=[],published=[],errors=[],storage=new Map();
-  const form={author:'fixture author',summary:'fixture summary',description:'fixture description',category:'tool',releaseNotes:'',sourceUrl:''};
+  const form={author:'fixture author',description:'fixture description',category:'tool',releaseNotes:'',sourceUrl:''};
   if(license!==undefined)form.license=license;
   const env={
     busy:false,submitting:{current:false},currentPackage:{id:'fixture-component',canPublish,contentHash:'a'.repeat(64)},
@@ -53,7 +53,7 @@ test('publication accepts empty or omitted license without fabricating human ack
     const {action,input}=h.calls[0];
     assert.equal(action,'publish');
     assert.deepEqual(Object.keys(input).sort(),['covers','expectedContentHash','metadata','path','requestId']);
-    assert.deepEqual(input.metadata,h.env.form);
+    assert.deepEqual(input.metadata,{...h.env.form,summary:h.env.form.description});
     assert.deepEqual(input.covers,[]);
     assert.equal(input.expectedContentHash,'a'.repeat(64));
     assert.equal(input.requestId,'fixture-publication-request');

@@ -29,6 +29,21 @@ function llmPreset(providerId) {
   return LLM_PRESETS.find(preset => preset.id === providerId) || mimoConnection(providerId);
 }
 
+// Match the official endpoints accepted by web_search::provider, including
+// official addresses entered under the custom provider.
+export function searchGuideProviders(providerId, baseUrl, mode) {
+  if (mode === "deepSeek") return ["deepseek"];
+  let base = (llmPreset(providerId)?.baseUrl || baseUrl || "").trim().replace(/\/+$/, "");
+  if (base.endsWith("/chat/completions")) base = base.slice(0, -"/chat/completions".length);
+  else if (!/\/v[13]$/.test(base)) base += "/v1";
+  let provider = LLM_PRESETS.find(preset => preset.baseUrl === base)?.id;
+  if (base === "https://api.deepseek.com/v1") provider = "deepseek";
+  if (/^https:\/\/token-plan-(cn|sgp|ams)\.xiaomimimo\.com\/v1$/.test(base)) provider = "mimo";
+  const sources = provider ? [provider] : [];
+  if (mode === "autoWithDeepSeek" && provider !== "deepseek") sources.push("deepseek");
+  return sources;
+}
+
 export const DEFAULT_TTS_RESOURCE_ID = "seed-tts-2.0";
 
 function restoreLlmCredential(current) {

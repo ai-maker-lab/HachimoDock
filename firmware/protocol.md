@@ -2,23 +2,30 @@
 
 ## Display profile
 
-Wi-Fi 6 and Pico v1/v3 use the existing firmware project identity for both
-LCDs on each target. The default ST7701S path starts the display before configuring legacy
-touch. A verified CST328 identity or an explicit USB profile selects NV3049F.
-A failed probe or I2C timeout leaves the standard panel path available.
-
-The physical USB protocol can save the mode for the next boot:
+The four release targets support `auto` (factory default), `nv3049` and
+`st7102` through physical USB. A saved hint is used when hardware evidence
+is inconclusive. Example for a known BOE 480×640 module:
 
 ```json
-{"topic":"system/lcd-profile","payload":{"profile":"nv3049-no-touch","requestId":"lcd-profile-config"}}
+{"topic":"system/lcd-profile","payload":{"profile":"st7102","requestId":"lcd-profile-config"}}
 ```
 
-The supported profiles are `auto` and `nv3049-no-touch`. Confirm the
-`diagnostics/action` reply reports success before sending `system/reboot`.
+The BOE ST7102 uses two 600 Mbps lanes and RGB565. Both NV3049F assemblies
+use two 500 Mbps lanes and the same scan orientation. A verified DSI identity
+takes priority over touch evidence. The NV3049F identity is `30 49 03` in
+both the combined and single-register reads. A uniquely verified ST7123
+or CST328 identifies the corresponding module. A saved hint is checked next.
+Absent all three, auto selects ST7701S. Diagnostics distinguish `verified-panel-id`,
+`verified-touch`, `configured`, `legacy-default` and `pending`.
+Confirm the `diagnostics/action` reply reports success before sending `system/reboot`.
 The profile is retained in NVS across application OTA. The runtime diagnostics
 include `lcdPanel`, `lcdProfile`, the selected DSI timing and the existing
 touch health fields. NV3049F also reports `lcdRgb888Converter` and
 `lcdRefreshMaxGapMs`. A transfer in progress blocks profile changes.
+
+## USB factory flash preparation
+
+A running NV3049F device advertises `prepareDisplayForFlash: true` in its solicited `debug/identity` response. After validating the selected image and board, the packaged flasher sends `system/prepare-display-flash` with the same physical board ID and a new request ID. The application handshake requires a matching successful `diagnostics/action` for `prepare-display-flash` before the host resets the device. The device sends DCS display-off and sleep-in, then checks the sleep power mode twice. If flashing is abandoned and the application is still running, it reboots after 15 seconds and reinitializes the panel. For WiFi6 v1.3 and v3.2 first installs, the factory tool can identify an attached NV3049F and confirm sleep over DSI from the ROM downloader. The factory launchers select the available protection path automatically. See BUILD.md for board identification. A verified legacy display can use the legacy option.
 
 ## Device approval modal
 
@@ -1109,6 +1116,34 @@ PC to board:
   The `hachi.text` import is available only to this profile, in the frame
   callback, with bounded single-line UTF-8, coordinates, size, and per-frame
   work. Legacy WASM modules retain the 320×240 coordinate system.
+  `widgetWasmFrameContinuation="hachi-frame-continuation-v1"` supports the
+  same-named empty WebAssembly custom section on native-canvas modules.
+  Supporting hosts set bit 16 in the `hachi_frame` argument. The low bits
+  retain the elapsed milliseconds. A callback that draws neither pixels nor
+  text retains the previous completed image. The worker uses a short RTOS
+  yield for up to eight consecutive continuation callbacks and then applies
+  the ordinary delay. Successful complete frames are paced to the display
+  interval with a minimum yield. Instruction limits apply to every callback.
+  `wasmFrameContinuations` and `wasmFramesPublished` report completed callback
+  types in USB diagnostics since boot.
+  A build linking the Mirui archive advertises the following USB capabilities.
+  The packer derives the manifest fields from the corresponding WASM imports.
+
+  | Import | Runtime field | USB capability | Value |
+  | --- | --- | --- | --- |
+  | `hachi.stack_draw` | `hachiStack` | `widgetWasmSpriteStack` | `mirui-sprite-stack-v1` |
+  | `hachi.terrain_draw` | `hachiTerrain` | `widgetWasmStackTerrain` | `mirui-height-field-v1` |
+  | `hachi.world_draw` | `hachiWorld` | `widgetWasmStackWorld` | `mirui-world-canvas-v1` |
+  | `hachi.scene_draw` | `hachiScene` | `widgetWasmScene` | `mirui-scene-v1` |
+
+  `scene_draw(scene, render_width, render_height)` accepts 160×120, 240×180
+  and 320×240. The scene fills the 640×480 logical canvas with nearest-neighbour
+  scaling. Camera, HUD and input coordinates use the same conventions at every size.
+
+  `widgetWasmStackWorld160=mirui-world-canvas-160-v1` selects support for the
+  optional same-named custom section on world modules. See the
+  [Mirui 3D ABI](../pc/skills/petui/references/mirui-3d.md) for layout, quotas,
+  camera conventions and compatibility.
   Imports `hachi.clock_read`, `hachi.uv_read`, and `hachi.random_u32`
   require `runtime/widget.json.hachiHost="hachi-host-v1"` and device
   capability `widgetWasmHost="hachi-host-v1"`. The manifest and module must
@@ -1266,6 +1301,13 @@ keep the original envelope and uncertain-write behavior.
   `retainedSessionCount`, firmware, `buildId`, `gitSha`, `buildDirty`,
   `protocolSchema`, and running partition on
   `diagnostics/status`.
+  An opt-in Pixel Flight firmware reports `runtime.screenPage: "pixel_flight"`
+  while the game is open from the device's component center. The same snapshot
+  includes the raster, panel rotation and LCD submission timings in microseconds,
+  plus the count of direct LCD framebuffer submissions.
+  `pixelFlightCodeMemory` reports where the frame entry point runs.
+  Combat diagnostics report wave, shot and kill counters, plus each aircraft's
+  remaining hull.
   `memory` additionally separates `freeInternalBytes`, `minimumFreeInternalBytes`,
   `largestInternalBlockBytes`, `freeDmaBytes`, `largestDmaBlockBytes` and
   `largestPsramBlockBytes`: free PSRAM is not interchangeable with internal/DMA RAM.
@@ -1296,6 +1338,15 @@ Current Session example:
   }
 }
 ```
+
+In input configuration v10, joystick Left and Right default to `nav_left` and
+`nav_right`. On the pet screen they cycle through the desktop's ordered list of
+up to three followed Agents. Up and Down select a session of the active Agent.
+All Agents share the desktop-selected appearance. USB navigation events include
+the originating Agent and boot identity. On paired Wi-Fi the device reports a
+sequenced selection and the desktop acknowledges it in the session snapshot.
+During voice capture, a pending draft, or realtime conversation, navigation waits
+until the current interaction ends. The component catalog handles directions locally.
 
 For the compatibility action IDs `session_previous` and `session_next`, current
 firmware resolves the action inside the visible peer page. On `main` it reports
@@ -1397,6 +1448,13 @@ and 19 are reserved and read back as zero. The device waits up to 280 ms
 for a second button press when a double is mapped. Authenticated Bluetooth HID connection and enabled mode together
 give Bluetooth ownership of the physical controls.
 
+WiFi6 v3 also accepts `keyboard/config` and desktop control/data traffic over
+its bonded desktop BLE service (`ble-jsonl-v1`). Turning keyboard mode off while
+bonded restores local button and joystick input while keeping desktop data
+available after reboot. The board's existing unpair action clears the binding
+for both services and releases the radio for BLE accessories. See the
+[desktop BLE guide](../pc/docs/ble-wireless.md) for transport coverage.
+
 ## Hardware Input Configuration
 
 Inputs are sampled every 5ms. Buttons are active-low with internal pull-ups,
@@ -1417,7 +1475,7 @@ PC to board:
   "topic": "input/config",
   "payload": {
     "requestId": "input-42",
-    "version": 9,
+    "version": 10,
     "bindings": [
       {"event":"button.sw1.short_press","action":"page_enter","value":""},
       {"event":"button.sw1.long_press","action":"disabled","value":""},
@@ -1431,8 +1489,8 @@ PC to board:
       {"event":"button.encoder.short_press","action":"page_enter","value":""},
       {"event":"button.encoder.long_press","action":"disabled","value":""},
       {"event":"button.encoder.hold","action":"disabled","value":""},
-      {"event":"knob.rotate_ccw","action":"session_previous","value":""},
-      {"event":"knob.rotate_cw","action":"session_next","value":""},
+      {"event":"knob.rotate_ccw","action":"nav_left","value":""},
+      {"event":"knob.rotate_cw","action":"nav_right","value":""},
       {"event":"joystick.up","action":"session_previous","value":""},
       {"event":"joystick.down","action":"session_next","value":""}
     ]
@@ -1441,12 +1499,12 @@ PC to board:
 ```
 
 Allowed actions are `disabled`, `voice_ptt`, `agent_enter`, `agent_prompt`,
-`session_next`, `session_previous`, `session_clear`, `miniapp_screen_tap`,
+`nav_left`, `nav_right`, `session_next`, `session_previous`, `session_clear`, `miniapp_screen_tap`,
 `miniapp_screen_long_press`, `component_center`, `miniapp_action`,
 `page_toggle`, `page_enter`, `page_back`, `page_main`, and `page_app`.
 The firmware keeps this full set for stored-config and component compatibility.
 Pet Manager's P4 button menu exposes only custom prompt, voice input,
-previous/next item, clear sessions, pet/component page toggle, confirm, back/cancel,
+left/right, previous/next item, clear sessions, pet/component page toggle, confirm, back/cancel,
 and unbound.
 
 SW1 short press and joystick center short press both default to `page_enter`:

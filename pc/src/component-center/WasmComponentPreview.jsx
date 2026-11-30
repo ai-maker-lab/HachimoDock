@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./wasm-preview/screen.css";
 
+import {missingDeviceGlyphs} from "./device-text.js";
 import fonts from "virtual:p4-wasm-font";
 import { createWasmFrameRenderer } from "./wasm-preview/frame.mjs";
 import { AUDIO_PROFILE, MAX_WASM_BYTES } from "./wasm-preview/runtime.mjs";
@@ -101,6 +102,7 @@ export default function WasmComponentPreview({ component, bindings, active, rese
   const [visible, setVisible] = useState(() => !document.hidden);
   const [phase, setPhase] = useState("loading");
   const [error, setError] = useState("");
+  const [missingGlyphs, setMissingGlyphs] = useState("");
   const [sound, setSound] = useState(false);
   const [clockUnsynced, setClockUnsynced] = useState(false);
   const { id, versionHash, wasmPreview: preview } = component;
@@ -140,6 +142,9 @@ export default function WasmComponentPreview({ component, bindings, active, rese
       setError(String(reason?.message || reason));
       setPhase("error");
     };
+    const seenTexts = new Set();
+    const missing = new Set();
+    setMissingGlyphs("");
     const send = async (message) => {
       busy = true;
       try {
@@ -150,6 +155,14 @@ export default function WasmComponentPreview({ component, bindings, active, rese
         for (const result of results) {
           if (result.cue !== undefined && result.cue !== -2) effect = result.cue;
           if (result.music !== undefined && result.music !== -2) background = result.music;
+          for (const {value} of result.texts || []) {
+            if (seenTexts.has(value) || missing.size >= 16) continue;
+            if (seenTexts.size >= 256) seenTexts.clear();
+            seenTexts.add(value);
+            const before = missing.size;
+            for (const ch of missingDeviceGlyphs(value, true)) if (missing.size < 16) missing.add(ch);
+            if (missing.size !== before) setMissingGlyphs([...missing].join(" "));
+          }
           if (result.frame) drawFrame(canvas.current, result);
           playTones(audio.current, result.tones, voices.current);
           if (result.frame) setPhase("ready");
@@ -280,6 +293,7 @@ export default function WasmComponentPreview({ component, bindings, active, rese
           onBlur={() => keys.current.clear()} />
         {phase !== "ready" && component.coverDataUrl && <img src={component.coverDataUrl} alt="" />}
       </div>
+      {missingGlyphs && <p role="status">设备字库缺少字符：{missingGlyphs}</p>}
       {running && phase === "error" && <p role="alert">试玩失败：{error}</p>}
       {running && phase === "loading" && <p role="status">正在启动组件…</p>}
       <div className="wasm-component-preview__controls" role="group" aria-label="试玩按键">

@@ -1,5 +1,21 @@
 {
+  "agent.usage": {
+    "actions": [
+      "refresh"
+    ]
+  },
   "codex.accounts": {
-    "actions": ["refresh", "previous", "next"]
+    "actions": [
+      "refresh",
+      "previous",
+      "next"
+    ]
+  },
+  "codex.history": {
+    "actions": [
+      "refresh",
+      "previous",
+      "next"
+    ]
   }
 }

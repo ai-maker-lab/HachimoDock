@@ -76,6 +76,15 @@ typedef struct {
   int last_error;
 } pet_wifi_link_status_t;
 
+typedef struct {
+  uint32_t association;
+  char address[16], gateway[16], security[18];
+  int8_t rssi;
+  uint8_t channel;
+  bool ap_valid, synchronized;
+} pet_wifi_details_t;
+
+void pet_device_wifi_details(pet_wifi_details_t *details);
 void pet_device_wifi_start(void);
 unsigned pet_device_wifi_hosted_probe_step(void);
 // ESP-Hosted INIT chip ID, independently of factory board identity.

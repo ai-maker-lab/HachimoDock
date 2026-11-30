@@ -6,6 +6,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const net = require('node:net')
+const { isDeepStrictEqual } = require('node:util')
 const { createHash, randomBytes } = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 const yaml = require('./vendor/js-yaml.cjs')
@@ -65,12 +66,17 @@ function profilePaths() {
     : selected.startsWith('~/') || selected.startsWith('~\\') ? path.join(home, selected.slice(2)) : selected
   const dshHome = path.resolve(expanded)
   check(dshHome, true)
-  const profile = path.join(dshHome, 'profiles', 'desktop')
-  let p = dshHome
-  for (const part of ['profiles', 'desktop']) { p = path.join(p, part); check(p, true) }
+  const profiles = path.join(dshHome, 'profiles')
+  check(profiles, true)
+  const desktop = path.join(profiles, 'desktop')
+  // The official Linux CLI initializes the web profile. Keep an existing
+  // desktop profile authoritative and fail closed on invalid entries.
+  const webProfile = process.platform === 'linux' && !fs.lstatSync(desktop, { throwIfNoEntry: false })
+  const profile = webProfile ? path.join(profiles, 'web') : desktop
+  check(profile, true)
   const manifest = JSON.parse(metadataText(read(path.join(profile, 'package.json'), 65536)).replace(/^\uFEFF/, ''))
   if (!Array.isArray(manifest.dsh?.profile?.bundles) || !manifest.dsh.profile.bundles.includes('@deepseek-ai/dsh-web-app')) fail('unsupported-desktop-profile-contract')
-  return { profile, patch: path.join(profile, 'cordis.patch.yml'), managed: path.join(profile, '.hachimodock-managed') }
+  return { profile, webProfile, patch: path.join(profile, 'cordis.patch.yml'), managed: path.join(profile, '.hachimodock-managed') }
 }
 function metadataText(bytes) {
   const raw = bytes.toString('utf8')
@@ -98,8 +104,44 @@ async function freePort() {
     })
   })
 }
+// DSH may wrap the file URL and insert its own plugins between the markers.
+function ownedEntryRange(block, receipt, managed, webProfile) {
+  const document = yaml.load(block, { schema })
+  if (!Array.isArray(document)) return null
+  const candidates = document.flatMap(op =>
+    Array.isArray(op?.insert) ? op.insert.filter(item => String(item?.id).startsWith('hachimodock-bridge-')) : [])
+  if (candidates.length !== 1) return null
+  const entry = candidates[0]
+  const ids = [receipt.package, receipt.package.slice(0, 24)].map(s => 'hachimodock-bridge-' + s)
+  if (!ids.includes(entry.id) || !isDeepStrictEqual(entry, {
+    id: entry.id, name: pathToFileURL(path.join(managed, receipt.package, 'index.js')).href,
+    config: { port: new URL(receipt.baseUrl).port, approvalTimeoutMs: '30000',
+      approvalFallback: 'delegate', allowedOrigins: webProfile ? [] : ['dsh-app://app'] },
+  })) return null
+  const rows = [...block.matchAll(/^([ ]+)- id: (hachimodock-bridge-[a-f0-9]+)[ \t]*\r?$/gm)]
+  if (rows.length !== 1 || rows[0][2] !== entry.id) return null
+  const start = rows[0].index, indent = rows[0][1]
+  let end = block.indexOf('\n', start) + 1
+  while (end < block.length) {
+    const next = block.indexOf('\n', end)
+    const line = block.slice(end, next < 0 ? block.length : next)
+    if (!line.startsWith(indent + ' ') || !line.trim() || line.trimStart().startsWith('#')) break
+    end = next < 0 ? block.length : next + 1
+  }
+  const snippet = block.slice(start, end)
+  // The span itself must contain exactly the entry. Never adopt aliases or
+  // application-specific YAML tags, even when they decode to the same string.
+  if (/(?:^|\s)[!&*]/m.test(snippet) ||
+      !isDeepStrictEqual(yaml.load(snippet, { schema }), [entry])) return null
+  return { start, end, indent }
+}
 async function install() {
-  const { profile, patch, managed } = profilePaths()
+  let paths
+  try { paths = profilePaths() } catch (error) {
+    if (error.code === 'ENOENT') fail('desktop-profile-unavailable')
+    throw error
+  }
+  const { webProfile, patch, managed } = paths
   const original = read(patch), raw = validatePatch(original)
   mkdir(managed)
   let existing = null
@@ -114,7 +156,10 @@ async function install() {
     const receipts = fs.readdirSync(managed).filter(n => /^install-[0-9]+-[a-f0-9]{12}\.json$/.test(n)).sort().reverse()
     for (const name of receipts) {
       const r = JSON.parse(read(path.join(managed, name), 16384, true))
-      if (r.version === 1 && r.blockHash === hash(Buffer.from(block)) && /^[a-f0-9]{64}$/.test(r.package)) {
+      if (r.version === 1 && /^[a-f0-9]{64}$/.test(r.package)) {
+        const exact = r.blockHash === hash(Buffer.from(block))
+        const range = exact ? null : ownedEntryRange(block, r, managed, webProfile)
+        if (!exact && !range) continue
         const u = new URL(r.baseUrl)
         if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || !u.port || u.origin !== r.baseUrl) fail('invalid-managed-connection')
         const installed = path.join(managed, r.package)
@@ -129,7 +174,7 @@ async function install() {
             if (!r.files[dependency]) fail('incomplete-managed-package')
           }
         }
-        existing = { receipt: r, start, blockEnd, block }; break
+        existing = { receipt: r, start, blockEnd, block, range }; break
       }
     }
     if (!existing) fail('unowned-managed-entry')
@@ -140,7 +185,10 @@ async function install() {
   const lock = path.join(managed, 'install.lock')
   let locked = false
   try {
-    exclusive(lock, String(process.pid)); locked = true
+    try { exclusive(lock, String(process.pid)); locked = true } catch (error) {
+      if (error.code === 'EEXIST') fail('install-busy')
+      throw error
+    }
     if (!read(patch).equals(original)) fail('profile-changed')
     const bytes = new Map()
     const files = process.platform === 'win32' ? [...FILES, NATIVE_ACL] : FILES
@@ -174,17 +222,23 @@ async function install() {
       else exclusive(dest, data)
     }
     const nl = raw.includes('\r\n') ? '\r\n' : '\n'
-    const entry = [BEGIN, '- insert:', `    - id: hachimodock-bridge-${digest.slice(0, 24)}`, `      name: ${JSON.stringify(pathToFileURL(path.join(installed, 'index.js')).href)}`, '      config:', `        port: ${port}`, '        approvalTimeoutMs: 30000', '        approvalFallback: delegate', '        allowedOrigins: ["dsh-app://app"]', END, ''].join(nl)
-    if (existing && existing.block === entry && existing.receipt.package === digest) {
-      return { ok: true, configured: true, changed: false, reloadPending: true }
+    const entry = [BEGIN, '- insert:', `    - id: hachimodock-bridge-${digest.slice(0, 24)}`, `      name: ${JSON.stringify(pathToFileURL(path.join(installed, 'index.js')).href)}`, '      config:', `        port: ${port}`, '        approvalTimeoutMs: 30000', '        approvalFallback: delegate', webProfile ? '        allowedOrigins: []' : '        allowedOrigins: ["dsh-app://app"]', END, ''].join(nl)
+    if (existing && (existing.block === entry || existing.range) && existing.receipt.package === digest) {
+      return { ok: true, configured: true, changed: false, reloadPending: false }
     }
     // The host's official fresh-profile template is []. Remove only those
     // two syntax bytes, preserving all its comments/whitespace in the backup
     // and resulting block document. Nonempty flow sequences remain unsupported.
     const prefix = yaml.load(raw, { schema }).length === 0
       ? raw.replace(/^(\uFEFF?[ \t]*)\[\]([ \t]*(?:#[^\r\n]*)?)(\r?)$/m, '$1$2$3') : raw
+    let replacement = entry
+    if (existing?.range) {
+      const { start, end, indent } = existing.range
+      const item = entry.split(nl).slice(2, -2).map(line => indent + line.slice(4)).join(nl) + nl
+      replacement = existing.block.slice(0, start) + item + existing.block.slice(end)
+    }
     const next = Buffer.from(existing
-      ? raw.slice(0, existing.start) + entry + raw.slice(existing.blockEnd)
+      ? raw.slice(0, existing.start) + replacement + raw.slice(existing.blockEnd)
       : prefix + (prefix.endsWith('\n') ? '' : nl) + entry)
     validatePatch(next)
     const id = `${Date.now()}-${randomBytes(6).toString('hex')}`
@@ -195,7 +249,7 @@ async function install() {
     // closed for profiles that do not meet that contract; don't change theirs.
     exclusive(temp, next)
     if (!read(patch).equals(original)) { fs.unlinkSync(temp); fail('profile-changed') }
-    const receipt = { version: 1, backup: path.basename(backup), before: hash(original), after: hash(next), package: digest, baseUrl: base, origin: 'dsh-app://app', profileContract: 'desktop-loader-patch-v1', sourceHash, blockHash: hash(Buffer.from(entry)), files: Object.fromEntries([...bytes].map(([name, data]) => [name, hash(data)])) }
+    const receipt = { version: 1, backup: path.basename(backup), before: hash(original), after: hash(next), package: digest, baseUrl: base, origin: webProfile ? null : 'dsh-app://app', profileContract: webProfile ? 'web-loader-patch-v1' : 'desktop-loader-patch-v1', sourceHash, blockHash: hash(Buffer.from(entry)), files: Object.fromEntries([...bytes].map(([name, data]) => [name, hash(data)])) }
     exclusive(path.join(managed, `install-${id}.json`), Buffer.from(JSON.stringify(receipt)))
     fs.renameSync(temp, patch)
     return { ok: true, configured: true, changed: true, reloadPending: true, contract: receipt.profileContract }

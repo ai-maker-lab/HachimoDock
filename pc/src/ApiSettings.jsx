@@ -1,7 +1,7 @@
 import { secretInputProps } from "./lib/secret-input.js";
 /**
  * [Input] Shared avatar provider configs including persisted video parameters, native speech configuration and independent ASR/TTS probes, and optional return navigation.
- * [Output] Model settings with editable MiMo speech options, independent custom speech stages and per-stage test results.
+ * [Output] Model settings with speech-stage tests and provider-specific online search setup guidance.
  * [Pos] top-level page node in pc/src
  * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
  */
@@ -47,6 +47,7 @@ import {
   DEFAULT_LLM_PROVIDER,
   describeLlmPreset,
   selectLlmProvider,
+  searchGuideProviders,
   changeLlmEndpoint,
   emitApiConfigurationUpdated,
   providerCredentialsConfigured,
@@ -84,6 +85,24 @@ function GuideLink({ href, children }) {
   </a>;
 }
 
+const SEARCH_GUIDES = {
+  doubao: {
+    text: "使用豆包检索前，请在火山方舟「应用组件库 → 应用组件」开通「联网内容插件」。",
+    label: "方舟联网内容插件开通说明",
+    href: "https://console.volcengine.com/ark/region:cn-beijing/docs/web-search",
+  },
+  mimo: {
+    text: "使用小米 MiMo 检索前，请在 MiMo 开放平台开通「联网服务插件」。",
+    label: "前往 MiMo 联网服务插件",
+    href: "https://platform.xiaomimimo.com/#/console/plugin",
+  },
+  deepseek: {
+    text: "使用 DeepSeek 检索需要 DeepSeek 官方 API Key。",
+    label: "DeepSeek 网页搜索指南",
+    href: "https://api-docs.deepseek.com/zh-cn/guides/search/",
+  },
+};
+
 const cleanEndpoint = url => (url || "").trim().replace(/\/+$/, "");
 function llmSnapshot(s) {
   return JSON.stringify([s.llmProvider, s.llmBaseUrl || "", s.llmModel || "", s.llmWebSearch !== false,
@@ -100,8 +119,20 @@ function savedSpeechProfiles(status) {
   };
 }
 
+const MODEL_SECTIONS = [
+  ["speech", "语音识别与合成"],
+  ["dialogue", "对话大模型"],
+  ["avatar", "形象生成"],
+];
+
+// Keep section headings clear of the sticky navigation and its surrounding shadow.
+const navigationOffset = nav => nav.getBoundingClientRect().height + 12;
+
 export default function ApiSettings({ onBack, configReadError = "", active = true }) {
   const usageHelp = useUsageHelp();
+  const navigationRef = useRef(null);
+  const clampedJump = useRef(null);
+  const [activeSection, setActiveSection] = useState("speech");
   const [savedVideoConfigs, setSavedVideoConfigs] = useState(loadVideoConfigs);
   const [videoConfigs, setVideoConfigs] = useState(() => Object.fromEntries(Object.entries(savedVideoConfigs)
     .map(([id, config]) => [id, { ...config, apiKey: "" }])));
@@ -166,8 +197,40 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
     llmMessage: "正在读取对话大模型配置…",
   });
   const mimo = mimoConnection(voiceChat.llmProvider);
+  const searchSources = searchGuideProviders(voiceChat.llmProvider, voiceChat.llmBaseUrl, voiceChat.llmSearchMode);
   const llmScope = voiceChat.llmProvider === "custom" ? "custom:" + cleanEndpoint(voiceChat.llmBaseUrl) : voiceChat.llmProvider;
   useEffect(() => setForgetScope(null), [llmScope]);
+  useEffect(() => {
+    if (!active) return undefined;
+    const nav = navigationRef.current;
+    const sections = MODEL_SECTIONS.map(([key]) => document.getElementById(`model-settings-${key}`));
+    const update = () => {
+      const root = document.scrollingElement;
+      const atBottom = root.scrollTop > 0 && root.scrollTop + root.clientHeight >= root.scrollHeight - 1;
+      if (atBottom) {
+        setActiveSection(clampedJump.current ?? MODEL_SECTIONS.at(-1)[0]);
+        return;
+      }
+      clampedJump.current = null;
+      const cutoff = navigationOffset(nav) + 1; // Allow fractional scroll coordinates.
+      let current = 0;
+      for (let i = 1; i < sections.length; i++) {
+        if (sections[i].getBoundingClientRect().top <= cutoff) current = i;
+      }
+      setActiveSection(MODEL_SECTIONS[current][0]);
+    };
+    const observer = new ResizeObserver(update);
+    [nav, nav.parentElement, ...sections].forEach(element => observer.observe(element));
+    window.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    update();
+    return () => {
+      clampedJump.current = null;
+      observer.disconnect();
+      window.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+    };
+  }, [active]);
   const chatName = { doubao: "火山方舟", deepseek: "DeepSeek", mimo: "小米 MiMo", "mimo-token-plan-cn": "MiMo Token Plan", custom: "自定义" }[voiceChat.llmProvider];
   const speechBusy = asrState.pending || asrState.testing || asrState.loading
     || (asrProvider === "mimo" && (voiceChat.loading || !mimoFieldsKnown));
@@ -531,7 +594,7 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
   };
 
   return (
-    <div className="api-settings-page">
+    <div className="api-settings-page settings-surface" data-active={active}>
     <PageShell
       title="模型配置"
       subtitle="配置语音、对话和形象生成服务"
@@ -542,7 +605,7 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
       )}
     >
       {dirty && <p role="status" className="api-settings__draft">有未保存的修改。切换页面会保留草稿；关闭客户端前请保存。</p>}
-      <section className="api-settings__overview" aria-label="模型配置概览">
+      <section className="api-settings__overview region-card" aria-label="模型配置概览">
         <div className="api-settings__overview-icon" aria-hidden="true">
           <ShieldCheck size={22} />
         </div>
@@ -557,12 +620,17 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
         </div>
       </section>
 
-      <nav className="settings-section-links" aria-label="跳至模型配置项目">
-        {[["speech", "语音识别与合成"], ["dialogue", "对话大模型"], ["avatar", "形象生成"]].map(([key, label]) =>
-          <button key={key} type="button" onClick={() => {
+      <nav ref={navigationRef} className="settings-section-links" aria-label="跳至模型配置项目">
+        {MODEL_SECTIONS.map(([key, label]) =>
+          <button key={key} type="button" aria-current={activeSection === key ? "true" : undefined} onClick={() => {
             const section = document.getElementById(`model-settings-${key}`);
-            section?.focus({ preventScroll: true });
-            section?.scrollIntoView({ block: "start" });
+            section.focus({ preventScroll: true });
+            const distance = section.getBoundingClientRect().top - navigationOffset(navigationRef.current);
+            window.scrollBy({ top: distance, behavior: "instant" });
+            // A tall viewport can clamp several links to the same bottom position.
+            const root = document.scrollingElement;
+            clampedJump.current = root.scrollTop + root.clientHeight >= root.scrollHeight - 1 ? key : null;
+            setActiveSection(key);
           }}>{label}</button>
         )}
       </nav>
@@ -788,7 +856,7 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
         {voiceChat.llmWebSearch && <>
           <label className="ui-field">
             <span>检索来源</span>
-            <select value={voiceChat.llmSearchMode}
+            <select className="ui-control" value={voiceChat.llmSearchMode}
               disabled={voiceChat.llmPending || voiceChat.loading}
               onChange={event => setVoiceChat(current => ({ ...current, llmSearchMode: event.target.value }))}>
               <option value="auto">自动 · 当前服务商</option>
@@ -796,6 +864,12 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
               <option value="autoWithDeepSeek">自动 · DeepSeek 备用</option>
             </select>
           </label>
+          <div className="api-settings__guide">
+            {searchSources.map(source => <div key={source}>
+              {SEARCH_GUIDES[source].text} <GuideLink href={SEARCH_GUIDES[source].href}>{SEARCH_GUIDES[source].label}</GuideLink>
+            </div>)}
+            {!searchSources.length && "当前接口暂不支持直接联网检索。可选择「DeepSeek 搜索」并配置其官方 API Key。"}
+          </div>
           {(voiceChat.llmSearchMode !== "auto" || voiceChat.llmSearchConfigured) && <div>
             <label className="ui-field">
               <span>DeepSeek 搜索 API Key</span>
@@ -825,7 +899,7 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
             const isKling = provider.id === "kling";
             const isCustom = provider.id === "custom";
             return (
-              <section className="api-settings__provider" key={provider.id}>
+              <section className="api-settings__provider region-card" key={provider.id}>
                 <header className="api-settings__provider-head">
                   <span className="api-settings__service-mark" aria-hidden="true">
                     <Sparkles size={18} />
@@ -844,7 +918,7 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
                   </span>
                 </header>
 
-                <fieldset className="api-settings__provider-fields" disabled={Boolean(configReadError)} style={{border:0,padding:0,margin:0,minWidth:0}}>
+                <fieldset className="api-settings__provider-fields" disabled={Boolean(configReadError)}>
                   <label className="ui-field" htmlFor={`api-settings-${provider.id}-key`}>
                     <span className="ui-field__label">API Key</span>
                     <input

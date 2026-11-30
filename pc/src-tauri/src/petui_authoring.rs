@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "petui_device_text.rs"]
+mod device_text;
 #[path = "petui_sprite.rs"]
 mod sprite;
 #[path = "petui_data_link.rs"]
@@ -53,6 +55,7 @@ fn target() -> &'static str {
         ("macos", "aarch64") => "macos-arm64",
         ("macos", "x86_64") => "macos-x64",
         ("windows", "x86_64") => "windows-x64",
+        ("linux", "x86_64") => "linux-x64",
         _ => "",
     }
 }
@@ -66,6 +69,10 @@ fn local_resources() -> Result<PathBuf, String> {
     let dir = exe.parent().ok_or("无法找到 PetUI 安装目录")?;
     Ok(if cfg!(target_os = "macos") {
         dir.join("../Resources")
+    } else if cfg!(target_os = "linux") {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .map_err(|_| "无法读取安装包名称")?;
+        dir.join("../lib").join(config["productName"].as_str().ok_or("安装包缺少产品名称")?)
     } else {
         dir.to_owned()
     })
@@ -563,11 +570,20 @@ fn pack_with_trace(
         } else {
             widget.remove("hachiAudioSha256");
         }
+        for (profile, enabled) in clawpkg::wasm_render_profiles(&module).ok_or("WASM 渲染导入无效")? {
+            if enabled {
+                widget.insert(profile.declaration.into(), json!(profile.version));
+            } else {
+                widget.remove(profile.declaration);
+            }
+        }
         widget.insert(
             "hachiWasm".into(),
             json!(format!("{:x}", Sha256::digest(&module))),
         );
         files.insert(WASM.into(), module);
+    } else if clawpkg::has_wasm_render_declaration(&widget) {
+        return Err("Mirui 渲染声明需要 WASM 模块".into());
     }
     if share_default.is_some() {
         files.insert("share.json".into(), serde_json::to_vec(&share).map_err(|e| e.to_string())?);
@@ -630,7 +646,7 @@ fn stage_input_trace(
     Ok(staged)
 }
 
-fn check_package_wasm(path: &Path, trace: Option<&Path>, require_wasm: bool) -> Result<(), String> {
+fn check_package_wasm(path: &Path, trace: Option<&Path>, require_wasm: bool) -> Result<Vec<String>, String> {
     validate(path)?;
     let files = if path.is_dir() {
         clawpkg::collect_clawpkg_directory_files(path)?
@@ -638,10 +654,10 @@ fn check_package_wasm(path: &Path, trace: Option<&Path>, require_wasm: bool) -> 
         let mut archive = zip::ZipArchive::new(fs::File::open(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         let mut files = std::collections::HashMap::new();
-        for name in [WASM, "component.json", "buttons.json"] {
+        for name in [WASM, "component.json"].into_iter().chain(device_text::DOCUMENTS) {
             match archive.by_name(name) {
                 Ok(mut entry) => {
-                    let max = clawpkg::HACHI_MAX_MODULE_BYTES as u64;
+                    let max = if name == WASM { clawpkg::HACHI_MAX_MODULE_BYTES as u64 } else { MAX_PACKAGE_BYTES as u64 };
                     if entry.size() > max {
                         return Err(format!("{name} 超过容量限制"));
                     }
@@ -661,11 +677,12 @@ fn check_package_wasm(path: &Path, trace: Option<&Path>, require_wasm: bool) -> 
         }
         files
     };
+    let warnings = device_text::warnings(&files);
     let Some(module) = files.get(WASM) else {
         return if require_wasm {
             Err("组件包缺少 runtime/app.wasm".into())
         } else {
-            Ok(())
+            Ok(warnings)
         };
     };
     let staged_trace = trace
@@ -686,7 +703,8 @@ fn check_package_wasm(path: &Path, trace: Option<&Path>, require_wasm: bool) -> 
     run_wasm_check(
         module,
         staged_trace.as_ref().map(|trace| trace.path()),
-    )
+    )?;
+    Ok(warnings)
 }
 
 pub(super) fn cli(args: &[OsString]) -> Result<String, String> {
@@ -744,8 +762,8 @@ pub(super) fn cli(args: &[OsString]) -> Result<String, String> {
             Ok(Path::new(output).display().to_string())
         }
         [command, package] if command == "validate" => {
-            check_package_wasm(Path::new(package), None, false)?;
-            Ok("组件包校验通过".into())
+            let warnings = check_package_wasm(Path::new(package), None, false)?;
+            Ok(std::iter::once("组件包校验通过".to_owned()).chain(warnings).collect::<Vec<_>>().join("\n"))
         }
         [command, package, fixture] if command == "python-preview" => {
             let package = Path::new(package);

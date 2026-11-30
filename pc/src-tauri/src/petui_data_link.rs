@@ -61,7 +61,7 @@ pub(super) fn device_headlines(runtime: &Value) -> bool {
 pub(super) fn has_pc_list_provider(source: &str) -> bool {
     matches!(
         source,
-        "computer.status" | "todos.upcoming" | "location.current" | "github.me"
+        "agent.usage" | "computer.status" | "todos.upcoming" | "location.current" | "github.me"
     )
 }
 

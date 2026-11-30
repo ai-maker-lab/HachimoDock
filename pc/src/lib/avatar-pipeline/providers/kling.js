@@ -5,7 +5,7 @@
  * [Sync] Update this header if the provider contract changes.
  */
 
-import { downloadBinary, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
+import { downloadVideoWithRetry, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
 import { KLING_BASE_URL, requireKlingVideoModel, klingVideoParameters } from "../kling-models.js";
 
 const POLL_TIMEOUT_MS = 20 * 60 * 1000;
@@ -78,7 +78,7 @@ export async function runKlingFamily({ config, prompt, imageBase64, signal, onSt
       const videoUrl = settings.watermark ? output?.watermark_url : output?.url;
       if (!/^https:\/\//i.test(videoUrl || "")) throw new Error("可灵 AI 任务成功，但未返回所选视频的下载地址。");
       onStage?.({ stage: "downloading", detail: { taskId, videoUrl } });
-      const videoBytes = await withRetry(() => downloadBinary(videoUrl, signal), { retries: 3, signal });
+      const videoBytes = await downloadVideoWithRetry(videoUrl, signal);
       onStage?.({ stage: "done", detail: { taskId } });
       return { taskId, videoBytes, videoUrl, raw: { submit: submitted, poll: result } };
     }

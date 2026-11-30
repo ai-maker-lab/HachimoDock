@@ -23,7 +23,7 @@ import DeviceSetup from "./DeviceSetup";
 import DeviceDashboard from "./DeviceDashboard";
 import KeyboardConfiguration from "./dashboard/KeyboardConfiguration.jsx";
 import LanAgentSessionFeed from "./dashboard/LanAgentSessionFeed.jsx";
-import DshConnectionPanel, { useDshFollowConnection } from "./dashboard/DshConnectionPanel.jsx";
+import { useDshFollowConnection } from "./dashboard/useDshFollowConnection.js";
 const AppearanceGallery = lazy(() => import("./AppearanceGallery"));
 const CustomAvatarWizard = lazy(() => import("./CustomAvatarWizard"));
 const AppearanceDetail = lazy(() => import("./AppearanceDetail"));
@@ -245,7 +245,7 @@ function AppInner({
   }, [view]);
   const { refresh, usb, wifi, selectedAgentId, activeBoardDeviceId } = useDeviceContext();
   // One persistent owner for both USB dashboard and LAN-only follow paths.
-  const dshFollowConnection = useDshFollowConnection(hasTauriRuntime() ? selectedAgentId : "");
+  useDshFollowConnection(hasTauriRuntime() ? selectedAgentId : "");
   const dashboardBinding = binding || (wifi ? { boardDeviceId: wifi.boardDeviceId } : null);
   const isDashboard = Boolean(dashboardBinding) && (view === "dashboard" || (view === "setup" && !binding));
   const isSetup = (view === "setup" && (Boolean(binding) || !wifi)) || (view === "dashboard" && !dashboardBinding);
@@ -381,8 +381,6 @@ function AppInner({
               <p>设备管理和本地组件仍可使用；依赖这些凭据的服务暂不可用。不会自动清空或覆盖原配置。</p>
               <p>{configReadError}</p>
             </div>}
-            {hasTauriRuntime() && selectedAgentId === "deepseek-harness" && (isDashboard || isSetup)
-              && <DshConnectionPanel connection={dshFollowConnection} />}
             <Suspense fallback={<p role="status">正在载入页面…</p>}>
             {isSetup && <>
               <DeviceSetup onComplete={handleSetupCompleteWithRefresh} onOpenPairing={() => setView("settings")} />

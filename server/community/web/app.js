@@ -5,6 +5,7 @@ const categories=[['','全部'],['hachimi','哈基米专属'],['game','小游戏
 let refreshFeatureTarget=null;
 let hostOrigin='',channel='',context=null,serial=0,epoch=0,dirty=false;
 const pending=new Map(), state={view:'discover',category:'',query:'',order:'featured',offset:0,metric:'downloads',window:'all'};
+const BROWSE_PAGE_SIZE=50, FAVORITE_PAGE_SIZE=18;
 const memory=new Map();
 function read(key,fallback){try{return JSON.parse(localStorage.getItem(key))??fallback;}catch{return memory.get(key)??fallback;}}
 function save(key,value){localStorage.setItem(key,JSON.stringify(value));memory.set(key,value);}
@@ -75,11 +76,12 @@ function confirmLeave(proceed){
   dialog.append(node('div',{class:'actions'},button('继续编辑',()=>{dialog.close();dialog.remove();}),button('放弃并离开',()=>{dialog.close();dialog.remove();setDirty(false);proceed();},'primary')));document.body.append(dialog);dialog.showModal();
 }
 function navigate(id=''){confirmLeave(()=>{setDirty(false);location.hash=id?`work=${encodeURIComponent(id)}`:state.view;});}
+function navigateView(view){confirmLeave(()=>{setDirty(false);location.hash=view;});}
 function heading(title,subtitle){return node('header',{class:'heading'},node('div',{},node('span',{class:'eyebrow'},'SMALL WIDGETS, BIG DELIGHT'),node('h1',{},title,node('span',{class:'accent'},'。')),node('p',{class:'muted'},subtitle)),node('div',{class:'mark','aria-hidden':'true'},'✧'));}
-function shell(){const wrap=node('div',{class:'wrap'});root.replaceChildren(wrap);if(!embedded){const nav=node('nav',{class:'standalone-nav'},button('社区广场',()=>{state.view='discover';navigate();}),button('我的收藏',()=>{state.view='favorites';navigate();}));wrap.append(nav);}return wrap;}
+function shell(){const wrap=node('div',{class:'wrap'});root.replaceChildren(wrap);if(!embedded){const nav=node('nav',{class:'standalone-nav'},button('社区广场',()=>{navigateView('discover');}),button('我的收藏',()=>{navigateView('favorites');}));wrap.append(nav);}return wrap;}
 async function loadFavoritePage(favorites,offset){
   let failedCount=0;
-  const items=await Promise.all(favorites.slice(offset,offset+18).map(async item=>{
+  const items=await Promise.all(favorites.slice(offset,offset+FAVORITE_PAGE_SIZE).map(async item=>{
     try{const work=await api('detail',{id:item.id});return work?.available===false?null:work;}
     catch(error){
       // Older native bridges preserve the server's error text, but not HTTP status.
@@ -88,7 +90,32 @@ async function loadFavoritePage(favorites,offset){
       return null;
     }
   }));
-  return {items:items.filter(Boolean),failedCount,nextOffset:offset+18<favorites.length?offset+18:null};
+  return {items:items.filter(Boolean),failedCount,nextOffset:offset+FAVORITE_PAGE_SIZE<favorites.length?offset+FAVORITE_PAGE_SIZE:null};
+}
+function pagination(total,pageSize){
+  const current=Math.floor(state.offset/pageSize)+1, pages=Math.max(1,Math.ceil(total/pageSize));
+  const nav=node('nav',{class:'pagination','aria-label':'组件分页'});
+  nav.append(node('span',{class:'muted'},`共 ${total} 个 · 每页 ${pageSize} 个`));
+  function pageButton(label,page,disabled=false){
+    return node('button',{type:'button',disabled,onClick:()=>{
+      state.offset=(page-1)*pageSize;
+      renderList();
+    }},label);
+  }
+  nav.append(pageButton('上一页',current-1,current===1));
+  const numbers=new Set([1,pages]);
+  for(let page=Math.max(1,current-2);page<=Math.min(pages,current+2);page++)numbers.add(page);
+  let previous=0;
+  for(const page of [...numbers].sort((a,b)=>a-b)){
+    if(page>previous+1)nav.append(node('span',{'aria-hidden':'true'},'…'));
+    const control=pageButton(String(page),page,page===current);
+    control.setAttribute('aria-label',`第 ${page} 页`);
+    if(page===current)control.setAttribute('aria-current','page');
+    nav.append(control);
+    previous=page;
+  }
+  nav.append(pageButton('下一页',current+1,current===pages));
+  return nav;
 }
 async function renderList(){const turn=++epoch,wrap=shell(),favorites=state.view==='favorites';wrap.append(heading(favorites?'留住喜欢的玩法':'给桌面，添点新玩法',favorites?'收藏保存在当前客户端或浏览器，不会自动安装。':'发现好玩的灵感，把喜欢的带回你的哈基米。'));
   const content=node('div'),grid=node('div',{class:'grid'}),rank=node('aside',{class:'panel'}),layout=node('div',{class:'layout'},content,rank);
@@ -111,10 +138,15 @@ async function renderList(){const turn=++epoch,wrap=shell(),favorites=state.view
   content.append(node('div',{class:'title-row'},node('h3',{},favorites?'我的收藏':'社区新鲜玩法'),favorites?null:orderGroup),grid);wrap.append(layout);grid.append(node('p',{class:'loading'},'正在加载…'));loadRank(rank,turn);
   try{
     const result=favorites?await loadFavoritePage(context.favorites,state.offset):await api('browse',state);
-    if(turn!==epoch)return;grid.replaceChildren(...result.items.map(card).filter(Boolean));
+    if(turn!==epoch)return;
+    const pageSize=favorites?FAVORITE_PAGE_SIZE:BROWSE_PAGE_SIZE;
+    const total=favorites?context.favorites.length:result.total;
+    const lastOffset=Math.max(0,(Math.ceil(total/pageSize)-1)*pageSize);
+    if(state.offset>lastOffset){state.offset=lastOffset;return renderList();}
+    grid.replaceChildren(...result.items.map(card).filter(Boolean));
     if(result.failedCount)grid.append(errorBox(Error('部分收藏暂时无法加载，请稍后重试。收藏记录未更改。'),renderList));
     if(!result.items.length&&!result.failedCount)grid.append(node('p',{class:'empty favorite-empty'},favorites?(context.favorites.length?'本页没有可展示的收藏；已下架作品不再显示，收藏记录未更改。':'还没有收藏，去广场发现喜欢的玩法吧。'):'没有找到匹配的玩法，试试其他分类或关键词。'));
-    content.append(node('nav',{class:'pagination','aria-label':'组件分页'},state.offset>0?button('上一页',()=>{state.offset=Math.max(0,state.offset-18);renderList();}):null,result.nextOffset!=null?button('下一页',()=>{state.offset=result.nextOffset;renderList();}):null));
+    if(total>0)content.append(pagination(total,pageSize));
   }catch(e){if(turn===epoch)grid.replaceChildren(errorBox(e,renderList));}
 }
 async function loadRank(container,turn){container.replaceChildren(node('h3',{},'人气榜单'));
@@ -124,8 +156,8 @@ async function loadRank(container,turn){container.replaceChildren(node('h3',{},'
   container.append(node('p',{class:'muted'},'榜单显示所选时段，组件卡片显示累计值。'));
 }
 async function renderDetail(id){const turn=++epoch,wrap=shell();wrap.append(button('← 返回广场',()=>navigate(),'back'));const area=node('div');wrap.append(area);area.append(node('p',{class:'loading'},'正在加载玩法…'));
-  try{const work=await api('detail',{id});if(turn!==epoch)return;const main=node('article'),side=node('aside',{class:'panel detail-side'});area.replaceChildren(node('div',{class:'detail'},main,side));main.append(node('div',{class:'shots'},(work.covers||[]).map(hash=>image(hash,work.name))),node('p',{class:'muted'},'作者提供的界面示意图，实际状态以设备为准。'),node('h2',{},work.name),node('p',{class:'muted'},`by ${work.author} · ${categories.find(x=>x[0]===work.category)?.[1]||''}`),node('p',{},work.summary));
-    for(const [title,body] of [['怎么玩',work.description],[`本次更新 · ${work.version}`,work.releaseNotes],['授权说明',work.license]])main.append(node('h3',{},title),node('p',{class:'pre'},body||'—'));
+  try{const work=await api('detail',{id});if(turn!==epoch)return;const main=node('article'),side=node('aside',{class:'panel detail-side'});area.replaceChildren(node('div',{class:'detail'},main,side));main.append(node('div',{class:'shots'},(work.covers||[]).map(hash=>image(hash,work.name))),node('p',{class:'muted'},'作者提供的界面示意图，实际状态以设备为准。'),node('h2',{},work.name),node('p',{class:'muted'},`by ${work.author} · ${categories.find(x=>x[0]===work.category)?.[1]||''}`));
+    for(const [title,body] of [['组件介绍与玩法',work.description],[`本次更新 · ${work.version}`,work.releaseNotes],['授权说明',work.license]])main.append(node('h3',{},title),node('p',{class:'pre'},body||'—'));
     const features=node('section',{'aria-label':'功能与数据来源'});
     function displayFeatures(rows){
       features.replaceChildren(node('h3',{},'功能与数据来源'),rows.length
@@ -161,7 +193,7 @@ function commentForm(id,onPosted){let busy=false,editing=false,attempt=null;cons
   const saveButton=button('保存',saveName,'small'),cancel=button('取消',finish,'small');editor.append(input,saveButton,cancel);
   body.addEventListener('input',()=>{counter.textContent=`${body.value.length}/500`;update();});form.append(node('div',{class:'identity'},node('span',{class:'avatar','aria-hidden':'true'},'☺'),name,edit),editor,body,error,node('div',{class:'comment-actions'},counter,submit));return form;
 }
-function renderRoute(){refreshFeatureTarget=null;if(!context)return;setDirty(false);const match=/^#work=([a-z][a-z0-9_-]{0,43})$/.exec(location.hash);if(match)renderDetail(match[1]);else{if(location.hash==='#favorites')state.view='favorites';else if(location.hash==='#discover')state.view='discover';renderList();}}
+function renderRoute(){refreshFeatureTarget=null;if(!context)return;setDirty(false);const match=/^#work=([a-z][a-z0-9_-]{0,43})$/.exec(location.hash);if(match)renderDetail(match[1]);else{const view=location.hash.slice(1);if((view==='favorites'||view==='discover')&&view!==state.view){state.view=view;state.offset=0;}renderList();}}
 let previousHash=location.hash;
 window.addEventListener('hashchange',()=>{const target=location.hash;if(dirty){history.replaceState(null,'',previousHash||location.pathname);confirmLeave(()=>{location.hash=target;});return;}previousHash=target;renderRoute();});
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});

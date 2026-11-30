@@ -59,3 +59,28 @@ test("read failures release the response reader", async () => {
     assert.equal(response.body.locked, false);
   });
 });
+
+test("video downloads without image options reject oversized bodies before reading", async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+    headers: { "content-length": String(64 * 1024 * 1024 + 1) },
+  });
+  await withResponse(response, async () => {
+    await assert.rejects(downloadBinary("https://fixture.invalid/video"), /字节上限/);
+    assert.equal(cancelled, true);
+  });
+});
+
+test("video size errors never cause a second GET", async () => {
+  const { downloadVideoWithRetry } = await import("./http.js");
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return new Response("", { headers: { "content-length": String(64 * 1024 * 1024 + 1) } });
+  };
+  try {
+    await assert.rejects(downloadVideoWithRetry("https://fixture.invalid/video"), /字节上限/);
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = original; }
+});

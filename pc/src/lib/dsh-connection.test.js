@@ -1,11 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
 import { createDshConnectionController } from './dsh-connection.js';
 
-test('only selecting DeepSeek installs, once across tab/StrictMode replay; explicit retry is available', async () => {
+test('only selecting DeepSeek installs; reselecting after switching agents retries setup', async () => {
   const calls = [];
   const c = createDshConnectionController(async command => { calls.push(command); return { ok: true }; });
   for (const id of ['', 'workbuddy', 'codex', 'mimocode']) await c.select(id);
@@ -13,23 +11,23 @@ test('only selecting DeepSeek installs, once across tab/StrictMode replay; expli
   await Promise.all([c.select('deepseek-harness'), c.select('deepseek-harness')]);
   await c.select('deepseek-harness');
   assert.deepEqual(calls, ['connect_dsh_desktop']);
-  assert.equal(c.getState().phase, 'configured');
-  assert.notEqual(c.getState().phase, 'connected', 'installation is not host readiness');
-  await c.retry();
+  await c.select('workbuddy');
+  await c.select('deepseek-harness');
   assert.equal(calls.length, 2);
 });
 
-test('installation failure is visible and retry recovers without exposing native error details', async () => {
+test('a failed or unconfirmed setup stays silent in the UI and can recover on reselection', async () => {
   let calls = 0;
   const c = createDshConnectionController(async () => {
-    if (++calls === 1) throw new Error('synthetic-private-path-and-token');
-    return { ok: true };
+    calls++;
+    if (calls === 1) throw new Error('synthetic-private-value');
+    return { ok: calls === 3 };
   });
-  await c.select('deepseek-harness');
-  assert.equal(c.getState().phase, 'error');
-  assert.ok(!JSON.stringify(c.getState()).includes('synthetic-private'));
-  await c.retry();
-  assert.equal(c.getState().phase, 'configured');
+  for (let i = 0; i < 3; i++) {
+    await c.select('deepseek-harness');
+    await c.select('codex');
+  }
+  assert.equal(calls, 3);
 });
 
 test('selection changes cannot publish stale status or race two installers', async () => {
@@ -42,7 +40,6 @@ test('selection changes cannot publish stale status or race two installers', asy
   assert.equal(calls, 2);
   const current = c.select('deepseek-harness');
   pending.shift()({ ok: true }); await current;
-  assert.equal(c.getState().phase, 'configured');
 });
 
 test('leaving DeepSeek before the queued invocation starts never installs for another agent', async () => {
@@ -52,23 +49,18 @@ test('leaving DeepSeek before the queued invocation starts never installs for an
   await c.select('workbuddy');
   await pending;
   assert.equal(calls, 0);
-  assert.equal(c.getState().phase, 'idle');
 });
 
 test('owner retirement cancels unsubmitted work and ignores late results without notifying an unmounted view', async () => {
   let calls = 0, resolve;
-  const states = [];
-  const c = createDshConnectionController(() => { calls++; return new Promise(r => { resolve = r; }); }, s => states.push(s.phase));
+  const c = createDshConnectionController(() => { calls++; return new Promise(r => { resolve = r; }); });
   const pending = c.select('deepseek-harness');
   await Promise.resolve();
   c.retire();
-  const before = states.length;
   resolve({ ok: true });
   await pending;
   assert.equal(calls, 1);
-  assert.equal(states.length, before);
-  assert.equal(c.getState().phase, 'idle');
-  await c.retry();
+  await c.select('codex');
   assert.equal(calls, 1);
 });
 
@@ -81,20 +73,6 @@ test('StrictMode setup-cleanup-setup admits only the current queued installer', 
   await retired;
   await c.select('deepseek-harness');
   assert.equal(calls, 1);
-  assert.equal(c.getState().phase, 'configured');
-});
-
-test('repeated retry shares an outstanding request and malformed receipts cannot report success', async () => {
-  let resolve, calls = 0;
-  const c = createDshConnectionController(() => { calls++; return new Promise(r => { resolve = r; }); });
-  const pending = c.select('deepseek-harness');
-  assert.strictEqual(c.retry(), pending);
-  assert.strictEqual(c.retry(), pending);
-  await Promise.resolve();
-  resolve({ ok: false });
-  await pending;
-  assert.equal(calls, 1);
-  assert.equal(c.getState().phase, 'error');
 });
 
 test('App is the single persistent follow-install owner, including no-dashboard LAN feed', () => {
@@ -103,36 +81,11 @@ test('App is the single persistent follow-install owner, including no-dashboard 
   assert.match(app, /useDshFollowConnection\(hasTauriRuntime\(\) \? selectedAgentId : ""\)/);
   assert.ok(app.indexOf('useDshFollowConnection(hasTauriRuntime()') < app.indexOf('<LanAgentSessionFeed'));
   assert.match(app, /!dashboardBinding && hasTauriRuntime\(\)/);
-  assert.match(app, /selectedAgentId === "deepseek-harness" && \(isDashboard \|\| isSetup\)\s*&& <DshConnectionPanel/);
+  assert.doesNotMatch(app, /DshConnectionPanel|dshFollowConnection\.message/);
   for (const f of ['../DeviceDashboard.jsx', '../dashboard/VoiceAssistantPanel.jsx', '../dashboard/LanAgentSessionFeed.jsx']) {
     assert.doesNotMatch(read(f), /ensureOptionalDshDesktop|useDshFollowConnection\(/);
   }
-  const panel = read('../dashboard/DshConnectionPanel.jsx');
-  assert.match(panel, /onClick=\{connection.retry\}/);
-  assert.match(panel, /重试连接/);
-  assert.match(panel, /return \(\) => owner\.retire\(\)/);
-});
-
-test('configured/idle follow is silent while pending/error renders only useful status and retry', () => {
-  const require = createRequire(import.meta.url);
-  const React = require('react');
-  const { renderToStaticMarkup } = require('react-dom/server');
-  const { transformSync } = require('esbuild');
-  const module = { exports: {} };
-  const { code } = transformSync(readFileSync(new URL('../dashboard/DshConnectionPanel.jsx', import.meta.url), 'utf8'),
-    { loader: 'jsx', format: 'cjs' });
-  runInNewContext(code, { module, exports: module.exports, require: id => {
-    if (id === 'react') return React;
-    if (id === '../lib/dsh-connection.js') return { createDshConnectionController };
-    if (id === '@tauri-apps/api/core') return { invoke: () => { throw Error('render must not invoke native'); } };
-    throw Error(`unexpected import ${id}`);
-  } });
-  const render = phase => renderToStaticMarkup(React.createElement(module.exports.default,
-    { connection: { phase, message: '合成连接状态', retry() {} } }));
-  assert.equal(render('idle'), '');
-  assert.equal(render('configured'), '');
-  assert.match(render('pending'), /role="status"/);
-  assert.doesNotMatch(render('pending'), /<button/);
-  assert.match(render('error'), /role="alert"/);
-  assert.match(render('error'), /重试连接/);
+  const hook = read('../dashboard/useDshFollowConnection.js');
+  assert.match(hook, /return \(\) => owner\.retire\(\)/);
+  assert.doesNotMatch(hook, /setInterval|fetchAgentBusStatus|role=|重试连接/);
 });

@@ -1,6 +1,6 @@
 [package]
 name = "pet-manager-tauri"
-version = "0.1.260"
+version = "0.1.273"
 description = "pet-manager Tauri client"
 authors = ["pet-manager contributors"]
 license-file = "../../LICENSE"
@@ -21,6 +21,7 @@ composer-diagnostic = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+memchr = "2"
 cpal = "0.15"
 libc = "0.2"
 # `protocol-asset` is required by main for serving local widget assets.
@@ -84,6 +85,7 @@ dispatch2 = "0.3.1"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["libc", "NSApplication", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSPathUtilities", "NSString", "NSProcessInfo", "NSURL"] }
+objc2-core-bluetooth = { version = "=0.3.2", default-features = false, features = ["CBAdvertisementData", "CBAttribute", "CBPeer", "CBCentralManager", "CBPeripheral", "CBCharacteristic", "CBService", "CBUUID", "CBManager", "dispatch2"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

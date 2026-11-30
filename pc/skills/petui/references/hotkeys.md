@@ -25,8 +25,8 @@
 - 动作只能是 `profile` 与 `key_1..key_6`，`key_n` 不得超过场景中最少的键数；`profile` 必须声明。
   宿主动作名仍遵守 `host.` + 小写字母/下划线（不能含数字），例如 `host.one`。
 - 设备 runtime 仍是 `host:true` + `p4-app-surface-v1` + `p4-input-v1`，无 vars/tick/persist；
-  服务回填 `eyebrow`（场景名 n/N）、`headline`（①～⑥ 键名）、`metricValue`（发送状态）、
-  `badge`（已发送次数）、`note`（最近一次结果或提示）。
+  服务回填 `eyebrow`（场景名 n/N）、`headline`（1. 至 6. 键名）、`metricValue`（发送状态）、
+  `badge`（已发送次数）、`note`（最近一次结果或提示，组合键使用 Ctrl+C、Shift+TAB 等设备可显示的文字）。
 
 ## 发送边界
 

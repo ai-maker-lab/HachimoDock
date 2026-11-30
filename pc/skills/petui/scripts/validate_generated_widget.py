@@ -371,6 +371,46 @@ def claims_any(text: str, terms: Iterable[str]) -> bool:
     return any(term.casefold() in text for term in terms)
 
 
+# Match navigation phrases locally so real movement in the same sentence is still checked.
+NAV_TARGET = r"(?:菜单(?:项)?|选项|选择框|光标|焦点|选中项|列表(?:项)?|游标|文件(?:夹)?|指针|插入点)"
+NAV_MOVEMENT = re.compile(
+    rf"(?:上下|左右|向[上下左右])?移动(?:到)?\s*(?:上一个|下一个|上一|下一)?{NAV_TARGET}"
+    rf"|{NAV_TARGET}(?:向[上下左右]|上下|左右)?移动"
+    r"|\b(?:move|moving) (?:the )?(?:cursor|focus|selection|menu item|file|pointer)\b",
+    re.I,
+)
+
+
+def named_strings(value, path):
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            if key in {"sourceUrl", "homepage", "id", "version", "engine", "asset", "path", "license", "category"}:
+                continue
+            yield from named_strings(child, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from named_strings(child, f"{path}[{index}]")
+
+
+GAME_MOTION_SUBJECT = re.compile(
+    r"角色|玩家|怪物|敌人|飞船|飞机|赛道|小球|方块|图块|拼图|移动空格|弹丸|重力加速|躲避障碍|"
+    r"\b(?:player|character|enemy|sprite|spaceship|projectile|gravity-based)\b", re.I
+)
+
+
+def movement_claim(fields, tool=False):
+    for path, value in fields:
+        for sentence in re.split(r"[。；;\n]", value):
+            claim = NAV_MOVEMENT.sub("", sentence)
+            if tool and not GAME_MOTION_SUBJECT.search(claim):
+                continue
+            if claims_any(claim.casefold(), MOVEMENT_CLAIMS):
+                return f"{path}「{sentence[:120]}」"
+    return None
+
+
 def scene_rules(scene: Any) -> list[dict[str, Any]]:
     if not isinstance(scene, dict) or not isinstance(scene.get("rules"), list):
         return []
@@ -439,8 +479,14 @@ def validate_claimed_mechanics(
         from side_scene import side_scene_errors
         has_collision=has_collision or not side_scene_errors(runtime)
 
-    if claims_any(text, MOVEMENT_CLAIMS) and not (has_motion or isinstance(legacy_game, dict)):
-        errors.append("组件文案声明了移动/飞行玩法，但 runtime 没有实体速度、移动规则或有效连续运动配置")
+    fields = ((path, value) for root, obj in (
+        ("component.json", manifest), ("share.json", share),
+        ("negative-screen.json.dashboard", negative.get("dashboard") if isinstance(negative, dict) else None),
+        ("runtime/widget.json.dashboard", runtime.get("dashboard")),
+    ) for path, value in named_strings(obj, root))
+    claim = movement_claim(fields, tool=isinstance(manifest, dict) and manifest.get("kind") == "tool")
+    if claim and not (has_motion or isinstance(legacy_game, dict)):
+        errors.append(f"组件文案声明了移动/飞行玩法，但 runtime 没有实体速度、移动规则或有效连续运动配置：{claim}")
     if claims_any(text, COLLISION_CLAIMS) and not (
         has_collision or isinstance(legacy_game, dict)
     ):
@@ -2167,14 +2213,17 @@ def validate_widget(
         and "scene" not in runtime
         and "game" not in runtime
     )
+    from pack_hachiapp import RENDER_PROFILES
+
     wasm_canvas = False
     if verified_wasm_gameplay and isinstance(runtime, dict) and runtime.get("hachiWasm"):
         from pack_hachiapp import MAX_WASM_BYTES, AUDIO_ASSET, wasm_profile, validate_audio, validate_audio_ownership
         try:
             with (widget_dir / "runtime/app.wasm").open("rb") as file:
                 module = file.read(MAX_WASM_BYTES + 1)
-            canvas, host, audio, network = wasm_profile(
-                module, include_network=True, component_id=manifest.get("id") if isinstance(manifest, dict) else None)
+            canvas, host, audio, network, render = wasm_profile(
+                module, include_network=True, include_render=True,
+                component_id=manifest.get("id") if isinstance(manifest, dict) else None)
             if network:
                 from component_network import PROFILE, CREDENTIAL_PROFILE, validate as validate_network
                 policy = validate_network(runtime.get("hachiNetwork"))
@@ -2188,6 +2237,11 @@ def validate_widget(
                     or canvas != runtime.get("hachiCanvas") or host != runtime.get("hachiHost")
                     or audio != runtime.get("hachiAudio")):
                 raise ValueError("WASM 摘要、画布或宿主声明与模块不匹配")
+            for key, capability, _ in RENDER_PROFILES.values():
+                if runtime.get(key) != render.get(key) or (key not in render and key in runtime):
+                    raise ValueError(f"WASM {key} 声明与模块不匹配")
+                if key in render and negotiated and capabilities.get(capability) != render[key]:
+                    raise ValueError(f"设备未声明 {capability}={render[key]}")
             if audio:
                 validate_audio_ownership(runtime)
                 with (widget_dir / AUDIO_ASSET).open("rb") as file:
@@ -2203,6 +2257,8 @@ def validate_widget(
             wasm_owns_gameplay = False
     elif isinstance(runtime, dict) and "hachiNetwork" in runtime:
         errors.append("网络声明需要已验证的 WASM 模块和网络服务导入")
+    elif isinstance(runtime, dict) and any(key in runtime for key, _, _ in RENDER_PROFILES.values()):
+        errors.append("Mirui 渲染声明需要已验证的 WASM 模块和对应导入")
     elif (widget_dir / "assets/speech.hab").exists():
         errors.append("WASM 语音资源缺少已验证的模块声明")
     wasm_actions = frozenset({"lab.a", "lab.b", "lab.up", "lab.down", "lab.left", "lab.right"}) if wasm_owns_gameplay else frozenset()
@@ -2315,8 +2371,13 @@ def main() -> int:
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         errors = [f"能力或路径读取失败: {error}"]
         widget_dir = args.widget_dir.expanduser()
+    from device_text import device_text_warnings
+    warnings = device_text_warnings(widget_dir)
+    if not args.json:
+        for warning in warnings:
+            print(warning, file=sys.stderr)
     if args.json:
-        print(json.dumps({"ok": not errors, "path": str(widget_dir), "errors": errors}, ensure_ascii=False))
+        print(json.dumps({"warnings": warnings, "ok": not errors, "path": str(widget_dir), "errors": errors}, ensure_ascii=False))
     elif errors:
         print(f"FAIL {widget_dir}", file=sys.stderr)
         for error in errors:

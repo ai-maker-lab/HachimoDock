@@ -18,6 +18,8 @@ int pet_ble_shortcut_available(void);
 int pet_ble_shortcut_paired(void);
 bool pet_ble_shortcut_pairing(void);
 unsigned pet_ble_shortcut_code(void);
+unsigned pet_ble_pair_attempt(void);
+bool pet_ble_pair_confirm(unsigned id);
 bool pet_ble_shortcut_restore_requested(void);
 int pet_ble_shortcut_radio_error(void);
 unsigned pet_ble_shortcut_report_counter(unsigned which);
@@ -39,6 +41,8 @@ static inline void pet_ble_shortcut_forget(void) { }
 static inline int pet_ble_shortcut_available(void) { return 0; }
 static inline int pet_ble_shortcut_paired(void) { return 0; }
 static inline bool pet_ble_shortcut_pairing(void) { return false; }
+static inline unsigned pet_ble_pair_attempt(void) { return 0; }
+static inline bool pet_ble_pair_confirm(unsigned id) { (void)id; return false; }
 static inline unsigned pet_ble_shortcut_code(void) { return 0; }
 static inline bool pet_ble_shortcut_restore_requested(void) { return false; }
 static inline int pet_ble_shortcut_radio_error(void) { return 0; }

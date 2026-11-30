@@ -166,12 +166,15 @@ test("an idle-clear timeout of zero preserves the reply", (t) => {
   assert.equal(events.at(-1).content, "keep this");
 });
 
-test("bridge requires native detection and an explicit Antigravity selection", () => {
+test("bridge requires native detection and explicit Antigravity membership", () => {
   for (const CLAWD_SELECTED_AGENT_ID of ["", "workbuddy", "antigravity"]) {
     for (const CLAWD_ENABLE_ANTIGRAVITY_MONITOR of [undefined, "false", "true"]) {
       assert.equal(antigravityMonitorEnabled({
         CLAWD_SELECTED_AGENT_ID, CLAWD_ENABLE_ANTIGRAVITY_MONITOR, CLAWD_ENABLED_AGENTS: "antigravity",
-      }), CLAWD_SELECTED_AGENT_ID === "antigravity" && CLAWD_ENABLE_ANTIGRAVITY_MONITOR === "true");
+      }), CLAWD_ENABLE_ANTIGRAVITY_MONITOR === "true");
+      assert.equal(antigravityMonitorEnabled({
+        CLAWD_SELECTED_AGENT_ID, CLAWD_ENABLE_ANTIGRAVITY_MONITOR, CLAWD_ENABLED_AGENTS: "codex",
+      }), false);
     }
   }
 });
@@ -243,4 +246,153 @@ test("identical replies do not hide a new turn when both records arrive in one p
     ["working", "second"],
     ["done", "second"],
   ]);
+});
+
+test("ask_question and RequestFeedback artifacts enter waiting_user without leaking args or auto-clearing", (t) => {
+  const { transcript, writeCurrent, monitor, events, advance } = fixture(t, 30_000);
+  monitor.poll();
+
+  // 1) Parallel update_focus + ask_question: stay in waiting_user until ask_question finishes.
+  writeCurrent("choice", jsonl(
+    prompt("选一个方案"),
+    {
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [
+        { name: "update_focus", args: { focus: "PRIVATE_FOCUS" } },
+        { name: "ask_question", args: { questions: [{ question: "PRIVATE_Q" }] } },
+      ],
+    },
+    { type: "GENERIC", status: "DONE", content: "OK" },
+    { type: "GENERIC", status: "RUNNING", content: "waiting" },
+  ));
+  monitor.poll();
+  assert.equal(events.at(-1).state, "waiting_user");
+  assert.equal(events.at(-1).content, "等你选择");
+  // waiting_user must not auto-clear to idle after idleClearMs.
+  advance(90_000);
+  assert.equal(events.at(-1).state, "waiting_user");
+  assert.equal(events.at(-1).content, "等你选择");
+
+  // Once the user answers ask_question (2nd GENERIC DONE), return to working.
+  fs.appendFileSync(transcript("choice"), jsonl({ type: "GENERIC", status: "DONE", content: "PRIVATE_CHOICE" }));
+  monitor.poll();
+  assert.equal(events.at(-1).state, "working");
+  assert.equal(events.at(-1).content, "正在处理工具结果");
+
+  // 2) write_file with stringified ArtifactMetadata.RequestFeedback=true enters waiting_user on turn end.
+  writeCurrent("plan", jsonl(
+    prompt("写重构计划"),
+    {
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [
+        { name: "update_focus", args: { focus: "PRIVATE" } },
+        {
+          name: "write_file",
+          args: {
+            ArtifactMetadata: JSON.stringify({ RequestFeedback: true, Summary: "PRIVATE_SUMMARY", UserFacing: true }),
+            Content: "PRIVATE_PLAN",
+            Path: "/tmp/plan.md",
+          },
+        },
+      ],
+    },
+    { type: "GENERIC", status: "DONE", content: "OK" },
+    { type: "GENERIC", status: "DONE", content: "OK" },
+    answer("方案已写好，请确认是否执行"),
+  ));
+  monitor.poll();
+  assert.equal(events.at(-1).state, "waiting_user");
+  assert.equal(events.at(-1).content, "方案已写好，请确认是否执行");
+  advance(90_000);
+  assert.equal(events.at(-1).state, "waiting_user");
+
+  // User clicking Proceed / replying clears waiting_user back to working.
+  fs.appendFileSync(transcript("plan"), jsonl(prompt("Proceed")));
+  monitor.poll();
+  assert.equal(events.at(-1).state, "working");
+
+  // 3) RequestFeedback=false ends as normal done, and ERROR_MESSAGE emits error.
+  let prev;
+  for (const row of [
+    prompt("写普通报告"),
+    {
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [{ name: "write_file", args: { ArtifactMetadata: { RequestFeedback: false } } }],
+    },
+    { type: "GENERIC", status: "DONE", content: "OK" },
+    answer("报告已完成"),
+  ]) {
+    prev = parseAntigravityStep(JSON.stringify(row), prev);
+  }
+  assert.equal(prev.state, "done");
+  assert.equal(prev.content, "报告已完成");
+  const errStep = parseAntigravityStep(JSON.stringify({ source: "SYSTEM", type: "ERROR_MESSAGE", status: "DONE", content: "PRIVATE" }), prev);
+  assert.equal(errStep.state, "error");
+  assert.equal(errStep.content, "执行失败");
+
+  // 4) RequestFeedback preserved across a same-turn ask_question, and non-DONE
+  // terminal GENERIC statuses (e.g. CANCELED) exit ask_question without wedging.
+  let combined;
+  for (const row of [
+    prompt("组合审批与提问"),
+    {
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [
+        { name: "write_file", args: { ArtifactMetadata: { RequestFeedback: true, Summary: "PRIVATE_COMBINED" } } },
+        { name: "ask_question", args: { questions: [{ question: "PRIVATE_COMBINED_Q" }] } },
+      ],
+    },
+    { type: "GENERIC", status: "DONE", content: "OK" },
+    { type: "GENERIC", status: "CANCELED", content: "PRIVATE_CANCELED" },
+  ]) {
+    combined = parseAntigravityStep(JSON.stringify(row), combined);
+  }
+  assert.equal(combined.state, "working");
+  const finalCombined = parseAntigravityStep(JSON.stringify(answer("请点击 Proceed")), combined);
+  assert.equal(finalCombined.state, "waiting_user");
+  assert.equal(finalCombined.content, "请点击 Proceed");
+
+  // 5) A failed or canceled solo RequestFeedback write clears pendingFeedback so the
+  // subsequent explanation does not falsely enter waiting_user.
+  for (const status of ["FAILED", "CANCELED"]) {
+    let failedArtifact;
+    for (const row of [
+      prompt("写计划但失败"),
+      {
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { name: "write_file", args: { ArtifactMetadata: { RequestFeedback: true, Summary: "PRIVATE_FAIL" } } },
+        ],
+      },
+      { type: "GENERIC", status, content: "PRIVATE_ERR" },
+      answer("写入失败，未能生成计划"),
+    ]) {
+      failedArtifact = parseAntigravityStep(JSON.stringify(row), failedArtifact);
+    }
+    assert.equal(failedArtifact.state, "done");
+    assert.equal(failedArtifact.content, "写入失败，未能生成计划");
+  }
+
+  // Privacy: none of the emitted monitor events may contain any PRIVATE sentinel.
+  assert.equal(JSON.stringify(events).includes("PRIVATE"), false);
+});
+
+test("only the matching failed parallel call withdraws an artifact approval", () => {
+  for (const [failed, expected] of [["search", "waiting_user"], ["plan", "done"]]) {
+    const events = [
+      { type: "PLANNER_RESPONSE", tool_calls: [
+        { id: "plan", name: "write_file", args: { ArtifactMetadata: { RequestFeedback: true } } },
+        { id: "search", name: "grep_search" },
+      ] },
+      { type: "GENERIC", tool_call_id: failed, status: "FAILED" },
+      { type: "GENERIC", tool_call_id: failed === "plan" ? "search" : "plan", status: "DONE" },
+      answer("处理完成"),
+    ];
+    assert.equal(events.reduce((prev, row) => parseAntigravityStep(JSON.stringify(row), prev), {}).state, expected);
+  }
 });

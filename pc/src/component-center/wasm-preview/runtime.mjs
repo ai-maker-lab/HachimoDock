@@ -130,6 +130,15 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
     },
     clock_read(kind, address) {
       const time = host.now ? host.now() : Date.now();
+      if (kind === 3) {
+        const value = host.agentUsage?.();
+        const status = snapshot(address, null);
+        if (!value) return status;
+        const out = new DataView(instance.exports.memory.buffer, address >>> 0, 16);
+        out.setBigUint64(0, BigInt(value.today), true);
+        out.setBigUint64(8, BigInt(value.last60s), true);
+        return 1;
+      }
       if (kind === 0) return snapshot(address, time === null ? null : {
         time, value: -new Date(time).getTimezoneOffset(), status: 1,
       });

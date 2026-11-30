@@ -1,0 +1,71 @@
+// Read the current chat on the official application's accessibility surface.
+ObjC.import('AppKit');
+ObjC.import('ApplicationServices');
+ObjC.bindFunction('AXUIElementCopyAttributeValue', ['int', ['id','id','id*']]);
+ObjC.bindFunction('AXUIElementCreateApplication', ['id',['int']]);
+function attr(node, key) {
+  const ref = Ref();
+  return $.AXUIElementCopyAttributeValue(node, $(key), ref) === 0 ? ref[0] : null;
+}
+function word(node, key) {
+  const value = attr(node, key);
+  return value ? String(ObjC.unwrap(value)) : '';
+}
+function classes(node) {
+  return ObjC.deepUnwrap(attr(node, 'AXDOMClassList') || $([]));
+}
+function children(node) {
+  const values = attr(node, 'AXChildren');
+  const result = [];
+  if (values) for (let i = 0; i < Math.min(values.count, 96); i++) result.push(values.objectAtIndex(i));
+  return result;
+}
+function find(root, predicate, limit) {
+  const queue = [root];
+  for (let i = 0; i < queue.length && i < limit; i++) {
+    const node = queue[i];
+    if (predicate(node)) return node;
+    queue.push(...children(node));
+  }
+  return null;
+}
+function run() {
+  const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.work.pc.doubao');
+  if (Number(apps.count) !== 1) return 'null';
+  const app = $.AXUIElementCreateApplication(apps.objectAtIndex(0).processIdentifier);
+  $.AXUIElementSetAttributeValue(app, $('AXManualAccessibility'), $.kCFBooleanTrue);
+  const window = attr(app, 'AXFocusedWindow');
+  if (!window || word(window, 'AXSubrole') !== 'AXStandardWindow') return 'null';
+  const web = find(window, n => word(n, 'AXRole') === 'AXWebArea', 80);
+  const url = web && attr(web, 'AXURL');
+  const match = url && /^\/chat\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(ObjC.unwrap(url.path));
+  if (!match) return 'null';
+  const route = find(web, n => word(n,'AXDOMIdentifier') === 'chat-route-main' || classes(n).includes('chat-route-main'), 220);
+  if (!route) return 'null';
+  const list = find(route, n => classes(n).some(c => c.startsWith('message-list-')), 160);
+  const items = list && find(list, n => classes(n).includes('list_items'), 45);
+  if (!items) return 'null';
+  const rows = children(items).filter(n => classes(n).includes('v_list_row')).reverse();
+  // The read-aloud toolbar is either inside the assistant row or in its next
+  // virtual row. Never attribute an earlier turn's toolbar to a new user row.
+  let complete = false;
+  for (const row of rows.slice(0, 6)) {
+    const direct = children(row);
+    complete ||= direct.some(n => word(n,'AXRole') === 'AXButton' && ['朗读','Read aloud'].includes(word(n,'AXDescription')));
+    const assistant = direct.find(n => classes(n).some(c => c.startsWith('mergedSelectionScope')));
+    const userActions = direct.find(n => classes(n).some(c => c.startsWith('message-action-bar-')));
+    if (!assistant && !userActions) continue;
+    const content = assistant || direct.find(n => n !== userActions);
+    const texts = [];
+    if (content) find(content, n => {
+      if (word(n,'AXRole') === 'AXStaticText') {
+        const text = word(n,'AXValue').trim();
+        if (text) texts.push(text.slice(0,240));
+      }
+      return texts.join(' ').length >= 240;
+    }, 150);
+    return JSON.stringify({sessionId:match[1], state:assistant ? (complete ? 'done' : 'speaking') : 'working',
+      content:texts.join(' ').slice(0,240)});
+  }
+  return 'null';
+}

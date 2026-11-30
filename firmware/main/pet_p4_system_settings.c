@@ -121,7 +121,7 @@ static unsigned wifi_list_count(void) {
 
 static void update_list(void) {
   if (page.screen != PET_SETTINGS_WIFI && page.screen != PET_SETTINGS_WIFI_SAVED &&
-      page.screen != PET_SETTINGS_WIFI_NETWORK && page.screen != PET_SETTINGS_WIFI_FORGET) return;
+      page.screen != PET_SETTINGS_WIFI_NETWORK && page.screen != PET_SETTINGS_WIFI_FORGET && page.screen != PET_SETTINGS_WIFI_DETAILS) return;
   pet_device_wifi_snapshot(&page.wifi);
   if (page.screen == PET_SETTINGS_WIFI_NETWORK || page.screen == PET_SETTINGS_WIFI_FORGET) {
     page.saved_target = -1;
@@ -135,7 +135,7 @@ static void update_list(void) {
   }
   if (page.screen != PET_SETTINGS_WIFI && page.screen != PET_SETTINGS_WIFI_SAVED) return;
   const unsigned count = wifi_list_count();
-  const unsigned limit = count + (page.screen == PET_SETTINGS_WIFI);
+  const unsigned limit = count + (page.screen == PET_SETTINGS_WIFI ? 2 : 0);
   if (page.selected > limit) page.selected = limit;
   if (page.selected < count)
     page.list_start = page.selected / PET_SETTINGS_WIFI_ROWS * PET_SETTINGS_WIFI_ROWS;
@@ -202,6 +202,10 @@ static void open_wifi_list(pet_settings_screen_t screen) {
 
 static void select_network(void) {
   const unsigned count = wifi_list_count();
+  if (page.screen == PET_SETTINGS_WIFI && page.selected == count + 2) {
+    page.screen = PET_SETTINGS_WIFI_DETAILS;
+    return;
+  }
   if (page.selected >= count) {
     if (page.screen == PET_SETTINGS_WIFI && page.selected == count) {
       if (!page.wifi.request_pending) request(PET_WIFI_SCAN);
@@ -480,7 +484,7 @@ void pet_settings_input(pet_p4_runtime_state_t *state, pet_settings_input_t inpu
       page.selected = 2;
     } else if (page.screen == PET_SETTINGS_WIFI_NETWORK) {
       open_wifi_list(network_parent);
-    } else if (page.screen == PET_SETTINGS_WIFI_SAVED) {
+    } else if (page.screen == PET_SETTINGS_WIFI_DETAILS || page.screen == PET_SETTINGS_WIFI_SAVED) {
       open_wifi_list(PET_SETTINGS_WIFI);
     } else if (page.screen == PET_SETTINGS_WIFI) {
       pet_device_wifi_cancel();
@@ -562,7 +566,9 @@ void pet_settings_input(pet_p4_runtime_state_t *state, pet_settings_input_t inpu
         page.confirm_remove = true;
         page.selected = 0;
       } else if (pet_ble_keyboard_enabled()) {
-        if (pet_ble_shortcut_pairing()) pet_ble_shortcut_close_pair();
+        unsigned attempt = pet_ble_pair_attempt();
+        if (attempt) page.request_busy = !pet_ble_pair_confirm(attempt);
+        else if (pet_ble_shortcut_pairing()) pet_ble_shortcut_close_pair();
         else pet_ble_shortcut_open_pair();
       }
     }
@@ -575,12 +581,14 @@ void pet_settings_input(pet_p4_runtime_state_t *state, pet_settings_input_t inpu
       pet_p4_lan_pair_view(&v);
       if (v.paired && !v.busy) page.confirm_remove = true;
     }
+  } else if (page.screen == PET_SETTINGS_WIFI_DETAILS) {
+    return;
   } else if (page.screen == PET_SETTINGS_WIFI_NETWORK || page.screen == PET_SETTINGS_WIFI_FORGET) {
     wifi_network_input(input);
   } else if (page.screen == PET_SETTINGS_WIFI || page.screen == PET_SETTINGS_WIFI_SAVED) {
     page.unsupported = false;
     if (input == PET_SETTINGS_UP && page.selected) --page.selected;
-    if (input == PET_SETTINGS_DOWN && page.selected < wifi_list_count() + (page.screen == PET_SETTINGS_WIFI)) ++page.selected;
+    if (input == PET_SETTINGS_DOWN && page.selected < wifi_list_count() + (page.screen == PET_SETTINGS_WIFI ? 2 : 0)) ++page.selected;
     if (input == PET_SETTINGS_LEFT) move_wifi_page(false, false);
     if (input == PET_SETTINGS_RIGHT) move_wifi_page(true, false);
     if (input == PET_SETTINGS_ENTER) select_network();
@@ -681,7 +689,9 @@ void pet_settings_touch(pet_p4_runtime_state_t *state, int x, int y, unsigned lo
   } else if (page.screen == PET_SETTINGS_WIFI || page.screen == PET_SETTINGS_WIFI_SAVED) {
     const unsigned count = wifi_list_count();
     const bool saved_list = page.screen == PET_SETTINGS_WIFI_SAVED;
-    if (x >= 24 && x < 616 && y >= 126 && y < 382 && (y - 126) % 64 < 58) {
+    if (!saved_list && x >= 435 && x < 616 && y >= 71 && y < 116) {
+      page.selected = count + 2;
+    } else if (x >= 24 && x < 616 && y >= 126 && y < 382 && (y - 126) % 64 < 58) {
       unsigned index = page.list_start + (unsigned)(y - 126) / 64;
       if (index >= count) return;
       page.selected = index;
@@ -746,6 +756,7 @@ void pet_settings_maintain(pet_p4_runtime_state_t *state, bool interrupted) {
 void pet_settings_snapshot(pet_settings_view_t *view) {
   update_list();
   *view = page;
+  if (view->screen == PET_SETTINGS_WIFI_DETAILS) pet_device_wifi_details(&view->details);
   if (view->screen==PET_SETTINGS_COMMUNITY) pet_community_view(&view->community);
   if (view->screen == PET_SETTINGS_FEED && view->feed_submitted)
     view->feed_result = pet_private_local_result();
@@ -759,7 +770,7 @@ void pet_settings_snapshot(pet_settings_view_t *view) {
     view->ble_available = pet_ble_shortcut_available();
     view->ble_paired = pet_ble_shortcut_paired();
     view->ble_pairing = pet_ble_shortcut_pairing();
-    view->ble_code = pet_ble_shortcut_code();
+    view->ble_code = pet_ble_pair_attempt() ? pet_ble_shortcut_code() + 1 : 0;
   }
   if (view->screen == PET_SETTINGS_TIMEZONE)
     view->timezone_effective = pet_wifi_clock_auto_offset();

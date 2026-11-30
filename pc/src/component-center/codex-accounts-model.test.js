@@ -5,6 +5,9 @@ import {hasCodexAccounts,canDisplayEmail,displayChange,moveAccount,accountState,
 test('matches the registered provider without borrowing a stock ID or component title',()=>{
   const pcApplication={content:[{sources:{usage:{kind:'local-telemetry',source:'codex.accounts'}}}]};
   assert.equal(hasCodexAccounts({pcApplication}),true);
+  const history={pcApplication:{content:[{sources:{stats:{kind:"local-telemetry",source:"codex.history"}}}]}};
+  assert.equal(hasCodexAccounts(history,"codex.history"),true);
+  assert.equal(hasCodexAccounts(history),false);
   assert.equal(hasCodexAccounts({id:'codex-quota-board'}),false);
   assert.equal(hasCodexAccounts({pcApplication:{content:[{sources:{usage:{kind:'constant',source:'codex.accounts'}}}]}}),false);
   assert.equal(hasCodexAccounts({dataSource:'stocks.watchlist'}),false);

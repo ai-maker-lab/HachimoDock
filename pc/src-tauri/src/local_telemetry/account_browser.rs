@@ -69,7 +69,18 @@ pub(super) fn open_chrome(url: &str) -> Result<(), String> {
         }
         Err("未找到 Chrome，请安装后再次打开登录页".into())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        for executable in ["/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium", "/snap/bin/chromium"] {
+            if std::path::Path::new(executable).is_file() {
+                return Command::new(executable).arg(url).stdin(Stdio::null())
+                    .stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+                    .map(|_| ()).map_err(|_| "未能打开 Chrome 登录页面".into());
+            }
+        }
+        Err("未找到 Chrome 或 Chromium，请安装后重试".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Err("当前平台尚未接入 Chrome 登录启动器".into())
     }

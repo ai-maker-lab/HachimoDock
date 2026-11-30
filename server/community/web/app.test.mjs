@@ -73,3 +73,22 @@ test('public detail renders confirmed producers with unknown target, even with a
   assert.match(text(h.root),/报价.*WiFi6 设备联网.*板卡能力待核对.*PC 经 USB/s);
   assert.match(text(h.root),/管理.*PC/s);
 });
+
+test('discover pages show 50 works, jump by number and return to the first page',async()=>{
+  const h=harness();
+  h.run(`context={favorites:[]};api=async(action,fields)=>action==='rankings'?{items:[]}:
+    {total:93,items:Array.from({length:Math.min(50,93-fields.offset)},(_,i)=>({id:'work-'+(fields.offset+i),name:'作品'}))}`);
+  await h.run('renderList()');
+  const cards=()=>all(h.root,node=>node.className==='card');
+  const page=n=>all(h.root,node=>node.attributes['aria-label']==='第 '+n+' 页')[0];
+  assert.equal(cards().length,50);
+  assert.equal(page(1).attributes['aria-current'],'page');
+  page(2).events.click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.run('state.offset'),50);
+  assert.equal(cards().length,43);
+  assert.equal(page(2).attributes['aria-current'],'page');
+  page(1).events.click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(cards().length,50);
+});

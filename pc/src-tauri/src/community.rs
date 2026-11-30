@@ -688,7 +688,7 @@ fn prepare(home: &Path, path: &str) -> Result<Prepared, String> {
     })
 }
 
-fn check_server_publication(home: &Path, prepared: &Prepared) -> Result<(), String> {
+fn check_server_publication(home: &Path, prepared: &Prepared) -> Result<Vec<String>, String> {
     let result = request(
         home,
         "/api/v1/works/preflight",
@@ -701,15 +701,37 @@ fn check_server_publication(home: &Path, prepared: &Prepared) -> Result<(), Stri
     {
         return Err("社区预检结果与组件包不一致，请重新检查".into());
     }
-    Ok(())
+    Ok(serde_json::from_value(result["warnings"].clone()).unwrap_or_default())
 }
 
 pub fn execute(home: &Path, input: CommunityInput) -> Result<Value, String> {
     let id = input.id.as_deref().unwrap_or("");
-    if !id.is_empty() && !safe_id(id) && !(input.action == "image" && valid_hash(id)) {
+    if !id.is_empty() && !safe_id(id) && !(matches!(input.action.as_str(), "image" | "appearanceMedia") && valid_hash(id)) {
         return Err("组件标识无效".into());
     }
     match input.action.as_str() {
+        "appearanceBrowse" | "appearanceMine" | "appearanceFavorites" => {
+            let path = match input.action.as_str() {
+                "appearanceMine" => "/api/v1/appearances/mine",
+                "appearanceFavorites" => "/api/v1/appearances/favorites",
+                _ => "/api/v1/appearances",
+            };
+            request(home, &with_query(path, &[("offset", input.offset.unwrap_or(0).to_string())]),
+                    None, input.action == "appearanceMine", true)
+        }
+        "appearanceUpload" | "appearanceSubmit" => {
+            let path = if input.action == "appearanceUpload" { "/api/v1/appearances/uploads" } else { "/api/v1/appearances" };
+            request(home, path, Some(input.metadata.ok_or("缺少形象资料")?), true, true)
+        }
+        "appearanceDetail" if safe_id(id) => request(home, &format!("/api/v1/appearances/{id}"), None, false, true),
+        "appearanceFavorite" if safe_id(id) => request(home, &format!("/api/v1/appearances/{id}/favorite"),
+            Some(json!({"active":input.active.ok_or("缺少收藏状态")?})), false, true),
+        "appearanceMedia" if valid_hash(id) => {
+            let url = format!("{ORIGIN}/api/v1/appearances/media/{id}");
+            let bytes = response_bytes(network::send(home, &url, None, Default::default())?, 16 * 1024 * 1024)?;
+            if digest(&bytes) != id { return Err("形象素材校验失败，请重试".into()); }
+            Ok(Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)))
+        }
         "browse" => request(
             home,
             &with_query(
@@ -822,13 +844,19 @@ pub fn execute(home: &Path, input: CommunityInput) -> Result<Value, String> {
         }
         "prepare" => {
             let prepared = prepare(home, input.path.as_deref().ok_or("请选择本地组件")?)?;
-            check_server_publication(home, &prepared)?;
+            let warnings = check_server_publication(home, &prepared)?;
+            let share: Value = prepared.files.get("share.json")
+                .and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or(Value::Null);
+            let manifest: Value = prepared.files.get("component.json")
+                .and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or(Value::Null);
+            let metadata = |key: &str| share.get(key).and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty()).or_else(|| manifest.get(key).and_then(Value::as_str)).unwrap_or("");
             let license = prepared
                 .files
                 .get("LICENSE.txt")
                 .is_some_and(|b| !b.is_empty());
             Ok(
-                json!({"id":prepared.entry.id,"name":prepared.entry.name,"version":prepared.entry.version,"description":prepared.entry.description,"kind":prepared.entry.kind,"contentHash":prepared.hash,"packageBytes":prepared.archive.len(),"expandedBytes":prepared.expanded,"files":prepared.files.keys().collect::<Vec<_>>(),"hasLicense":license,"serverChecked":true,"canPublish":true,"coverDataUrl":prepared.entry.cover_data_url,"warning":"社区预检通过。提交后进入审核。"}),
+                json!({"id":prepared.entry.id,"name":prepared.entry.name,"version":prepared.entry.version,"summary":metadata("summary"),"category":metadata("category"),"releaseNotes":metadata("releaseNotes"),"description":if metadata("description").is_empty(){prepared.entry.description.as_str()}else{metadata("description")},"kind":prepared.entry.kind,"contentHash":prepared.hash,"packageBytes":prepared.archive.len(),"expandedBytes":prepared.expanded,"files":prepared.files.keys().collect::<Vec<_>>(),"warnings":warnings,"hasLicense":license,"serverChecked":true,"canPublish":true,"coverDataUrl":prepared.entry.cover_data_url,"warning":"社区预检通过。提交后进入审核。"}),
             )
         }
         "publish" => {
@@ -1133,11 +1161,31 @@ mod tests {
         assert!(verify_download(&bytes, &work).is_err());
     }
     #[test]
+    #[ignore = "requires the desktop FFmpeg H.264 encoder"]
+    fn downloaded_appearance_prepares_for_usb_and_wifi() {
+        let local = tempfile::tempdir().unwrap();
+        let relative = "custom-appearances/pet-0123456789abcdef0123456789abcdef-v1";
+        let directory = local.path().join(relative);
+        let videos = directory.join("videos");
+        fs::create_dir_all(&videos).unwrap();
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/terrier-clips/done.mp4"), videos.join("done.mp4")).unwrap();
+        let manifest = json!({"schema_version":1,"type":"custom","name":"社区验收","provider":"community",
+            "families":[{"family":"done","ok":true,"videoPath":format!("{relative}/videos/done.mp4")}]});
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let prepared = crate::usb_serial::prepare_p4_appearance(&directory,local.path()).unwrap();
+        let (wireless, files) = crate::usb_serial::prepared_p4_lan_files(&directory).unwrap();
+        assert_eq!(wireless.pack_id, prepared.pack_id);
+        assert!(files.iter().any(|(name,path)| name.ends_with(".h264") && path.is_file()));
+        assert_eq!(crate::usb_serial::inspect_prepared_p4_appearance(&directory).unwrap().byte_count, prepared.byte_count);
+    }
+    #[test]
     #[ignore = "read-only production HTTPS check; run explicitly after deployment"]
     fn public_service_tls_read_only() {
         let home = tempfile::tempdir().unwrap();
         let result = request(home.path(), "/api/v1/health", None, false, false).unwrap();
         assert_eq!(result["ok"], true);
+        let pets=request(home.path(),"/api/v1/appearances",None,false,false).unwrap();
+        assert!(pets["items"].is_array());
         let works=request(home.path(),"/api/v1/works?order=featured&offset=0",None,false,false).unwrap();
         assert!(works["items"].is_array());
         request(home.path(),"/api/v1/rankings?metric=downloads&window=7d",None,false,false).unwrap();

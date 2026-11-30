@@ -17,6 +17,7 @@ import { AlertTriangle, Download, RotateCcw, Save, Settings2, Trash2, X } from "
 import Button from "../shell/Button";
 import { buildComponentPlayGuide } from "./binding-labels";
 import { componentKindLabel, resolveComponentKind } from "./CandidateCard";
+import { missingDashboardGlyphs } from "./device-text.js";
 import DeviceScreenPreview from "./DeviceScreenPreview";
 
 import StockWatchlist from "./StockWatchlist.jsx";
@@ -64,6 +65,7 @@ export default function ComponentPreviewModal({
   onSourceChange,
   onEditionImported,
 }) {
+  const missingGlyphs = React.useMemo(() => missingDashboardGlyphs([component.dashboard, component.mediaSurface, component.defaultBindings, component.pcApplication?.content]), [component.dashboard, component.mediaSurface, component.defaultBindings, component.pcApplication]);
   const isDeviceOnly = component.isDeviceOnly === true;
   const isUpdatingCurrent = !isDeviceOnly && (
     typeof isCurrent === "boolean"
@@ -166,7 +168,7 @@ export default function ComponentPreviewModal({
             {features.rows.length ? <dl>{features.rows.map(row=><React.Fragment key={row.id}><dt>{row.label}</dt><dd>{row.detail}{row.evidence&&<details><summary>查看所需能力</summary><small>{row.evidence}</small></details>}</dd></React.Fragment>)}</dl> : <p>{features.summary}</p>}
           </section>
           <ProgramBackgroundStart key={`${component.id}:${component.versionHash}`} component={component} isInstalled={isInstalled} installing={installing}/>
-          {hasCodexAccounts(component) && <CodexAccounts key={`accounts-${component.id}:${component.versionHash}`} component={component} />}
+          {(hasCodexAccounts(component) || (/Mac/i.test(navigator.platform) && hasCodexAccounts(component, "codex.history"))) && <CodexAccounts key={`accounts-${component.id}:${component.versionHash}`} component={component} />}
           {hasPythonPlugin(component) && <PythonPlugin key={`python-${component.id}:${component.versionHash}`} component={component} />}
           {(component.mediaSource === "audio.player" || component.id === "music-player") && <MusicPlayer />}
           {component.pcExtension && <ComponentMediaPanel key={`${component.id}:${component.versionHash}`} component={component} />}
@@ -192,6 +194,7 @@ export default function ComponentPreviewModal({
                 )}
               </div>}
               <div className="component-preview-modal__summary">
+                {missingGlyphs && <p role="status">设备字库缺少字符：{missingGlyphs}</p>}
                 <div className="component-preview-modal__summary-tags">
                   <span className={`candidate-card__badge candidate-card__badge--${isLocal ? "custom" : "builtin"}`}>
                     {component.isDeviceOnly ? "设备包" : isLocal ? "本机" : "内置"}

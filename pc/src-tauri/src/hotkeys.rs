@@ -63,6 +63,7 @@ pub fn label(chord: &Chord) -> String {
     for m in &chord.modifiers {
         out.push_str(match (m.as_str(), cfg!(target_os = "macos")) {
             ("cmd", true) => "⌘",
+            ("cmd", false) if cfg!(target_os = "linux") => "Super+",
             ("cmd", false) => "Win+",
             ("ctrl", true) => "⌃",
             ("ctrl", false) => "Ctrl+",
@@ -74,6 +75,22 @@ pub fn label(chord: &Chord) -> String {
     }
     out.push_str(&chord.key.to_uppercase());
     out
+}
+
+/// ASCII labels fit every official device font.
+pub fn device_label(chord: &Chord) -> String {
+    let mut parts: Vec<&str> = chord.modifiers.iter().map(|m| match m.as_str() {
+        "cmd" if cfg!(target_os = "macos") => "Cmd",
+        "cmd" if cfg!(target_os = "windows") => "Win",
+        "cmd" => "Super",
+        "ctrl" => "Ctrl",
+        "shift" => "Shift",
+        "alt" => "Alt",
+        other => other,
+    }).collect();
+    let key = chord.key.to_uppercase();
+    parts.push(&key);
+    parts.join("+")
 }
 
 /// Per-component opt-in, persisted next to the service settings. Default off.
@@ -112,7 +129,7 @@ pub fn set_send_enabled(dir: &Path, send_enabled: bool) -> Result<(), String> {
 }
 
 pub fn platform() -> &'static str {
-    if cfg!(target_os = "macos") { "macos" } else if cfg!(windows) { "windows" } else { "unsupported" }
+    if cfg!(target_os = "macos") { "macos" } else if cfg!(windows) { "windows" } else if cfg!(target_os = "linux") { "linux" } else { "unsupported" }
 }
 
 #[cfg(target_os = "macos")]
@@ -121,8 +138,7 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
-/// macOS needs the Accessibility grant; Windows needs nothing extra; other
-/// platforms cannot send at all. Never prompts: the user grants it in Settings.
+/// Reports whether the current desktop session can deliver an opted-in chord.
 pub fn accessibility_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -132,7 +148,13 @@ pub fn accessibility_ready() -> bool {
     {
         true
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && Path::new("/usr/bin/xdotool").is_file()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         false
     }
@@ -182,7 +204,7 @@ fn native_send(chord: &Chord) -> Result<(), String> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     if !accessibility_ready() {
-        return Err("macOS 未授予辅助功能权限，请在 系统设置 › 隐私与安全性 › 辅助功能 中允许 Pet Manager".into());
+        return Err("macOS 未授予辅助功能权限，请在 系统设置的隐私与安全性中打开辅助功能，并允许 Pet Manager".into());
     }
     let code = mac_keycode(&chord.key).ok_or("此按键在 macOS 上不可用")?;
     let mut flags = CGEventFlags::CGEventFlagNull;
@@ -274,7 +296,42 @@ fn win_vk(key: &str) -> Option<u16> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+fn native_send(chord: &Chord) -> Result<(), String> {
+    if !accessibility_ready() {
+        return Err("当前桌面会话不支持组件快捷键。此功能需要 X11 桌面。".into());
+    }
+    let mut parts = chord.modifiers.clone();
+    parts.push(chord.key.clone());
+    let checked = parse(&parts)?;
+    let mut names: Vec<&str> = checked.modifiers.iter().map(|m| match m.as_str() {
+        "cmd" => "Super_L",
+        "ctrl" => "Control_L",
+        "alt" => "Alt_L",
+        _ => "Shift_L",
+    }).collect();
+    let function_key;
+    let key = match checked.key.as_str() {
+        "enter" => "Return", "esc" => "Escape", "tab" => "Tab", "backspace" => "BackSpace",
+        "delete" => "Delete", "up" => "Up", "down" => "Down", "left" => "Left",
+        "right" => "Right", "home" => "Home", "end" => "End", "pageup" => "Prior",
+        "pagedown" => "Next", "quote" => "apostrophe", "backquote" => "grave",
+        "lbracket" => "bracketleft", "rbracket" => "bracketright",
+        k if k.starts_with('f') && k.len() > 1 => { function_key = k.to_uppercase(); &function_key },
+        k => k,
+    };
+    names.push(key);
+    run_x11_chord(&names.join("+"))
+}
+
+#[cfg(target_os = "linux")]
+fn run_x11_chord(spec: &str) -> Result<(), String> {
+    let status = std::process::Command::new("/usr/bin/xdotool").args(["key", spec]).status()
+        .map_err(|_| "无法发送 X11 快捷键")?;
+    if status.success() { Ok(()) } else { Err("桌面没有确认快捷键发送".into()) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn native_send(_: &Chord) -> Result<(), String> {
     Err("此平台尚不支持发送快捷键".into())
 }

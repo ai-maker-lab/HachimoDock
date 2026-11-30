@@ -14,6 +14,8 @@ async function collectTests(directory) {
   const tests = [];
 
   for (const entry of entries) {
+    // AppleDouble metadata travels beside source files on non-macOS volumes.
+    if (entry.name.startsWith("._") || entry.name === "node_modules" || entry.name === ".git") continue;
     const path = resolve(directory, entry.name);
     if (entry.isDirectory()) {
       tests.push(...await collectTests(path));

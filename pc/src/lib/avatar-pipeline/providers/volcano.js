@@ -8,7 +8,7 @@ import {withSubjectMotionPolicy} from '../motion-semantics.js';
  * [Sync] If this file changes, update this header.
  */
 
-import { downloadBinary, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
+import { downloadVideoWithRetry, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
 
 export const DEFAULT_VOLCANO_BASE_URL = "https://ark.cn-beijing.volces.com";
 export const VOLCANO_TASK_PATH = "/api/v3/contents/generations/tasks";
@@ -433,7 +433,7 @@ async function pollUntilTerminal({ apiKey, baseUrl, taskId, signal, onPoll }) {
 
 async function downloadVideo({ videoUrl, signal }) {
   // Use Rust-side download to bypass plugin-http Headers TypeError on TOS CDN.
-  return withRetry(() => downloadBinary(videoUrl, signal), { retries: 3, signal });
+  return downloadVideoWithRetry(videoUrl, signal);
 }
 
 /**

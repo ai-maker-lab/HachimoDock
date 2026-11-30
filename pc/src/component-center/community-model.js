@@ -16,6 +16,15 @@ export const COMMUNITY_CATEGORIES = [
   ["relax", "放松"],
   ["life", "生活"],
 ];
+export function publicationFormFields(pkg, previous) {
+  const declaredCategory = COMMUNITY_CATEGORIES.some(([id]) => id && id === pkg.category);
+  return {
+    description: previous?.description || pkg.description || "",
+    summary: previous?.summary || pkg.summary || Array.from(pkg.description || "").slice(0, 160).join(""),
+    category: previous?.category || (declaredCategory ? pkg.category : pkg.kind === "game" ? "game" : "tool"),
+    releaseNotes: pkg.releaseNotes || "",
+  };
+}
 export const FAVORITES_KEY = "pet-manager:community-favorites:v1";
 export const NAME_KEY = "pet-manager:community-display-name:v1";
 export const CONTACT_URL = "https://github.com/YizhengWw/HachimoDock/issues";
@@ -106,4 +115,12 @@ export function readableBytes(bytes) {
   return Number(bytes) >= 1048576
     ? `${(bytes / 1048576).toFixed(1)} MB`
     : `${Math.max(1, Math.round(Number(bytes || 0) / 1024))} KB`;
+}
+
+// An older service can return a separately authored card summary.
+export function publicationDescription(work) {
+  const summary = (work?.summary || "").trim();
+  const description = (work?.description || "").trim();
+  if (!summary || description.startsWith(summary)) return description;
+  return description ? summary + "\n\n" + description : summary;
 }

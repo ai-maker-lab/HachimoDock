@@ -386,6 +386,7 @@ fn can_run_ffmpeg(candidate: &str) -> bool {
 pub(crate) enum PlatformH264Encoder {
     VideoToolbox,
     MediaFoundation,
+    SystemX264,
 }
 
 impl PlatformH264Encoder {
@@ -393,6 +394,7 @@ impl PlatformH264Encoder {
         match self {
             Self::VideoToolbox => "h264_videotoolbox",
             Self::MediaFoundation => "h264_mf",
+            Self::SystemX264 => "libx264",
         }
     }
 
@@ -402,12 +404,13 @@ impl PlatformH264Encoder {
             // h264_mf uses AVCodecContext's integer profile option; unlike
             // VideoToolbox, it does not register named H.264 profile constants.
             Self::MediaFoundation => "66",
+            Self::SystemX264 => "baseline",
         }
     }
 
     pub(crate) fn level_arg(self) -> &'static str {
         match self {
-            Self::VideoToolbox => "3.0",
+            Self::VideoToolbox | Self::SystemX264 => "3.0",
             // The generic FFmpeg integer option represents Level 3.0 as 30.
             Self::MediaFoundation => "30",
         }
@@ -415,6 +418,10 @@ impl PlatformH264Encoder {
 
     pub(crate) fn append_quality_args(self, args: &mut Vec<String>) {
         match self {
+            Self::SystemX264 => args.extend([
+                "-x264-params".to_string(),
+                "aud=1:slices=1:repeat-headers=1".to_string(),
+            ]),
             Self::VideoToolbox => args.extend([
                 "-allow_sw".to_string(),
                 "1".to_string(),
@@ -437,12 +444,14 @@ impl PlatformH264Encoder {
     }
 }
 
-fn expected_platform_h264_encoder() -> Result<PlatformH264Encoder, String> {
+pub(crate) fn expected_platform_h264_encoder() -> Result<PlatformH264Encoder, String> {
     #[cfg(target_os = "macos")]
     return Ok(PlatformH264Encoder::VideoToolbox);
     #[cfg(windows)]
     return Ok(PlatformH264Encoder::MediaFoundation);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    return Ok(PlatformH264Encoder::SystemX264);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     Err("当前桌面平台没有受支持的系统 H.264 编码器".to_string())
 }
 
@@ -701,6 +710,14 @@ fn run_community_npx(
             let npx = dir.join(name);
             if !npx.is_file() {
                 continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if fs::metadata(&npx).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 == 0) {
+                    launch_error = Some("无法启动 npx：文件没有执行权限".into());
+                    continue;
+                }
             }
             // npm's npx shim needs Node on PATH. Prefer its own directory so
             // a second Node installation does not take precedence.

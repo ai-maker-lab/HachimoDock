@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Hachimodock",
-  "version": "0.1.260",
+  "version": "0.1.273",
   "identifier": "com.petmanager.desktop",
   "build": {
     "beforeDevCommand": "npm run dev:web",
@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "frame-src https://115.191.67.48; default-src 'self' tauri: ipc: http://ipc.localhost asset:; connect-src 'self' tauri: ipc: http://ipc.localhost asset: http://127.0.0.1:8181 blob: data:; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob: data: mediastream:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self'; font-src 'self' data:;",
+      "csp": "frame-src https://115.191.67.48; default-src 'self' tauri: ipc: http://ipc.localhost asset:; connect-src 'self' tauri: ipc: http://ipc.localhost asset: http://127.0.0.1:8181 blob: data:; img-src 'self' https://115.191.67.48/api/v1/appearances/media/ asset: http://asset.localhost data: blob:; media-src 'self' https://115.191.67.48/api/v1/appearances/media/ asset: http://asset.localhost blob: data: mediastream:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self'; font-src 'self' data:;",
       "assetProtocol": {
         "enable": true,
         "scope": [

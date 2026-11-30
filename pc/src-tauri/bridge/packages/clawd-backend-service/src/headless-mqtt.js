@@ -120,7 +120,9 @@ function mapCodexStateToStatus(state, event, completedWork) {
 
 function normalizeAgentId(value) {
   if (typeof value !== "string" || !value.trim()) return "claude-code";
-  return normalizeTopicPart(value.trim().toLowerCase(), "claude-code");
+  const normalized = normalizeTopicPart(value.trim().toLowerCase(), "claude-code");
+  if (normalized === "cursor" || normalized === "cursor-agent") return "cursor-agent";
+  return normalized;
 }
 
 function mapClawdStateToStatus(state, event) {
@@ -397,6 +399,7 @@ function extractTokenUsageFromPayload(payload) {
   if (!payload || typeof payload !== "object") return null;
   const objects = [
     payload,
+    payload.tokenUsage,
     payload.token_usage,
     payload.usage,
     payload.metrics,
@@ -404,6 +407,7 @@ function extractTokenUsageFromPayload(payload) {
     payload.snapshot,
     payload.data,
     payload.message,
+    payload.message?.usage,
     payload.data && typeof payload.data === "object" ? payload.data.usage : null,
     payload.session && typeof payload.session === "object" ? payload.session.usage : null,
   ];
@@ -567,11 +571,13 @@ function mapGatewayEvent(event, payload) {
   return null;
 }
 
-function enrichPayloadMetrics(metricsTracker, payload) {
+function enrichPayloadMetrics(metricsTracker, payload, workbuddyContent) {
   if (!metricsTracker || !payload || typeof payload !== "object") return payload;
   const nowMs = Number.isFinite(payload.tsMs) ? payload.tsMs : Date.now();
-  return metricsTracker.apply(payload, nowMs);
+  return metricsTracker.apply(payload, nowMs, workbuddyContent);
 }
+
+const {ComponentTokenUsage} = require("./component-token-usage");
 
 class LocalStatePublisher {
   constructor(config) {
@@ -588,6 +594,7 @@ class LocalStatePublisher {
     this.localStateDir = typeof config.localStateDir === "string" && config.localStateDir.trim()
       ? config.localStateDir.trim()
       : path.join(os.tmpdir(), "pet-manager-bridge-state");
+    this.componentUsage = new ComponentTokenUsage(this.localStateDir, writeSnapshotAtomicSync);
   }
 
   start() {}
@@ -604,7 +611,8 @@ class LocalStatePublisher {
     return this.latestStateBySource.get(normalizeAgentId(sourceId || "")) || "";
   }
 
-  publishSource(payload, { sessionOnly = false, sourceOnly = false } = {}) {
+  publishSource(payload, { sessionOnly = false, sourceOnly = false, usageEvent = payload } = {}) {
+    try { this.componentUsage.observe(usageEvent); } catch { /* Status delivery remains independent of telemetry storage. */ }
     if (sessionOnly) {
       try {
         fs.mkdirSync(this.localStateDir, { recursive: true });
@@ -619,7 +627,8 @@ class LocalStatePublisher {
 
   publishSpeech(sourceId, payload, { sourceOnly = false } = {}) {
     const source = normalizeAgentId(sourceId || payload?.source || "unknown");
-    if (this.selectedSource && source !== this.selectedSource) return;
+    if (this.enabledSources.size ? !this.enabledSources.has(source)
+      : this.selectedSource && source !== this.selectedSource) return;
     const speechPayload = {
       source,
       ...(payload && typeof payload === "object" ? payload : {}),
@@ -726,6 +735,9 @@ class OpenClawStatusController {
     this.lastActivityAt = Date.now();
     this.state = nextState;
     this.reason = typeof update.reason === "string" && update.reason ? update.reason : this.reason;
+    if (this.runId !== (update.runId || null) || this.sessionKey !== (update.sessionKey || null)) {
+      this.tokenUsage = undefined;
+    }
     this.runId = typeof update.runId === "string" && update.runId ? update.runId : null;
     this.sessionKey = typeof update.sessionKey === "string" && update.sessionKey ? update.sessionKey : null;
     this.detail = update.detail && typeof update.detail === "object" ? update.detail : undefined;
@@ -1667,6 +1679,16 @@ function publishClawdState(config, payload) {
   const tokenUsage = extractTokenUsageFromPayload(payload);
   const display = source === "claude-code"
     ? buildClaudeHookDisplay(payload, status, event)
+    : source === "cursor-agent"
+      ? buildCursorHookDisplay(payload, status, event)
+    : source === "hermes"
+      ? hermesDisplay(status, event)
+    : source === "trae" || source === "doubao-work"
+      ? { title: source === "trae" ? "TRAE" : "豆包工作", status, event,
+          content: compactHookText(payload.display_content, 240) || ({working:"正在处理", speaking:"正在回复", waiting_user:"等待确认", done:"已完成", idle:"等待任务"}[status] || ""),
+          updatedAtMs: Date.now() }
+    : source === "kiro"
+      ? buildKiroHookDisplay(payload, status, event)
     : source === "mimocode"
       ? buildMiMoCodeHookDisplay(payload, status, event)
       : source === "workbuddy"
@@ -1710,16 +1732,75 @@ function publishClawdState(config, payload) {
     headless: payload.headless === true,
     sourcePid: Number.isFinite(payload.source_pid) ? payload.source_pid : undefined,
     agentPid: Number.isFinite(payload.agent_pid) ? payload.agent_pid : undefined,
+    dailyTokenUsage: normalizeTokenUsage(payload.dailyTokenUsage || payload.daily_token_usage) || undefined,
     tokenUsage: tokenUsage || undefined,
     ts: nowIso(),
     tsMs: Date.now(),
     ...(config.includeRaw ? { raw: payload } : {}),
   };
 
-  const enriched = enrichPayloadMetrics(config.metricsTracker, out);
-  config.publisher.publishSource(enriched);
+  const workbuddyContent = source === "workbuddy"
+    && Boolean(require("../../../hooks/workbuddy-display").displayText(payload.display_content));
+  const enriched = enrichPayloadMetrics(config.metricsTracker, out, workbuddyContent);
+  // The display tracker can reuse old counters. Attribute only this hook's
+  // actual usage, and use a stable turn identity for per-message counters.
+  const messageUsage = normalizeTokenUsage(payload.message?.usage);
+  const turnId = messageUsage && typeof payload.message?.id === "string" ? payload.message.id : null;
+  config.publisher.publishSource(enriched, {usageEvent: {
+    source, sessionId: out.sessionId, event,
+    dailyTokenUsage: out.dailyTokenUsage, runId: turnId,
+    tokenUsage: turnId ? messageUsage : out.tokenUsage,
+  }});
 }
 
+function buildCursorHookDisplay(payload, status, event) {
+  const cwd = typeof payload?.cwd === "string" ? payload.cwd : "";
+  const folder = cwd ? path.basename(cwd) : "";
+  const title = compactHookText(payload?.session_title, 120) || (folder ? `Cursor · ${folder}` : "Cursor");
+  const toolName = compactHookText(payload?.tool_name, 80);
+  let content = "";
+  if (event === "UserPromptSubmit") content = "正在思考";
+  else if (event === "PreToolUse" || event === "PostToolUse") content = toolName ? `正在执行 ${toolName}` : "正在执行任务";
+  else if (event === "Stop") content = "已完成";
+  else if (event === "StopFailure") content = "执行失败";
+  else if (event === "PostToolUseFailure") content = "工具执行失败，继续处理";
+  else if (status === "working") content = "正在处理";
+  else if (status === "done") content = "已完成";
+  else if (status === "error") content = "执行失败";
+  else if (status === "idle" || status === "sleeping") content = "等待任务";
+  if (!title && !content) return undefined;
+  return { title: compactHookText(title, 120), content, status, event, updatedAtMs: Date.now() };
+}
+
+const HERMES_CAPTIONS = Object.freeze({
+  hermes_user: "正在处理任务", hermes_dispatch: "正在调用工具", hermes_tool: "工具执行完成",
+  hermes_tool_failed: "工具执行失败", hermes_clarify: "等待你回答",
+  hermes_reply: "正在回复", hermes_assistant: "回复已完成", hermes_session_ended: "会话已结束",
+  hermes_delegation: "正在协同执行子任务", hermes_compression: "正在整理上下文",
+  hermes_worker: "正在执行后台任务", hermes_idle: "等待任务",
+});
+function hermesDisplay(status, event) {
+  return {title: "Hermes Agent", content: HERMES_CAPTIONS[event] || "正在处理任务",
+    status, event, updatedAtMs: Date.now()};
+}
+function buildKiroHookDisplay(payload, status, event) {
+  const cwd = typeof payload?.cwd === "string" ? payload.cwd : "";
+  const folder = cwd ? path.basename(cwd) : "";
+  const title = compactHookText(payload?.session_title, 120) || (folder ? `Kiro · ${folder}` : "Kiro");
+  const toolLabel = compactHookText(payload?.tool_label || payload?.tool_name, 60);
+  let content = "";
+  if (event === "UserPromptSubmit") content = "正在思考";
+  else if (event === "PreToolUse" || event === "PostToolUse") content = toolLabel ? `正在执行 ${toolLabel}` : "正在执行任务";
+  else if (event === "SubagentStop") content = "子代理已返回，继续处理";
+  else if (event === "PreCompact") content = "正在整理上下文";
+  else if (event === "Stop") content = "已完成";
+  else if (event === "SessionEnd") content = "会话已结束";
+  else if (status === "working") content = "正在处理";
+  else if (status === "done") content = "已完成";
+  else if (status === "error") content = "执行失败";
+  else if (status === "idle" || status === "sleeping") content = "等待任务";
+  return { title, content, status, event, updatedAtMs: Date.now() };
+}
 function buildWorkBuddyHookDisplay(payload, status, event) {
   const { displayText } = require("../../../hooks/workbuddy-display");
   const sessionId = payload?.session_id;
@@ -1782,6 +1863,9 @@ function syncHooks(port, autoStart, options = {}) {
       port,
       autoStart: Boolean(autoStart),
       syncLegacyHooks: options.syncLegacyHooks !== false,
+      syncCursor: options.syncCursor === true,
+      syncKiro: options.syncKiro === true,
+      syncTrae: options.syncTrae === true,
       syncMiMoCode: options.syncMiMoCode === true,
       syncWorkBuddy: options.syncWorkBuddy === true,
     },
@@ -1792,6 +1876,22 @@ function syncHooks(port, autoStart, options = {}) {
   });
   worker.unref();
   return worker;
+}
+
+function shouldPublishHookState(config, agentId) {
+  // Claude hook sync stays off unless Claude is enabled. Cursor still reports
+  // through the same hook endpoint, and that working state has to reach the
+  // device even when no other hook-based agent is selected.
+  const normalized = normalizeAgentId(agentId);
+  return Boolean(
+    config?.http?.syncHooks
+    || config?.mimocode?.enabled
+    || config?.workbuddy?.enabled
+    || normalized === "devin"
+    || normalized === "cursor-agent"
+    || normalized === "trae"
+    || normalized === "kiro"
+  );
 }
 
 function isAgentBusyState(state) {
@@ -2111,8 +2211,9 @@ function startClaudeLogMonitor(config) {
 }
 
 function antigravityMonitorEnabled(env = process.env) {
-  return env.CLAWD_SELECTED_AGENT_ID === "antigravity"
-    && env.CLAWD_ENABLE_ANTIGRAVITY_MONITOR === "true";
+  const enabled = (env.CLAWD_ENABLED_AGENTS || "").split(",").map(id => id.trim()).filter(Boolean);
+  return env.CLAWD_ENABLE_ANTIGRAVITY_MONITOR === "true"
+    && (enabled.length ? enabled.includes("antigravity") : env.CLAWD_SELECTED_AGENT_ID === "antigravity");
 }
 
 function publishAntigravityState(publisher, sessionId, state, event, extra, tsMs = Date.now()) {
@@ -2353,8 +2454,7 @@ async function main() {
     strictPort: config.http.strictPort,
     publisher,
     onState: (payload) => {
-      if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled
-          || normalizeAgentId(payload.agent_id) === "devin") {
+      if (shouldPublishHookState(config, payload.agent_id)) {
         publishClawdState({
           publisher,
           metricsTracker,
@@ -2378,6 +2478,9 @@ async function main() {
         error.code = "AGENT_BUS_UNAVAILABLE";
         error.statusCode = 503;
         throw error;
+      }
+      if (!payload?.agentId && !config.http.mockButtonDefaultAgentId && publisher.enabledSources.size > 1) {
+        throw Object.assign(new Error("请选择目标 Agent。"), { statusCode: 400 });
       }
       const resolved = resolveMockButtonInjectRequest(payload, {
         defaultAgentId:
@@ -2434,9 +2537,17 @@ async function main() {
     mockButtonInjectPath: "http://127.0.0.1:" + port + "/mock-button-inject",
   });
 
-  if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled) {
+  const syncTrae = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("trae");
+  const syncKiro = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources]
+    .some((source) => normalizeAgentId(source) === "kiro");
+  const syncCursor = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources]
+    .some((source) => normalizeAgentId(source) === "cursor-agent");
+  if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled || syncCursor || syncKiro || syncTrae) {
     syncHooks(port, config.http.autoStartHook, {
       syncLegacyHooks: config.http.syncHooks,
+      syncCursor,
+      syncKiro,
+      syncTrae,
       syncMiMoCode: config.mimocode.enabled,
       syncWorkBuddy: config.workbuddy.enabled,
     });
@@ -2453,6 +2564,10 @@ async function main() {
     ? startClaudeLogMonitor({ publisher, metricsTracker, includeRaw: config.includeRaw })
     : { stop() {} };
 
+  const doubaoMonitor = require("../../../agents/doubao-work-monitor").startDoubaoWorkMonitor({
+    enabled: [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("doubao-work"),
+    onState: payload => publishClawdState({ publisher, metricsTracker, channel:"doubao-work" }, payload),
+  });
   let mimoDesktopMonitor = { stop() {} };
   if (config.mimocode.enabled) {
     try {
@@ -2538,6 +2653,9 @@ async function main() {
       MiMoCodeAdapter,
       WorkBuddyAdapter,
       DshAdapter,
+      CursorAgentAdapter,
+      DesktopComposerAdapter,
+  KiroAdapter,
     } = busModule;
     const busLog = (level, message, details) => log(level, `bus :: ${message}`, details);
     const adapters = [
@@ -2547,6 +2665,9 @@ async function main() {
       new MiMoCodeAdapter({ log: busLog }),
       new WorkBuddyAdapter({ log: busLog }),
       new DshAdapter({ log: busLog }),
+      new CursorAgentAdapter({ log: busLog }),
+      new KiroAdapter({ log: busLog }),
+      ...["trae","doubao-work"].map(agentId => new DesktopComposerAdapter({agentId,log:busLog})),
     ];
     agentBus = createAgentSessionBus({
       capability,
@@ -2602,6 +2723,7 @@ async function main() {
     if (openclawStatus) openclawStatus.stop();
     codexMonitor.stop();
     claudeLogMonitor.stop();
+    doubaoMonitor.stop();
     mimoDesktopMonitor.stop();
     antigravityMonitor.stop();
     hermesMonitor.stop();
@@ -2658,6 +2780,7 @@ module.exports = {
   buildMiMoCodeHookDisplay,
   buildWorkBuddyHookDisplay,
   publishClawdState,
+  shouldPublishHookState,
   publishPermissionRequest,
   OpenClawStatusController,
   resolvePermissionDecision,

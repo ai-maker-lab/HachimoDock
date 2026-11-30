@@ -9,13 +9,20 @@ static uint16_t screen[HACHI_NATIVE_W * HACHI_NATIVE_H];
 static uint64_t monotonic_ms;
 static hachi_snapshot_t local_clock, uv;
 static int uv_status;
+static uint64_t token_counts[2];
+static bool tokens_ready;
 static uint16_t observed_pixels[HACHI_NATIVE_W * HACHI_NATIVE_H];
 static hachi_text_layer_t observed_text;
+static hachi_text_layer_t displayed_text;
 
 static int read_host(int kind, hachi_snapshot_t *out) {
     if (kind == HACHI_HOST_LOCAL && local_clock.time_ms) {
         *out = local_clock;
         out->time_ms += monotonic_ms;
+        return HACHI_HOST_READY;
+    }
+    if (kind == HACHI_HOST_AGENT_USAGE && tokens_ready) {
+        memcpy(out, token_counts, sizeof(token_counts));
         return HACHI_HOST_READY;
     }
     if (kind == HACHI_HOST_UV && uv_status) {
@@ -37,7 +44,12 @@ static uint32_t random_word(void) {
 
 static bool draw(hachi_runtime_t *runtime, int elapsed) {
     monotonic_ms += (unsigned)elapsed;
-    return hachi_frame_run(runtime, elapsed > 80 ? 80 : elapsed);
+    if (!hachi_frame_run(runtime, elapsed > 80 ? 80 : elapsed)) return false;
+    if (runtime->frame_continuation) {
+        if (runtime->frame_pending) runtime->text = displayed_text;
+        else displayed_text = runtime->text;
+    }
+    return true;
 }
 
 static bool contains_text(const hachi_text_layer_t *layer, const char *text) {
@@ -173,7 +185,7 @@ static void json_string(const char *s) {
     putchar('"');
 }
 static void reply(hachi_runtime_t *rt, bool frame) {
-    printf("{\"width\":%d,\"height\":%d,\"frame\":%s,\"pixels\":[],\"texts\":[",rt->width,rt->height,frame?"true":"false");
+    printf("{\"agentUsage\":true,\"width\":%d,\"height\":%d,\"frame\":%s,\"pixels\":[],\"texts\":[",rt->width,rt->height,frame?"true":"false");
     for(unsigned i=0;frame && i<rt->text.count;++i) {
         hachi_text_t *t=&rt->text.items[i];
         unsigned r=t->color>>11,g=(t->color>>5)&63,b=t->color&31;
@@ -194,6 +206,12 @@ static bool serve(hachi_runtime_t *rt) {
     while(fgets(line,sizeof(line),stdin)) {
         int a,b,c; unsigned long long epoch;
         bool frame=false,ok=true;
+        unsigned long long today, recent;
+        if (sscanf(line,"usage %d %llu %llu %c",&a,&today,&recent,&extra)==3 && (a==0 || a==1)) {
+            tokens_ready=a; token_counts[0]=today; token_counts[1]=recent;
+            reply(rt,false);
+            continue;
+        }
         if(sscanf(line,"clock %llu %d %c",&epoch,&a,&extra)==2 && a>=-840&&a<=840) {
             local_clock=(hachi_snapshot_t){.time_ms=epoch?epoch-monotonic_ms:0,.value=a};
         } else if(sscanf(line,"frame %d %c",&a,&extra)==1&&a>=0&&a<=80){frame=true;ok=draw(rt,a);}

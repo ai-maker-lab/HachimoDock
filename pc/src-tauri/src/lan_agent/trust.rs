@@ -86,6 +86,46 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "Hardware: explicit board, USB port and optional enrollment of an unpaired device"]
+    fn component_usage_over_paired_wifi() {
+        use super::super::{config_path, discover, load_peer, pair_exchange, parse_address, save_peer, widget_data::{Route, Target}};
+        use crate::usb_serial::UsbSerialManager;
+        use serde_json::json;
+        let board = std::env::var("PETUI_USAGE_HIL_BOARD").expect("explicit board");
+        let usb = UsbSerialManager::new();
+        if let Ok(port) = std::env::var("PETUI_USAGE_HIL_ENROLL_PORT") {
+            usb.connect(&port, |_, _| {}).expect("USB handshake");
+            let (wired, connection) = usb.approval_connection().expect("active USB generation");
+            assert_eq!(wired, board);
+            let device = discover().unwrap().into_iter().find(|v| v["id"] == board).expect("selected board online");
+            let peer = if device["paired"] == false && device["ready"] == true {
+                let address = parse_address(device["ip"].as_str().unwrap()).unwrap();
+                let peer = pair_exchange(address, b"Hachimodock-auto-v1", true).expect("pair selected board");
+                assert_eq!(query_status(&peer).unwrap().board_device_id, board);
+                save_peer(&config_path().unwrap(), &peer).expect("save verified pairing");
+                peer
+            } else {
+                load_peer().expect("use existing pairing")
+            };
+            let status = query_status(&peer).unwrap();
+            assert_eq!(status.board_device_id, board);
+            if !status.control_trusted {
+                let challenge = usb.lan_trust_request(&board, connection, None).unwrap();
+                let proof = challenge_proof(peer.key.as_ref(), challenge["challenge"].as_str().unwrap(), &status.boot_id).unwrap();
+                usb.lan_trust_request(&board, connection, Some(proof.as_str())).unwrap();
+                assert!(query_status(&peer).unwrap().control_trusted);
+            }
+            usb.disconnect();
+        }
+        let target = Target::current(&usb).expect("paired wireless route with no USB connection");
+        assert!(matches!(&target.route, Route::Wifi { board: id, .. } if id == &board));
+        let rows: Vec<_> = [("today", "123456"), ("last60s", "789")].into_iter().map(|(id,value)|
+            json!({"id":id,"label":id,"value":value,"meta":"","detail":"","tone":0})).collect();
+        target.publish(&usb, &json!({"source":"agent.usage","schema":1,"status":"ok","rows":rows,
+            "message":"","ttlMs":10000,"clearOnExpire":true})).expect("firmware ACK");
+    }
+
+    #[test]
     fn displayed_target_must_still_match_both_transports() {
         let target = TrustTarget {
             board_device_id: "a".into(), boot_id: "new".into(), connection_id: u64::MAX.to_string(),

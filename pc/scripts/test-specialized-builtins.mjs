@@ -9,7 +9,7 @@ import {createRuntime} from '../src/component-center/wasm-preview/runtime.mjs';
 import {createWasmFrameRenderer} from '../src/component-center/wasm-preview/frame.mjs';
 import {loadPreviewFonts} from './wasm-preview-font.mjs';
 import {createClassicCore} from '../src/component-center/classic-core.js';
-import {initialApp,appDashboard} from '../src/component-center/app-runtime.js';
+import {initialApp,appDashboard,appAdvance,takeCues} from '../src/component-center/app-runtime.js';
 const pc=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const output=process.argv[2]&&path.resolve(process.argv[2]);
 if(output)fs.mkdirSync(output,{recursive:true});
@@ -89,6 +89,23 @@ for(const id of ['chengyu-jian','today-meal-menu','inkline-gomoku','fresh-fruit-
  g.action(actions.undo,4);assert.equal(g.snapshot().score,0,'undo pending player stone');
  g.action(actions.place,5);g.tick(255);assert.equal(g.snapshot().score,2);g.action(actions.place,256);assert.equal(g.snapshot().score,2,'occupied cell must reject placement');
  g.action(actions.undo,257);assert.equal(g.snapshot().score,0);const before=g.snapshot();g.action(actions.undo,258);assert.deepEqual(g.snapshot(),before,'only one round can be undone');
+ // Replay the native score contract through the same runtime as the preview.
+ for(const [finalScore,resultCue] of [[1009,'win'],[2010,'loss'],[3225,'draw']]){
+  let app=initialApp(runtime);
+  function feedback(state,stones,expected){
+   app.state=state;app.vars.stones=stones;
+   app=appAdvance(runtime,app,100);
+   assert.deepEqual(takeCues(app),expected);
+  }
+  feedback('playing',0,[]);
+  feedback('playing',1,['stone']);
+  feedback('playing',2,['stone']);
+  feedback('playing',2,[]);
+  feedback('playing',0,['undo']);
+  feedback('playing',0,[]);
+  feedback('result',finalScore,[resultCue]);
+  feedback('result',finalScore,[]);
+ }
  const headings=[];for(const state of runtime.states){const app={...initialApp(runtime),state};headings.push(appDashboard(runtime,app).headline);}
  assert.equal(new Set(headings).size,3,'fallback must distinguish ready, playing and result');
  result.push({id,ok:true,pendingUndo:true,replyUndo:true,duplicatePlaceBlocked:true,occupiedPlaceBlocked:true,oneRoundUndo:true,fallbackHeadlines:headings,aiReads:g.snapshot().aiReads});

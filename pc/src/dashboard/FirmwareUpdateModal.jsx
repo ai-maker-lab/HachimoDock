@@ -63,7 +63,7 @@ export default function FirmwareUpdateModal({
   const wireless = Boolean(expectedWifiBootId);
   const matchingConnection = wireless
     ? !usb?.connected && wifi?.wirelessOta && wifi?.controlTrusted && wifi?.bootId === expectedWifiBootId && wifi?.boardDeviceId === expectedBoardDeviceId
-    : usb?.connected && usb.connectionId && usb.boardDeviceId === expectedBoardDeviceId;
+    : usb?.connected && usb.transport !== "ble" && usb.connectionId && usb.boardDeviceId === expectedBoardDeviceId;
   const canSelect = Boolean(open && expectedBoardDeviceId && matchingConnection);
   const pending = running && running.session === dialogSession.current;
   useExitProtection(running ? "固件升级中，请等待设备重新连接并校验完成" : "");
@@ -200,7 +200,7 @@ export default function FirmwareUpdateModal({
         <div className="modal-body firmware-update-modal__body">
           <button
             type="button"
-            className="firmware-update-modal__picker"
+            data-card-surface="" className="firmware-update-modal__picker"
             onClick={selectFirmware}
             disabled={!canSelect || Boolean(running) || choosing}
           >

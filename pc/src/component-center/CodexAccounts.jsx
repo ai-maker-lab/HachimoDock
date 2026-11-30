@@ -4,7 +4,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
 import {ArrowDown,ArrowUp,Plus,RefreshCw} from 'lucide-react';
-import {canDisplayEmail,displayChange,moveAccount,loginPhase,accountState} from './codex-accounts-model.js';
+import {hasCodexAccounts,canDisplayEmail,displayChange,moveAccount,loginPhase,accountState} from './codex-accounts-model.js';
 import './stock-watchlist.css';
 import './codex-accounts.css';
 
@@ -28,6 +28,7 @@ export default function CodexAccounts({component,request=invoke,confirm=message=
     catch(e){if(mounted.current&&version===epoch.current)setError(String(e));}
     finally{if(mounted.current&&version===epoch.current){acting.current=false;setBusy(false);}else acting.current=false;}
   }
+  const displaysQuota=hasCodexAccounts(component);
   const settings=data?.settings,accounts=data?.accounts||[],login=data?.login;
   const logging=['preparing','pending','cancelling','committing'].includes(login?.phase);
   const locked=busy||logging||!!pollError||!data;
@@ -49,7 +50,7 @@ export default function CodexAccounts({component,request=invoke,confirm=message=
       {!data&&<p className="muted small">{pollError?'账号管理暂不可用，尚未修改账号。':'读取账号列表…'}</p>}
       {!!accounts.length&&<div className="stock-watchlist__table"><table><thead><tr><th>显示</th><th>账号</th><th>会员等级</th><th>授权状态</th><th>管理</th></tr></thead>
         <tbody>{accounts.map((a,index)=>{
-          const supported=canDisplayEmail(component.appRuntime,a.email),shown=settings.visible.includes(a.slot);
+          const supported=!displaysQuota || canDisplayEmail(component.appRuntime,a.email),shown=settings.visible.includes(a.slot);
           return <tr key={a.slot}>
             <td><input type="checkbox" aria-label={`显示 ${a.email||`账号 ${a.slot}`}`} checked={shown} disabled={locked||(!shown&&(!supported||!a.loginSaved))} onChange={e=>command(displayChange(settings,a.slot,e.target.checked))}/></td>
             <td><strong>{a.email||`账号 ${a.slot} · 未登录`}</strong><small>切换顺序 {index+1}</small>{a.loginSaved&&!supported&&<small className="codex-accounts__warning">设备显示此邮箱前，需要更新额度看板的文字资源。</small>}</td>

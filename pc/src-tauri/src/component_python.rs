@@ -245,6 +245,9 @@ pub(crate) fn local_input_status(id: &str, version: &str, spec: &Spec) -> &'stat
             return "unknown";
         };
         PathBuf::from(dir)
+    } else if cfg!(target_os = "linux") {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+            .filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".local/share"))
     } else {
         return "unknown";
     };

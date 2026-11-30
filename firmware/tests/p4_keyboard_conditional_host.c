@@ -22,8 +22,11 @@ static void nvs_close(int n) {}
 static bool pet_ble_keyboard_enabled(void);
 static bool pet_ble_shortcut_paired(void) { return false; }
 static bool pet_ble_shortcut_pairing(void) { return false; }
+static unsigned pet_ble_pair_attempt(void) { return 0; }
+static bool pet_ble_pair_confirm(unsigned id) { return id == 91; }
 static int pet_ble_shortcut_code(void) { return 0; }
 static int pet_ble_shortcut_available(void) { return 1; }
+static void pet_ble_shortcut_forget(void) { assert(false); }
 static void pet_ble_shortcut_open_pair(void) { ++opened; }
 static void pet_ble_shortcut_close_pair(void) { ++closed; }
 static const char *json_string(const cJSON *o,const char *key) {
@@ -56,6 +59,12 @@ static void exchange(const char *body, bool ok, bool conditional, bool conflict)
 }
 
 int main(void) {
+#if CONFIG_BT_NIMBLE_ENABLED
+  exchange("{\"confirmPairAttempt\":91}",true,true,false);
+  exchange("{\"confirmPairAttempt\":0}",false,false,false);
+  exchange("{\"pairAction\":\"open\",\"confirmPairAttempt\":91}",false,false,false);
+  exchange("{\"pairAction\":\"forget\"}",false,false,false);
+#endif
   exchange("{}",true,false,false);
   wifi6=false;
   exchange("{\"setEnabled\":true,\"expectedEnabled\":false}",false,false,false);

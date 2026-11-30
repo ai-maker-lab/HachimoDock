@@ -13,6 +13,8 @@
 #include "esp_hosted.h"
 #include "esp_hosted_event.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
+#include <stdio.h>
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -53,6 +55,9 @@ static pet_wifi_link_status_t link_status;
 static uint8_t attempted_bssid[6];
 static uint8_t attempted_channel;
 static bool event_matches_ap;
+static pet_wifi_details_t details_cache;
+static atomic_bool details_requested;
+static void refresh_requested_details(void);
 static bool started;
 static bool legacy_phy;
 static bool dual_band;
@@ -679,6 +684,7 @@ static void wifi_task(void *arg) {
       publish();
     }
     pet_wifi_clock_service(pet_device_wifi_online());
+    refresh_requested_details();
     request_t request = {0};
     if (xQueueReceive(requests, &request, pdMS_TO_TICKS(500)) == pdTRUE) {
       const int index = pet_wifi_profiles_find(&saved, request.ap.ssid, request.ap.security);
@@ -827,5 +833,59 @@ void pet_device_wifi_snapshot(pet_wifi_snapshot_t *snapshot) {
   if (!snapshots) snapshot->status = PET_WIFI_UNAVAILABLE;
   else (void)xQueuePeek(snapshots, snapshot, 0);
   snapshot->request_pending = pending;
+}
+static const char *security_label(wifi_auth_mode_t mode) {
+  switch (mode) {
+    case WIFI_AUTH_OPEN: return "OPEN";
+    case WIFI_AUTH_WEP: return "WEP";
+    case WIFI_AUTH_WPA_PSK: return "WPA";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2";
+    case WIFI_AUTH_WPA3_PSK: return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2 Enterprise";
+    default: return "--";
+  }
+}
+
+// Radio and netif calls belong to the Wi-Fi worker, never the LCD task.
+static void refresh_requested_details(void) {
+  static uint32_t last_association;
+  static int64_t last_us;
+  if (!atomic_exchange(&details_requested, false)) return;
+  const uint32_t association = pet_device_wifi_association();
+  const int64_t us = esp_timer_get_time();
+  if (!association || (association == last_association && us-last_us < 3000000)) return;
+  last_association = association;
+  last_us = us;
+  pet_wifi_details_t next = {.association=association};
+  esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  esp_netif_ip_info_t info;
+  if (sta && esp_netif_get_ip_info(sta, &info) == ESP_OK && info.ip.addr) {
+    snprintf(next.address, sizeof(next.address), IPSTR, IP2STR(&info.ip));
+    snprintf(next.gateway, sizeof(next.gateway), IPSTR, IP2STR(&info.gw));
+  }
+  wifi_ap_record_t ap;
+  if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+    next.ap_valid = true;
+    next.channel = ap.primary;
+    next.rssi = ap.rssi;
+    snprintf(next.security, sizeof(next.security), "%s", security_label(ap.authmode));
+  }
+  uint64_t utc, age;
+  int32_t offset;
+  next.synchronized = pet_wifi_clock_read(us/1000, &utc, &offset, &age);
+  portENTER_CRITICAL(&link_lock);
+  details_cache = next;
+  portEXIT_CRITICAL(&link_lock);
+}
+
+void pet_device_wifi_details(pet_wifi_details_t *details) {
+  atomic_store(&details_requested, true);
+  portENTER_CRITICAL(&link_lock);
+  *details = details_cache;
+  portEXIT_CRITICAL(&link_lock);
+  if (!details->association || details->association != pet_device_wifi_association())
+    memset(details, 0, sizeof(*details));
 }
 #endif

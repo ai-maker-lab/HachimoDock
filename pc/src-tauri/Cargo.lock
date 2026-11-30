@@ -2947,6 +2947,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-bluetooth"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79b30b9eacc37434a61377866f68b27acef9fa5496f25cc9ca8b2549032e0394"
+dependencies = [
+ "bitflags 2.11.0",
+ "dispatch2",
+ "objc2",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-core-data"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3263,7 +3275,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pet-manager-tauri"
-version = "0.1.260"
+version = "0.1.273"
 dependencies = [
  "accessibility",
  "accessibility-sys",
@@ -3282,9 +3294,11 @@ dependencies = [
  "image",
  "keyring",
  "libc",
+ "memchr",
  "num-bigint-dig",
  "objc2",
  "objc2-app-kit",
+ "objc2-core-bluetooth",
  "objc2-foundation",
  "pkcs1",
  "rand 0.8.6",

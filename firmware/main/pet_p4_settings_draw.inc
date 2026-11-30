@@ -57,14 +57,14 @@ static void render_settings_page(const pet_settings_view_t *settings) {
               settings->av_applied?"已应用":"左右调节，保存后生效";
     } else if (!remove) {
       left=settings->ble_enabled?"关闭键盘":"启用键盘";
-      right=settings->ble_paired?"解除配对":settings->ble_pairing?"取消配对":"开始配对";
+      right=settings->ble_paired?"解除配对":settings->ble_code?"确认连接":settings->ble_pairing?"取消配对":"开始配对";
       message=settings->request_busy?"设置失败，请重试":settings->ble_available<0?"蓝牙暂不可用":
         !settings->ble_available?"正在准备蓝牙":settings->ble_connected?"键盘已连接":
         settings->ble_paired?"已配对，等待连接":settings->ble_pairing?"在电脑蓝牙设置中选 HachimiDock":
         settings->ble_enabled?"选择开始配对":"键盘已关闭";
       if (settings->ble_code) {
         char code[12];
-        snprintf(code,sizeof(code),"%06u",settings->ble_code);
+        snprintf(code,sizeof(code),"%06u",settings->ble_code-1);
         draw_text_center(code,320,230,592,accent,2);
       }
     }
@@ -230,6 +230,25 @@ static void render_settings_page(const pet_settings_view_t *settings) {
   }
 
   const pet_wifi_snapshot_t *wifi = &settings->wifi;
+  if (settings->screen == PET_SETTINGS_WIFI_DETAILS) {
+    const pet_wifi_details_t *d = &settings->details;
+    draw_text_line_vcenter("连接详情",139,16,54,450,ink,2,true);
+    char signal[16]="--", channel[16]="--";
+    if (d->ap_valid) {
+      snprintf(signal,sizeof(signal),"%d dBm",(int)d->rssi);
+      snprintf(channel,sizeof(channel),"%u",(unsigned)d->channel);
+    }
+    const char *labels[]={"网络","IP","网关","信号","频段","信道","加密方式","网络校时"};
+    const char *values[]={wifi->connected[0]?wifi->connected:"未连接",d->address,d->gateway,signal,
+      d->ap_valid?(d->channel<=14?"2.4 GHz":"5 GHz"):"--",channel,d->security,
+      !d->association?"--":d->synchronized?"已同步":"等待同步"};
+    for (unsigned i=0;i<8;++i) {
+      const int y=78+(int)i*44;
+      draw_text_line_vcenter(labels[i],32,y,40,180,muted,1,true);
+      draw_text_right(values[i][0]?values[i]:"--",605,y+11,360,ink,1);
+    }
+    return;
+  }
   const bool saved_list = settings->screen == PET_SETTINGS_WIFI_SAVED;
   const bool network = settings->screen == PET_SETTINGS_WIFI_NETWORK;
   const bool confirm = settings->screen == PET_SETTINGS_WIFI_FORGET;
@@ -238,7 +257,10 @@ static void render_settings_page(const pet_settings_view_t *settings) {
   const char *status = pet_settings_wifi_status(settings);
   draw_text_line_vcenter(status, 26, 74, 40, wifi->connected[0] ? 307 : 586,
                          wifi->status == PET_WIFI_CONNECTED ? green : muted, 1, true);
-  if (wifi->connected[0])
+  if (settings->screen == PET_SETTINGS_WIFI) {
+    fill_round_rect_outline(435,71,181,45,12,settings->selected==wifi->count+2?faint:panel,outline);
+    draw_text_center("连接详情",525,85,160,ink,1);
+  } else if (wifi->connected[0])
     draw_text_right(wifi->connected, 612, 85, 284, green, 1);
   if (network || confirm) {
     draw_text_line_vcenter(settings->target.ssid, 26, 106, 40, 450, ink, 1, true);
@@ -290,7 +312,7 @@ static void render_settings_page(const pet_settings_view_t *settings) {
   draw_text_center(saved_list ? "扫描结果" : "重新扫描", 117, 416, 164, ink, 1);
   if (!saved_list) {
     fill_round_rect_outline(230, 395, 185, 60, 13,
-      settings->selected > wifi->count ? faint : panel, outline);
+      settings->selected == wifi->count+1 ? faint : panel, outline);
     draw_text_center("已保存网络", 322, 416, 164, ink, 1);
   }
   if (list_count > PET_SETTINGS_WIFI_ROWS) {

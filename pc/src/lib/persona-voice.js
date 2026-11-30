@@ -218,12 +218,16 @@ export function normalizePersonaVoice(raw, { name = "", description = "", isBuil
     provider: TTS_PROVIDER_DOUBAO,
     speaker: voiceCatalog.legacySpeakerIds.includes(text(rawVoice.speaker))
       ? voiceCatalog.defaultSpeaker : text(rawVoice.speaker) || defaults.voice.speaker,
+    ...(rawVoice.follow_local === true ? { follow_local: true } : {}),
     clone_speaker_id: text(rawVoice.clone_speaker_id),
     speed: clampNumber(rawVoice.speed ?? defaults.voice.speed, VOICE_SPEED_RANGE),
     volume: clampNumber(rawVoice.volume ?? defaults.voice.volume, VOICE_VOLUME_RANGE),
   };
   const overrides = normalizedOverrides(rawVoice.tts_overrides);
-  if (overrides) voice.tts_overrides = overrides;
+  if (voice.follow_local) {
+    voice.speaker = DEFAULT_SPEAKER_ID;
+    voice.clone_speaker_id = "";
+  } else if (overrides) voice.tts_overrides = overrides;
   const configured = isBuiltin || Boolean(source && text(rawPersona.display_name) && text(rawPersona.style) && text(rawVoice.speaker));
   const voiceMigrationNotice = !voice.clone_speaker_id && voiceCatalog.legacySpeakerIds.includes(text(rawVoice.speaker))
     ? "旧版音色不兼容当前 TTS 2.0，已改用 Vivi 2.0，可在人设与声音中重新选择。" : "";
@@ -264,6 +268,7 @@ export function personaSummaryLabel(personaVoice, status) {
   if (!personaVoice || !personaVoice.configured) return "未配置人设";
   const name = personaVoice.persona.display_name;
   const service = personaTtsService(status);
+  if (personaVoice.voice?.follow_local) return name + " · 跟随本机声音";
   if (!service) return name;
   if (service.provider === "volcengine") return `${name} · ${speakerLabel(personaVoice.voice)}`;
   const choice = scopedPersonaVoice(personaVoice.voice, service);

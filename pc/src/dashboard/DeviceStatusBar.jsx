@@ -6,7 +6,7 @@
  */
 
 import React, { useEffect, useState } from "react";
-import { Monitor, RefreshCw, Usb, Wifi, WifiOff } from "lucide-react";
+import { Bluetooth, Monitor, RefreshCw, Usb, Wifi, WifiOff } from "lucide-react";
 import { deviceDisplayId } from "../shell/DeviceContext.pure.js";
 import { useDeviceContext } from "../shell/DeviceContext.jsx";
 import { useToast } from "../shell/ToastStack.jsx";
@@ -92,14 +92,23 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
     }
   };
 
-  if (!activeBoardDeviceId) return null;
+  const scanLabel = {
+    missing: "未发现 USB 串口",
+    probing: "已发现 USB 串口，正在核对设备身份",
+    openFailed: "已发现 USB 串口，但暂时无法打开，正在重扫",
+    unresponsive: "已发现 USB 串口，但设备未响应握手，正在重扫",
+    deferred: "USB 连接暂缓，等设备操作结束后重试",
+    scanFailed: "USB 串口扫描失败，正在重试",
+  }[usb.scanState] || "正在扫描 USB 串口";
 
-  const legacyTransportLabel = String(binding?.boardDeviceId === activeBoardDeviceId ? binding.wifiSsid || "" : "").trim();
+  const legacyTransportLabel = String(binding && binding.boardDeviceId === activeBoardDeviceId ? binding.wifiSsid || "" : "").trim();
   const usbOnlyBindingMatch = legacyTransportLabel.match(/^USB\((.+)\)$/);
   const savedUsbPortName = usbOnlyBindingMatch?.[1] || "";
+  const isBle = usb.connected && usb.transport === "ble";
   const usbPortLabel = usb.connected ? usb.portName || savedUsbPortName || "已连接" : "未连接";
-  const connectionLabel = usb.connected ? "USB 已连接" : wifi ? "Wi-Fi 已连接" : "设备离线";
-  const ConnectionIcon = usb.connected ? Usb : wifi ? Wifi : WifiOff;
+  const baseConnectionLabel = usb.connected ? "USB 已连接" : wifi ? "Wi-Fi 已连接" : "设备离线";
+  const connectionLabel = isBle ? "蓝牙已连接" : baseConnectionLabel;
+  const ConnectionIcon = isBle ? Bluetooth : usb.connected ? Usb : wifi ? Wifi : WifiOff;
   return (
     <>
       <div className="dashboard-status-bar">
@@ -107,9 +116,9 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
           <Monitor size={18} />
         </span>
         <div className="dashboard-status-bar__copy">
-          <strong className="dashboard-status-bar__board-id" title={activeBoardDeviceId}>{deviceDisplayId(activeBoardDeviceId)}</strong>
+          <strong className="dashboard-status-bar__board-id" title={activeBoardDeviceId}>{activeBoardDeviceId ? deviceDisplayId(activeBoardDeviceId) : "连接设备"}</strong>
           <span className="dashboard-status-bar__sub">
-            {usb.connected ? `USB: ${usbPortLabel}` : wifi ? "当前 Wi-Fi 配对设备" : "USB: 未连接"}
+            {isBle ? "蓝牙无线连接" : usb.connected ? `USB: ${usbPortLabel}` : wifi ? "当前 Wi-Fi 配对设备" : scanLabel}
           </span>
         </div>
         {!usb.connected && onOpenDeviceSettings && (

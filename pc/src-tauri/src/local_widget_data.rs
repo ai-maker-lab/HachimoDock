@@ -28,6 +28,7 @@ pub fn computer_status() -> DataSnapshot {
 pub fn local_widget_snapshot(source: String) -> Result<DataSnapshot, String> {
     match source.as_str() {
         "computer.status" => Ok(computer_status()),
+        "agent.usage" => Ok(agent_usage()),
         "stocks.watchlist" => crate::stock_quotes::preview_snapshot(),
         "location.current" => Ok(crate::shared_location::snapshot()),
         "todos.upcoming" => Ok(crate::todos::snapshot()),
@@ -46,6 +47,35 @@ fn snapshot(rows: Vec<DataRow>, status: &str, message: &str) -> DataSnapshot {
         rows,
     }
 }
+pub(crate) fn agent_usage() -> DataSnapshot {
+    let mut data = snapshot(Vec::new(), "empty", "暂无 Agent 用量");
+    data.source = "agent.usage".into();
+    data.ttl_ms = 10_000;
+    let Some((total, recent)) = agent_usage_counts() else { return data };
+    data.rows = vec![
+        row("today", "今日用量", total.to_string(), String::new(), ""),
+        row("last60s", "近60秒", recent.to_string(), String::new(), ""),
+    ];
+    data.status = "ok".into();
+    data.message.clear();
+    data
+}
+
+pub(crate) fn agent_usage_counts() -> Option<(u64, u64)> {
+    use std::io::Read;
+    let path = std::env::temp_dir().join("pet-manager-bridge-state/component-usage/snapshot.json");
+    let Ok(file) = std::fs::File::open(path) else { return None };
+    let Ok(record) = serde_json::from_reader::<_, serde_json::Value>(file.take(4096)) else { return None };
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    if record["day"].as_str() != Some(&date) { return None; }
+    let Some(total) = record["today"].as_u64() else { return None };
+    let now = chrono::Local::now().timestamp();
+    let recent = record["windows"].as_object().into_iter().flatten()
+        .filter(|(ts, _)| ts.parse::<i64>().is_ok_and(|s| s > now - 60 && s <= now))
+        .filter_map(|(_, v)| v.as_u64()).fold(0u64, u64::saturating_add);
+    Some((total, recent))
+}
+
 fn rate(bytes: u64, seconds: f64) -> String {
     if seconds <= 0.0 || !seconds.is_finite() {
         return "—".into();
@@ -196,6 +226,7 @@ pub fn start(usb: crate::usb_serial::UsbSerialManager) {
         .spawn(move || {
             let mut sampler = Sampler::new();
             let mut todo_sent = None;
+            let mut usage_sent = None;
             let mut location_sent: Option<(Route, Instant, String)> = None;
             loop {
                 std::thread::sleep(Duration::from_secs(2));
@@ -206,10 +237,21 @@ pub fn start(usb: crate::usb_serial::UsbSerialManager) {
                 let Some(target) = Target::current(&usb) else {
                     location_sent = None;
                     todo_sent = None;
+                    usage_sent = None;
                     continue;
                 };
                 if let Ok(payload) = serde_json::to_value(sample) {
                     let _ = target.publish(&usb, &payload);
+                }
+                let usage = agent_usage();
+                if usage.status == "ok" || usage_sent.is_some() {
+                    if let Ok(mut payload) = serde_json::to_value(&usage) {
+                        payload["clearOnExpire"] = true.into();
+                        if todo_due(usage_sent.as_ref(), &target.route, Instant::now(), &payload, usage.ttl_ms.into())
+                            && target.publish(&usb, &payload).is_ok() {
+                            usage_sent = (usage.status == "ok").then(|| (target.route.clone(), Instant::now(), payload));
+                        }
+                    }
                 }
                 let todos = crate::todos::snapshot();
                 let ttl_ms = u64::from(todos.ttl_ms);

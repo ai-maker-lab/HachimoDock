@@ -1,7 +1,7 @@
 // Use the declared provider, never a component name or an unrelated stock ID.
-export function hasCodexAccounts(component) {
+export function hasCodexAccounts(component, provider = "codex.accounts") {
   return component?.pcApplication?.content?.some(plan => Object.values(plan?.sources || {})
-    .some(source => source?.kind === 'local-telemetry' && source.source === 'codex.accounts')) === true;
+    .some(source => source?.kind === 'local-telemetry' && source.source === provider)) === true;
 }
 export function canDisplayEmail(runtime, email) {
   if (!email) return false;

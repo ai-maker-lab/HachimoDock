@@ -413,7 +413,9 @@ async function readAppearanceRecords() {
     return [await getBuiltinTerrierAppearance()];
   }
   results.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-  return [await getBuiltinTerrierAppearance(), ...results];
+  const builtin = await getBuiltinTerrierAppearance();
+  if (results[0]?.communityId) return [results[0], builtin, ...results.slice(1)];
+  return [builtin, ...results];
 }
 
 /**

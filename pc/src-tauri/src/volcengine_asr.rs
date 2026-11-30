@@ -12,16 +12,16 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::env;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs;
 use std::io::{Read, Write};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -38,9 +38,9 @@ pub const DEFAULT_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
 const KEYRING_SERVICE: &str = "claw-pet-manager";
 #[cfg(windows)]
 const KEYRING_USER: &str = "volcengine-device-asr";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const MACOS_CONFIG_FILE_NAME: &str = "volcengine-device-asr.json";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 static MACOS_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const FINAL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -1179,16 +1179,16 @@ fn saved_runtime_config(stored: Option<StoredSpeechSettings>) -> Result<RuntimeA
     Err("未配置火山引擎语音识别 API Key".to_string())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn configure_storage_dir(path: PathBuf) -> Result<(), String> {
     match MACOS_CONFIG_DIR.set(path.clone()) {
         Ok(()) => Ok(()),
         Err(_) if MACOS_CONFIG_DIR.get() == Some(&path) => Ok(()),
-        Err(_) => Err("macOS ASR 本地配置目录已初始化为其他路径".to_string()),
+        Err(_) => Err("ASR 本地配置目录已初始化为其他路径".to_string()),
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(test, not(any(target_os = "macos", target_os = "linux"))))]
 pub fn configure_storage_dir(_path: std::path::PathBuf) -> Result<(), String> {
     Ok(())
 }
@@ -1210,12 +1210,12 @@ pub(crate) fn read_legacy_config() -> Result<Option<StoredSpeechSettings>, Strin
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn read_legacy_config() -> Result<Option<StoredSpeechSettings>, String> {
     read_macos_config_file(&macos_config_path()?)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn read_legacy_config() -> Result<Option<StoredSpeechSettings>, String> {
     Ok(None)
 }
@@ -1229,36 +1229,36 @@ fn write_stored_config(config: &StoredSpeechSettings) -> Result<(), String> {
         .map_err(|_| format!("[CREDENTIALS] 无法写入{}", credential_store_label()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn write_stored_config(config: &StoredSpeechSettings) -> Result<(), String> {
     write_macos_config_file(&macos_config_path()?, config)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn write_stored_config(_config: &StoredSpeechSettings) -> Result<(), String> {
     Err("当前平台仅支持通过环境变量配置火山引擎 ASR".to_string())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn macos_config_path() -> Result<PathBuf, String> {
     MACOS_CONFIG_DIR
         .get()
         .map(|directory| directory.join(MACOS_CONFIG_FILE_NAME))
-        .ok_or_else(|| "macOS ASR 本地配置目录尚未初始化".to_string())
+        .ok_or_else(|| "ASR 本地配置目录尚未初始化".to_string())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn prepare_private_directory(directory: &Path) -> Result<(), String> {
     fs::create_dir_all(directory).map_err(|_| "[CREDENTIALS] 无法创建 ASR 配置目录，请检查写入权限")?;
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
         .map_err(|_| "[CREDENTIALS] 无法保护 ASR 配置目录，请检查文件权限".into())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_macos_config_file(path: &Path) -> Result<Option<StoredSpeechSettings>, String> {
     let directory = path
         .parent()
-        .ok_or_else(|| "macOS ASR 本地配置路径缺少父目录".to_string())?;
+        .ok_or_else(|| "ASR 本地配置路径缺少父目录".to_string())?;
     prepare_private_directory(directory)?;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -1276,11 +1276,11 @@ fn read_macos_config_file(path: &Path) -> Result<Option<StoredSpeechSettings>, S
         .map_err(|_| "[CREDENTIALS] ASR 本地配置损坏，请保留原文件".to_owned())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn write_macos_config_file(path: &Path, config: &StoredSpeechSettings) -> Result<(), String> {
     let directory = path
         .parent()
-        .ok_or_else(|| "macOS ASR 本地配置路径缺少父目录".to_string())?;
+        .ok_or_else(|| "ASR 本地配置路径缺少父目录".to_string())?;
     prepare_private_directory(directory)?;
 
     let value = serde_json::to_vec(config)
@@ -1298,12 +1298,12 @@ fn credential_source_name() -> &'static str {
     "windows-credential-manager"
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn credential_source_name() -> &'static str {
-    "macos-private-file"
+    if cfg!(target_os = "linux") { "linux-private-file" } else { "macos-private-file" }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn credential_source_name() -> &'static str {
     "environment"
 }
@@ -2384,7 +2384,7 @@ mod tests {
         assert_eq!(stored.profile("volcengine").unwrap().api_key, "volcano-fixture");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn macos_private_file_round_trip_is_owner_only() {
         let temp = tempfile::tempdir().unwrap();
@@ -2415,7 +2415,7 @@ mod tests {
         assert_eq!(actual.resource_id, expected.resource_id);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn macos_private_file_does_not_follow_symlinks() {
         use std::os::unix::fs::symlink;

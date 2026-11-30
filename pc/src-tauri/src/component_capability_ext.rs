@@ -449,12 +449,7 @@ fn ffmpeg_wav_to_pcm(ffmpeg: &str, input: &Path) -> Result<Vec<i16>, String> {
     Ok(bytes.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect())
 }
 fn ffmpeg_clip(ffmpeg: &str, input: &Path, width: u16, height: u16) -> Result<Vec<u8>, String> {
-    if !cfg!(any(target_os = "macos", windows)) { return Err("unsupported system H.264 encoder platform".into()); }
-    // Select the same system encoder without the shared unbounded -encoders probe.
-    #[cfg(target_os = "macos")]
-    let encoder = crate::codex_import::PlatformH264Encoder::VideoToolbox;
-    #[cfg(not(target_os = "macos"))]
-    let encoder = crate::codex_import::PlatformH264Encoder::MediaFoundation;
+    let encoder = crate::codex_import::expected_platform_h264_encoder()?;
     let mut args = vec!["-max_alloc".into(), "16777216".into(), "-threads".into(), "1".into(), "-y".into(), "-v".into(), "error".into(), "-nostdin".into(), "-t".into(), "5".into(), "-i".into(), input.display().to_string(),
         "-vf".into(), format!("fps={CLIP_FPS},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"),
         "-frames:v".into(), CLIP_MAX_FRAMES.to_string(), "-an".into(), "-c:v".into(), encoder.codec_name().into(), "-profile:v".into(), encoder.profile_value().into(),
