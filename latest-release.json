@@ -84,6 +84,12 @@
       "role": "windows",
       "bytes": 150840431,
       "sha256": "d3c410c2e77c3215cae23f98026a94d1f80ce2fc985794efa1e806dc6e845e04"
+    },
+    {
+      "file": "HachimiDock_0.1.273_linux-amd64.deb",
+      "role": "linux-amd64",
+      "bytes": 184625858,
+      "sha256": "a73703f295e6b302197315ce79f303cf5db7d5b71cd2b463d0f835c86bb95218"
     }
   ],
   "releaseUrl": "https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.273"

@@ -45,6 +45,7 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 | --- | --- | --- |
 | Windows x64 | **0.1.273** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.273/HachimiDock_0.1.273_Windows-x64-setup.exe) |
 | macOS Apple silicon | **0.1.273** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.273/HachimiDock_0.1.273_macOS-arm64.dmg) |
+| Ubuntu 24.04 x86_64 | **0.1.273** | [下载 DEB 安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.273/HachimiDock_0.1.273_linux-amd64.deb) |
 | 配套设备固件 | **0.7.128-p4-r317 / R317** | 客户端内置 OTA · [完整烧录包](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.273) |
 
 最多可跟随三个 Agent。宠物主屏上左右拨动摇杆可切换当前 Agent，上下拨动可查看会话气泡。各 Agent 共用当前桌宠形象。
@@ -55,7 +56,7 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 
 完整烧录包用于新设备或恢复出厂，会清除设置、形象和组件；请同时核对板型和芯片修订版，WiFi6 与 Pico、v1 与 v3 不可混刷。日常升级优先使用客户端内置 OTA。
 
-当前预编译客户端支持 Apple silicon Mac 和 Windows x64；不提供 Intel Mac 或 Linux 安装包。macOS 包使用 Developer ID 签名并通过 Apple 公证；Windows 安装器未做 Authenticode 签名。发行包不内置服务 Key。公开源码与安装包的关系见下方“源码与发布对应关系”；[PC 构建](pc/README.md)和[固件构建](firmware/BUILD.md)文档以当前公开源码为准。
+当前预编译客户端支持 Apple silicon Mac、Windows x64 和 Ubuntu 24.04 x86_64。macOS 包使用 Developer ID 签名并通过 Apple 公证；Windows 安装器未做 Authenticode 签名。发行包不内置服务 Key。公开源码与安装包的关系见下方“源码与发布对应关系”；[PC 构建](pc/README.md)和[固件构建](firmware/BUILD.md)文档以当前公开源码为准。
 
 ### 按板型和芯片修订版下载完整烧录包
 

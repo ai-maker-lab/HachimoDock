@@ -16,17 +16,18 @@ The installed app is named **HachimiDock**. Developer documentation may also cal
 | --- | --- | --- |
 | Windows x64 | **0.1.273** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.273/HachimiDock_0.1.273_Windows-x64-setup.exe) |
 | macOS (Apple silicon) | **0.1.273** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.273/HachimiDock_0.1.273_macOS-arm64.dmg) |
+| Ubuntu 24.04 x86_64 | **0.1.273** | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.273/HachimiDock_0.1.273_linux-amd64.deb) |
 | Device firmware | **0.7.128-p4-r317 / R317** | OTA included in the desktop client · [Factory kits](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.273) |
 
 Follow up to three Agents with one pet. On the pet screen, move the joystick left or right to switch Agents and up or down to browse session bubbles.
 
 The desktop client adds Doubao Work, TRAE and Kiro following, community appearances, and read-only Agent usage for PetUI components. R317 updates the live-conversation audio path.
 
-See the [0.1.273 release notes](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.273). Both installers include R317 OTA firmware for WiFi6 and Pico boards with v1 and v3 chips. Devices already running the matching R317 image only need the desktop update. After Wi-Fi pairing, the device can disconnect from the computer's USB data connection; it still needs power, and desktop-assisted features still require the client to run. Pico firmware does not include Wi-Fi or Bluetooth. Verify downloads against the SHA-256 shown on the release page.
+See the [0.1.273 release notes](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.273). The installers include R317 OTA firmware for WiFi6 and Pico boards with v1 and v3 chips. Devices already running the matching R317 image only need the desktop update. After Wi-Fi pairing, the device can disconnect from the computer's USB data connection; it still needs power, and desktop-assisted features still require the client to run. Pico firmware does not include Wi-Fi or Bluetooth. Verify downloads against the SHA-256 shown on the release page.
 
 Complete flashing kits are for first installation or factory recovery and erase settings, appearances and components. Match both board model and chip revision; WiFi6 and Pico, and v1 and v3, are not interchangeable. For routine upgrades, use the built-in OTA updater.
 
-Prebuilt installers support Apple silicon Macs and Windows x64. The Mac package is Developer ID signed and Apple notarized; the Windows installer is not Authenticode signed. No service API keys are bundled. See “Source and release provenance” below for the relationship between public source and installers. See [firmware build and flashing](firmware/BUILD.md).
+Prebuilt installers support Apple silicon Macs, Windows x64, and Ubuntu 24.04 x86_64. The Mac package is Developer ID signed and Apple notarized; the Windows installer is not Authenticode signed. No service API keys are bundled. See “Source and release provenance” below for the relationship between public source and installers. See [firmware build and flashing](firmware/BUILD.md).
 
 ### Complete flashing kits
 

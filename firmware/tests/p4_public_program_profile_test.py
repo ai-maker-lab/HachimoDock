@@ -109,9 +109,18 @@ def test_public_candidate_rides_the_verified_chain_and_undefines_only_the_unadmi
     assert service['build_flags'].split()==['${env:esp32_p4_program_public_candidate.build_flags}','-DPET_SERVICE_BRIDGE_ENABLED=1','-DPET_HOST_COLLECTION_ENABLED=1']
     ordinary=config['env:esp32_p4_evboard'].get('build_flags','')
     assert '-DPET_SERVICE_BRIDGE_ENABLED=1' not in ordinary
-    # The v3 chip-family twin only changes platform / chip family / clock (as esp32_p4_evboard_v3 does); same source, flags, label.
+    # The v3 audio library uses the wrapped copy routine on both board families.
     v3=config[PUBLIC_V3];assert v3['extends']==PUBLIC and v3['custom_p4_chip_family']=='v3' and '55.03.38-1' in v3['platform'] and v3['board_build.f_cpu']=='400000000L'
-    assert set(v3.keys())-set(config['DEFAULT'].keys())<={'extends','platform','custom_p4_chip_family','board_build.f_cpu'}
+    assert set(v3.keys()) - set(config['DEFAULT']) == {
+        'extends', 'platform', 'custom_p4_chip_family', 'board_build.f_cpu', 'build_flags',
+    }
+    assert v3['build_flags'].split() == [
+        '${env:esp32_p4_program_public_candidate.build_flags}',
+        '-Wl,--wrap=dl_esp32p4_sr_memcpy',
+    ]
+    for board in ('esp32_p4_wifi6_system_settings', 'esp32_p4_pico'):
+        assert config[f'env:{board}_v3']['build_flags'].split()[0] == '${' + PUBLIC_V3 + '.build_flags}'
+        assert config[f'env:{board}_v1']['build_flags'].split()[0] == '${' + PUBLIC + '.build_flags}'
     assert (ROOT/'sdkconfig.esp32_p4_program_public_candidate_v3').read_bytes()==(ROOT/'sdkconfig.esp32_p4_evboard_v3').read_bytes()
     # The bundled desktop firmware must carry this label: CMake PROJECT_VER and the evboard label equal the candidate's.
     cmake=(ROOT/'CMakeLists.txt').read_text();assert 'set(PROJECT_VER "'+release+'")' in cmake
