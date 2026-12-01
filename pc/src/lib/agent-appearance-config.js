@@ -44,6 +44,7 @@ const AGENT_OPTIONS = [
     label: "Claude",
     detail: "Claude 客户端与本地 CLI 渠道",
   },
+  { id: "rex", label: "Rex", detail: "跟随终端程序上报的工作、等待输入和完成状态" },
   { id: "doubao-work", label: "豆包工作", detail: "跟随当前工作会话，长按 1 键向对话输入语音" },
   { id: "trae", label: "TRAE", detail: "跟随 TRAE 会话与工具状态，长按 1 键向聊天框输入语音" },
   {

@@ -35,7 +35,7 @@ const SPEECH_EXPIRES_MS = 30000;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const STATUS_VALUES = new Set(["idle", "working", "speaking", "done", "reply_complete", "error", "waiting_user", "sleeping"]);
 const LEGACY_WORKING_STATUS_VALUES = new Set(["thinking", "tool_running"]);
-const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy", "devin", "deepseek-harness"];
+const KNOWN_AGENT_SOURCES = ["rex", "codex", "claude-code", "openclaw", "mimocode", "workbuddy", "devin", "deepseek-harness"];
 
 function requireOptional(name) {
   try {
@@ -2564,6 +2564,12 @@ async function main() {
     ? startClaudeLogMonitor({ publisher, metricsTracker, includeRaw: config.includeRaw })
     : { stop() {} };
 
+  const rexMonitor = require("../../../agents/rex-monitor").startRexMonitor({
+    enabled: [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("rex"),
+    onState: payload => publisher.publishSource(enrichPayloadMetrics(metricsTracker, {
+      ...payload, ts: nowIso(), tsMs: Date.now(),
+    }), { sourceOnly: true }),
+  });
   const doubaoMonitor = require("../../../agents/doubao-work-monitor").startDoubaoWorkMonitor({
     enabled: [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("doubao-work"),
     onState: payload => publishClawdState({ publisher, metricsTracker, channel:"doubao-work" }, payload),
@@ -2723,6 +2729,7 @@ async function main() {
     if (openclawStatus) openclawStatus.stop();
     codexMonitor.stop();
     claudeLogMonitor.stop();
+    rexMonitor.stop();
     doubaoMonitor.stop();
     mimoDesktopMonitor.stop();
     antigravityMonitor.stop();
