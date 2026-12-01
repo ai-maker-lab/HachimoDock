@@ -31,16 +31,16 @@ Prebuilt installers support Apple silicon Macs, Windows x64, and Ubuntu 24.04 x8
 
 ### Complete flashing kits
 
-Download the matching kit below from the [R318 release](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.274) for first installation or factory recovery. Then upgrade to R321 in the latest desktop client.
+For first installation or factory recovery, download the R321 factory kit that matches your board and chip revision.
 
 **For your first flash, we recommend using an AI tool such as ChatGPT or WorkBuddy to guide you.** Download and unzip the kit for your board, share its `README-FLASHING-CN.md` with the tool, and tell it your operating system and board model. For example, ask “Can you help me check that this kit matches my connected board, walk me through the first flash, and verify the result?”
 
-| Board | Chip revision | R318 factory kit |
+| Board | Chip revision | R321 factory kit |
 | --- | --- | --- |
-| WiFi6 | v1 | `HachimiDock_0.1.274_wifi6-v1_FULL-FACTORY.zip` |
-| WiFi6 | v3 | `HachimiDock_0.1.274_wifi6-v3_FULL-FACTORY.zip` |
-| Pico | v1 | `HachimiDock_0.1.274_pico-v1_FULL-FACTORY.zip` |
-| Pico | v3 | `HachimiDock_0.1.274_pico-v3_FULL-FACTORY.zip` |
+| WiFi6 | v1 | [Download WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_wifi6-v1_FULL-FACTORY.zip) |
+| WiFi6 | v3 | [Download WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_wifi6-v3_FULL-FACTORY.zip) |
+| Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_pico-v1_FULL-FACTORY.zip) |
+| Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_pico-v3_FULL-FACTORY.zip) |
 
 ## What you can do
 

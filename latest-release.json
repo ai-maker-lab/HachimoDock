@@ -72,6 +72,30 @@
       "role": "firmware-ota",
       "bytes": 7874165,
       "sha256": "4b91012742f26ee8dde3785bf1aeb41afdd1ea491ef1925b968555c9a382005a"
+    },
+    {
+      "file": "HachimiDock_0.1.282_wifi6-v1_FULL-FACTORY.zip",
+      "role": "factory-v1",
+      "bytes": 28506353,
+      "sha256": "2e5982ef94c4f8191195eb0c3effb2da5e3bc874e1049217b52c15b0f20e3b99"
+    },
+    {
+      "file": "HachimiDock_0.1.282_wifi6-v3_FULL-FACTORY.zip",
+      "role": "factory-v3",
+      "bytes": 28490123,
+      "sha256": "b88ff6cf532a7af050e059c674cff1f1f5d4ccac556c56f3ce669ba0ec811e27"
+    },
+    {
+      "file": "HachimiDock_0.1.282_pico-v1_FULL-FACTORY.zip",
+      "role": "factory-v1-pico",
+      "bytes": 27749322,
+      "sha256": "8a048189666ace4d7174e2ed7ceaa5a7ebf0e8c4ee93ee76a992c7fa09d98c64"
+    },
+    {
+      "file": "HachimiDock_0.1.282_pico-v3_FULL-FACTORY.zip",
+      "role": "factory-v3-pico",
+      "bytes": 27763015,
+      "sha256": "daa4a54a54bff0935a89e70fec047d80fc914559e7cf805c456fc348fc64a551"
     }
   ],
   "releaseUrl": "https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.282"

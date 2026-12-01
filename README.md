@@ -60,16 +60,16 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 
 ### 按板型和芯片修订版下载完整烧录包
 
-首次烧录或恢复出厂请在 [R318 发布页](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.274) 下载下表对应的完整烧录包。完成后可在最新版客户端升级到 R321。
+首次烧录或恢复出厂，请下载下表中与你的板型和芯片修订版对应的 R321 完整烧录包。
 
 **第一次烧录，建议直接用 ChatGPT、WorkBuddy 等 AI 工具协助。** 下载并解压下表中与设备匹配的完整包，把包内的 `README-FLASHING-CN.md` 交给工具，并告诉它你的电脑系统和板型。可以这样问：「请先帮我核对连接的设备和固件包是否匹配，再按这份说明带我完成首次烧录，并检查写入结果。」
 
-| 板型 | 芯片修订版 | R318 完整烧录包 |
+| 板型 | 芯片修订版 | R321 完整烧录包 |
 | --- | --- | --- |
-| WiFi6 | v1 | `HachimiDock_0.1.274_wifi6-v1_FULL-FACTORY.zip` |
-| WiFi6 | v3 | `HachimiDock_0.1.274_wifi6-v3_FULL-FACTORY.zip` |
-| Pico | v1 | `HachimiDock_0.1.274_pico-v1_FULL-FACTORY.zip` |
-| Pico | v3 | `HachimiDock_0.1.274_pico-v3_FULL-FACTORY.zip` |
+| WiFi6 | v1 | [下载 WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_wifi6-v1_FULL-FACTORY.zip) |
+| WiFi6 | v3 | [下载 WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_wifi6-v3_FULL-FACTORY.zip) |
+| Pico | v1 | [下载 Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_pico-v1_FULL-FACTORY.zip) |
+| Pico | v3 | [下载 Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_pico-v3_FULL-FACTORY.zip) |
 
 ## 你可以用它做什么
 
@@ -151,7 +151,7 @@ macOS 安装受阻时，先检查下载来源和校验值，再按系统“隐�
 
 ### 新设备或恢复出厂
 
-[v0.1.274 Release](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.274) 提供 WiFi6、Pico 两种底板各自的 v1 和 v3 完整烧录包。包内包含 Bootloader、应用固件、形象、组件及双平台烧录工具。请同时核对板型和实际芯片修订版；微雪 ESP32-P4-WIFI6-M 的 M 不代表芯片版本。同一芯片的固件由 Windows/macOS 共用。完整镜像会覆盖设备现有数据。
+[v0.1.282 Release](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.282) 提供 WiFi6、Pico 两种底板各自的 v1 和 v3 完整烧录包。包内包含 Bootloader、应用固件、形象、组件及双平台烧录工具。请同时核对板型和实际芯片修订版；微雪 ESP32-P4-WIFI6-M 的 M 不代表芯片版本。同一芯片的固件由 Windows/macOS 共用。完整镜像会覆盖设备现有数据。
 
 **v1 与 v3 烧录包不可互刷，具体版本可以咨询客服进行确认。** 包内脚本需要 Python 3.10+，自动安装 esptool **5.4.0**。屏幕连接 **DSI**，不是 CSI；请断电后插拔排线。详细版本和步骤见 [固件构建与烧录指南](firmware/BUILD.md)。
 
