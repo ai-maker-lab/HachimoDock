@@ -10545,7 +10545,14 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
   catalog_index = catalog_find(next_catalog, next_count, widget_id);
   if (catalog_index < 0) {
     widget_install_stage_reset();
-  g_image_used=0;g_image_next=0;g_image_id[0]=0;
+    g_image_used=0;g_image_next=0;g_image_id[0]=0;
+    if (preserve_save) return true;
+    if (!pet_storage_scope_unlock(&storage) ||
+        !pet_app_store_forget_with_lease(widget_id,g_storage_resource_lease) ||
+        !pet_p4_wasm_forget_save(widget_id)) {
+      set_error(error,error_size,"component removed; private save cleanup failed; retry removal");
+      return false;
+    }
     return true;
   }
   removed_slot = next_catalog[catalog_index].slot;
@@ -10727,6 +10734,10 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
     (void)pet_file_cleanup_prepare(&cleanup,"/spiffs",targets+begin,count,cleanup_guard(&cleanup_sequence));
     for(size_t target=0;package_cleanup_ok&&target<count;target++)
       package_cleanup_ok=storage_work_current()&&pet_file_cleanup_remove_at(&cleanup,target);
+  }
+  if (!preserve_save && !pet_p4_wasm_forget_save(widget_id)) {
+    set_error(error,error_size,"component removed; WASM save cleanup failed; retry removal");
+    return false;
   }
   if (!package_cleanup_ok) {
     ESP_LOGW(TAG, "component id=%s removed; staging cleanup was incomplete", widget_id);

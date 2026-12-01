@@ -25,7 +25,7 @@ export default function LanAgentSessionFeed({ agentId, usbConnected }) {
     };
   }, []);
 
-  const followedAgent = paired && !usbConnected ? agentId || "codex" : "";
+  const followedAgent = paired && !usbConnected ? agentId || "" : "";
   const feed = useAgentSessionFeed({
     agentId: followedAgent,
     displayEnabled: true,

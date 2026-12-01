@@ -478,8 +478,18 @@ fn reconnect_usb_serial_to_expected_board(
 /// Build a reqwest blocking client that is *immune* to system / shell HTTP
 /// proxy env vars (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, …).
 ///
-/// Requests to the bridge sidecar and the device's setup access point
-/// use direct connections so a system or shell proxy cannot intercept them.
+/// HTTP routed through this helper is exclusively loopback or LAN
+/// (`127.0.0.1:23333` to the bridge sidecar, `192.168.44.1:80` to the
+/// board's AP-mode HTTP server). `reqwest`'s default behaviour is to
+/// honour `ALL_PROXY` regardless, and its `NO_PROXY` parser is stricter
+/// than curl's — so a developer who runs a SOCKS/HTTP proxy in their
+/// shell (e.g. `ALL_PROXY=http://127.0.0.1:63762`) ends up routing
+/// loopback-to-loopback traffic through the proxy, which then refuses
+/// to relay it back into 127.0.0.1 and we surface "error sending
+/// request for url …". The user-visible symptom looked like the bridge
+/// was down, when in fact only the HTTP transport was misrouted.
+///
+/// We never want to proxy these calls; force `.no_proxy()` everywhere.
 fn lan_http_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .no_proxy()
@@ -502,7 +512,7 @@ fn resolve_usb_inject_agent_id() -> String {
                 .iter()
                 .find_map(|agent| normalize_agent_id(agent))
         })
-        .unwrap_or_else(|| "codex".to_string())
+        .unwrap_or_default()
 }
 
 fn extract_usb_voice_input_text(payload: &serde_json::Value) -> Option<String> {
@@ -1158,23 +1168,17 @@ fn register_device_voice_writer_startup(context: &Arc<DeviceVoiceContext>)
 
 fn device_voice_target_snapshot(board_device_id: &str) -> P4SessionBinding {
     let board_device_id = board_device_id.trim();
+    let agent_id = resolve_usb_inject_agent_id();
     if let Ok(binding) = p4_session_binding().lock() {
-        if !board_device_id.is_empty()
-            && binding.board_device_id == board_device_id
-            && !binding.agent_id.is_empty()
+        if !board_device_id.is_empty() && binding.board_device_id == board_device_id
+            && !agent_id.is_empty() && binding.agent_id == agent_id
         {
             return binding.clone();
         }
     }
-    let (agent_id, session_id) = resolve_usb_inject_target(board_device_id);
     P4SessionBinding {
         board_device_id: board_device_id.to_string(),
         agent_id,
-        session_id: if session_id == "auto" {
-            String::new()
-        } else {
-            session_id
-        },
         session_title: String::new(),
         ..P4SessionBinding::default()
     }
@@ -2524,6 +2528,10 @@ fn start_device_voice_context(
         #[cfg(target_os = "macos")]
         focused_text_target: Mutex::new(None),
     });
+    if context.target.agent_id.is_empty() {
+        fail_device_voice_context(&context, "暂无可跟随的 Agent，请在客户端检测并选择 Agent 后再试。");
+        return;
+    }
     // The desktop task gate can include a slow release acknowledgement.
     // A USB receive callback must reject this new capture rather than wait.
     let composer_gate = match desktop_agent::try_composer_gate() {
@@ -3203,15 +3211,13 @@ fn usb_session_binding_allows(
 }
 
 fn resolve_usb_inject_target(board_device_id: &str) -> (String, String) {
+    let selected = resolve_usb_inject_agent_id();
     if let Some(binding) = p4_session_binding_for_board(board_device_id) {
-        // A board connection can publish a binding row before the agent sync
-        // fills agentId. An empty agent here used to produce an untargeted
-        // device-voice context, so fall back to the selected bridge agent.
-        if !binding.agent_id.trim().is_empty() {
-            return (binding.agent_id, binding.session_id);
+        if binding.agent_id == selected {
+            return (selected, binding.session_id);
         }
     }
-    (resolve_usb_inject_agent_id(), "auto".to_string())
+    (selected, "auto".to_string())
 }
 
 fn pc_audio_binding_matches(board_device_id: &str, generation: u64) -> bool {
@@ -3502,6 +3508,9 @@ fn forward_usb_agent_input_to_bridge(
         .unwrap_or_default()
         .to_string();
     let agent_id = agent_id.trim().to_string();
+    if agent_id.is_empty() {
+        return Err("暂无可跟随的 Agent，请在客户端检测并选择 Agent 后再试。".into());
+    }
     let session_id = if session_id.trim().is_empty() {
         "auto".to_string()
     } else {
@@ -4846,20 +4855,13 @@ fn save_device_binding(binding: DeviceBinding) -> Result<Vec<DeviceBinding>, Str
     // can start the bridge without manual setup.
     let _profile_gate = bridge_profile_write_gate().lock().map_err(|_| "profile update unavailable".to_string())?;
     let config_path = get_bridge_profile_path()?;
-    if !config_path.exists() {
-        let profile = BridgeProfileFile {
-            version: 1,
-            updated_at: current_timestamp_ms(),
-            desktop_device_id,
-            mqtt_url: default_mqtt_url(),
-            mqtt_namespace: DEFAULT_NAMESPACE.to_string(),
-            mqtt_username: default_mqtt_username(),
-            mqtt_password: default_mqtt_password(),
-            pet_channel_id: DEFAULT_PET_CHANNEL_ID.to_string(),
-            enabled_agents: Vec::new(),
-            selected_agent_id: String::new(),
-            dsh_approval_timeout_ms: None,
-        };
+    let mut profile = read_bridge_profile(&config_path)?.unwrap_or_default();
+    if profile.desktop_device_id.trim().is_empty() {
+        // First-run Agent scanning can save a selection before the first USB binding.
+        profile.desktop_device_id = desktop_device_id;
+        profile.version = 1;
+        profile.updated_at = current_timestamp_ms();
+        profile = apply_bridge_profile_defaults(normalize_bridge_profile(profile));
         let profile_payload = serde_json::to_vec_pretty(&profile).map_err(|e| e.to_string())?;
         write_private_file(&config_path, &profile_payload)?;
     }
@@ -6177,9 +6179,24 @@ fn require_idle_agent_switch(board: Option<&str>) -> Result<(), String> {
 }
 
 fn write_agent_selection(input: AgentSelectionInput) -> Result<AgentSelectionResponse, String> {
+    persist_agent_selection(input, false)
+}
+
+fn persist_agent_selection(input: AgentSelectionInput, only_if_unset: bool) -> Result<AgentSelectionResponse, String> {
     let _profile_gate = bridge_profile_write_gate().lock().map_err(|_| "profile update unavailable".to_string())?;
     let config_path = get_bridge_profile_path()?;
     let mut profile = read_bridge_profile(&config_path)?.unwrap_or_default();
+    if only_if_unset {
+        profile = normalize_bridge_profile(profile);
+        if !profile.selected_agent_id.is_empty() {
+            return Ok(AgentSelectionResponse {
+                enabled_agents: profile.enabled_agents,
+                selected_agent_id: profile.selected_agent_id,
+                has_saved_selection: true,
+                config_path: config_path.display().to_string(),
+            });
+        }
+    }
     profile.version = 1;
     profile.updated_at = current_timestamp_ms();
     let selected = input.selected_agent_id.as_deref().unwrap_or("");
@@ -6208,8 +6225,9 @@ fn write_agent_selection(input: AgentSelectionInput) -> Result<AgentSelectionRes
 #[tauri::command]
 fn save_agent_selection(
     input: AgentSelectionInput,
+    only_if_unset: Option<bool>,
 ) -> Result<AgentSelectionResponse, String> {
-    write_agent_selection(input)
+    persist_agent_selection(input, only_if_unset.unwrap_or(false))
 }
 
 fn bridge_runtime_lifecycle_lock() -> &'static Mutex<()> {
@@ -8717,6 +8735,53 @@ async fn usb_get_status(
 }
 
 #[cfg(target_os = "macos")]
+fn desktop_ble_target_file() -> Result<PathBuf,String> {
+    Ok(get_home_dir()?.join(".claw-pet/ble-data-board"))
+}
+
+#[cfg(target_os = "macos")]
+fn valid_ble_target(value: &str) -> bool {
+    value.len() == 15 && value.starts_with("p4-") && value[3..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_ble_target() -> Option<String> {
+    std::fs::read_to_string(desktop_ble_target_file().ok()?).ok().filter(|s| valid_ble_target(s))
+}
+
+#[tauri::command]
+fn desktop_ble_setting(app: tauri::AppHandle, usb: tauri::State<'_,usb_serial::UsbSerialManager>,
+                       board: Option<String>, enabled: Option<bool>) -> Result<serde_json::Value,String> {
+    #[cfg(target_os = "macos")]
+    {
+        static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = UPDATE.lock().map_err(|_| "蓝牙设置繁忙")?;
+        let mut target = desktop_ble_target();
+        if let Some(on) = enabled {
+            let id = board.as_deref().filter(|s|valid_ble_target(s)).ok_or("请先选择设备")?;
+            if !on && target.as_deref().is_some_and(|current| current != id) {
+                return Err("当前蓝牙设备已变化，请重新读取。".into());
+            }
+            target = on.then(|| id.to_owned());
+            let path = desktop_ble_target_file()?;
+            let parent = path.parent().ok_or("无法保存蓝牙设置")?;
+            ensure_private_directory(parent)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
+            std::io::Write::write_all(&mut file,target.as_deref().unwrap_or("").as_bytes()).map_err(|e|e.to_string())?;
+            file.persist(path).map_err(|e|e.to_string())?;
+            if on && BLE_TRANSPORT.get().is_none() {
+                start_ble_transport(app, usb.inner().clone());
+            }
+            if let Some(link) = BLE_TRANSPORT.get() { link.set_target(target.clone()); }
+        }
+        let connected = BLE_TRANSPORT.get().is_some_and(|t| t.status().secure_bonded) && target.is_some();
+        Ok(serde_json::json!({"supported":true,"target":target,"connected":connected}))
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = (app,usb,board,enabled); Ok(serde_json::json!({"supported":false})) }
+}
+
+#[cfg(target_os = "macos")]
 static BLE_TRANSPORT: OnceLock<Arc<ble_transport::imp::BleTransport>> = OnceLock::new();
 #[cfg(target_os = "macos")]
 static LAST_BLE_BIND_AT_MS: AtomicU64 = AtomicU64::new(0);
@@ -8725,7 +8790,7 @@ const BLE_BIND_RETRY_MS: u64 = 3_000;
 
 #[cfg(target_os = "macos")]
 fn send_ble_bind_for_generation(usb: &usb_serial::UsbSerialManager, generation: u64) {
-    if usb.status().connected || generation == 0 {
+    if usb.status().connected || usb.prefers_wifi() || generation == 0 {
         return;
     }
     let desktop_id = sync_usb_desktop_device_id(usb).unwrap_or_default();
@@ -8743,7 +8808,7 @@ fn send_ble_bind_for_generation(usb: &usb_serial::UsbSerialManager, generation: 
 
 #[cfg(target_os = "macos")]
 fn ensure_ble_bind_when_usb_idle(usb: &usb_serial::UsbSerialManager, now_ms: u64) {
-    if usb.status().connected {
+    if usb.status().connected || usb.prefers_wifi() {
         return;
     }
     if let Some(t) = BLE_TRANSPORT.get() {
@@ -11529,11 +11594,21 @@ async fn stock_widget_add(app: tauri::AppHandle) -> Result<component_library::Co
         .await.map_err(|e| e.to_string())?
 }
 
-/// Return the latest published version of each formal local component.
+/// Run a community operation and optionally report received media bytes to its caller.
 #[tauri::command]
-async fn community_request(input: community::CommunityInput) -> Result<serde_json::Value, String> {
+async fn community_request(
+    webview: tauri::Webview,
+    input: community::CommunityInput,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Result<serde_json::Value, String> {
     let home = get_home_dir()?;
-    tauri::async_runtime::spawn_blocking(move || community::execute(&home, input))
+    let channel = progress.map(|id| id.channel_on(webview));
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = |received, total| {
+            if let Some(channel) = &channel { let _ = channel.send((received, total)); }
+        };
+        community::execute(&home, input, channel.as_ref().map(|_| &report as &dyn Fn(u64, Option<u64>)))
+    })
         .await.map_err(|_| "社区操作未完成，请刷新核对结果".to_string())?
 }
 
@@ -12128,37 +12203,8 @@ fn usb_state_source_from_file_stem(raw_source: &str) -> String {
     normalize_agent_id(source).unwrap_or_else(|| source.to_string())
 }
 
-fn load_enabled_agents_filter_for_usb() -> std::collections::HashSet<String> {
-    if let Ok(config_path) = get_bridge_profile_path() {
-        if let Ok(Some(profile)) = read_bridge_profile(&config_path) {
-            let normalized = apply_bridge_profile_defaults(normalize_bridge_profile(profile));
-            return normalized
-                .enabled_agents
-                .into_iter()
-                .filter_map(|id| normalize_agent_id(&id))
-                .collect();
-        }
-    }
-    std::collections::HashSet::new()
-}
-
-fn load_selected_agent_for_usb() -> Option<String> {
-    get_bridge_profile_path()
-        .ok()
-        .and_then(|path| read_bridge_profile(&path).ok().flatten())
-        .map(|profile| apply_bridge_profile_defaults(normalize_bridge_profile(profile)))
-        .and_then(|profile| normalize_agent_id(&profile.selected_agent_id))
-}
-
-fn usb_source_allowed_by_follow(
-    source: &str,
-    selected_agent: &Option<String>,
-    enabled_agents: &HashSet<String>,
-) -> bool {
-    if let Some(selected) = selected_agent {
-        return source == selected;
-    }
-    source != "antigravity" && (enabled_agents.is_empty() || enabled_agents.contains(source))
+fn usb_source_allowed_by_follow(source: &str, selected_agent: &Option<String>) -> bool {
+    selected_agent.as_deref() == Some(source)
 }
 
 fn score_usb_state(state: &str) -> i32 {
@@ -12303,8 +12349,8 @@ fn pick_best_bridge_state(exclude_speaking:bool, allows:impl Fn(&str,&serde_json
         .map(PathBuf::from)
         .unwrap_or_else(|_| env::temp_dir());
     let state_dir = tmp.join("pet-manager-bridge-state");
-    let enabled_agents = load_enabled_agents_filter_for_usb();
-    let selected_agent = load_selected_agent_for_usb();
+    let selected_agent = normalize_agent_id(&resolve_usb_inject_agent_id());
+    selected_agent.as_ref()?;
     let now_ms = current_timestamp_ms();
     let paths = recent_bridge_json_paths(&state_dir, now_ms);
 
@@ -12320,7 +12366,7 @@ fn pick_best_bridge_state(exclude_speaking:bool, allows:impl Fn(&str,&serde_json
             None => continue,
         };
         let source = usb_state_source_from_file_stem(raw_source);
-        if !usb_source_allowed_by_follow(&source, &selected_agent, &enabled_agents) {
+        if !usb_source_allowed_by_follow(&source, &selected_agent) {
             continue;
         }
 
@@ -12442,7 +12488,10 @@ fn replay_usb_active_state(usb_manager: &usb_serial::UsbSerialManager, owner: &u
         return Ok(());
     }
     let board_device_id = &owner.board_device_id;
+    let selected_agent = resolve_usb_inject_agent_id();
+    if selected_agent.is_empty() { return Ok(()); }
     let cached = usb_replay::load(owner).filter(|(source, payload)|
+        source == &selected_agent &&
         (!owner.runtime.eq_ignore_ascii_case("esp-p4")
             || usb_manager.session_follow_target_is_current(board_device_id, &owner.connection_id, source))
             && usb_session_binding_allows(board_device_id, source, payload));
@@ -12520,7 +12569,6 @@ fn forward_usb_speech_updates(
     speech_dir: &Path,
     board_device_id: &str,
     selected_agent: &Option<String>,
-    enabled_agents: &std::collections::HashSet<String>,
     last_speech_signatures: &mut std::collections::HashMap<String, String>,
     now_ms: u64,
 ) {
@@ -12530,7 +12578,7 @@ fn forward_usb_speech_updates(
             Some(stem) => usb_state_source_from_file_stem(stem),
             None => continue,
         };
-        if !usb_source_allowed_by_follow(&source, selected_agent, enabled_agents) {
+        if !usb_source_allowed_by_follow(&source, selected_agent) {
             continue;
         }
         seen_sources.insert(source.clone());
@@ -12786,7 +12834,6 @@ fn start_usb_state_forwarder(usb_manager: usb_serial::UsbSerialManager) {
                 &speech_dir,
                 &status.board_device_id,
                 &selected_agent,
-                &enabled_agents,
                 &mut last_speech_signatures,
                 now_ms,
             );
@@ -12812,7 +12859,7 @@ fn start_usb_state_forwarder(usb_manager: usb_serial::UsbSerialManager) {
                     None => continue,
                 };
                 let source = usb_state_source_from_file_stem(raw_source);
-                if !usb_source_allowed_by_follow(&source, &selected_agent, &enabled_agents) {
+                if !usb_source_allowed_by_follow(&source, &selected_agent) {
                     continue;
                 }
                 let content = match fs::read_to_string(&path) {
@@ -13210,9 +13257,9 @@ pub fn run() {
             }
             owns_runtime_at_setup.store(true, Ordering::Release);
             #[cfg(target_os = "macos")]
-            if std::env::var("HACHIMI_BLE_DESKTOP").as_deref() == Ok("1") {
-                ble_transport::prevent_macos_app_nap();
+            if let Some(board) = desktop_ble_target() {
                 start_ble_transport(app.handle().clone(), usb_for_auto.clone());
+                if let Some(link) = BLE_TRANSPORT.get() { link.set_target(Some(board)); }
             }
             let authoring_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -13475,6 +13522,7 @@ pub fn run() {
             frontend_startup_generation,
             frontend_startup_ready,
             usb_get_button_config,
+            desktop_ble_setting,
             usb_bluetooth_keyboard_config,
             usb_reset_input_config,
             usb_reboot_device,
@@ -15810,17 +15858,12 @@ mod tests {
         assert!(dsh_score > score_usb_source("claude-code"));
         assert!(dsh_score > score_usb_source("openclaw"));
 
-        let enabled = HashSet::from([
-            "deepseek-harness".to_string(),
-            "codex".to_string(),
-        ]);
         let selected = Some("deepseek-harness".to_string());
         assert!(usb_source_allowed_by_follow(
             "deepseek-harness",
-            &selected,
-            &enabled
+            &selected
         ));
-        assert!(!usb_source_allowed_by_follow("codex", &selected, &enabled));
+        assert!(!usb_source_allowed_by_follow("codex", &selected));
     }
 
     #[test]
@@ -16854,15 +16897,14 @@ mod tests {
 
     #[test]
     fn usb_source_allowed_by_follow_prefers_selected_agent() {
-        let enabled = HashSet::from(["codex".to_string(), "claude-code".to_string()]);
         let selected = Some("claude-code".to_string());
+        assert!(!usb_source_allowed_by_follow("codex", &None));
 
         assert!(usb_source_allowed_by_follow(
             "claude-code",
-            &selected,
-            &enabled
+            &selected
         ));
-        assert!(!usb_source_allowed_by_follow("codex", &selected, &enabled));
+        assert!(!usb_source_allowed_by_follow("codex", &selected));
     }
 
     #[test]
@@ -16873,15 +16915,15 @@ mod tests {
             ..BridgeProfileFile::default()
         });
         assert!(fallback.selected_agent_id.is_empty());
-        assert!(!usb_source_allowed_by_follow("antigravity", &None, &enabled));
+        assert!(!usb_source_allowed_by_follow("antigravity", &None));
 
         let selected = Some("antigravity".to_string());
-        assert!(usb_source_allowed_by_follow("antigravity", &selected, &enabled));
-        assert!(!usb_source_allowed_by_follow("codex", &selected, &enabled));
+        assert!(usb_source_allowed_by_follow("antigravity", &selected));
+        assert!(!usb_source_allowed_by_follow("codex", &selected));
 
         let next = Some("codex".to_string());
-        assert!(usb_source_allowed_by_follow("codex", &next, &enabled));
-        assert!(!usb_source_allowed_by_follow("antigravity", &next, &enabled));
+        assert!(usb_source_allowed_by_follow("codex", &next));
+        assert!(!usb_source_allowed_by_follow("antigravity", &next));
         assert!(require_detected_follow_target("codex").is_ok());
         assert!(agent_uses_visible_composer("antigravity"));
         assert!(should_use_current_visible_session(false, false, "antigravity"));
@@ -17056,8 +17098,8 @@ mod tests {
     #[test]
     fn linux_audio_start_keeps_an_explicit_lan_address() {
         assert_eq!(
-            resolve_audio_bridge_pc_ip("start", Some("192.0.2.25".to_string()), true).unwrap(),
-            Some("192.0.2.25".to_string())
+            resolve_audio_bridge_pc_ip("start", Some("192.168.1.25".to_string()), true).unwrap(),
+            Some("192.168.1.25".to_string())
         );
     }
 

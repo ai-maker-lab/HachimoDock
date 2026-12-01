@@ -224,3 +224,23 @@ test("Session feed keeps working lifecycle when a Codex metadata snapshot omits 
   assert.equal(snapshot.routingSessions[0].state, "working");
   assert.deepEqual(snapshot.sessions.map((session) => session.id), ["codex-new"]);
 });
+
+test("WorkBuddy exit clears retained bubbles and outranks a stale snapshot", () => {
+  const active = { id: "fixture", name: "测试任务", state: "working", statusUpdatedAt: 1, sessionClosed: false };
+  const done = { ...active, state: "done", statusUpdatedAt: 2 };
+  const closed = { ...active, state: "sleeping", statusUpdatedAt: 3, sessionClosed: true };
+  let state = AGENT_SESSION_FEED_INITIAL_STATE;
+  const apply = (t, value, type = "apply_event") => {
+    state = reduce(state, { type, value, agentId: "workbuddy", nowMs: t });
+  };
+  apply(1, active);
+  apply(2, done);
+  assert.equal(state.sessions.length, 1);
+  apply(3, closed);
+  assert.equal(state.sessions.length, 0);
+  apply(4, [active], "replace_snapshot");
+  assert.equal(state.sessions.length, 0);
+  assert.equal(state.routingSessions[0].sessionClosed, true);
+  apply(5, { ...active, statusUpdatedAt: 5 });
+  assert.equal(state.sessions.length, 1);
+});

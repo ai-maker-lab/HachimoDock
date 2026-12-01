@@ -23,6 +23,16 @@ export function rejectedStartFrames(session) {
   });
 }
 
+export function unknownStartFrames(session) {
+  if (!session.distinctStartFrames || session.config?.provider !== "volcengine" ||
+      (session.appearanceId && ["converting", "conversion_failed"].includes(session.phase))) return [];
+  return Object.entries(session.actions || {}).filter(([family, action]) =>
+    (!session.frameRepair || session.frameRepair.families.includes(family)) &&
+    action?.startFrameIntent && !action.startFrameResult && !action.startFrameRaw && !action.startFrame &&
+    !action.intent && !action.taskId && !action.videoBytes && !action.videoArchived
+  ).map(([family]) => family);
+}
+
 // Mirror the replay rules for paid first-frame requests and completed reviews.
 function manualActionNotice(session, ids, actions) {
   if (session.phase !== "partial" || !session.appearanceId || !session.distinctStartFrames) return "";
@@ -38,15 +48,17 @@ function manualActionNotice(session, ids, actions) {
   }
   return [
     rejected && `${rejected} 个动作的首帧未通过检查，可在形象详情中单独重做。`,
-    unknown && `${unknown} 个动作的首帧请求结果未知，请先在服务商处核对，再决定是否重做。`,
+    unknown && `${unknown} 个动作的首帧请求结果未知，原请求可能已计费。`,
   ].filter(Boolean).join(" ");
 }
 
 export function summarizeGenerationSession(session) {
   const ids = session.manifest?.entries?.map(e => e.family) || CUSTOM_GENERATION_FAMILIES.map(e => e.family);
   const actions = session.actions || {};
-  const completed = ids.filter(id => actions[id]?.videoBytes?.byteLength > 0).length;
-  const failed = ids.filter(id => actions[id]?.failed && !actions[id]?.videoBytes?.byteLength).length;
+  const hasResult = id => actions[id]?.videoBytes?.byteLength > 0 ||
+    (session.finished === true && actions[id]?.videoArchived === true);
+  const completed = ids.filter(hasResult).length;
+  const failed = ids.filter(id => actions[id]?.failed && !hasResult(id)).length;
   const total = ids.length;
   let status = "paused", label = "任务尚未完成";
   if (session.finished && completed === total) { status = "completed"; label = "生成完成"; }
@@ -57,12 +69,12 @@ export function summarizeGenerationSession(session) {
   else if (completed > 0 && !session.trialApproved) label = "试片已保存，等待确认";
   else if (session.reference && !session.referenceApproved) label = "参考图已准备，等待确认";
   else if (completed > 0) label = "部分已保存，可继续";
-  const families = Object.fromEntries(ids.map(id => [id, { status: actions[id]?.videoBytes?.byteLength > 0 ? "done" : actions[id]?.failed ? "failed" : actions[id]?.taskId ? "polling" : "pending" }]));
+  const families = Object.fromEntries(ids.map(id => [id, { status: hasResult(id) ? "done" : actions[id]?.failed ? "failed" : actions[id]?.taskId ? "polling" : "pending" }]));
   const localInspectionNotice=localVideoInspectionNotice(session);
   if(status==="failed" && localInspectionNotice)label="视频已保存，本地检查未通过";
   const manualNotice = manualActionNotice(session, ids, actions);
   if (manualNotice) label = "部分已保存，剩余动作需单独处理";
-  return { sessionId: session.id, status, label, completed, total, failed, families, localInspectionNotice, manualNotice, rejectedFrames: rejectedStartFrames(session) };
+  return { sessionId: session.id, status, label, completed, total, failed, families, localInspectionNotice, manualNotice, unknownFrames: unknownStartFrames(session), rejectedFrames: rejectedStartFrames(session) };
 }
 
 export function canAutoResume(session) {
@@ -168,36 +180,75 @@ export async function listGenerationHistory() {
   } finally { db.close(); }
 }
 
-export async function saveGenerationSession(session) {
+// Completed appearances already own their videos. A URL alone is not proof
+// that a download succeeded. Keep every recoverable checkpoint intact.
+function compactFinishedSession(session) {
+  if (!session?.finished || !session.appearanceId || session.phase !== "completed") return session;
+  let actions;
+  for (const [id, action] of Object.entries(session.actions || {})) {
+    if (!action?.videoBytes?.byteLength) continue;
+    const { videoBytes, videoUrl, ...metadata } = action;
+    actions ??= { ...session.actions };
+    actions[id] = { ...metadata, videoArchived: true };
+  }
+  return actions ? { ...session, actions } : session;
+}
+
+function writeTransaction(db, update) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("jobs", "readwrite");
+    let requestError;
+    tx.onerror = event => { requestError ??= event.target.error; };
+    tx.onabort = () => reject(requestError || tx.error || new Error("事务已中止"));
+    tx.oncomplete = resolve;
+    update(tx.objectStore("jobs"));
+  });
+}
+
+function compactOldArchives(store) {
+  const request = store.openCursor(IDBKeyRange.bound("archive:", "archive;"));
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (!cursor) return;
+    const previous = cursor.value;
+    const compact = compactFinishedSession(previous);
+    if (compact !== previous) cursor.update(compact);
+    cursor.continue();
+  };
+}
+
+async function writeJournal(update, message) {
   const db = await database();
   try {
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction("jobs", "readwrite");
-      tx.objectStore("jobs").put(structuredClone(session), "current");
-      tx.oncomplete = resolve;
-      tx.onabort = () => reject(new Error("保存生成任务失败，后续付费请求已停止；请检查磁盘空间。"));
-    });
+    try {
+      await writeTransaction(db, update);
+    } catch (error) {
+      if (error?.name !== "QuotaExceededError") throw error;
+      await writeTransaction(db, compactOldArchives);
+      await writeTransaction(db, update);
+    }
+  } catch (error) {
+    const reason = error?.name === "QuotaExceededError"
+      ? "本地任务存储配额不足。" : "本地任务记录写入失败。";
+    throw new Error(message + reason, { cause: error });
   } finally { db.close(); }
 }
 
-// A user-created task is a distinct request, not a retry of the previous one.
-// Retain old checkpoints atomically instead of imposing a global failed-job lock.
-export async function beginGenerationSession(session) {
-  const db = await database();
-  try {
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction("jobs", "readwrite");
-      const store = tx.objectStore("jobs");
-      const request = store.get("current");
-      request.onsuccess = () => {
-        const previous = request.result;
-        if (previous && previous.id !== session.id) {
-          store.put(previous, `archive:${previous.id || crypto.randomUUID()}`);
-        }
-        store.put(structuredClone(session), "current");
-      };
-      tx.oncomplete = resolve;
-      tx.onabort = () => reject(new Error("无法保留上一任务记录，新任务尚未提交。"));
-    });
-  } finally { db.close(); }
+export function saveGenerationSession(session) {
+  return writeJournal(store => store.put(compactFinishedSession(session), "current"),
+    "保存生成任务失败，后续付费请求已停止。");
+}
+
+// Archive the previous task and replace it in the same transaction.
+export function beginGenerationSession(session) {
+  return writeJournal(store => {
+    const request = store.get("current");
+    request.onsuccess = () => {
+      const previous = request.result;
+      if (previous && previous.id !== session.id) {
+        store.put(compactFinishedSession(previous), `archive:${previous.id || crypto.randomUUID()}`);
+      }
+      store.put(compactFinishedSession(session), "current");
+    };
+  }, "无法保留任务记录，新任务尚未提交。");
 }

@@ -17,6 +17,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -52,6 +53,10 @@ const appIdentity=windowsExeIdentity(appExeSource,version);
 const receiptPath=receiptArgument(process.argv.slice(2));
 if(receiptPath)verifyBuildReceipt(appIdentity,readBuildReceipt(receiptPath));
 const appExeName = "Hachimodock.exe";
+const appIcon = join(tauriRoot, "icons", "icon.ico");
+// Explorer can retain an icon keyed by the unchanged executable path on upgrade.
+const iconRevision = createHash("sha256").update(readFileSync(appIcon)).digest("hex").slice(0, 16);
+const shortcutIconName = `Hachimodock-${iconRevision}.ico`;
 const flavor = process.env.PET_MANAGER_WINDOWS_INSTALLER_FLAVOR || "";
 if (flavor && flavor !== "DEVELOPMENT") throw new Error("Unsupported Windows installer flavor");
 const installerName = `Hachimodock_${version}${flavor ? `_${flavor}` : ""}_x64-setup.exe`;
@@ -329,7 +334,7 @@ try {
   const webviewBootstrapper = await acquireWebviewBootstrapper(tempRoot);
   const scriptPath = join(tempRoot, "pet-manager-installer.nsi");
   const estimatedSizeKiB = directorySize(stageRoot);
-  const iconPath = nsiPath(join(tauriRoot, "icons", "icon.ico"));
+  const iconPath = nsiPath(appIcon);
   const stagePath = nsiPath(stageRoot);
   const bootstrapperPath = nsiPath(webviewBootstrapper);
   const stopOwnedRuntimesPath = nsiPath(stopOwnedRuntimesScript);
@@ -421,8 +426,14 @@ Section "Hachimodock" SEC_APP
   Delete "$DESKTOP\\Pet Manager.lnk"
   Delete "$SMPROGRAMS\\HachimiDock.lnk"
   Delete "$DESKTOP\\HachimiDock.lnk"
-  CreateShortcut "$SMPROGRAMS\\Hachimodock.lnk" "$INSTDIR\\${appExeName}"
-  CreateShortcut "$DESKTOP\\Hachimodock.lnk" "$INSTDIR\\${appExeName}"
+  File "/oname=${shortcutIconName}" "${iconPath}"
+  CreateShortcut "$SMPROGRAMS\\Hachimodock.lnk" "$INSTDIR\\${appExeName}" "" "$INSTDIR\\${shortcutIconName}" 0
+  CreateShortcut "$DESKTOP\\Hachimodock.lnk" "$INSTDIR\\${appExeName}" "" "$INSTDIR\\${shortcutIconName}" 0
+
+  ; SHCNE_UPDATEITEM with SHCNF_PATHW only targets files updated by this installer.
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x0005, w "$INSTDIR\\${appExeName}", p 0)'
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x0005, w "$SMPROGRAMS\\Hachimodock.lnk", p 0)'
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x0005, w "$DESKTOP\\Hachimodock.lnk", p 0)'
 
   WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "DisplayName" "${"${APPNAME}"}"
   WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "DisplayVersion" "${version}"

@@ -140,6 +140,54 @@ static bool write_save(const char *id, const hachi_saves_t *slots) {
   return saved;
 }
 
+/* Only the active worker owns dirty slots. Serialize its final flush with
+ * uninstall so that an old session cannot recreate an erased record. */
+static pthread_mutex_t save_lock = PTHREAD_MUTEX_INITIALIZER;
+static char save_owner[sizeof(((save_record_t *)0)->id)];
+
+static hachi_saves_t bind_worker_save(const char *id) {
+  pthread_mutex_lock(&save_lock);
+  hachi_saves_t slots = load_save(id);
+  snprintf(save_owner, sizeof(save_owner), "%s", id);
+  pthread_mutex_unlock(&save_lock);
+  return slots;
+}
+
+static bool flush_worker_save(const char *id, const hachi_saves_t *slots) {
+  pthread_mutex_lock(&save_lock);
+  bool ok = strcmp(save_owner, id) != 0 || write_save(id, slots);
+  pthread_mutex_unlock(&save_lock);
+  return ok;
+}
+
+bool pet_p4_wasm_forget_save(const char *id) {
+  if (!id || !*id || strlen(id) >= sizeof(save_owner)) return false;
+  pthread_mutex_lock(&save_lock);
+  if (strcmp(save_owner, id) == 0) save_owner[0] = 0;
+
+  nvs_handle_t handle;
+  esp_err_t result = nvs_open("hachiwasm", NVS_READWRITE, &handle);
+  bool ok = false;
+  if (result == ESP_OK) {
+    char key[16];
+    save_key(id, key);
+    save_record_t record;
+    size_t length = sizeof(record);
+    result = nvs_get_blob(handle, key, &record, &length);
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+      ok = nvs_commit(handle) == ESP_OK;
+    } else if (result == ESP_OK && length == sizeof(record) && record.id[0] &&
+               memchr(record.id, 0, sizeof(record.id))) {
+      /* A hash collision belongs to another component. */
+      ok = strcmp(record.id, id) != 0 ||
+           (nvs_erase_key(handle, key) == ESP_OK && nvs_commit(handle) == ESP_OK);
+    }
+    nvs_close(handle);
+  }
+  pthread_mutex_unlock(&save_lock);
+  return ok;
+}
+
 #if PET_P4_WASM_AUDIO
 static void apply_sample(int index, unsigned session, unsigned revision, bool music) {
   if (atomic_load(&requested) != session || atomic_load(&requested_revision) != revision) return;
@@ -327,7 +375,7 @@ static void *worker(void *arg) {
       fast_continuations = 0;
       if (network_lease.generation) pet_net_device_activate(NULL, NULL, &network_lease);
       if(active_id[0]&&memcmp(&saves,&persisted,sizeof(saves))){
-        if(!write_save(active_id,&saves)){
+        if(!flush_worker_save(active_id,&saves)){
           remember_failure(active_id,active_hash,"save persistence failed; retrying");
           atomic_store(&failed_session,target);
           vTaskDelay(pdMS_TO_TICKS(500));continue;
@@ -343,10 +391,9 @@ static void *worker(void *arg) {
       bool package=revision && pet_p4_wasm_package(binary,HACHI_MAX_MODULE,&bytes,revision,id,&radio);
       if(package){
         module_hash(binary, bytes, active_hash);
-        if(strcmp(active_id,id)){
-          saves=persisted=load_save(id);
-          memcpy(active_id,id,sizeof(active_id));
-        }
+        saves=persisted=bind_worker_save(id);
+        memcpy(active_id,id,sizeof(active_id));
+        if (!pet_p4_wasm_package(NULL,0,NULL,revision,NULL,NULL)) continue;
         char error[128]="invalid WASM";
         host_session = session;
         cJSON *policy = NULL;
@@ -374,7 +421,7 @@ static void *worker(void *arg) {
     }
     uint64_t clock_ms=esp_timer_get_time()/1000;
     if(active_id[0]&&clock_ms-last_write_ms>=2000&&memcmp(&saves,&persisted,sizeof(saves))){
-      if(write_save(active_id,&saves))persisted=saves;
+      if(flush_worker_save(active_id,&saves))persisted=saves;
       else remember_failure(active_id,active_hash,"save persistence failed; retrying");
       last_write_ms=clock_ms;
     }

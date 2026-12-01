@@ -120,7 +120,7 @@ bool pet_ble_pair_confirm(unsigned id) {
 static bool secure(uint16_t handle) {
   struct ble_gap_conn_desc d;
   return !ble_gap_conn_find(handle,&d) && d.sec_state.encrypted &&
-    d.sec_state.authenticated && d.sec_state.bonded;
+    d.sec_state.bonded && d.sec_state.key_size == 16;
 }
 
 typedef struct {
@@ -134,9 +134,18 @@ static keyboard_config_t keyboard = {
   .keys = { [0] = 0x0106, [3] = 0x0119, [6] = 0x0104 },
 };
 static atomic_bool keyboard_enabled;
+static atomic_bool short_interval_requested;
 #if PET_P4_HAS_BLE
 /* Read the authoritative NimBLE bond store once the host is synchronized. */
+// Values outside the legacy reserved-byte range distinguish an explicit setting.
+enum { DATA_OFF = 0xa0, DATA_ON = 0xa1 };
+static atomic_uint data_setting;
+static atomic_bool refresh_data_auth;
 static atomic_bool check_saved_bond;
+bool pet_ble_data_enabled(void) {
+  unsigned setting = atomic_load(&data_setting);
+  return setting == DATA_ON || (setting != DATA_OFF && pet_ble_shortcut_paired());
+}
 #endif
 
 void pet_ble_keyboard_load(void) {
@@ -149,7 +158,8 @@ void pet_ble_keyboard_load(void) {
       keyboard = saved;
 #if PET_P4_HAS_BLE
       /* Older layouts can have a bond with both mode bytes set to zero. */
-      atomic_store(&check_saved_bond, true);
+      atomic_store(&data_setting, saved.reserved);
+      atomic_store(&check_saved_bond, saved.reserved != DATA_ON && saved.reserved != DATA_OFF);
 #endif
     }
     nvs_close(nvs);
@@ -159,7 +169,7 @@ void pet_ble_keyboard_load(void) {
 
 bool pet_ble_shortcut_restore_requested(void) {
 #if PET_P4_HAS_BLE
-  if (pairing_open() || atomic_load(&check_saved_bond) || pet_ble_shortcut_paired()) return true;
+  if (pairing_open() || atomic_load(&check_saved_bond) || pet_ble_data_enabled()) return true;
 #endif
   return pet_ble_keyboard_enabled();
 }
@@ -177,16 +187,46 @@ static bool save_keyboard(const keyboard_config_t *next) {
 }
 
 bool pet_ble_keyboard_set_mode(bool enabled) {
-  if (keyboard.enabled != enabled) {
+  bool migrate = false;
+#if PET_P4_HAS_BLE
+  // A new keyboard bond must never implicitly enable the desktop service.
+  migrate = !pet_ble_shortcut_paired() && keyboard.reserved != DATA_ON && keyboard.reserved != DATA_OFF;
+#endif
+  if (keyboard.enabled != enabled || migrate) {
     keyboard_config_t next = keyboard;
     next.enabled = enabled;
+#if PET_P4_HAS_BLE
+    if (migrate) next.reserved = DATA_OFF;
+#endif
     if (!save_keyboard(&next)) return false;
+#if PET_P4_HAS_BLE
+    atomic_store(&data_setting, next.reserved);
+#endif
   }
-  atomic_store(&keyboard_enabled, enabled);
+  if (!atomic_exchange(&keyboard_enabled, enabled) && enabled)
+    atomic_store(&short_interval_requested, true);
   if (enabled && !pet_ble_shortcut_paired()) pet_ble_shortcut_open_pair();
-  if (!enabled) pet_ble_shortcut_close_pair();
+  if (!enabled
+#if PET_P4_HAS_BLE
+      && !pet_ble_data_enabled()
+#endif
+  ) pet_ble_shortcut_close_pair();
   return true;
 }
+
+#if PET_P4_HAS_BLE
+bool pet_ble_data_set_enabled(bool enabled) {
+  keyboard_config_t next = keyboard;
+  next.reserved = enabled ? DATA_ON : DATA_OFF;
+  if (next.reserved != keyboard.reserved && !save_keyboard(&next)) return false;
+  atomic_store(&data_setting, next.reserved);
+  atomic_store(&refresh_data_auth, true);
+  atomic_store(&short_interval_requested, true);
+  if (enabled && !pet_ble_shortcut_paired()) pet_ble_shortcut_open_pair();
+  if (!enabled && !pet_ble_keyboard_enabled()) pet_ble_shortcut_close_pair();
+  return true;
+}
+#endif
 
 static bool keyboard_slot_valid(unsigned slot) {
   return slot < PET_BLE_GESTURE_COUNT && slot != 10 && (slot < 12 || (slot % 2) == 0);
@@ -215,7 +255,7 @@ static bool trusted_peer(void) {
 
 #if PET_P4_HAS_BLE
 bool pet_p4_ble_peer_authorized(uint16_t connection) {
-  return connection == peer && peer != NO_PEER && secure(peer) && trusted_peer();
+  return pet_ble_data_enabled() && connection == peer && peer != NO_PEER && secure(peer) && trusted_peer();
 }
 #endif
 
@@ -337,9 +377,9 @@ static int gap_event(struct ble_gap_event *event, void *arg) {
     case BLE_GAP_EVENT_ENC_CHANGE:
       atomic_store(&security_result,event->enc_change.status);
       if (peer!=NO_PEER && !event->enc_change.status && secure(peer) &&
-          (pairing_open() || trusted_peer())) {
+          ((pairing_open() && !bonded_identity_valid) || trusted_peer())) {
         struct ble_gap_conn_desc d;
-        if (pairing_open() && !ble_gap_conn_find(peer,&d)) {
+        if (pairing_open() && !bonded_identity_valid && !ble_gap_conn_find(peer,&d)) {
           bonded_identity=d.peer_id_addr;
           bonded_identity_valid=true;
         }
@@ -413,6 +453,10 @@ static void tick(struct ble_npl_event *event) {
     return;
   }
 #endif
+#if PET_P4_HAS_BLE
+  if (atomic_exchange(&refresh_data_auth,false) && peer != NO_PEER)
+    pet_p4_ble_on_auth_changed(peer, pet_p4_ble_peer_authorized(peer));
+#endif
   if (!pet_ble_keyboard_enabled()) {
     atomic_store(&ready,0);
     pet_hid_clear(&chord_queue);
@@ -449,12 +493,17 @@ static void tick(struct ble_npl_event *event) {
       (int32_t)(now_ms()-peer_since)>12000)
     (void)ble_gap_terminate(peer,BLE_ERR_REM_USER_CONN_TERM);
   if (peer==NO_PEER) {
+    const bool refresh = atomic_exchange(&short_interval_requested, false);
+    if (refresh) fast_adv_until=now_ms()+30000;
     const bool fast=open || (int32_t)(fast_adv_until-now_ms())>0;
-    if (ble_gap_adv_active() && (adv_open!=open || fast_adv!=fast)) (void)ble_gap_adv_stop();
+    if (ble_gap_adv_active() && (refresh || adv_open!=open || fast_adv!=fast)) (void)ble_gap_adv_stop();
     if (!ble_gap_adv_active()) {
       // Let peers with rotating private addresses reach encryption. Access
       // stays gated by the persisted identity and authenticated bond.
       if (open || bonded_identity_valid) {
+#if PET_P4_HAS_BLE
+        pet_p4_ble_advertise_service();
+#endif
         const struct ble_gap_adv_params params={.conn_mode=BLE_GAP_CONN_MODE_UND,
           .disc_mode=BLE_GAP_DISC_MODE_GEN,.itvl_min=fast?48:1600,.itvl_max=fast?48:1600};
         const int rc=ble_gap_adv_start(local_address,NULL,BLE_HS_FOREVER,&params,gap_event,NULL);
@@ -574,11 +623,12 @@ void ble_budget_probe(void) {
 #endif
   ble_hs_cfg.sync_cb=synced;
   ble_hs_cfg.reset_cb=reset;
-  ble_hs_cfg.sm_bonding=1; ble_hs_cfg.sm_mitm=1; ble_hs_cfg.sm_sc=1;
-  ble_hs_cfg.sm_io_cap=BLE_SM_IO_CAP_DISP_YES_NO;
+  ble_hs_cfg.sm_bonding=1; ble_hs_cfg.sm_mitm=0; ble_hs_cfg.sm_sc=1;
+  ble_hs_cfg.sm_io_cap=BLE_SM_IO_CAP_NO_IO;
   ble_hs_cfg.sm_our_key_dist=BLE_SM_PAIR_KEY_DIST_ENC|BLE_SM_PAIR_KEY_DIST_ID;
   ble_hs_cfg.sm_their_key_dist=BLE_SM_PAIR_KEY_DIST_ENC|BLE_SM_PAIR_KEY_DIST_ID;
-  ble_hs_cfg.store_status_cb=ble_store_util_status_rr;
+  // A full bond store requires explicit forget; never evict the paired computer.
+  ble_hs_cfg.store_status_cb=NULL;
   ble_store_config_init();
   ble_npl_callout_init(&poll,nimble_port_get_dflt_eventq(),tick,NULL);
   nimble_port_freertos_init(host);

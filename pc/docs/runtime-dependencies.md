@@ -22,6 +22,8 @@ FFmpeg 为独立可执行文件。可从 HachimiDock **v0.1.167** 正常公开�
 编译客户端不需要云服务 Key；运行语音识别或形象生成时，再在客户端配置所用服务。
 
 Windows cross NSIS 安装包还需携带 DeepSeek Harness 集成资源 `dsh-bridge/`。
+Windows 安装器使用带资源摘要的图标文件创建桌面与开始菜单快捷方式，升级后通知 Explorer 刷新这些路径。
+
 `scripts/build-windows-nsis-cross.mjs` 直接读取 `src-tauri/tauri.conf.json` 的
 逐文件映射，完整复制桥接代码、Windows ACL 辅助脚本、内置 js-yaml 及其许可，
 不复制整个集成源码目录或测试、用户配置。打包前检查全部映射源文件存在，

@@ -11,7 +11,7 @@ import { BUILTIN_TERRIER_APPEARANCE_ID } from "./builtin-appearances.js";
 export const AGENT_APPEARANCE_MAP_STORAGE_KEY = "pet-manager.agent-appearance-map";
 export const ENABLED_AGENTS_STORAGE_KEY = "pet-manager.enabled-agents";
 const platform = globalThis.window?.navigator?.platform || "";
-export const DEFAULT_AGENT_ID = /linux/i.test(platform) ? "codex" : "workbuddy";
+
 
 const AGENT_OPTIONS = [
   {
@@ -126,7 +126,7 @@ export function pickFirstDetectedAgentId(agents = [], preferredAgentId = "") {
     );
     if (preferred) return preferred.id;
   }
-  return agents.find((agent) => agent.detected && agentAvailableOnPlatform(agent.id) && agent.id !== "antigravity")?.id || "";
+  return agents.find((agent) => agent.detected && agentAvailableOnPlatform(agent.id))?.id || "";
 }
 
 export function defaultAgentAppearanceMap(records = []) {

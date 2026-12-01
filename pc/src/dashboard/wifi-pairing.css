@@ -1,80 +1,128 @@
 .wifi-pairing {
+  container: wifi-pairing / inline-size;
   display: grid;
-  gap: 18px;
+  gap: var(--space-3);
+  min-width: 0;
+  color: var(--text);
+  font: 400 var(--font-size-md)/1.55 var(--font-sans);
 }
-
-.wifi-pairing h3,
-.wifi-pairing p {
-  margin: 0;
-}
-
+.wifi-pairing :is(h3, p, ol) { margin: 0; }
 .wifi-pairing h3 {
-  font-size: .875rem;
-  margin-bottom: 4px;
+  font-size: var(--font-size-base);
+  line-height: 1.4;
+  font-weight: var(--font-weight-semibold);
 }
-
 .wifi-pairing__current,
-.wifi-pairing__section-head,
-.wifi-pairing__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 16px;
-}
-
-.wifi-pairing__current,
-.wifi-pairing__section-head {
-  justify-content: space-between;
-}
-
-.wifi-pairing__device,
-.wifi-pairing details:not(.disclosure-panel) {
-  padding: 10px 12px;
-  border: 1px solid var(--color-border, #e3e5e8);
-  border-radius: 8px;
+.wifi-pairing__nearby {
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--surface);
 }
 .wifi-pairing__current {
-  padding: 0;
-  border: 0;
-}
-
-.wifi-pairing__current p {
-  margin-top: 3px;
-  overflow-wrap: anywhere;
-}
-
-.wifi-pairing__list {
-  display: grid;
-  gap: 6px;
-  margin: 8px 0;
-}
-
-.wifi-pairing__device {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
+  align-items: start;
+  gap: var(--space-3);
 }
-
+.wifi-pairing__symbol {
+  display: grid;
+  place-items: center;
+  align-self: start;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  color: var(--accent-action);
+  background: var(--accent-soft, #fff1e5);
+}
+.wifi-pairing__identity { display: grid; gap: var(--space-1); min-width: 0; }
+.wifi-pairing__current > button { align-self: center; justify-self: start; }
+.wifi-pairing__name, .wifi-pairing__device strong {
+  display: block;
+  font-size: var(--font-size-base);
+  line-height: 1.4;
+  font-weight: var(--font-weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.wifi-pairing :is(p, small, strong, .wifi-pairing__badge) { overflow-wrap: anywhere; }
+.wifi-pairing__identity p, .wifi-pairing__nearby > p, .wifi-pairing__tools {
+  color: var(--text-muted);
+}
+.wifi-pairing__metadata { font-variant-numeric: tabular-nums; }
+.wifi-pairing__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-top: 2px;
+}
+.wifi-pairing__badge {
+  min-width: 0;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+}
+.wifi-pairing__badge[data-online="true"] {
+  color: var(--success);
+  background: var(--success-soft);
+}
+.wifi-pairing__section-head, .wifi-pairing__actions, .wifi-pairing__section-head h3 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.wifi-pairing__section-head { justify-content: space-between; }
+.wifi-pairing__nearby > :not(:first-child):not(:empty),
+.wifi-pairing details[open] > :not(summary) { margin-top: var(--space-2); }
+.wifi-pairing__list {
+  display: grid;
+  border-top: 1px solid var(--line-soft);
+}
+.wifi-pairing__device {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content);
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) 2px;
+  min-width: 0;
+}
+.wifi-pairing__device + .wifi-pairing__device { border-top: 1px solid var(--line-soft); }
 .wifi-pairing__device small {
   display: block;
-  color: var(--color-text-muted, #626977);
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
 }
-
-.wifi-pairing__device strong {
-  overflow-wrap: anywhere;
-}
-
+.wifi-pairing__device input { margin: 0; }
 .wifi-pairing__device:has(input:checked) {
-  border-color: #ff7415;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  outline: 1px solid var(--accent-action);
 }
-
-.wifi-pairing summary,
-.wifi-pairing__device:has(input:enabled) {
-  cursor: pointer;
+.wifi-pairing__device:has(input:enabled), .wifi-pairing summary { cursor: pointer; }
+.wifi-pairing__tools { display: grid; }
+.wifi-pairing__tools details + details { border-top: 1px solid var(--line); }
+.wifi-pairing__tools details[open] { padding-bottom: var(--space-2); }
+.wifi-pairing summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 32px;
+  color: var(--text-soft);
+  font-weight: var(--font-weight-semibold);
+  list-style: none;
 }
-
-.wifi-pairing details:not(.disclosure-panel)[open] summary,
-.wifi-pairing__actions {
-  margin-bottom: 8px;
+.wifi-pairing summary::-webkit-details-marker { display: none; }
+.wifi-pairing details:not([open]) > summary svg { transform: rotate(-90deg); }
+.wifi-pairing__tools ol { padding-inline-start: 32px; }
+.wifi-pairing__tools li + li { margin-top: 4px; }
+.wifi-pairing__diagnostic { display: grid; gap: var(--space-1); }
+.wifi-pairing__diagnostic details { color: var(--text-muted); }
+@container wifi-pairing (max-width: 420px) {
+  .wifi-pairing__current { grid-template-columns: auto minmax(0, 1fr); }
+  .wifi-pairing__current > button { grid-column: 2; }
+  .wifi-pairing__current, .wifi-pairing__nearby { padding: var(--space-3); }
 }

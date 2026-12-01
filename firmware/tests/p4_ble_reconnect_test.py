@@ -272,15 +272,29 @@ int main(void) {
   assert(pet_ble_keyboard_set_mode(true));
   bonded = true; /* Desktop client disconnected before turning HID off. */
   assert(pet_ble_keyboard_set_mode(false));
-  assert(!pet_ble_keyboard_connected() && pet_ble_shortcut_restore_requested());
+  assert(!pet_ble_keyboard_connected() && !pet_ble_shortcut_restore_requested());
+  assert(!pet_ble_data_enabled()); /* A keyboard-only bond grants no control. */
+  assert(pet_ble_data_set_enabled(true) && pet_ble_shortcut_restore_requested());
   unsigned previous_windows = windows_opened;
-  assert(blob[0] == 0 && blob[1] == 0);
+  atomic_store(&short_interval_requested, false);
+  assert(pet_ble_keyboard_set_mode(true) && atomic_load(&short_interval_requested));
+  atomic_store(&short_interval_requested, false);
+  assert(pet_ble_keyboard_set_mode(true) && !atomic_load(&short_interval_requested));
+  assert(windows_opened == previous_windows);
+  assert(pet_ble_keyboard_set_mode(false));
+  assert(blob[0] == 0 && blob[1] == DATA_ON);
   bonded = false; /* Cold boot: NimBLE has not loaded its bonds yet. */
   pet_ble_keyboard_load();
   assert(!pet_ble_keyboard_enabled() && pet_ble_shortcut_restore_requested());
   bonded = true; atomic_store(&check_saved_bond,false); /* NimBLE synchronized. */
   assert(pet_ble_shortcut_restore_requested());
   assert(windows_opened == previous_windows);
+  assert(pet_ble_data_set_enabled(false)); /* Both off, keep the bond. */
+  assert(!pet_ble_shortcut_restore_requested() && bonded);
+  blob[1] = 0; /* A legacy layout still restores a previously authorized bond. */
+  pet_ble_keyboard_load();
+  atomic_store(&check_saved_bond,false);
+  assert(pet_ble_data_enabled());
   bonded = false; /* Host completed bond deletion. */
   assert(!pet_ble_shortcut_restore_requested());
 }

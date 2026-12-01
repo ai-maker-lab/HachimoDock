@@ -327,6 +327,7 @@ export async function runAvatarPipeline({
   familyIds,
   automatic = false,
   retryReview = false,
+  confirmedUnknownFrames = [],
   styleDescription = '',
   distinctStartFrames = false,
 }) {
@@ -507,6 +508,7 @@ export async function runAvatarPipeline({
   progress.message = `正在生成 ${manifest.entries.length} 个动画 (${runtimeConfig.fastGeneration ? "快速低清" : "标准"} / 并发 ${CONCURRENCY})…`;
   emit();
 
+  const unknownFrameAllowance = new Set(confirmedUnknownFrames);
   let sharedImageError = "";
   async function runOne(entry) {
     const repair = session?.frameRepair;
@@ -546,9 +548,11 @@ export async function runAvatarPipeline({
         if(!session)throw Error('独立首帧生成需要可恢复的任务记录');
         session.actions ||= {};session.actions[entry.family] ||= {};
         setStatus(progress,entry.family,{status:'checking'});progress.message=`正在生成并检查 ${entry.family} 的独立起始姿势…`;emit();
+        const retryUnknownStartFrame = unknownFrameAllowance.delete(entry.family);
         actionImage=await ensureActionStartFrame({owner:session.actions[entry.family],actions:session.actions,family:entry.family,reference:imagePayload,
           cloudBackground:resolveArkBackgroundConfig(effectiveProviderConfig),maxDimension:runtimeConfig.imageMaxDimension,thinking,signal,commit,retryReview,
-          allowCorrection:session.autoCorrectStartFrames === true,
+          retryUnknownStartFrame,
+          allowCorrection:!retryUnknownStartFrame && session.autoCorrectStartFrames === true,
           onCorrection:()=>{progress.message=`${entry.family} 首帧未通过，正在按检查意见重新生成…`;emit();}});
       }
       let result;

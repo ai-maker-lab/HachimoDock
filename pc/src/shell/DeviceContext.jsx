@@ -24,7 +24,7 @@ import { createRealtimePressHandler } from "../lib/realtime-press.js";
 import { useOptionalToast } from "./ToastStack.jsx";
 import { listen } from "@tauri-apps/api/event";
 import {
-  DEFAULT_AGENT_ID,
+  pickFirstDetectedAgentId,
   FIXED_AGENT_OPTIONS,
   channelLabelForId,
   loadAgentAppearanceMap,
@@ -46,7 +46,7 @@ import { ensureFollowQueueRuntime, updateFollowQueue, usbNavigationOrigin, workb
 import { wifiAppearanceProgress } from "../lib/appearance-delivery.js";
 import { getAppearance, listAppearances } from "../lib/appearance-store.js";
 import { BUILTIN_TERRIER_APPEARANCE_ID } from "../lib/builtin-appearances.js";
-import { buildRealtimeChatStartInput, PERSONA_VOICE_UPDATED_EVENT } from "../lib/persona-voice.js";
+import { buildRealtimeChatStartInput, PERSONA_VOICE_UPDATED_EVENT, withAppearancePersona } from "../lib/persona-voice.js";
 import { componentPetVoice, createComponentVoiceSync } from "../lib/component-pet-voice.js";
 import {
   readActiveComponentForTarget,
@@ -58,6 +58,7 @@ import {
   normalizeUsbStatusPayload,
   pairedWifiTarget,
   pairedWifiTargetsEqual,
+  preferredCompanionLinks,
   usbStatusSnapshotsEqual,
 } from "./DeviceContext.pure.js";
 
@@ -97,14 +98,15 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   useEffect(() => setBindingState(bindingProp || null), [bindingProp]);
   useEffect(() => { if (!binding) setUsageHelp(EMPTY_USAGE_HELP); }, [binding]);
 
-  const [usb, setUsb] = useState({ connected: false, portName: "", boardDeviceId: "" });
+  const [direct, setUsb] = useState({ connected: false, portName: "", boardDeviceId: "" });
   const [wifiStatus, setWifiStatus] = useState(null);
   const [wifiPairing, setWifiPairing] = useState(undefined);
   const [wifiSettingsOpen, setWifiSettingsOpen] = useState(false);
   const [snapshotError, setWifiReadError] = useState("");
   const wifiRefresh = useRef(null);
-  const wifiRoute = usb.connected ? JSON.stringify([usb.boardDeviceId, usb.connectionId, usb.bootId]) : "lan";
-  const watchWifi = !usb.connected || wifiSettingsOpen;
+  const wired = direct.connected && direct.transport !== "ble";
+  const wifiRoute = wired ? JSON.stringify([direct.boardDeviceId, direct.connectionId, direct.bootId]) : "lan";
+  const watchWifi = !wired || wifiSettingsOpen;
   const [observedRoute, setObservedRoute] = useState(null);
   const readWifiStatus = useCallback(async (fresh = false) => {
     const status = await wifiRefresh.current?.(fresh);
@@ -113,7 +115,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   }, []);
   const pairedStatus = observedRoute === wifiRoute ? wifiStatus : null;
   const wifiReadError = observedRoute === wifiRoute ? snapshotError : "";
-  const wifi = usb.connected ? null : pairedStatus;
+  const { usb, wifi } = useMemo(() => preferredCompanionLinks(direct, pairedStatus), [direct, pairedStatus]);
   const { deviceOnline, onlineBoardDeviceId } = useMemo(
     () => deriveDeviceReachability({ usb, wifi }),
     [usb, wifi],
@@ -127,11 +129,10 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     setAppearanceId(id);
     try { localStorage.setItem(ACTIVE_APPEARANCE_KEY, id); } catch {}
   }, []);
-  const [enabledAgents, setEnabledAgents] = useState(
-    () => new Set([...(loadEnabledAgents() || [DEFAULT_AGENT_ID])].slice(0, 3)),
-  );
-  const [activeAgentId, setActiveAgentId] = useState(() => [...enabledAgents][0] || DEFAULT_AGENT_ID);
-  const [bridgeSelectedAgentId, setBridgeSelectedAgentId] = useState(activeAgentId);
+  const [enabledAgents, setEnabledAgents] = useState(() => new Set());
+  const [activeAgentId, setActiveAgentId] = useState("");
+  const profileWrites = useRef(Promise.resolve());
+  const currentSources = useRef({ enabledAgents, activeAgentId });
   const [agentOptions, setAgentOptions] = useState(() =>
     FIXED_AGENT_OPTIONS.map((agent) => ({ ...agent, detected: false })),
   );
@@ -339,33 +340,37 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     [loadAppearancesData],
   );
 
-  const loadBridgeSelection = useCallback(async () => {
-    try {
-      const profile = await invoke("load_bridge_profile");
-      const selected = String(profile?.selectedAgentId || "").trim();
-      if (selected || profile?.enabledAgents?.length) setBridgeSelectedAgentId(selected || profile.enabledAgents[0]);
-      const bridgeEnabled = bridgeEnabledAgents(profile);
-      if (bridgeEnabled) {
-        setEnabledAgents(bridgeEnabled);
-        setActiveAgentId((current) => (
-          selected && bridgeEnabled.has(selected)
-            ? selected
-            : bridgeEnabled.has(current)
-              ? current
-              : [...bridgeEnabled][0] || DEFAULT_AGENT_ID
-        ));
-        if (!readActiveAppearanceId()) {
-          const legacy = loadAgentAppearanceMap(await listAppearances());
-          confirmAppearance(legacy[selected || [...bridgeEnabled][0]] || BUILTIN_TERRIER_APPEARANCE_ID);
-        }
-        saveEnabledAgents(bridgeEnabled);
+  const loadBridgeSelection = useCallback((detected = []) => {
+    const read = profileWrites.current.then(async () => {
+      let profile = await invoke("load_bridge_profile");
+      let bridgeEnabled = bridgeEnabledAgents(profile);
+      const needsInitialSelection = !bridgeEnabled;
+      if (needsInitialSelection) {
+        const legacy = [...(loadEnabledAgents() || [])].slice(0, 3);
+        const first = pickFirstDetectedAgentId(detected, "codex");
+        const queue = legacy.length ? legacy : first ? [first] : [];
+        if (!queue.length) return;
+        profile = await invoke("save_agent_selection", { onlyIfUnset: true,
+          input: { enabledAgents: queue, selectedAgentId: queue[0] } });
+        bridgeEnabled = bridgeEnabledAgents(profile);
       }
-      return bridgeEnabled;
-    } catch (err) {
-      console.warn("[DeviceContext] load_bridge_profile failed", err);
-      return null;
-    }
-  }, []);
+      if (!bridgeEnabled) return;
+      const selected = profile.selectedAgentId || [...bridgeEnabled][0];
+      currentSources.current = { enabledAgents: bridgeEnabled, activeAgentId: selected };
+      setEnabledAgents(bridgeEnabled);
+      setActiveAgentId(selected);
+      saveEnabledAgents(bridgeEnabled);
+      if (needsInitialSelection) {
+        await invoke("ensure_bridge_runtime", { input: { forceRestart: true } });
+      }
+      if (!readActiveAppearanceId()) {
+        const legacy = loadAgentAppearanceMap(await listAppearances());
+        confirmAppearance(legacy[selected] || BUILTIN_TERRIER_APPEARANCE_ID);
+      }
+    });
+    profileWrites.current = read.catch(() => {});
+    return read;
+  }, [confirmAppearance]);
 
   const refreshAgents = useCallback(async () => {
     if (agentScanRequestRef.current) return agentScanRequestRef.current;
@@ -383,6 +388,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
           detectedCount: next.filter((agent) => agent.detected).length,
           error: "",
         });
+        await loadBridgeSelection(next);
         return next;
       } catch (err) {
         const message = err?.message || String(err);
@@ -406,11 +412,12 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         agentScanRequestRef.current = null;
       }
     }
-  }, []);
+  }, [loadBridgeSelection]);
 
   useEffect(() => {
     invoke("load_device_bindings").catch(() => null);
-    loadAppearancesData().then(() => loadBridgeSelection());
+    void loadAppearancesData();
+    loadBridgeSelection().catch(error => console.warn("[DeviceContext] load_bridge_profile failed", error));
     refreshAgents().catch(() => null);
   }, [loadAppearancesData, loadBridgeSelection, refreshAgents]);
 
@@ -443,10 +450,10 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
 
   const refresh = useCallback(async () => {
     await Promise.all([
-      refreshAppearances().then(() => loadBridgeSelection()),
+      refreshAppearances(),
       refreshAgents().catch(() => null),
     ]);
-  }, [loadBridgeSelection, refreshAgents, refreshAppearances]);
+  }, [refreshAgents, refreshAppearances]);
 
   const getAppearanceSerialResetRequired = useCallback((expectedBoardDeviceId) => (
     invoke("usb_appearance_serial_reset_required", { expectedBoardDeviceId })
@@ -652,12 +659,6 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const pushToast = useOptionalToast()?.push;
   // Serialize the session route and membership writes to the same profile.
   // Compute each change after the previous write has finished.
-  const profileWrites = useRef(Promise.resolve());
-  const currentSources = useRef({ enabledAgents, activeAgentId });
-  useEffect(() => {
-    currentSources.current = { enabledAgents, activeAgentId };
-  }, [enabledAgents, activeAgentId]);
-
   const [dismissedBySource, setDismissedBySource] = useState({});
   const sourceRoute = useRef();
   sourceRoute.current = { dismissedBySource, usb, wifi, realtimeActive: realtimeChat.active };
@@ -700,7 +701,6 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       }
       currentSources.current = { enabledAgents: enabled, activeAgentId: active };
       setActiveAgentId(active);
-      setBridgeSelectedAgentId(active);
       setEnabledAgents(enabled);
       saveEnabledAgents(enabled);
       await ensureFollowQueueRuntime(operation, fetchAgentBusStatus, forceRestart =>
@@ -802,10 +802,10 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     const onPersonaSaved = (event) => {
       const { appearanceId, personaVoice } = event.detail || {};
       if (!appearanceId || !personaVoice) return;
-      setAppearances((records) => records.map((record) => record.id === appearanceId ? { ...record, personaVoice } : record));
+      setAppearances((records) => records.map((record) => record.id === appearanceId ? withAppearancePersona(record, personaVoice, true) : record));
       const target = realtimeTargetRef.current;
       if (target.appearance?.id === appearanceId) {
-        realtimeTargetRef.current = { ...target, appearance: { ...target.appearance, personaVoice } };
+        realtimeTargetRef.current = { ...target, appearance: withAppearancePersona(target.appearance, personaVoice, true) };
       }
     };
     window.addEventListener(PERSONA_VOICE_UPDATED_EVENT, onPersonaSaved);
@@ -932,7 +932,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       appearances,
       enabledAgents,
       activeAgentId,
-      selectedAgentId: bridgeSelectedAgentId,
+      selectedAgentId: activeAgentId,
       agentOptions,
       agentScan,
       currentDisplay,
@@ -976,7 +976,6 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       appearances,
       enabledAgents,
       activeAgentId,
-      bridgeSelectedAgentId,
       agentOptions,
       agentScan,
       currentDisplay,

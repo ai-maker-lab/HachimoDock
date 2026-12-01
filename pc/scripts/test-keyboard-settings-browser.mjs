@@ -88,7 +88,9 @@ try {
   await page.getByRole("tab",{name:"蓝牙快捷键"}).click();
   console.log("Opened keyboard settings");
   const set=page.getByRole("button",{name:"保存快捷键"});
-  const edit=page.getByRole("combobox",{name:"主键",exact:true});
+  const edit=page.getByRole("combobox",{name:"搭配的键",exact:true});
+  await edit.waitFor({ state: "visible" });
+  assert.equal(await page.getByRole("button", {name:"录入组合键"}).count(), 0);
   await edit.selectOption("4");
   await set.click();
   await page.getByText("快捷键已保存。",{exact:true}).waitFor();
@@ -103,10 +105,14 @@ try {
   assert.equal(await set.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
   await page.setViewportSize({width:1280,height:720});
   console.log("USB exact slot confirmed");
-  await page.getByRole("button",{name:"录入组合键"}).click();
-  await page.keyboard.down("b"); await page.keyboard.down("Control"); await page.keyboard.up("b"); await page.keyboard.up("Control");
-  await page.getByText("已录入 左 Ctrl + B，保存后生效。").waitFor();
-  console.log("Captured modifier after main key");
+  // System-reserved chords can also be entered without pressing them.
+  await page.getByRole("checkbox", { name: "Win / Command", exact: true }).check();
+  await edit.selectOption("43");
+  assert.equal(await page.locator(".is-selected .bluetooth-shortcut-trigger").innerText(), "Win / Command + Tab");
+  await page.getByRole("checkbox", {name:"右 Shift", exact:true}).check();
+  await page.getByRole("checkbox", {name:"Win / Command", exact:true}).uncheck();
+  await edit.selectOption("0");
+  assert.equal(await page.locator(".is-selected .bluetooth-shortcut-trigger").innerText(), "右 Shift");
   await page.evaluate(()=>states["usb-target"].keys[0]=6);
   await set.click();
   await page.getByText(/已在设备上更改/).waitFor();
@@ -118,7 +124,7 @@ try {
   await page.getByText(/设备回读与本次修改不同/).waitFor();
   await page.getByRole("button",{name:"取消修改"}).click();
   await page.evaluate(()=>{window.dropEcho=false;renderTarget({connected:false},wifiTest);});
-  await page.waitForFunction(() => document.querySelector('select[aria-label="主键"]')?.value === "0");
+  await page.waitForFunction(() => document.querySelector('select[aria-label="搭配的键"]')?.value === "0");
   await edit.selectOption("10");
   await set.click();
   await page.getByText("快捷键已保存。",{exact:true}).waitFor();
@@ -130,7 +136,7 @@ try {
   await set.click();
   await page.waitForFunction(()=>!!window.finishRead);
   await page.evaluate(()=>renderTarget(usbTest,wifiTest));
-  await page.waitForFunction(()=>document.querySelector('select[aria-label="主键"]')?.value==="6");
+  await page.waitForFunction(()=>document.querySelector('select[aria-label="搭配的键"]')?.value==="6");
   await page.evaluate(()=>finishRead());
   await page.waitForFunction(()=>!document.querySelector('button[aria-busy="true"]'));
   assert.equal(await page.evaluate(()=>calls.filter(c=>c.slot!=null && c.cmd.startsWith("lan_")).length),1);
@@ -141,7 +147,7 @@ try {
       states[board].conditionalUpdate="keyboard-cas-v1";
       renderTarget(route==="usb"?usbTest:{connected:false},wifiTest);
     },{route,board});
-    await page.waitForFunction(v=>document.querySelector('select[aria-label="主键"]')?.value===String(v),old);
+    await page.waitForFunction(v=>document.querySelector('select[aria-label="搭配的键"]')?.value===String(v),old);
     const legacyCount=()=>page.evaluate(()=>calls.filter(c=>c.slot!=null || c.enabled!=null).length);
     const before=await legacyCount();
     await edit.selectOption("12");
@@ -163,7 +169,7 @@ try {
     assert.equal(await set.isDisabled(),true);
     await page.getByRole("button",{name:"取消修改"}).click();
     assert.equal(await edit.inputValue(),"20");
-    const toggle=page.getByRole("switch",{name:"蓝牙模式"});
+    const toggle=page.getByRole("switch",{name:"蓝牙快捷键盘"});
     await page.evaluate(()=>window.interleave="mode");
     await toggle.locator("..").click();
     await page.getByRole("switch",{checked:true}).waitFor();
@@ -192,5 +198,5 @@ try {
   assert.equal(await sw3Double.count(),0);
   assert.equal(await page.locator("#button-action-p4_sw3_short").inputValue(),"page_back");
   assert.deepEqual(errors,[]);
-  console.log("PASS real React USB priority, key capture, same-slot conflict, mismatched device echo, paired WLAN save, target change during preflight, untrusted read-only.");
+  console.log("PASS real React USB priority, manual key selection, same-slot conflict, mismatched device echo, paired WLAN save, target change during preflight, untrusted read-only.");
 } finally {await browser.close();}

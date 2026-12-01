@@ -1,10 +1,10 @@
 # PC 客户端 / Desktop client
 
-当前源码版本 **0.1.245**，配套固件 **0.7.107-p4-r292 / R292**。如需使用第三方服务，请在应用内配置自己的凭据。
+当前源码版本以 `pc/package.json` 为准（当前 **0.1.261**），当前公开发布与配套固件版本以根目录 [latest-release.json](../latest-release.json) 为准（**0.1.260** / **0.7.121-p4-r310**）。`main` 可包含安装包发布后的修正；正式安装包见 [GitHub Releases](https://github.com/ai-maker-lab/HachimoDock/releases/latest)。公开构建不提供服务 Key，运行时凭据由用户在 API 配置中保存。
 
 Pet Manager 用于连接设备、管理形象和组件，以及将 Agent 状态与语音输入同步到桌面小屏。支持 macOS arm64 与 Windows x64。
 
-Agent 状态跟随、语音草稿、确认发送与对话切换是不同能力，应按实际平台与客户端能力核验。当前源码支持 [WorkBuddy](docs/workbuddy.md)：独立形象绑定、状态与气泡同步、当前可见对话的按键语音草稿及组件生成 Skill 安装。历史会话需在 WorkBuddy 手动打开。已发布安装包的能力以对应版本为准。
+Agent 能力及平台限制见 [接入矩阵](docs/agent-integration-audit.md)。当前源码支持 [WorkBuddy](docs/workbuddy.md)：独立形象绑定、状态与气泡同步、当前可见对话的按键语音草稿及组件生成 Skill 安装。历史会话需在 WorkBuddy 手动打开。已发布安装包的能力以对应版本为准。
 
 直接使用请前往 [下载页面](https://github.com/ai-maker-lab/HachimoDock/releases/latest)。以下内容面向需要自行编译或修改客户端的开发者，技术栈为 Tauri 2 + React。
 
@@ -86,25 +86,23 @@ npm run prepare:desktop
 npm run dev
 ```
 
-从仓库根目录运行 `python pc/scripts/stage-release-firmware.py`，获取并校验与本版本匹配的四份 OTA 镜像。自行编译固件时，请按 [四板固件构建说明](../firmware/BUILD.md#配套桌面资源) 检查板型、版本和镜像。
-
 完整构建 / Build installers:
 
 ```sh
 # macOS arm64
-npm run build:mac
+npm run build:mac:local
 # Windows x64，在 Windows 开发终端执行 / on Windows
 npm run build:win
 ```
 
 Rust 检查需要先准备完整资源：`cargo test --manifest-path src-tauri/Cargo.toml --lib`。
-自行构建的包不自动继承官方安装包的签名与公证。macOS Developer ID 签名、Apple 公证及 Windows 签名由构建者另行配置；私钥、公证凭据和本机配置不属于公开源码。
+macOS 本机测试包使用固定 Developer ID 证书本地签名（跳过 Apple 公证）；正式 Release 与特殊包均须完成 Apple 公证并装订票据。Windows 发布签名由发行者自行配置。
 
 ## 目录说明 / Directory guide
 
 - `builtin-clawpkgs/` 保存内置组件源码，`../firmware/` 构建会读取这里。
 - `public/terrier-clips/` 是出厂形象及对应预转换素材。
-- `src-tauri/firmware/esp32-p4/` 接收配套生成的 OTA 镜像；WiFi6/Pico 与芯片 v1/v3 必须分别构建，同一板型和芯片的镜像由 macOS 与 Windows 共用。
+- `src-tauri/firmware/esp32-p4/` 保存四套配套 OTA 升级镜像（`wifi6`/`pico` × `v1`/`v3`），按板型和芯片修订版匹配，macOS 与 Windows 客户端共用同一组固件。
 - 使用语音识别或形象生成时，在客户端“API 配置”页填写自己的服务 Key。
 - 本机 bridge 仅绑定回环地址；不要通过代理、端口转发或公网监听暴露它。安全说明见 [SECURITY.md](../SECURITY.md)。
 

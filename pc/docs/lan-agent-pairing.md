@@ -1,16 +1,12 @@
-# Wi‑Fi 设备配对
+# Wi-Fi device pairing (R227)
 
-1. 让电脑和 Wi‑Fi 6 设备连接同一个可信局域网。
-2. 在客户端打开「其它设置」中的 Wi‑Fi 设备配对，扫描并选择设备。
-3. 检查设备名称，确认配对后可在客户端读取状态和同步 Agent 信息。
+Connect the device and computer to the same LAN. Device Wi-Fi setup is available by holding key 3 or through Component Center Settings. An unconfigured device automatically listens for pairing as soon as Wi-Fi is connected, independent of the visible page. There is no allow button, pairing window, PIN, or device confirmation step.
 
-未配置的设备可以接受同一局域网内的首次配对。请在家用或受信任的办公网络完成配对。更换电脑时，先在设备上解除配对。只删除电脑侧记录时，设备仍保留原有配对。
+In desktop Settings, discover devices, select an unpaired device and confirm. The desktop and device authenticate the exchange, persist the binding and verify it using a fresh read-only probe. Device enrollment is first-claim on the local subnet: the first computer to complete enrollment binds the device. This intentionally replaces physical confirmation per the requested UX. Subsequent encrypted status connections require that stored key.
 
-首次使用无线控制或固件升级前，请把 USB 数据线连接到这台电脑，并在客户端打开 Wi‑Fi 配对设置完成有线授权。之后可通过 Wi‑Fi 调节音量、配置按键、安装组件和升级固件。USB 在线时客户端优先使用 USB。设备断开 USB 数据连接后仍需要供电。
+A configured device rejects all new enrollment requests. To change computers, use Unpair on the device; deleting only the computer record does not revoke the device binding. Only a successful durable erase reopens enrollment. Unknown/corrupt persistent state does not become an unconfigured state. Leaving device Settings does not interrupt enrollment. Failed enrollment stays retryable and never replaces an existing binding.
 
-配对后的设备更换 IP 时，客户端会重新发现并验证设备身份。设备固件已是最新时，升级页显示「已最新」。USB 和 Wi‑Fi 升级使用同一套板型与芯片修订版匹配规则。
-
-ESP32-P4-Pico 使用 USB 连接。自行开发或集成设备时，请参考[设备协议](../../firmware/protocol.md)。
+Discovery is UDP 29462 with a random nonce and `pairing: auto-unpaired-v1`. TCP 29461 enrollment uses mode 5 and SRP context `Hachimodock-auto-v1`; old mode 4 is rejected. Older firmware is shown as requiring an upgrade instead of asking for a physical confirmation. Each enrollment has a bounded deadline. USB takes precedence for Agent presentation. Pico firmware does not advertise Wi-Fi pairing.
 
 配对后，同一局域网内设备换 IP 时，客户端会重新发现设备，并使用原配对密钥验证身份后更新地址。
 

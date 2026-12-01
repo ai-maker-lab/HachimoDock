@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Retrieve the five audited Windows and firmware inputs
+      - name: Retrieve the audited Windows and firmware inputs
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -32,8 +32,16 @@ jobs:
           tag=$(jq -er '.releaseTag | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' release.json)
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$tag\") | .assets[]" | jq -s . > assets.json
           mkdir candidates
-          jq -r '.artifacts[] | select(.role == "windows" or (.role | startswith("factory-"))) | [.file,.sha256] | @tsv' release.json > expected.tsv
-          test "$(wc -l < expected.tsv)" -eq 5
+          jq -r '
+            .artifacts as $assets
+            | [$assets[] | select(.role == "windows")] as $windows
+            | [$assets[] | select(.role == "firmware-ota")] as $ota
+            | [$assets[] | select(.role | startswith("factory-"))] as $factory
+            | if ($windows | length) != 1 then error("Expected one Windows installer")
+              elif ($ota | length) == 1 then $windows + $ota
+              elif ($ota | length) == 0 and ($factory | length) == 4 then $windows + $factory
+              else error("Unexpected firmware assets") end
+            | .[] | [.file,.sha256] | @tsv' release.json > expected.tsv
           while IFS=$'\t' read -r name sha; do
             [[ "$name" =~ ^[a-zA-Z0-9._-]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]]
             id=$(jq -er --arg name "$name" --arg digest "sha256:$sha" '.[] | select(.name==$name and .state=="uploaded" and .digest==$digest) | .id' assets.json)
@@ -119,6 +127,17 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: node --test pc/scripts/*.test.mjs integrations/dsh-hachimodock/test/*.test.js server/community/web/app.test.mjs
+      - name: Check workspace build and macOS release scripts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d scripts/build ]; then
+            python -m unittest discover -s scripts/build -p 'test_*.py' -v
+          fi
+          if [ -d scripts/release/macos ]; then
+            python -m unittest discover -s scripts/release/macos -p 'test_*.py' -v
+          fi
       - name: Build and exercise the Win32 ACL verifier
         if: runner.os == 'Windows'
         shell: pwsh
@@ -202,6 +221,15 @@ jobs:
       - run: python -m pip install Pillow pytest platformio==6.1.19 esptool==5.4.0
       - name: Check PetUI authoring and package handling
         run: python -m pytest -q pc/skills/petui/scripts pc/tests/test_petui_package_traversal.py
+      - name: Check workspace build and release script tests
+        run: |
+          set -euo pipefail
+          if [ -d scripts/build ]; then
+            python -m unittest discover -s scripts/build -p 'test_*.py' -v
+          fi
+          if [ -d scripts/release/macos ]; then
+            python -m unittest discover -s scripts/release/macos -p 'test_*.py' -v
+          fi
       - name: Restore locked SDK downloads
         id: sdk-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -225,6 +253,11 @@ jobs:
           key: p4-sdk-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini', 'firmware/dependencies*.lock', 'firmware/tools/prepare_ci_sdk.py') }}
       - name: Fetch only locked radio host harness dependencies
         run: cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path firmware/tests/radio_pc_lifecycle_harness/Cargo.toml
+      - name: Check community server tests
+        run: |
+          if [ -d server/tests ]; then
+            python -m unittest discover -s server/tests
+          fi
       - run: python -m pytest firmware/tests -q
       - run: python firmware/tests/protocol_contract_test.py
       - run: python firmware/tools/build_builtin_bundle.py --check

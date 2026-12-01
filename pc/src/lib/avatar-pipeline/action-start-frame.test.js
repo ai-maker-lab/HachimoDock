@@ -36,6 +36,48 @@ test('unknown image submissions, rejected checks and repeated poses stop before 
   assert.equal(canAutoResume({automatic:true,actions:{done:action}}),false);
 });
 
+test("only explicit image consent can replace an unknown request and the intent survives failure", async () => {
+  const owner = { startFrameIntent: true };
+  const session = { automatic: true, actions: { done: owner } };
+  let posts = 0;
+  let checkpoints = 0;
+  const options = {
+    owner, actions: session.actions, family: "done", retryReview: true,
+    reference: { bytes: new Uint8Array([1]), dataUrl: "data:image/png;base64,AQ==" },
+    cloudBackground: { apiKey: "fixture" },
+    thinking: { apiKey: "fixture" },
+    normalize: raw => raw.bytes,
+    commit: async () => {
+      if (!owner.startFrameRaw) assert.equal(canAutoResume(structuredClone(session)), false);
+      checkpoints++;
+    },
+    generate: async () => { posts++; throw Error("connection ended without a receipt"); },
+  };
+  await assert.rejects(ensureActionStartFrame(options), /结果未知/);
+  const confirmed = { ...options, retryUnknownStartFrame: true };
+  await assert.rejects(ensureActionStartFrame({ ...confirmed, cloudBackground: {} }), /配置的图片处理服务/);
+  await assert.rejects(ensureActionStartFrame({
+    ...confirmed, commit: async () => { throw Error("storage unavailable"); },
+  }), /storage unavailable/);
+  assert.equal(posts, 0);
+  assert.equal(checkpoints, 0);
+  await assert.rejects(ensureActionStartFrame(confirmed), /without a receipt/);
+  await assert.rejects(ensureActionStartFrame(options), /结果未知/);
+  assert.equal(posts, 1);
+  assert.equal(checkpoints, 1);
+
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ output_text: '{"pass":true,"issues":[]}' });
+  try {
+    await ensureActionStartFrame({
+      ...confirmed, generate: async () => { posts++; return { bytes: new Uint8Array([2]), mime: "image/png" }; },
+    });
+    assert.equal(owner.startFrameApproved, true);
+    await ensureActionStartFrame(options);
+    assert.equal(posts, 2);
+  } finally { globalThis.fetch = oldFetch; }
+});
+
 test('action-specific first-frame role reaches the actual video submit request',async()=>{
  const old=globalThis.fetch;const bodies=[];
  globalThis.fetch=async(url,init={})=>{

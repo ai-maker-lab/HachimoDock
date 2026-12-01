@@ -34,7 +34,7 @@ test("Doubao retains the catalog, clone, speed and shared volume controls", () =
 });
 
 test("required mode blocks closing until saved and validation gates the save", () => {
-  assert.match(source, /const closeAllowed = !required && !saving/);
+  assert.match(source, /const canDismiss = !required \|\| savedOnce/);
   assert.match(source, /validatePersonaVoice\(form\)/);
   assert.match(source, /savePersonaVoice\(appearance\.id, form\)/);
   assert.match(source, /保存并继续/);

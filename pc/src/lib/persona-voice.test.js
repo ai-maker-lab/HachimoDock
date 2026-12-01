@@ -21,6 +21,9 @@ import {
   listPersonaSetupPending,
   markPersonaSetupPending,
   normalizePersonaVoice,
+  renamePersona,
+  withAppearancePersona,
+  buildRealtimeChatStartInput,
   personaSummaryLabel,
   validatePersonaVoice,
   voiceSpecFor,
@@ -144,4 +147,26 @@ test("only bounded provider-scoped fields round trip through appearance storage 
   raw.voice.tts_overrides.mimo.voice = "中".repeat(342);
   assert.match(validatePersonaVoice(raw).tts_overrides, /1024/);
   assert.equal(voiceSpecFor(raw).ttsOverrides, undefined);
+});
+
+test("local community profile is consistent across presentation, greeting, voice preview and the next conversation", () => {
+  const record = { communityId: "pet", name: "原名", description: "作品介绍" };
+  const defaults = createDefaultPersonaVoice({ name: record.name });
+  const renamed = renamePersona(defaults.persona, "小爱");
+  assert.equal(renamed.greeting, "嗨，我是小爱，今天想聊点什么？");
+  assert.equal(renamePersona({ ...defaults.persona, greeting: "早上好" }, "小爱").greeting, "早上好");
+  const persona = { ...renamed, intro: "新介绍", style: "风趣", address: "", forbidden: "", greeting: "", language: "en" };
+  const voice = { speaker: DEFAULT_SPEAKER_ID, clone_speaker_id: "S_fixture", speed: 1.2, volume: 0.6 };
+  const normalized = normalizePersonaVoice({ persona, voice });
+  assert.equal(withAppearancePersona(record, normalized, false).name, "原名");
+  const local = withAppearancePersona(record, normalized, true);
+  assert.equal(local.name, "小爱"); assert.equal(local.description, "新介绍");
+  const input = buildRealtimeChatStartInput(local, "board");
+  assert.equal(input.greeting, ""); assert.equal(input.displayName, "小爱");
+  assert.match(input.systemPrompt, /新介绍/); assert.match(input.systemPrompt, /风趣/);
+  assert.match(input.systemPrompt, /Always answer in English/); assert.doesNotMatch(input.systemPrompt, /称呼：|禁止：/);
+  assert.deepEqual(input.voice, voiceSpecFor(normalized));
+  assert.equal(input.voice.cloneSpeakerId, "S_fixture"); assert.equal(input.voice.speed, 1.2);
+  assert.equal(input.voice.volume, 0.6);
+  assert.equal(normalizePersonaVoice({ persona: {...persona, intro:""} }).persona.intro, "");
 });

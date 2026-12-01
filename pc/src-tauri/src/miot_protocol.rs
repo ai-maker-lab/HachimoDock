@@ -148,6 +148,12 @@ pub fn auth_url(device_id: &str, state: &str) -> String {
     url.to_string()
 }
 
+pub(crate) const OFFLINE_RECEIPT: &str = "米家显示设备离线，请检查设备的电源和网络。";
+pub(crate) const TIMEOUT_RECEIPT: &str = "米家等设备回应超时了，还不能确定是否执行。";
+pub(crate) const UNSUPPORTED_RECEIPT: &str = "米家报告设备不支持这项操作。";
+pub(crate) const DEVICE_STATE_RECEIPT: &str = "米家报告设备在当前状态下不能执行这项操作。";
+pub(crate) const INVALID_ARGS_RECEIPT: &str = "设备没有接受这次操作的参数。";
+
 pub fn check_result(result: &Value) -> Result<(), String> {
     let rows = result
         .as_array()
@@ -157,6 +163,15 @@ pub fn check_result(result: &Value) -> Result<(), String> {
         return Err("设备未返回结果，状态尚未确认".into());
     }
     for row in rows {
+        let reason = match row["code"].as_i64() {
+            Some(-704042011) => Some(OFFLINE_RECEIPT),
+            Some(-704053036 | -704083036) => Some(TIMEOUT_RECEIPT),
+            Some(-704040005 | -704030023) => Some(UNSUPPORTED_RECEIPT),
+            Some(-704053100) => Some(DEVICE_STATE_RECEIPT),
+            Some(-704220025 | -704220035 | -704220043) => Some(INVALID_ARGS_RECEIPT),
+            _ => None,
+        };
+        if let Some(reason) = reason { return Err(reason.into()); }
         if row["code"] != json!(0) {
             return Err(format!(
                 "设备未完成操作（代码 {}），请在米家确认状态",
@@ -177,6 +192,7 @@ mod tests {
     #[test]
     fn business_failure_is_not_success() {
         assert!(check_result(&json!([{"code":0}])).is_ok());
+        assert_eq!(check_result(&json!({"code":-704042011})).unwrap_err(), OFFLINE_RECEIPT);
         for value in [json!([]), json!({}), json!([{"code":-704042011}])] {
             assert!(check_result(&value).is_err());
         }

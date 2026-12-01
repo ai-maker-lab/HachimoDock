@@ -2015,9 +2015,25 @@ impl Drop for BleBulkGuard<'_> {
     }
 }
 
+struct PairedWifiObservation {
+    pairing: u64,
+    started: Instant,
+    online: bool,
+}
+
+impl PairedWifiObservation {
+    fn is_current(&self, pairing: u64, now: Instant) -> bool {
+        // Allow two five-second status intervals before releasing the BLE fallback.
+        self.pairing == pairing
+            && self.online
+            && now.duration_since(self.started) < Duration::from_secs(12)
+    }
+}
+
 #[derive(Clone)]
 pub struct UsbSerialManager {
     ble_backend: Arc<Mutex<Option<Arc<dyn BleLinkBackend>>>>,
+    paired_wifi: Arc<Mutex<Option<PairedWifiObservation>>>,
     ble_bulk_active: Arc<AtomicUsize>,
     bubble_renderer: Arc<Mutex<bubble_pixels::RenderBridge>>,
     bubble_worker: Arc<AtomicBool>,
@@ -2454,6 +2470,7 @@ impl UsbSerialManager {
     pub fn new() -> Self {
         Self {
             ble_backend: Arc::new(Mutex::new(None)),
+            paired_wifi: Arc::new(Mutex::new(None)),
             ble_bulk_active: Arc::new(AtomicUsize::new(0)),
             bubble_renderer: Arc::new(Mutex::new(bubble_pixels::RenderBridge::default())),
             bubble_worker: Arc::new(AtomicBool::new(false)),
@@ -2834,7 +2851,7 @@ impl UsbSerialManager {
             cache_usb_status(&self.status_snapshot, conn.as_ref());
             drop(conn);
             drop(probe_wire);
-            self.retire_ble_on_usb_connect();
+            self.retire_ble_data();
             // No connection/waiter/physical-wire mutex is held during callback.
             on_message(initial_hello.topic, initial_hello.payload);
         }
@@ -3206,8 +3223,55 @@ impl UsbSerialManager {
         self.ble_backend.lock().ok().and_then(|slot| slot.clone())
     }
 
-    pub(crate) fn ble_status(&self) -> UsbConnectionStatus {
+    pub(crate) fn observe_paired_wifi(&self, pairing: u64, started: Instant, online: bool) {
+        let pairing_now = crate::lan_agent::component_events::pairing_revision();
+        if pairing != pairing_now {
+            return;
+        }
+        let Ok(mut state) = self.paired_wifi.lock() else {
+            return;
+        };
+        if state.as_ref().is_some_and(|old| old.started > started) {
+            return;
+        }
+        let now = Instant::now();
+        let was_online = state
+            .as_ref()
+            .is_some_and(|old| old.is_current(pairing, now));
+        let updated = PairedWifiObservation {
+            pairing,
+            started,
+            online,
+        };
+        let acquired = !was_online && updated.is_current(pairing, now);
+        *state = Some(updated);
+        drop(state);
+        if acquired && !self.status().connected && self.prefers_wifi() {
+            self.retire_ble_data();
+        }
+    }
+
+    pub(crate) fn prefers_wifi(&self) -> bool {
+        let pairing = crate::lan_agent::component_events::pairing_revision();
+        self.paired_wifi.lock().is_ok_and(|state| {
+            state
+                .as_ref()
+                .is_some_and(|wifi| wifi.is_current(pairing, Instant::now()))
+        })
+    }
+
+    fn check_ble_priority(&self) -> Result<(), String> {
         if self.status().connected {
+            return Err("USB 已连接，蓝牙链路已让位".into());
+        }
+        if self.prefers_wifi() {
+            return Err("已配对的 Wi-Fi 在线，蓝牙数据链路已让位".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ble_status(&self) -> UsbConnectionStatus {
+        if self.status().connected || self.prefers_wifi() {
             return disconnected_usb_status();
         }
         self.ble_backend()
@@ -3216,7 +3280,8 @@ impl UsbSerialManager {
             .unwrap_or_else(disconnected_usb_status)
     }
 
-    /// Preferred live companion link: USB always takes priority over BLE.
+    /// Preferred serial-compatible link. Online paired Wi-Fi uses LAN commands
+    /// directly and reserves this slot against BLE until it loses reachability.
     pub fn link_status(&self) -> UsbConnectionStatus {
         let usb = self.status();
         if usb.connected {
@@ -3234,9 +3299,7 @@ impl UsbSerialManager {
     }
 
     pub(crate) fn verify_ble_board(&self, board: &str, generation: u64) -> Result<(), String> {
-        if self.status().connected {
-            return Err("USB 已连接，蓝牙链路已让位".into());
-        }
+        self.check_ble_priority()?;
         let backend = self.ble_backend().ok_or("蓝牙未连接")?;
         backend.verify_current_board(board, generation)
     }
@@ -3350,7 +3413,7 @@ impl UsbSerialManager {
         true
     }
 
-    fn retire_ble_on_usb_connect(&self) {
+    fn retire_ble_data(&self) {
         let mut had_ble = false;
         if let Some(backend) = self.ble_backend() {
             had_ble = backend.status().connected;
@@ -3486,9 +3549,7 @@ impl UsbSerialManager {
         expected_connection_id: Option<u64>,
         test_speech: bool,
     ) -> Result<(), String> {
-        if self.status().connected {
-            return Err("USB 已连接，蓝牙链路已让位".into());
-        }
+        self.check_ble_priority()?;
         if !crate::ble_transport::ble_topic_allowed(topic, payload) {
             return Err(format!("蓝牙连接不支持 {topic}，请使用 USB 连接"));
         }
@@ -3632,6 +3693,7 @@ impl UsbSerialManager {
             "payload": payload,
         });
         let line = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
+        self.check_ble_priority()?;
         if let Some(attempt) = &appearance {
             if appearance_safety::mutation(topic) {
                 attempt.before_mutation(topic, appearance_safety::command_id(topic, &payload)?)?;

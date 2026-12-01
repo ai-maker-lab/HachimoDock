@@ -23,6 +23,24 @@ test('fresh distinct-frame pipeline submits its cached action pose, preserves fr
   const result=await runAvatarPipeline(args);assert.equal(result.families[0].ok,true);assert.equal(imagePosts,1);assert.equal(reviews,1);assert.equal(videoPosts,1);
   assert.equal(session.actions.welcome.startFrame.bytes[0],9);assert.equal(session.actions.welcome.startFrameApproved,true);assert.equal(session.actions.welcome.taskId,'action-frame-id');
   await runAvatarPipeline(args);assert.equal(imagePosts,1);assert.equal(reviews,1);assert.equal(videoPosts,1);
+  const recovered = { ...session, actions: { welcome: { startFrameIntent: true, failed: true } } };
+  const resume = { ...args, session: recovered, retryReview: true };
+  const reportError = console.error;
+  try {
+    console.error = () => {};
+    const blocked = await runAvatarPipeline(resume);
+    assert.match(blocked.families[0].error, /结果未知/);
+    assert.equal(imagePosts, 1);
+    assert.equal(videoPosts, 1);
+  } finally { console.error = reportError; }
+  const confirmed = await runAvatarPipeline({ ...resume, confirmedUnknownFrames: ["welcome"] });
+  assert.equal(confirmed.families[0].ok, true);
+  assert.equal(imagePosts, 2);
+  assert.equal(videoPosts, 2);
+  await runAvatarPipeline(resume);
+  assert.equal(imagePosts, 2);
+  assert.equal(videoPosts, 2);
+
  }finally{Object.assign(globalThis,old);}
 });
 

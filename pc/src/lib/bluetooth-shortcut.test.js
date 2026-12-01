@@ -30,13 +30,8 @@ test("moving or unbinding removes prior shortcuts and restores only their associ
 });
 
 
-test("HID chord capture distinguishes modifier sides and supports an empty main key", async () => {
-  const { keyboardChordKey, isKeyboardChordSupported } = await import("./bluetooth-shortcut.js");
-  assert.deepEqual(keyboardChordKey("ControlRight", true), { mask: 0x10, usage: 0 });
-  assert.deepEqual(keyboardChordKey("AltRight", true), { mask: 0x40, usage: 0 });
-  assert.deepEqual(keyboardChordKey("KeyA", true), { mask: 0, usage: 4 });
-  assert.notEqual(keyboardChordKey("Digit1", true).usage, keyboardChordKey("Numpad1", true).usage);
-  assert.equal(keyboardChordKey("ControlRight", false), null);
+test("manual HID chords support modifier-only keys on extended firmware", async () => {
+  const { isKeyboardChordSupported } = await import("./bluetooth-shortcut.js");
   assert.equal(isKeyboardChordSupported(0x5000, true), true);
   assert.equal(isKeyboardChordSupported(0x5000, false), false);
   assert.equal(isKeyboardChordSupported(0x0106, false), true);

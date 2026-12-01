@@ -863,7 +863,9 @@ def run_smoke_test(
     community_publication: bool = False,
 ) -> dict[str, Any]:
     widget_dir = widget_dir.expanduser().resolve()
-    validation_errors = validate_widget(widget_dir, capabilities, community_publication=community_publication)
+    warnings: list[str] = []
+    validation_errors = validate_widget(widget_dir, capabilities, community_publication=community_publication,
+                                        publication_warnings=warnings)
     if validation_errors:
         return {"ok": False, "path": str(widget_dir), "errors": validation_errors}
     try:
@@ -871,7 +873,7 @@ def run_smoke_test(
     except (KeyError, TypeError, ValueError) as error:
         result = {"ok": False, "errors": [f"玩法模拟失败: {error}"]}
     from device_text import device_text_warnings
-    return {"path": str(widget_dir), "warnings": device_text_warnings(widget_dir), **result}
+    return {"path": str(widget_dir), "warnings": warnings + device_text_warnings(widget_dir), **result}
 
 
 def main() -> int:

@@ -2,7 +2,7 @@
  * [Input] Consume the sidebar shell in `pc/src/App.jsx`[Pos], plus the setup and dashboard flows rendered below it.
  * [Output] Provide the token-driven Pet Manager visual language, including unified page/card/control/modal primitives, a semantic shared Button hierarchy, USB-only first-run and dashboard status surfaces without Wi-Fi configuration chrome, first-visit page onboarding with compact reopenable quick-start dialogs, a unified Component Center library whose cards own device sync/removal state, keep type filters in a compact row below title actions, and show concise mapping-aware game instructions while pixel styling remains inside widget previews, a compact step-based device guide with hardware-shaped cues, a responsive centralized API-configuration workspace with official credential links and provider-readiness strips, the preview-first appearance workspace, editable per-component button mappings with compact/mobile layouts, image-first grouped Linux/P4 hardware controls with shared voice enablement, compact Agent rows, responsive shell/context navigation with inline firmware-update states, and a high-density voice command bar with API readiness, diagnostics, and platform-specific foreground-input recovery tips.
  * [Pos] style node in pc/src
- * [Sync] Keyboard configuration uses two top tabs with an accent underline. If this file changes, update this header and `pc/src/.folder.md`.
+ * [Sync] Keyboard configuration uses two top tabs with an accent underline. Device settings align the headers and descriptions of their top-level cards. If this file changes, update this header and `pc/src/.folder.md`.
  */
 
 :root {
@@ -15066,11 +15066,8 @@ select.field__input {
   font: 400 12px/1.5 var(--font-sans);
   color: var(--text-muted);
 }
-.app-shell .keyboard-settings :is(.card__title, .region-card__title, .board-button-panel__sync-state h2) {
-  font-size: 12px;
-}
-.app-shell .keyboard-settings :is(.card__subtitle, .region-card__subtitle) {
-  font-size: 11px;
+.app-shell .keyboard-settings .board-button-panel__sync-state h2 {
+  font-size: 13px;
 }
 .app-shell .channel-matrix__rows .channel-row {
   border-bottom: 1px solid rgb(0 0 0 / 8%);
@@ -15208,19 +15205,47 @@ select.field__input {
 .app-shell .settings-surface .usage-help details {
   margin: 0;
 }
-.app-shell .settings-surface .wifi-pairing__current,
-.app-shell .settings-surface .wifi-pairing__device,
-.app-shell .settings-surface .wifi-pairing details:not(.disclosure-panel) {
-  padding-inline: 0;
+.device-settings__bluetooth-info {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  font: 400 var(--font-size-md)/1.55 var(--font-sans);
 }
-.app-shell .device-settings .page-shell__body > .region-card > .region-card__header {
-  padding-top: 12px;
+.device-settings__bluetooth-info > div {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr);
+  gap: 2px var(--space-3);
+}
+.device-settings__bluetooth-info dt { font-weight: var(--font-weight-semibold); }
+.device-settings__bluetooth-info dd { margin: 0; color: var(--text-soft); }
+@media (max-width: 520px) {
+  .device-settings__bluetooth-info > div { grid-template-columns: minmax(0, 1fr); }
 }
 .app-shell .device-settings .detail-side-section--audio {
-  margin-top: 16px;
-  border-radius: 12px;
+  margin-top: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
   overflow: hidden;
+}
+.app-shell .device-settings .detail-audio-config__header span:first-child {
+  font-size: var(--font-size-base);
 }
 
 /* Disable the native password reveal control in the Windows WebView. */
 input[type="password"]::-ms-reveal { display: none; }
+
+.app-shell .realtime-chat-panel .usage-help,
+.app-shell .realtime-chat-panel .disclosure-panel { margin: 0; }
+.app-shell .realtime-chat-panel .usage-help > p { margin: 0 0 4px; }
+.app-shell .realtime-chat-panel .disclosure-panel > summary {
+  min-height: 32px;
+  padding: 5px 10px;
+  font: 600 13px/1.5 var(--font-sans);
+}
+.app-shell .realtime-chat-panel .disclosure-panel__body {
+  padding: 0 10px 8px 24px;
+  font: 400 13px/1.55 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+.realtime-chat-panel .disclosure-panel__body p { margin: 4px 0; }

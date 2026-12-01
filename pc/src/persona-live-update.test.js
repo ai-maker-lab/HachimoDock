@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { normalizePersonaVoice, buildRealtimeChatStartInput } from "./lib/persona-voice.js";
+import { normalizePersonaVoice, buildRealtimeChatStartInput, withAppearancePersona } from "./lib/persona-voice.js";
 const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
 
 test("saving persists first, refreshes consumers, then applies the saved voice to the live session", async () => {
@@ -52,7 +52,7 @@ test("device context updates only the edited appearance and its immediate button
   const body = source.slice(source.indexOf("    const onPersonaSaved ="), source.indexOf("    window.addEventListener(PERSONA_VOICE_UPDATED_EVENT"));
   let records = [{ id: "a", personaVoice: "old" }, { id: "b", personaVoice: "other" }];
   const target = { current: { appearance: records[0], boardDeviceId: "board" } };
-  const handler = new Function("setAppearances", "realtimeTargetRef", `${body}; return onPersonaSaved;`)(fn => { records = fn(records); }, target);
+  const handler = new Function("setAppearances", "realtimeTargetRef", "withAppearancePersona", `${body}; return onPersonaSaved;`)(fn => { records = fn(records); }, target, withAppearancePersona);
   handler({ detail: { appearanceId: "a", personaVoice: "new" } });
   assert.equal(records[0].personaVoice, "new"); assert.equal(records[1].personaVoice, "other");
   assert.equal(target.current.appearance.personaVoice, "new");

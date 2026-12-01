@@ -223,3 +223,14 @@ test("completed voice ownership yields without clearing or submitting its draft"
   assert.match(dispatch, /"stage":"preflight", "reason":reason/);
   assert.match(dispatch, /State::Failed if !task.seen_user/);
 });
+
+test("Windows voice may refresh its exact unanchored editor but cannot adopt a different one", () => {
+  const source = rust("codex_composer.rs");
+  const recovery = source.split("function Reacquire-BoundComposer(")[1].split("function Get-CurrentTaskTarget(")[0];
+  assert.match(recovery, /\$sameEditorOnly = \$state\.NativeVoiceAppendOnly -and \$state\.CurrentVisible -and \$null -eq \$state\.NativeVoiceAnchor/);
+  assert.match(recovery, /Get-BoundComposerRoot \$state \(-not \$sameEditorOnly\)/);
+  assert.match(recovery, /if \(\$sameEditorOnly -and \$runtimeId -cne \$state\.ComposerRuntimeId\) \{\s+throw [^\n]+[\s\S]*\$state\.Composer = \$candidate\.Element/);
+  const ownership = source.split("function Assert-NativeVoiceOwnedDraft(")[1].split("function Append-ComposerVoiceText(")[0];
+  assert.match(ownership, /Get-ElementRuntimeId \$focused\) -cne \$state\.ComposerRuntimeId/);
+  assert.match(ownership, /Get-NativeVoiceValueHash \$actual\) -cne \$state\.NativeVoiceOwnedHash/);
+});

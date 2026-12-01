@@ -13,6 +13,7 @@ unsigned pet_p4_wasm_package(void *bytes, size_t capacity, size_t *size,
 uint32_t pet_p4_wasm_speech_generation(unsigned revision);
 bool pet_p4_wasm_network_policy(unsigned revision, cJSON **policy);
 
+bool pet_p4_wasm_forget_save(const char *id);
 bool pet_p4_wasm_validate_install(const char *id, const uint8_t *module, size_t size,
                                   bool radio, char *error, size_t error_size);
 void pet_p4_wasm_trial_diagnostics(cJSON *parent);

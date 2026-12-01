@@ -122,6 +122,38 @@ impl BleLinkBackend for MockBle {
 }
 
 #[test]
+fn paired_wifi_takes_over_ble_data_and_releases_it_when_offline() {
+    let manager = UsbSerialManager::new();
+    let mock = MockBle::connected();
+    manager.set_ble_backend(mock.clone());
+    let pairing = crate::lan_agent::component_events::pairing_revision();
+    let started = Instant::now();
+
+    assert_eq!(manager.link_status().transport, "ble");
+    manager.observe_paired_wifi(pairing, started, true);
+    assert!(manager.prefers_wifi());
+    assert!(!manager.link_status().connected);
+    assert!(mock.status().connected);
+    assert_eq!(mock.tx_queue_clears(), 1);
+    assert!(manager.verify_ble_board(BOARD, BLE_GEN).is_err());
+
+    manager.observe_paired_wifi(pairing, started - Duration::from_secs(1), false);
+    assert!(manager.prefers_wifi(), "an older result must not change the active route");
+    manager.observe_paired_wifi(pairing, Instant::now(), false);
+    assert_eq!(manager.link_status().transport, "ble");
+    manager.verify_ble_board(BOARD, BLE_GEN).unwrap();
+}
+
+#[test]
+fn stale_wifi_observations_do_not_block_ble() {
+    let now = Instant::now();
+    let observation = PairedWifiObservation { pairing: 1, started: now, online: true };
+    assert!(observation.is_current(1, now));
+    assert!(!observation.is_current(2, now));
+    assert!(!observation.is_current(1, now + Duration::from_secs(12)));
+}
+
+#[test]
 fn ble_heartbeat_attaches_host_clock_and_wasm_uv_for_time_widgets() {
     let manager = UsbSerialManager::new();
     let mock = MockBle::connected();
@@ -400,7 +432,7 @@ fn usb_takeover_fails_closed_for_ble_writes_and_retires_ble_waiters() {
         manager.inbound_owner.publish(1);
         cache_usb_status(&manager.status_snapshot, conn.as_ref());
     }
-    manager.retire_ble_on_usb_connect();
+    manager.retire_ble_data();
 
     // BLE status, verification, and generation-scoped BLE writes all fail closed while USB is active,
     // and queued BLE writes are drained on USB takeover.

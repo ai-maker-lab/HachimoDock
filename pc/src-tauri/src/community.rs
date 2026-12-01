@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 mod network;
+mod media_stream;
 use std::{
     collections::BTreeMap,
     fs,
@@ -114,19 +115,14 @@ fn safe_id(value: &str) -> bool {
 fn reserved(id: &str) -> bool {
     RESERVED.contains(&id) || id.starts_with("official-") || id.starts_with("hachimo-")
 }
-fn response_bytes(mut response: reqwest::blocking::Response, max: u64) -> Result<Vec<u8>, String> {
+fn response_bytes(response: reqwest::blocking::Response, max: u64) -> Result<Vec<u8>, String> {
+    receive_response(response, max, None)
+}
+
+fn receive_response(mut response: reqwest::blocking::Response, max: u64, progress: Option<&dyn Fn(u64, Option<u64>)>) -> Result<Vec<u8>, String> {
     let status = response.status();
-    if response.content_length().is_some_and(|n| n > max) {
-        return Err("社区响应超过大小限制".into());
-    }
-    let mut bytes = Vec::new();
-    (&mut response)
-        .take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "社区响应未完整接收")?;
-    if bytes.len() as u64 > max {
-        return Err("社区响应超过大小限制".into());
-    }
+    let total = response.content_length();
+    let bytes = media_stream::receive(&mut response, max, total, if status.is_success() { progress } else { None })?;
     if !status.is_success() {
         let detail = serde_json::from_slice::<Value>(&bytes)
             .ok()
@@ -140,6 +136,16 @@ fn response_bytes(mut response: reqwest::blocking::Response, max: u64) -> Result
     }
     Ok(bytes)
 }
+fn community_headers(home: &Path, owner: bool, identify: bool) -> Result<reqwest::header::HeaderMap, String> {
+    let mut headers=reqwest::header::HeaderMap::new();
+    if identify {
+        headers.insert("X-Community-Client",identity(home,"client")?.parse().map_err(|_|"社区身份格式无效")?);
+    }
+    if owner {
+        headers.insert(reqwest::header::AUTHORIZATION,format!("Bearer {}",identity(home,"owner")?).parse().map_err(|_|"社区身份格式无效")?);
+    }
+    Ok(headers)
+}
 fn request(
     home: &Path,
     path: &str,
@@ -151,13 +157,7 @@ fn request(
         return Err("社区请求路径无效".into());
     }
     let url = format!("{ORIGIN}{path}");
-    let mut headers=reqwest::header::HeaderMap::new();
-    if identify {
-        headers.insert("X-Community-Client",identity(home,"client")?.parse().map_err(|_|"社区身份格式无效")?);
-    }
-    if owner {
-        headers.insert(reqwest::header::AUTHORIZATION,format!("Bearer {}",identity(home,"owner")?).parse().map_err(|_|"社区身份格式无效")?);
-    }
+    let headers = community_headers(home, owner, identify)?;
     let bytes = response_bytes(network::send(home,&url,body,headers)?, MAX_RESPONSE)?;
     serde_json::from_slice(&bytes).map_err(|_| "社区响应格式无效".into())
 }
@@ -704,9 +704,9 @@ fn check_server_publication(home: &Path, prepared: &Prepared) -> Result<Vec<Stri
     Ok(serde_json::from_value(result["warnings"].clone()).unwrap_or_default())
 }
 
-pub fn execute(home: &Path, input: CommunityInput) -> Result<Value, String> {
+pub fn execute(home: &Path, input: CommunityInput, progress: Option<&dyn Fn(u64, Option<u64>)>) -> Result<Value, String> {
     let id = input.id.as_deref().unwrap_or("");
-    if !id.is_empty() && !safe_id(id) && !(matches!(input.action.as_str(), "image" | "appearanceMedia") && valid_hash(id)) {
+    if !id.is_empty() && !safe_id(id) && !(matches!(input.action.as_str(), "image" | "appearanceMedia" | "appearanceOwnerPreview") && valid_hash(id)) {
         return Err("组件标识无效".into());
     }
     match input.action.as_str() {
@@ -726,9 +726,12 @@ pub fn execute(home: &Path, input: CommunityInput) -> Result<Value, String> {
         "appearanceDetail" if safe_id(id) => request(home, &format!("/api/v1/appearances/{id}"), None, false, true),
         "appearanceFavorite" if safe_id(id) => request(home, &format!("/api/v1/appearances/{id}/favorite"),
             Some(json!({"active":input.active.ok_or("缺少收藏状态")?})), false, true),
-        "appearanceMedia" if valid_hash(id) => {
-            let url = format!("{ORIGIN}/api/v1/appearances/media/{id}");
-            let bytes = response_bytes(network::send(home, &url, None, Default::default())?, 16 * 1024 * 1024)?;
+        "appearanceMedia" | "appearanceOwnerPreview" if valid_hash(id) => {
+            let owner = input.action == "appearanceOwnerPreview";
+            let prefix = if owner { "mine/media" } else { "media" };
+            let url = format!("{ORIGIN}/api/v1/appearances/{prefix}/{id}");
+            let headers = community_headers(home, owner, false)?;
+            let bytes = receive_response(network::send(home, &url, None, headers)?, 16 * 1024 * 1024, progress)?;
             if digest(&bytes) != id { return Err("形象素材校验失败，请重试".into()); }
             Ok(Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)))
         }
@@ -1127,8 +1130,8 @@ mod tests {
     fn blocks_private_values() {
         for value in [
             "http://127.0.0.1/",
-            "https://192.168.0.1/",
-            "https://fixture.internal/",
+            "https://192.168.1.2/",
+            "https://secret.internal/",
             "/Users/private/data",
             concat!("-----BEGIN ", "PRIVATE KEY-----"),
         ] {

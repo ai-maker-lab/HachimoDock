@@ -25,7 +25,7 @@ fn wait_for_activity(observed: u64, duration: Duration) {
 }
 
 static PAIR_REVISION: AtomicU64 = AtomicU64::new(1);
-pub(super) fn pairing_revision() -> u64 {
+pub(crate) fn pairing_revision() -> u64 {
     PAIR_REVISION.load(Ordering::Acquire)
 }
 pub(super) fn pairing_changed() {

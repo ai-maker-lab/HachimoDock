@@ -190,7 +190,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
       setPersonaTarget(null);
       push({
         tone: "success",
-        title: `人设与声音已保存 · ${target?.appearance?.name || ""}`,
+        title: `人设与声音已保存 · ${(target?.appearance?.communityId ? saved?.persona?.display_name : target?.appearance?.name) || ""}`,
         message: "正在对话时，将从下一轮回复开始使用新设置。",
       });
       await reload({ force: true });
@@ -515,8 +515,8 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
             {row.manualNotice && <span className="muted small">{row.manualNotice}</span>}
             {!row.dismissed && !row.finished && <RedrawFramesButton job={row} recordKey={row.key} disabled={task?.status === "running"} onError={setHistoryError}/>}
             {row.manualNotice && row.appearanceId && <button type="button" onClick={() => onOpenDetail?.(row.appearanceId)}>查看形象</button>}
-            {!row.finished && !row.dismissed && !row.manualNotice && <button type="button" disabled={task?.status === "running"}
-              onClick={() => { setHistoryError(""); void resumeGenerationTask(row.key).catch(error => setHistoryError(error.message)); }}>恢复此任务</button>}
+            {!row.finished && !row.dismissed && (!row.manualNotice || row.unknownFrames?.length > 0) && <button type="button" disabled={task?.status === "running"}
+              onClick={() => { setHistoryError(""); void resumeGenerationTask(row.key, { expectedId: row.id, confirmUnknownFrames }).catch(error => setHistoryError(error.message)); }}>恢复此任务</button>}
           </div>)}
         </details>
       </Card>}
@@ -1364,6 +1364,10 @@ function CommunityImportModal({ importingId, importError, onClose, onImport }) {
   );
 }
 
+function confirmUnknownFrames(count) {
+  return window.confirm(`补交 ${count} 个结果未知的首帧？原请求可能已计费。每个动作将补交一次图片请求，并按原流程检查及生成未完成的视频。相关费用由服务商收取。`);
+}
+
 function RedrawFramesButton({ job, recordKey = "current", disabled = false, onError }) {
   const count = job?.rejectedFrames?.length;
   if (!count) return null;
@@ -1449,7 +1453,7 @@ export function RunningTaskCard({ task, onAbort, onDismiss, onOpenDetail, onConf
           </div>
         )}
         {!isRunning && task.resumable && <button className="btn-primary btn-sm" onClick={() => {
-          setResumeError(""); void resumeGenerationTask().catch(error => setResumeError(error.message));
+          setResumeError(""); void resumeGenerationTask("current", { expectedId: progress?.sessionId, confirmUnknownFrames }).catch(error => setResumeError(error.message));
         }}>恢复已有任务</button>}
         {!isRunning && task.resumable && <span className="muted small">复用已有成果；必要时补做检查或提示词，再继续未提交动作，会产生相应费用，不重做已有视频。</span>}
         {!isRunning && task.resumable && <RedrawFramesButton job={progress} onError={setResumeError}/>}
@@ -1573,7 +1577,7 @@ function AppearanceCard({
               </span>
             </div>
           </div>
-          <p>{row.description || (row.provider + " / " + (row.model || "未知模型"))}</p>
+          <p>{row.communityId ? row.description : row.description || (row.provider + " / " + (row.model || "未知模型"))}</p>
           <div className="muted small">
             {okCount}/{totalCount} 个动画可用 · {new Date(row.created_at).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}
           </div>

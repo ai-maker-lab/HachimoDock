@@ -414,6 +414,7 @@ fn decode_status(reply: &[u8]) -> io::Result<LanDeviceStatus> {
 pub(crate) async fn lan_device_status(app: tauri::AppHandle) -> Result<PairedLanStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         current_status(&app, read_peer()?.ok_or("请先配对 Wi-Fi 设备。")?)
+            .map(|(_, status)| status)
     }).await.map_err(|_| "Wi-Fi 设备状态查询任务未完成。")?
 }
 
@@ -437,7 +438,7 @@ fn read_local_selection(peer: &Peer, boot: &str, request: u8) -> io::Result<Loca
     Ok(row)
 }
 
-fn current_status(app: &tauri::AppHandle, peer: Peer) -> Result<PairedLanStatus, String> {
+fn current_status(app: &tauri::AppHandle, peer: Peer) -> Result<(Peer, PairedLanStatus), String> {
     let (peer, device) = read_peer_with_recovery(peer, query_component_status,
         "无法读取 Wi-Fi 设备状态，请确认设备在线且固件支持无线状态查询。")?;
     let (version, blocked) = ota::bundled_wifi6_status(app, &device.board_device_id);
@@ -448,13 +449,14 @@ fn current_status(app: &tauri::AppHandle, peer: Peer) -> Result<PairedLanStatus,
     } else { None };
     let session_selection = selection.is_some();
     maintenance::observe(app, &peer, &device);
-    Ok(PairedLanStatus {
+    let status = PairedLanStatus {
         session_selection, selection,
         address: peer.address.ip().to_string(),
         bundled_firmware_version: version,
         bundled_firmware_rollback_blocked: blocked,
         device,
-    })
+    };
+    Ok((peer, status))
 }
 
 #[derive(serde::Serialize)]
@@ -466,17 +468,53 @@ pub(crate) struct ConnectionSnapshot {
 }
 
 #[tauri::command]
-pub(crate) async fn lan_connection_snapshot(app: tauri::AppHandle) -> Result<ConnectionSnapshot, String> {
+pub(crate) async fn lan_connection_snapshot(
+    app: tauri::AppHandle,
+    usb_manager: tauri::State<'_, crate::usb_serial::UsbSerialManager>,
+) -> Result<ConnectionSnapshot, String> {
+    let usb = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let pairing = component_events::pairing_revision();
         let Some(peer) = read_peer()? else {
+            observe_route(&usb, pairing, started, None);
             return Ok(ConnectionSnapshot { address: None, status: None, error: None });
         };
         let address = peer.address.ip().to_string();
-        Ok(match current_status(&app, peer) {
+        let status = current_status(&app, peer).and_then(|(verified_peer, status)| {
+            let current_pairing = component_events::pairing_revision();
+            if current_pairing != pairing
+                && !read_peer()?.is_some_and(|peer| widget_data::same_peer(&peer, &verified_peer))
+            {
+                return Err("Wi-Fi 配对已变化，请重新读取状态。".into());
+            }
+            // Address recovery can update the revision while retaining the authenticated peer.
+            observe_route(&usb, current_pairing, started, Some(&status.device));
+            Ok(status)
+        });
+        if status.is_err() {
+            observe_route(&usb, pairing, started, None);
+        }
+        Ok(match status {
             Ok(status) => ConnectionSnapshot { address: Some(status.address.clone()), status: Some(status), error: None },
             Err(reason) => ConnectionSnapshot { address: Some(address), status: None, error: Some(reason) },
         })
     }).await.map_err(|_| "Wi-Fi 设备状态查询任务未完成。")?
+}
+
+fn observe_route(
+    usb: &crate::usb_serial::UsbSerialManager, pairing: u64, started: Instant,
+    status: Option<&LanDeviceStatus>,
+) {
+    fn lower_hex(text: &str, len: usize) -> bool {
+        text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    }
+    let online = status.is_some_and(|status| {
+        status.wifi_connected
+            && status.board_device_id.strip_prefix("p4-").is_some_and(|id| lower_hex(id, 12))
+            && lower_hex(&status.boot_id, 16)
+    });
+    usb.observe_paired_wifi(pairing, started, online);
 }
 
 #[derive(serde::Serialize)]
@@ -1391,6 +1429,7 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
                 last_sent = None;
                 continue;
             }
+            let pairing = component_events::pairing_revision();
             let Some(peer) = load_peer() else {
                 presses.reset();
                 bubble_pixels::reset();
@@ -1404,11 +1443,11 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
                     continue;
                 }
             }
-            let press_polled = presses.tick(&app, &usb, &peer);
+            let press_polled = presses.tick(&app, &usb, &peer, pairing);
             let Ok(_follow) = FOLLOW.try_lock() else {
                 continue;
             };
-            if usb.link_status().connected {
+            if usb.status().connected {
                 bubble_pixels::reset();
                 last_sent = None;
                 continue;
@@ -1432,6 +1471,16 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
                 }
                 next_probe = Instant::now() + PROBE_INTERVAL;
             };
+            if usb.ble_status().connected {
+                // A responsive BLE link must not prevent rediscovery of a
+                // paired Wi-Fi peer whose IP changed while BLE was active.
+                bubble_pixels::reset();
+                last_sent = None;
+                if probe_due {
+                    connected(false);
+                }
+                continue;
+            }
             let source = crate::resolve_usb_inject_agent_id();
             let sessions = current_sessions(&source);
             let now_ms = crate::current_timestamp_ms();
@@ -1594,8 +1643,8 @@ mod tests {
     #[test]
     fn local_pairing_code_is_exact_and_rejects_invalid_destinations() {
         let code = "0001 0203 0405 0607\n0809 0a0b 0c0d 0e0f";
-        let peer = parse_peer("192.0.2.12", code).unwrap();
-        assert_eq!(peer.address, ([192, 0, 2, 12], PORT).into());
+        let peer = parse_peer("192.168.1.12", code).unwrap();
+        assert_eq!(peer.address, ([192, 168, 1, 12], PORT).into());
         assert_eq!(hex(peer.key.as_ref()), "000102030405060708090a0b0c0d0e0f");
         for address in [
             "localhost",
@@ -1606,7 +1655,7 @@ mod tests {
         ] {
             assert!(parse_peer(address, code).is_err());
         }
-        assert!(parse_peer("192.0.2.12", "123456").is_err());
+        assert!(parse_peer("192.168.1.12", "123456").is_err());
     }
 
     #[test]

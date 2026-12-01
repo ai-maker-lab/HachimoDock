@@ -132,7 +132,7 @@ export function createDefaultPersonaVoice({ name = "", description = "", isBuilt
       address: template.address,
       language: "zh",
       forbidden: template.forbidden,
-      greeting: `嗨，我是${displayName}，今天想聊点什么？`,
+      greeting: defaultGreeting(displayName),
       source: "default",
     },
     voice: {
@@ -143,6 +143,27 @@ export function createDefaultPersonaVoice({ name = "", description = "", isBuilt
       volume: VOICE_VOLUME_RANGE.fallback,
     },
   };
+}
+
+export function renamePersona(persona, name) {
+  const greeting = persona.greeting === defaultGreeting(persona.display_name)
+    ? defaultGreeting(name) : persona.greeting;
+  return { ...persona, display_name: name, greeting };
+}
+
+function defaultGreeting(name) {
+  return `嗨，我是${name}，今天想聊点什么？`;
+}
+
+// Keep the published artwork identity in its manifest. A saved local profile
+// supplies the presentation in the library, home and editor.
+export function withAppearancePersona(record, personaVoice, locallySaved) {
+  if (!record.communityId) return { ...record, personaVoice };
+  const sourceName = record.sourceName ?? record.name;
+  const sourceDescription = record.sourceDescription ?? record.description ?? "";
+  return { ...record, personaVoice, sourceName, sourceDescription,
+    name: locallySaved ? personaVoice.persona.display_name : sourceName,
+    description: locallySaved ? personaVoice.persona.intro : sourceDescription };
 }
 
 const utf8 = new TextEncoder();
@@ -205,12 +226,12 @@ export function normalizePersonaVoice(raw, { name = "", description = "", isBuil
   const persona = {
     ...defaults.persona,
     display_name: text(rawPersona.display_name) || defaults.persona.display_name,
-    intro: text(rawPersona.intro) || defaults.persona.intro,
+    intro: typeof rawPersona.intro === "string" ? rawPersona.intro.trim() : defaults.persona.intro,
     style: text(rawPersona.style) || defaults.persona.style,
-    address: text(rawPersona.address) || defaults.persona.address,
+    address: typeof rawPersona.address === "string" ? rawPersona.address.trim() : defaults.persona.address,
     language: normalizeLanguage(rawPersona.language || defaults.persona.language),
     forbidden: typeof rawPersona.forbidden === "string" ? rawPersona.forbidden.trim() : defaults.persona.forbidden,
-    greeting: text(rawPersona.greeting) || defaults.persona.greeting,
+    greeting: typeof rawPersona.greeting === "string" ? rawPersona.greeting.trim() : defaults.persona.greeting,
     source: text(rawPersona.source) || (source ? "user" : defaults.persona.source),
     schema_version: PERSONA_VOICE_SCHEMA_VERSION,
   };

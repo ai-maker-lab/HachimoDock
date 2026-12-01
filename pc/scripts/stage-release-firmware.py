@@ -1,6 +1,7 @@
 """Stage the four desktop OTA inputs from an authenticated-by-digest public release."""
 import argparse
 import hashlib
+import io
 from functools import lru_cache
 import json
 import re
@@ -86,7 +87,14 @@ def extract(profile, release, local_assets, temporary):
         with package.open(matches[0]) as image:
             image.seek(APPLICATION_OFFSET)
             application = image.read(length)
-    verify(len(application) == length and hashlib.sha256(application).hexdigest() == app['sha256'],
+    return stage_image(profile, release, application, temporary)
+
+
+def stage_image(profile, release, application, temporary):
+    file, board, low, high = PROFILES[profile]
+    app, = (entry for entry in release['firmware'] if entry['file'] == file)
+    verify(288 <= app['bytes'] <= 0x300000, f'{profile}: invalid application size')
+    verify(len(application) == app['bytes'] and hashlib.sha256(application).hexdigest() == app['sha256'],
            f'{profile}: application integrity check failed')
     verify(application[0] == 0xE9 and struct.unpack_from('<H', application, 12) == (18,)
            and struct.unpack_from('<HH', application, 15) == (low, high)
@@ -98,9 +106,31 @@ def extract(profile, release, local_assets, temporary):
     return file
 
 
+
+def extract_ota(release, item, local_assets, temporary):
+    name = item['file']
+    verify(name == f'HachimiDock_{release["desktopVersion"]}_OTA.zip', 'Unexpected OTA archive name')
+    size = item['bytes']
+    verify(0 < size <= MAX_ARCHIVE_BYTES, 'Invalid OTA archive size')
+    if local_assets:
+        with (local_assets / name).open('rb') as stream:
+            data = stream.read(size + 1)
+    else:
+        data = download(name, size, release['releaseTag'])
+    verify(len(data) == size and hashlib.sha256(data).hexdigest() == item['sha256'],
+           'OTA archive integrity check failed')
+    with zipfile.ZipFile(io.BytesIO(data)) as package:
+        expected = {entry['file']: entry['bytes'] for entry in release['firmware']}
+        members = package.infolist()
+        verify(len(members) == 4 and {member.filename: member.file_size for member in members} == expected,
+               'Unexpected OTA archive entries')
+        return [stage_image(profile, release, package.read(file), temporary)
+                for profile, (file, _, _, _) in PROFILES.items()]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--assets-dir', type=Path, help='Use already downloaded factory ZIP files.')
+    parser.add_argument('--assets-dir', type=Path, help='Use already downloaded firmware ZIP files.')
     args = parser.parse_args()
     release = json.loads((ROOT / 'latest-release.json').read_text(encoding='utf-8'))
     version = release['desktopVersion']
@@ -109,7 +139,12 @@ def main():
     DESTINATION.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=DESTINATION, prefix='.staging-') as directory:
         temporary = Path(directory)
-        files = [extract(profile, release, args.assets_dir, temporary) for profile in PROFILES]
+        ota = [item for item in release['artifacts'] if item['role'] == 'firmware-ota']
+        if ota:
+            item, = ota
+            files = extract_ota(release, item, args.assets_dir, temporary)
+        else:
+            files = [extract(profile, release, args.assets_dir, temporary) for profile in PROFILES]
         for file in files:
             (temporary / file).replace(DESTINATION / file)
     print(f'Staged four verified OTA images for HachimiDock {version}')

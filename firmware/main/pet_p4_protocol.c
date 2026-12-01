@@ -586,6 +586,10 @@ cJSON *pet_p4_keyboard_config(const cJSON *request, const char *board) {
     const char *action = cJSON_GetStringValue(pair_action);
     ok = action && !confirm && !slot && !set_mode && !set_chord && !old_mode && !old_chord;
     if (ok && !strcmp(action, "open") && !pet_ble_shortcut_paired()) pet_ble_shortcut_open_pair();
+#if PET_P4_HAS_BLE
+    else if (ok && !strcmp(action, "data-on")) ok = pet_ble_data_set_enabled(true);
+    else if (ok && !strcmp(action, "data-off")) ok = pet_ble_data_set_enabled(false);
+#endif
     else if (ok && !strcmp(action, "forget") && pet_ble_shortcut_paired()) pet_ble_shortcut_forget();
     else ok = false;
     error = "蓝牙配对状态已变化，请重新读取。";
@@ -619,6 +623,11 @@ cJSON *pet_p4_keyboard_config(const cJSON *request, const char *board) {
   cJSON_AddBoolToObject(result, "ok", ok);
   if (ok) {
     if (supports_conditional) cJSON_AddStringToObject(result, "conditionalUpdate", "keyboard-cas-v1");
+    if (supports_conditional) cJSON_AddBoolToObject(result, "codeFreePairing", true);
+#if PET_P4_HAS_BLE
+    cJSON_AddBoolToObject(result, "dataEnabled", pet_ble_data_enabled());
+    cJSON_AddBoolToObject(result, "dataConnected", pet_p4_ble_link_ready());
+#endif
     if (supports_conditional) cJSON_AddBoolToObject(result, "pcPairing", true);
     if (conditional) cJSON_AddBoolToObject(result, "conditionalApplied", true);
     cJSON_AddBoolToObject(result, "enabled", pet_ble_keyboard_enabled());
@@ -4884,8 +4893,18 @@ bool pet_p4_handle_line_with_reply(
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
 #if PET_P4_SYSTEM_WIFI
   } else if (strcmp(topic, "keyboard/config") == 0) {
-    send_topic_payload(send_line, ctx, "keyboard/config-state",
-      pet_p4_keyboard_config(payload, state->board_device_id));
+    cJSON *reply;
+    if (cJSON_GetObjectItemCaseSensitive(payload, "pairAction") &&
+        !pet_p4_lan_trust_wired(send_line,ctx)) {
+      reply = cJSON_CreateObject();
+      cJSON_AddStringToObject(reply, "requestId", json_string(payload,"requestId"));
+      cJSON_AddStringToObject(reply, "boardDeviceId", state->board_device_id);
+      cJSON_AddBoolToObject(reply, "ok", false);
+      cJSON_AddStringToObject(reply, "message", "请通过 USB 或已授权的 Wi-Fi 管理配对。");
+    } else {
+      reply = pet_p4_keyboard_config(payload, state->board_device_id);
+    }
+    send_topic_payload(send_line,ctx,"keyboard/config-state",reply);
   } else if (strcmp(topic, "wifi/query") == 0) {
     send_wifi_status(payload, send_line, ctx);
 #if PET_COMPONENT_NETWORK_ENABLED

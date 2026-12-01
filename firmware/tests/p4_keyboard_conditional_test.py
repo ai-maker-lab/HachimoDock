@@ -48,7 +48,7 @@ def test_all_configuration_writers_share_the_device_state_mutex():
     assert "admitted && !atomic_load(&usb_client_active) && component_socket_live(NULL)" in branch
     assert "pet_p4_keyboard_config(delivery.keyboard_request" in branch
     protocol = (MAIN / "pet_p4_protocol.c").read_text()
-    assert 'pet_p4_keyboard_config(payload, state->board_device_id)' in protocol.split('strcmp(topic, "keyboard/config")')[1].split("} else")[0]
+    assert 'pet_p4_keyboard_config(payload, state->board_device_id)' in protocol.split('strcmp(topic, "keyboard/config")')[1].split('strcmp(topic, "wifi/query")')[0]
     writers = {file.name for file in MAIN.iterdir() if file.suffix in {".c", ".inc"}
                and re.search(r"\bpet_ble_keyboard_set_(mode|chord)\s*\(", file.read_text())}
     assert writers == {"ble_budget_probe.c", "pet_p4_protocol.c", "pet_p4_system_settings.c"}

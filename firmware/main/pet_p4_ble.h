@@ -12,6 +12,8 @@ extern "C" {
 #if PET_P4_HAS_BLE
 struct ble_gap_event;
 int pet_p4_ble_register(void);
+bool pet_ble_data_enabled(void);
+bool pet_ble_data_set_enabled(bool enabled);
 void pet_p4_ble_advertise_service(void);
 void pet_p4_ble_gap_event(const struct ble_gap_event *event);
 void pet_p4_ble_on_auth_changed(uint16_t conn_handle, bool authorized);

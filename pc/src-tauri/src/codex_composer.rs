@@ -3086,7 +3086,8 @@ function Get-NativeVoiceConversationAnchor($root, [string]$agent) {
     try {
       $type = $element.Current.ControlType.Id
       if ($type -ne [System.Windows.Automation.ControlType]::ListItem.Id -and
-          $type -ne [System.Windows.Automation.ControlType]::TreeItem.Id) { continue }
+          $type -ne [System.Windows.Automation.ControlType]::TreeItem.Id -and
+          $type -ne [System.Windows.Automation.ControlType]::TabItem.Id) { continue }
       if ($element.Current.IsOffscreen -or -not $element.Current.IsEnabled -or
           -not (Test-ComposerElementOwner $root $element)) { continue }
       $r = $element.Current.BoundingRectangle
@@ -3174,7 +3175,7 @@ function Assert-NativeVoiceOwnedDraft($state, [bool]$allowReacquire = $false) {
   $root = Get-BoundComposerRoot $state
   if (-not (Test-NativeVoiceEditorIdentity $state)) {
     if (-not $allowReacquire) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
-    Reacquire-BoundComposer $state $null 150 # positive conversation witness required
+    Reacquire-BoundComposer $state $null 150
   }
   Assert-NativeVoiceComposer $state
   if ($state.ComposerRuntimeId -cne $state.NativeVoiceOwnedRuntimeId) {
@@ -3211,7 +3212,12 @@ function Append-ComposerVoiceText($state, [string]$text) {
   if ($state.CurrentVisible -and $null -eq $state.NativeVoiceAnchor -and -not $state.Composer.Current.HasKeyboardFocus) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
   Focus-Composer $state
   Assert-NativeVoiceComposer $state
-  [void](Get-BoundComposerRoot $state)
+  $root = Get-BoundComposerRoot $state
+  if ($state.CurrentVisible -and $null -eq $state.NativeVoiceAnchor) {
+    # Some apps expose the selected conversation only after the editor gains focus.
+    $state.NativeVoiceAnchor = try { Get-NativeVoiceConversationAnchor $root $state.Agent } catch { $null }
+    Assert-NativeVoiceComposer $state
+  }
   $state.NativeVoiceText = $text
   $state.NativeVoiceAttempted = $true
   $state.WriteAttempted = $true
@@ -3916,7 +3922,9 @@ function Get-BoundComposerRoot($state, [bool]$forReacquire = $false) {
 function Reacquire-BoundComposer($state, [string]$expectedValue, [int]$budgetMs = 150) {
   # Read-only recovery: never enumerate/activate another application window,
   # navigate to a conversation, click, type, or choose a latest session.
-  $root = Get-BoundComposerRoot $state $true
+  # Without a selected conversation witness, we may only refresh the same UIA element.
+  $sameEditorOnly = $state.NativeVoiceAppendOnly -and $state.CurrentVisible -and $null -eq $state.NativeVoiceAnchor
+  $root = Get-BoundComposerRoot $state (-not $sameEditorOnly)
   $elements = [System.Collections.Generic.List[object]]::new()
   $seen = @{}
   if ($state.NativeUia) {
@@ -3943,8 +3951,11 @@ function Reacquire-BoundComposer($state, [string]$expectedValue, [int]$budgetMs 
   $candidate = $matching[0]
   $runtimeId = Get-ElementRuntimeId $candidate.Element
   if (-not $runtimeId) { throw 'The replacement editor has no stable runtime identity' }
+  if ($sameEditorOnly -and $runtimeId -cne $state.ComposerRuntimeId) {
+    throw 'Visible conversation identity is unavailable; no submit or editor replacement was attempted; draft preserved'
+  }
   # Recheck conversation and actual draft after tree traversal, before adopting.
-  [void](Get-BoundComposerRoot $state $true)
+  [void](Get-BoundComposerRoot $state (-not $sameEditorOnly))
   $value = if ($state.NativeVoiceAppendOnly) { @((Get-NativeComposerInputPattern $candidate.Element), '') }
     else { Get-ComposerText $candidate.Element }
   if (-not $state.NativeVoiceAppendOnly -and [string]$value[1] -cne $expectedValue) { throw 'Visible draft changed during editor reacquisition' }

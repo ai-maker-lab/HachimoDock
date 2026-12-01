@@ -1,6 +1,6 @@
 /**
  * [Input] One appearance record (with its normalized `personaVoice`), an optional
- *         `required` flag for the post-creation step, and the persona/voice helpers in
+ *         `required` flag for first-save gating, and the persona/voice helpers in
  *         `lib/persona-voice.js`.
  * [Output] The 人设与声音 modal: persona form (name, intro, style, address, language,
  *          forbidden, greeting) with one-tap templates, service-scoped MiMo/custom voices and Doubao Seed TTS 2.0 voice picker
@@ -13,7 +13,6 @@
  * [Sync] If this file changes, update this header and `ref/src/.folder.md`.
  */
 
-import { formatModelIssue } from "./lib/model-issue.js";
 import { speechModelMessage } from "./lib/realtime-feedback.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Loader, Save, Volume2, WandSparkles, X } from "lucide-react";
@@ -34,6 +33,7 @@ import {
   VOICE_VOLUME_RANGE,
   createDefaultPersonaVoice,
   normalizePersonaVoice,
+  renamePersona,
   personaTtsService,
   personaVoiceDescription,
   scopedPersonaVoice,
@@ -101,7 +101,11 @@ function initialFormState(appearance) {
   return { persona: { ...normalized.persona }, voice: { ...normalized.voice } };
 }
 
-export default function PersonaVoiceModal({ appearance, required = false, onClose, onSaved, onOpenApiSettings, previewAvailable: previewAvailableProp, onPreview = playPersonaPreview }) {
+export default function PersonaVoiceModal(props) {
+  return <PersonaVoiceEditor key={props.appearance?.id} {...props} />;
+}
+
+function PersonaVoiceEditor({ appearance, required = false, onClose, onSaved, onOpenApiSettings, previewAvailable: previewAvailableProp, onPreview = playPersonaPreview }) {
   const isBuiltin = appearance?.type === "builtin";
   const [form, setForm] = useState(() => initialFormState(appearance));
   const [savedForm, setSavedForm] = useState(() => initialFormState(appearance));
@@ -118,6 +122,7 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
     : missingDescription ? "请填写形象声音描述，或在模型配置中设置全局描述。"
     : loading ? "正在读取合成服务…" : PREVIEW_UNAVAILABLE_HINT);
   const [errors, setErrors] = useState({});
+  const [savedOnce, setSavedOnce] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [previewing, setPreviewing] = useState(false);
@@ -130,21 +135,23 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
     setPreviewing(false);
     return cancelPreview;
   }, [appearance?.id, cancelPreview]);
-  const [volumeReady, setVolumeReady] = useState(false);
+  const [volumeStatus, setVolumeStatus] = useState("loading");
+  const [volumeAttempt, setVolumeAttempt] = useState(0);
+  const volumeReady = volumeStatus === "ready";
   useEffect(() => {
     let disposed = false;
     invoke("load_realtime_voice_volume").then((volume) => {
       if (!Number.isFinite(volume) || volume < VOICE_VOLUME_RANGE.min || volume > VOICE_VOLUME_RANGE.max) {
-        throw new Error("全局音量读取失败，请关闭后重试");
+        throw new Error("全局音量无效");
       }
       if (!disposed) {
         setForm((current) => ({ ...current, voice: { ...current.voice, volume } }));
         setSavedForm((current) => ({ ...current, voice: { ...current.voice, volume } }));
-        setVolumeReady(true);
+        setVolumeStatus("ready");
       }
-    }).catch((error) => { if (!disposed) setSaveError(formatModelIssue("storage", "本机全局音量", error)); });
+    }).catch(() => { if (!disposed) setVolumeStatus("error"); });
     return () => { disposed = true; };
-  }, []);
+  }, [volumeAttempt]);
 
   const [speakerQuery, setSpeakerQuery] = useState("");
   const speakerOptions = useMemo(() => speakerOptionsFor(form.voice.speaker, speakerQuery), [form.voice.speaker, speakerQuery]);
@@ -159,7 +166,8 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
   }, [speakerOptions]);
 
   const updatePersona = useCallback((key, value) => {
-    setForm((current) => ({ ...current, persona: { ...current.persona, [key]: value } }));
+    setForm((current) => ({ ...current, persona: key === "display_name"
+      ? renamePersona(current.persona, value) : { ...current.persona, [key]: value } }));
     setErrors((current) => (current[key] ? { ...current, [key]: undefined } : current));
   }, []);
 
@@ -191,13 +199,13 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
   const restoreFactory = useCallback(() => {
     const defaults = isBuiltin
       ? { persona: { ...BUILTIN_TERRIER_PERSONA_VOICE.persona }, voice: { ...BUILTIN_TERRIER_PERSONA_VOICE.voice } }
-      : createDefaultPersonaVoice({ name: appearance?.name, description: appearance?.description });
+      : createDefaultPersonaVoice({ name: appearance?.sourceName ?? appearance?.name, description: appearance?.sourceDescription ?? appearance?.description });
     setForm((current) => ({ ...defaults, voice: { ...defaults.voice, volume: current.voice.volume } }));
     setErrors({});
-  }, [appearance?.description, appearance?.name, isBuiltin]);
+  }, [appearance?.description, appearance?.name, appearance?.sourceDescription, appearance?.sourceName, isBuiltin]);
 
   const handleSave = useCallback(async () => {
-    if (saving || !volumeReady) return;
+    if (saving) return;
     const nextErrors = validatePersonaVoice(form);
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
@@ -209,21 +217,34 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
     setSaveError("");
     let volumeSaved = false;
     let personaSaved = false;
+    function markPersonaSaved() {
+      setSavedOnce(true);
+      setSavedForm(previous => volumeReady ? form : {
+        ...form, voice: { ...form.voice, volume: previous.voice.volume },
+      });
+    }
     try {
-      await invoke("save_realtime_voice_volume", { volume: form.voice.volume });
-      volumeSaved = true;
+      if (volumeReady && form.voice.volume !== savedForm.voice.volume) {
+        await invoke("save_realtime_voice_volume", { volume: form.voice.volume });
+        volumeSaved = true;
+      }
       const saved = await savePersonaVoice(appearance.id, form);
       personaSaved = true;
-      setSavedForm(form);
+      markPersonaSaved();
       await onSaved?.(saved);
     } catch (err) {
       console.error(err);
+      if (err?.personaSaved) {
+        markPersonaSaved();
+        setSaveError(err.message);
+        return;
+      }
       setSaveError(`${personaSaved ? "配置已保存，但界面刷新失败，请重新打开。" : volumeSaved
         ? "全局音量已保存，但人设与音色未完成保存，请重试。" : "保存失败："}${err?.message || String(err)}`);
     } finally {
       setSaving(false);
     }
-  }, [appearance?.id, form, onSaved, saving, volumeReady, cancelPreview]);
+  }, [appearance?.id, form, savedForm.voice.volume, onSaved, saving, volumeReady, cancelPreview]);
 
   const handlePreview = useCallback(async () => {
     if (!previewAvailable || previewOwner.current || !onPreview || !volumeReady) return;
@@ -248,11 +269,12 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
     }
   }, [form, onPreview, previewAvailable, volumeReady]);
 
-  const closeAllowed = !required && !saving;
+  const canDismiss = !required || savedOnce;
+  const closeAllowed = canDismiss && !saving && !confirmingClose;
   useExitProtection(saving ? "人设与声音正在保存" : JSON.stringify(form) !== JSON.stringify(savedForm)
     ? "人设与声音有未保存的修改" : "");
   const requestClose = useCallback(async () => {
-    if (required || saving || confirmingClose) return;
+    if (!closeAllowed) return;
     if (JSON.stringify(form) !== JSON.stringify(savedForm)) {
       setConfirmingClose(true);
       try {
@@ -269,8 +291,8 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
     }
     cancelPreview();
     onClose?.();
-  }, [required, saving, confirmingClose, form, savedForm, onClose, cancelPreview]);
-  const dialogRef = useDialogFocus(requestClose, !closeAllowed || confirmingClose);
+  }, [closeAllowed, form, savedForm, onClose, cancelPreview]);
+  const dialogRef = useDialogFocus(requestClose, !closeAllowed);
 
   return (
     <div className="modal-backdrop" onClick={closeAllowed ? requestClose : undefined}>
@@ -284,7 +306,7 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
                 : "设置它的名字、性格和声音，让它在「实时对话」中按你喜欢的方式聊天。"}
             </div>
           </div>
-          {!required && (
+          {canDismiss && (
             <button className="icon-btn" type="button" onClick={requestClose} disabled={saving || confirmingClose} aria-label="关闭">
               <X size={16} />
             </button>
@@ -456,7 +478,7 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
                   />
                 </label>}
                 <label className="ui-field">
-                  <span className="ui-field__label">全局音量 <em className="muted">{volumeReady ? Number(form.voice.volume).toFixed(2) : "读取中"}</em></span>
+                  <span className="ui-field__label">全局音量 <em className="muted">{volumeReady ? Number(form.voice.volume).toFixed(2) : volumeStatus === "error" ? "读取失败" : "读取中"}</em></span>
                   <input
                     className="persona-voice-modal__range"
                     type="range"
@@ -469,6 +491,13 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
                   />
                   <span className="muted">所有形象共用。保存后用于实时对话，不影响提示音和组件音效。</span>
                 </label>
+                {volumeStatus === "error" && <div role="status">
+                  <span className="muted small">暂时无法读取全局音量，仍可保存人设和音色。</span>
+                  <button type="button" className="btn-ghost btn-sm" disabled={saving} onClick={() => {
+                    setVolumeStatus("loading");
+                    setVolumeAttempt(attempt => attempt + 1);
+                  }}>重新读取音量</button>
+                </div>}
               </div>
               <div className="persona-voice-modal__preview">
                 <button
@@ -502,12 +531,12 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
             {isBuiltin ? "恢复出厂人设" : "恢复默认"}
           </button>
           <div className="persona-voice-modal__footer-actions">
-            {!required && (
+            {canDismiss && (
               <button type="button" className="btn-secondary" onClick={requestClose} disabled={saving || confirmingClose}>
                 取消
               </button>
             )}
-            <button type="button" className="btn-primary" onClick={handleSave} disabled={saving || !volumeReady}>
+            <button type="button" className="btn-primary" onClick={handleSave} disabled={saving}>
               {saving ? <Loader size={14} className="spin" /> : <Save size={14} />} {required ? "保存并继续" : "保存"}
             </button>
           </div>

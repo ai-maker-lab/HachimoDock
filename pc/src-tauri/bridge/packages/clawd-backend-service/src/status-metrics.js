@@ -158,8 +158,22 @@ class SessionMetricsTracker {
         sourceSeq: payload.sourceSeq,
       };
     }
+    const workbuddySession = source === "workbuddy" && scope.startsWith("session:");
+    const workbuddyClosing = workbuddySession && ["SessionEnd", "DesktopExited"].includes(payload.event);
+    if (workbuddySession && record.sessionClosed && !workbuddyClosing && payload.event !== "SessionStart") {
+      return { ...payload, ignoredClosedSession: true };
+    }
+    if (workbuddySession) {
+      record.sessionClosed = workbuddyClosing;
+      if (workbuddyClosing) {
+        record.turn = null;
+        record.displayContent = "";
+        record.workbuddyPrompt = null;
+        delete record.taskCorrelation;
+      }
+    }
     const previousState = record.lastState;
-    const preserveTerminalState = shouldPreserveTerminalState(
+    const preserveTerminalState = !workbuddyClosing && !(workbuddySession && payload.event === "SessionStart") && shouldPreserveTerminalState(
       payload,
       incomingState,
       previousState
@@ -173,7 +187,7 @@ class SessionMetricsTracker {
       }
       if (payload.event === "UserPromptSubmit") {
         record.workbuddyPrompt = workbuddyContent ? { turnId, content: payload.display.content } : null;
-      } else if (["Stop", "StopFailure", "SessionStart", "SessionEnd"].includes(payload.event)
+      } else if (["Stop", "StopFailure", "SessionStart", "SessionEnd", "DesktopExited"].includes(payload.event)
           || (turnId && record.workbuddyPrompt?.turnId && turnId !== record.workbuddyPrompt.turnId)) {
         record.workbuddyPrompt = null;
       }
@@ -190,7 +204,7 @@ class SessionMetricsTracker {
     // Legacy/polling events carry no generation receipt. Never reuse metadata
     // from an earlier hook just because they share a session record.
     if (source === "workbuddy" && !payload.taskCorrelation) delete record.taskCorrelation;
-    if ((source === "codex" || source === "workbuddy") && payload.taskCorrelation) {
+    if (!workbuddyClosing && (source === "codex" || source === "workbuddy") && payload.taskCorrelation) {
       const { userHash, turnId, turnActive } = payload.taskCorrelation;
       record.taskCorrelation = {
         userHash: typeof userHash === "string" && /^[a-f0-9]{64}$/.test(userHash) ? userHash : "",
@@ -224,7 +238,7 @@ class SessionMetricsTracker {
     if (!preserveTerminalState) {
       record.lastSeenAt = nowMs;
       if (displayTitle) record.displayTitle = displayTitle;
-      if (displayContent) record.displayContent = displayContent;
+      if (displayContent && !workbuddyClosing) record.displayContent = displayContent;
     }
     const sessionTitle = typeof payload.sessionTitle === "string" ? payload.sessionTitle.trim() : "";
     const cwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
@@ -326,6 +340,7 @@ class SessionMetricsTracker {
       statuses.push({
         id: key.slice(prefix.length),
         ...(record.dshLifecycle || {}),
+        ...(normalizedSource === "workbuddy" ? { sessionClosed: Boolean(record.sessionClosed) } : {}),
         state: record.lastState || "idle",
         updatedAt: record.lastSeenAt || 0,
         ...(record.displayTitle ? { displayTitle: record.displayTitle } : {}),
@@ -393,6 +408,7 @@ class SessionMetricsTracker {
   _statusToEventSession(status) {
     return {
       id: status.id,
+      ...(typeof status.sessionClosed === "boolean" ? { sessionClosed: status.sessionClosed } : {}),
       ...(status.epoch ? { epoch: status.epoch, transitionRevision: status.transitionRevision, sourceSeq: status.sourceSeq } : {}),
       state: status.state || "idle",
       statusUpdatedAt: status.updatedAt || 0,
@@ -412,6 +428,7 @@ class SessionMetricsTracker {
     const status = {
       id,
       ...(record.dshLifecycle || {}),
+      ...(source === "workbuddy" ? { sessionClosed: Boolean(record.sessionClosed) } : {}),
       state,
       updatedAt: record.lastSeenAt || nowMs,
       ...(record.displayTitle ? { displayTitle: record.displayTitle } : {}),
@@ -424,6 +441,7 @@ class SessionMetricsTracker {
     const signature = JSON.stringify([
       ...(record.dshLifecycle ? [record.dshLifecycle.epoch, record.dshLifecycle.transitionRevision] : []),
       state,
+      status.sessionClosed,
       status.displayTitle || "",
       status.displayContent || "",
       status.title || "",

@@ -17,6 +17,7 @@ import {
   normalizeUsbStatusPayload,
   pairedWifiTarget,
   pairedWifiTargetsEqual,
+  preferredCompanionLinks,
   resolveUsbRuntime,
   usbStatusSnapshotsEqual,
 } from "./DeviceContext.pure.js";
@@ -69,9 +70,11 @@ test("provider source exposes useDeviceContext and DeviceContextProvider", () =>
   assert.match(source, /export function useDeviceContext\s*\(/);
 });
 
-test("provider selects Codex only when no local or Bridge choice exists", () => {
-  assert.match(source, /loadEnabledAgents\(\) \|\| \[DEFAULT_AGENT_ID\]/);
-  assert.match(source, /if \(bridgeEnabled\) \{[\s\S]*setEnabledAgents\(bridgeEnabled\)/);
+test("first scan persists a detected choice only when there is no saved selection", () => {
+  assert.match(source, /pickFirstDetectedAgentId\(detected, "codex"\)/);
+  assert.match(source, /const needsInitialSelection = !bridgeEnabled/);
+  assert.match(source, /onlyIfUnset: true/);
+  assert.match(source, /selectedAgentId: activeAgentId/);
 });
 
 test("provider centralizes the documented polling and bridge invocations", () => {
@@ -89,7 +92,7 @@ test("provider centralizes the documented polling and bridge invocations", () =>
 });
 
 test("provider hydrates the active channel from bridge profile instead of stale localStorage only", () => {
-  assert.match(source, /const\s+loadBridgeSelection\s*=\s*useCallback\(\s*async\s*\(\)\s*=>/);
+  assert.match(source, /const loadBridgeSelection = useCallback/);
   assert.match(source, /invoke\(["']load_bridge_profile["']\)/);
   assert.match(source, /profile\?\.selectedAgentId/);
   assert.match(source, /profile\?\.enabledAgents/);
@@ -108,10 +111,27 @@ test("provider polls USB status but does not auto-connect inside the polling eff
 
 test("provider obtains Wi-Fi reachability from the authenticated paired status", () => {
   assert.match(source, /invoke\("lan_connection_snapshot"\)/);
-  assert.match(source, /usb\.connected \? null : pairedStatus/);
+  assert.match(source, /watchWifi = !wired \|\| wifiSettingsOpen/);
+  assert.match(source, /preferredCompanionLinks\(direct, pairedStatus\)/);
   assert.match(source, /status && pairedWifiTarget\(status\)/);
   assert.match(source, /activeBoardDeviceId = onlineBoardDeviceId \|\| binding\?\.boardDeviceId/);
   assert.match(source, /deriveDeviceReachability\(\{ usb, wifi \}\)/);
+});
+
+test("companion routing uses USB, then online paired Wi-Fi, then BLE", () => {
+  const usb = { connected: true, transport: "usb", boardDeviceId: "p4-000000000001" };
+  const ble = { connected: true, transport: "ble", boardDeviceId: "p4-000000000002" };
+  const wifi = pairedWifiTarget({
+    boardDeviceId: "p4-000000000003", bootId: "0123456789abcdef", wifiConnected: true,
+  });
+  const offline = pairedWifiTarget({ ...wifi, wifiConnected: false });
+
+  assert.deepEqual(preferredCompanionLinks(usb, wifi), { usb, wifi: null });
+  const wifiPreferred = preferredCompanionLinks(ble, wifi);
+  assert.equal(wifiPreferred.usb.connected, false);
+  assert.equal(wifiPreferred.wifi, wifi);
+  assert.equal(deriveDeviceReachability(wifiPreferred).onlineBoardDeviceId, wifi.boardDeviceId);
+  assert.deepEqual(preferredCompanionLinks(ble, offline), { usb: ble, wifi: null });
 });
 
 test("USB status normalization keeps P4 capability metadata", () => {
@@ -227,7 +247,7 @@ test("P4 reachability prefers USB and uses authenticated Wi-Fi when USB disconne
 
 test("Wi-Fi status reconciliation preserves version and recovery information", () => {
   const status = { boardDeviceId: "p4-123456789abc", bootId: "0123456789abcdef", wifiConnected: true,
-    address: "192.0.2.12", firmware: "0.7.103-p4-r285-wifi6", bundledFirmwareVersion: "0.7.103-p4-r286-wifi6" };
+    address: "192.168.1.12", firmware: "0.7.103-p4-r285-wifi6", bundledFirmwareVersion: "0.7.103-p4-r286-wifi6" };
   const old = pairedWifiTarget(status);
   assert.equal(old.address, status.address);
   assert.equal(old.firmware, status.firmware);
@@ -235,7 +255,7 @@ test("Wi-Fi status reconciliation preserves version and recovery information", (
   assert.equal(pairedWifiTargetsEqual(old, pairedWifiTarget({ ...status, bundledFirmwareRollbackBlocked: true })), false);
   assert.equal(pairedWifiTargetsEqual(old, pairedWifiTarget({ ...status })), true);
   assert.equal(pairedWifiTargetsEqual(old, pairedWifiTarget({ ...status, firmware: status.bundledFirmwareVersion })), false);
-  assert.equal(pairedWifiTargetsEqual(old, pairedWifiTarget({ ...status, address: "192.0.2.13" })), false);
+  assert.equal(pairedWifiTargetsEqual(old, pairedWifiTarget({ ...status, address: "192.168.1.13" })), false);
   assert.equal(pairedWifiTargetsEqual(old, null), false);
 });
 
@@ -251,8 +271,8 @@ test("authenticated Wi-Fi keeps double-press capability and recognizes released 
 });
 
 test("provider hydrates followed channels locally without network availability reconciliation", () => {
-  assert.match(source, /const\s+\[bridgeSelectedAgentId,\s*setBridgeSelectedAgentId\]/);
-  assert.match(source, /setBridgeSelectedAgentId\(selected \|\| profile\.enabledAgents\[0\]/);
+  assert.match(source, /selectedAgentId: activeAgentId/);
+  assert.match(source, /setActiveAgentId\(selected\)/);
   assert.doesNotMatch(source, /check_device_availability/);
 });
 

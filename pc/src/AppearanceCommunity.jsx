@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { appearanceRequest, coverBytes, installAppearance, mediaUrl, publishAppearance } from "./lib/community-appearance.js";
+import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { appearanceRequest, coverBytes, getAppearanceDownloads, subscribeAppearanceDownloads, installAppearance, mediaUrl, publishAppearance } from "./lib/community-appearance.js";
 import { shareVoice, importVoice } from "./lib/community-appearance-voice.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
 import { Bookmark, Check, Film, ImagePlus, Plus, Play, X } from "lucide-react";
@@ -75,9 +75,13 @@ export function PublishAppearance({ row, settings, onClose, onSubmitted }) {
           <div className="pet-field"><span>封面</span>
             <label className="pet-file-button"><ImagePlus size={16}/>{cover ? "重新选择图片" : "选择封面图片"}
               <input aria-label="选择封面图片" type="file" accept="image/png,image/jpeg,image/webp" disabled={!!busy}
-                onChange={event => { const file = event.target.files[0]; if (file) { setCover(file); setShowClip(false); } }}/>
+                onChange={event => {
+                  const file = event.target.files[0];
+                  if (file) { setCover(file); setShowClip(false); }
+                  event.target.value = "";
+                }}/>
             </label>
-            <small>{cover ? cover.name : "默认使用形象封面"}</small>
+            <small>{cover ? cover.name : "默认截取第一个动作的视频首帧"}</small>
             {cover && <button type="button" className="btn-ghost btn-sm" disabled={!!busy} onClick={() => { setCover(null); setShowClip(false); }}>恢复默认封面</button>}
           </div>
           <details className="pet-persona"><summary>查看将公开的人设</summary><Persona value={row.personaVoice.persona}/></details>
@@ -97,7 +101,51 @@ function Persona({value}) {
     .map(([key,label])=>value?.[key] && <React.Fragment key={key}><dt>{label}</dt><dd>{value[key]}</dd></React.Fragment>)}</dl>;
 }
 
+function CommunityMedia({ hash, playing, ownerPreview, name }) {
+  const [privateMedia, setPrivateMedia] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const placeholder = useRef(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!ownerPreview || !placeholder.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) { setVisible(true); observer.disconnect(); }
+    }, { rootMargin: "160px" });
+    observer.observe(placeholder.current);
+    return () => observer.disconnect();
+  }, [ownerPreview]);
+  useEffect(() => {
+    if (!ownerPreview || !visible) return;
+    let active = true, url;
+    appearanceRequest("appearanceOwnerPreview", { id: hash }).then(encoded => {
+      if (!active) return;
+      const bytes = Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0));
+      url = URL.createObjectURL(new Blob([bytes], { type: playing ? "video/mp4" : "image/jpeg" }));
+      setPrivateMedia({ url });
+    }).catch(error => { if (active) setPrivateMedia({ error: message(error) }); });
+    return () => { active = false; if (url) URL.revokeObjectURL(url); };
+  }, [hash, playing, ownerPreview, visible, attempt]);
+  if (ownerPreview && privateMedia?.error) return <button type="button" className="pet-media-status"
+    title={privateMedia.error} onClick={() => { setPrivateMedia(null); setAttempt(n => n + 1); }}>预览读取失败，重试</button>;
+  const src = ownerPreview ? privateMedia?.url : mediaUrl(hash);
+  if (!src) return <span ref={placeholder} className="pet-media-status" role="status">正在读取预览…</span>;
+  return playing ? <video controls autoPlay muted playsInline src={src}/> : <img src={src} alt={name + "封面"} loading="lazy"/>;
+}
+
+function DownloadProgress({ task }) {
+  const { name, stage, label, count, done, received, fraction } = task;
+  const bytes = received < 1024 ? `${received} B` : received < 1024 * 1024
+    ? `${(received / 1024).toFixed(1)} KiB` : `${(received / (1024 * 1024)).toFixed(1)} MiB`;
+  return <div className="pet-download-progress">
+    <strong role="status">{name} · {stage}{label && ` · ${label}`}</strong>
+    {count > 0 && <span>已校验 {done} / {count} 份素材 · 已下载 {bytes}</span>}
+    <progress aria-label={name + "的素材下载进度"} max={count || 1}
+      value={stage === "正在下载" ? done + (fraction || 0) : undefined}/>
+  </div>;
+}
+
 export default function AppearanceCommunity({tab, settings, refreshLocal, localItems = []}) {
+  const downloads = useSyncExternalStore(subscribeAppearanceDownloads, getAppearanceDownloads);
   const [added, setAdded] = useState([]);
   const [page,setPage] = useState(0);
   const [revision,setRevision] = useState(0);
@@ -116,7 +164,7 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
   },[tab,page,revision]);
   async function addToGallery(item) {
     if (busy) return;
-    setBusy(item.id); setNotice("正在下载并校验形象"); setError("");
+    setBusy(item.id); setNotice(""); setError("");
     try {
       const record = await installAppearance(item, settings);
       setAdded(current => [...current, record.id]);
@@ -130,6 +178,7 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
     catch(e){setError(message(e));} finally{setBusy("");}
   }
   return <section className="appearance-community" aria-label="形象社区">
+    {downloads.map(task => <DownloadProgress key={task.id} task={task}/>)}
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert">{error} <button onClick={()=>setRevision(r=>r+1)}>刷新</button></p>}
     {!list && !error && <p>正在读取社区形象…</p>}
@@ -137,33 +186,42 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
     <div className="pet-community-grid">{list?.items.map(item => {
       const libraryId = item.id + "-v" + item.version;
       const inLibrary = added.includes(libraryId) || localItems.some(local => local.id === libraryId);
+      const downloading = downloads.some(task => task.id === libraryId);
       const published = item.status === "published";
-      const playing = preview?.id === item.id;
+      const ownerPreview = !published && tab === "mine" && item.ownerPreview === true;
+      const clips = (item.families || []).filter(f => mediaUrl(f.video));
+      const playing = preview?.id === libraryId;
+      const hash = playing ? preview.hash : item.cover;
+      const intro = item.description?.trim() || item.persona?.intro?.trim();
+      const description = [intro, item.reason?.trim()].filter(Boolean).join("\n");
       return <article className="pet-community-card" key={libraryId}>
-        {published && <div className="pet-media-frame">
-          {playing
-            ? <video key={preview.hash} controls autoPlay muted playsInline src={mediaUrl(preview.hash)}/>
-            : <img src={mediaUrl(item.cover)} alt={item.name + "封面"} loading="lazy"/>}
-          {!playing && item.families?.length > 0 &&
-            <button type="button" className="pet-media-preview" onClick={() => setPreview({id:item.id, hash:item.families[0].video})}>
+        {(published || ownerPreview) && (mediaUrl(item.cover) || clips.length > 0) && <div className="pet-media-frame">
+          {mediaUrl(hash) && <CommunityMedia key={hash} hash={hash} playing={playing} ownerPreview={ownerPreview} name={item.name}/>}
+          {!playing && clips.length > 0 &&
+            <button type="button" className="pet-media-preview" onClick={() => setPreview({id:libraryId, hash:clips[0].video})}>
               <Play size={12} fill="currentColor"/>预览动作
             </button>}
         </div>}
         <div className="pet-community-body">
           {playing && <div className="pet-preview-controls">
-            <select aria-label="选择动作" value={preview.hash} onChange={e => setPreview({id:item.id, hash:e.target.value})}>
-              {item.families.map(f => <option key={f.family} value={f.video}>{appearanceStateLabel(f.family)}</option>)}
+            <select aria-label="选择动作" value={preview.hash} onChange={e => setPreview({id:libraryId, hash:e.target.value})}>
+              {clips.map(f => <option key={f.family} value={f.video}>{appearanceStateLabel(f.family)}</option>)}
             </select>
             <button type="button" className="btn-ghost btn-sm" onClick={() => setPreview(null)}>结束预览</button>
           </div>}
-          <header><h3>{item.name}</h3><p className="pet-byline">{item.author} · 第 {item.version} 版{tab === "mine" && " · " + statusLabels[item.status]}</p></header>
-          {item.description && <p className="pet-description">{item.description}</p>}
-          {item.reason && <p className="pet-description">{item.reason}</p>}
+          <header>
+            <h3 title={item.name}>{item.name}</h3>
+            <p className="pet-byline">
+              <span title={item.author}>{item.author}</span>
+              <span>· 第 {item.version} 版{tab === "mine" && " · " + statusLabels[item.status]}</span>
+            </p>
+          </header>
+          <p className="pet-description" title={description || undefined}>{description || "暂无简介"}</p>
           <details className="pet-persona"><summary>人设与声音</summary><Persona value={item.persona}/><p>{importVoice(item.voice,settings).follow_local ? "跟随本机声音" : item.voice.voice}</p></details>
           {published && <footer className="pet-community-actions">
-            {tab !== "mine" && <button type="button" disabled={!!busy || inLibrary} className={inLibrary ? "btn-secondary btn-sm" : "btn-primary btn-sm"}
+            {tab !== "mine" && <button type="button" disabled={!!busy || inLibrary || downloading} className={inLibrary ? "btn-secondary btn-sm" : "btn-primary btn-sm"}
               onClick={() => addToGallery(item)}>
-              {inLibrary ? <><Check size={14}/>已添加</> : <><Plus size={14}/>添加到我的形象</>}
+              {downloading ? "正在添加…" : inLibrary ? <><Check size={14}/>已添加</> : <><Plus size={14}/>添加到我的形象</>}
             </button>}
             <button type="button" disabled={!!busy} className="btn-secondary btn-sm pet-save" aria-pressed={!!item.favorite}
               title={item.favorite ? "取消收藏" : "收藏"} aria-label={item.favorite ? "取消收藏" : "收藏"} onClick={() => favorite(item)}>

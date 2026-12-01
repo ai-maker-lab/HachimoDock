@@ -260,6 +260,71 @@ fn center_thumb_authenticated_install_repair_legacy_and_pairing_change() {
 }
 
 #[test]
+#[ignore = "requires a local fixture-tile-game 1.0.4 package; loopback only"]
+fn mahjong_audio_over_authenticated_chunks() {
+    let path = std::env::var_os("PETUI_MAHJONG_TEST_PACKAGE").expect("specify the audited package");
+    let package = Package::read(Path::new(&path)).unwrap();
+    assert_eq!(package.preview.id, "fixture-tile-game");
+    let caps = serde_json::json!({
+        "widgetWasm":"hachi-wasm-v1", "widgetWasmCanvas":"640x480-v1",
+        "widgetWasmHost":"hachi-host-v1", "widgetWasmAudio":"hachi-audio-v2", "widgetCenterThumb":"p4t-64x48-v1",
+        "widgetWasmMaxBytes":196608, "widgetWasmMemoryPages":4,
+        "widgetTransfer":"p4-widget-files-v2", "widgetResourceOrder":"p4-widget-resource-id-v1"
+    });
+    let caps = match std::env::var_os("PETUI_MAHJONG_TARGET_REPORT") {
+        Some(path) => {
+            let measured: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            measured.get("capabilities").expect("authenticated HIL descriptor").clone()
+        }
+        None => caps,
+    };
+    assert!(package.requirements.check_unnegotiated_transport().is_err());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = Peer { address: listener.local_addr().unwrap(), key: Zeroizing::new(TOKEN) };
+    let target = [BOOT.as_bytes(), &7u32.to_be_bytes()].concat();
+    let expected = target.clone();
+    let advertised = caps.clone();
+    let worker = std::thread::spawn(move || {
+        let status = serde_json::json!({"firmware":"test","boardDeviceId":BOARD,"bootId":BOOT,
+            "wifiConnected":true,"clockSynchronized":false,"httpsSuccesses":0,"httpsFailures":0,
+            "componentDelivery":true,"componentBundle":true,"inputDoublePress":true,"controlTrusted":true,"rtcKey":224});
+        hello(&listener, DEVICE_STATUS, &[1], status.to_string().as_bytes());
+        let snapshot = serde_json::json!({"boardDeviceId":BOARD,"bootId":BOOT,"association":7,"capabilities":advertised});
+        hello(&listener, DEVICE_STATUS, &[3], snapshot.to_string().as_bytes());
+        receive(&listener, &expected, 4, "fixture-tile-game", None).unwrap()
+    });
+    let mut status = super::super::query_component_status(&peer).unwrap();
+    assert_eq!(status.component_target.as_ref().unwrap().association, 7);
+    let prepare = |caps| package.prepare(&HashMap::new(), None, false, caps);
+    assert!(prepare(None).is_err());
+    for (field, value) in [("widgetWasmAudio", serde_json::Value::Null),
+        ("widgetWasmMaxBytes", 65536.into()), ("widgetWasmMemoryPages", serde_json::Value::Null),
+        ("widgetTransferMaxBytes", 128.into()), ("widgetTransferMaxFiles", 1.into()),
+        ("widgetTransferChunkBytes", 2048.into()), ("widgetWasmAudioMaxBytes", 13667.into()), ("widgetWasmMemoryPages", 1.into())] {
+        let mut insufficient = caps.clone();
+        insufficient[field] = value;
+        assert!(package.prepare(&HashMap::new(), None, false, Some(&insufficient)).is_err());
+    }
+    let files = package.files_for_device(&status, &HashMap::new(), None).unwrap();
+    status.component_target = None;
+    assert!(package.files_for_device(&status, &HashMap::new(), None).unwrap_err().contains("报告组件能力"));
+    status.component_bundle = false;
+    assert!(package.files_for_device(&status, &HashMap::new(), None).unwrap_err().contains("分段传输"));
+    status.wifi_connected = false;
+    assert!(package.files_for_device(&status, &HashMap::new(), None).unwrap_err().contains("离线"));
+    install_bundle(&peer, &target, &package.preview.id, &files, Some("1.0.2"), CommitReply::Legacy, || Ok(())).unwrap();
+    let received = worker.join().unwrap();
+    assert_eq!(received[center_thumb::PATH].len(), 1568);
+    for (name, size, digest) in [
+        ("runtime/app.wasm", 191570, "1e74e9623618a29b798c1b34c4320fa44e12c2a07cbc2b3f7e3b1b60b6c9c098"),
+        ("runtime/speech.hab", 13668, "33479d8f59972fcd8e2f632a22b66e8f3d69b3a7b20495d04bdb6a2eacbfea52")
+    ] {
+        assert_eq!(received[name].len(), size);
+        assert_eq!(format!("{:x}", Sha256::digest(&received[name])), digest);
+    }
+}
+
+#[test]
 fn component_discovery_rejects_stale_or_lost_witnesses_without_losing_base_status() {
     use super::super::query_component_status;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

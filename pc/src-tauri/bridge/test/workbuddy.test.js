@@ -10,7 +10,7 @@ const { workbuddyPaths } = require("../hooks/workbuddy-paths");
 const { stateForHook } = require("../hooks/workbuddy-pet-manager-hook");
 const { displayText, readCurrentReply, readSessionTitle } = require("../hooks/workbuddy-display");
 const { createAgentSessionBus, WorkBuddyAdapter } = require("../packages/agent-session-bus/src");
-const { LocalStatePublisher, publishClawdState } = require("../packages/clawd-backend-service/src/headless-mqtt");
+const { LocalStatePublisher, publishClawdState, workBuddyInWindowsSession, reconcileWorkBuddyDesktopExit } = require("../packages/clawd-backend-service/src/headless-mqtt");
 const { SessionMetricsTracker } = require("../packages/clawd-backend-service/src/status-metrics");
 
 test("WorkBuddy lifecycle reaches the device with bounded current-turn prose only", () => {
@@ -370,4 +370,57 @@ test("returning from Codex restores the live WorkBuddy card including updates wh
   publish("Stop");
   await select("workbuddy");
   assert.equal((await cards())[0].state, "done");
+});
+
+test("WorkBuddy exit closes the device session and late progress cannot republish it", () => {
+  const metricsTracker = new SessionMetricsTracker();
+  const published = [];
+  const config = { metricsTracker, publisher: { publishSource: value => published.push(value) } };
+  const hook = (event, session = "fixture-a") => publishClawdState(config, stateForHook({
+    hook_event_name: event,
+    session_id: session,
+  }));
+
+  hook("UserPromptSubmit");
+  hook("SessionEnd");
+  hook("PostToolUse");
+  assert.deepEqual(published.map(row => row.state), ["working", "sleeping"]);
+  let statuses = metricsTracker.sessionStatuses("workbuddy");
+  assert.equal(statuses[0].sessionClosed, true);
+  assert.equal(statuses[0].displayContent, undefined);
+  const { events } = metricsTracker.sessionEvents("workbuddy", { cursor: 0 });
+  assert.equal(events.at(-1).session.sessionClosed, true);
+
+  hook("SessionStart");
+  hook("UserPromptSubmit");
+  hook("UserPromptSubmit", "fixture-b");
+  statuses = metricsTracker.sessionStatuses("workbuddy");
+  const checkedAt = statuses[0].updatedAt + 1;
+  let fixtureIndex = 0;
+  const processList = [
+    '"node.exe","123","Console","1","128 K"',
+    '"WorkBuddy.exe","456","Console","2","128 K"',
+  ].join("\r\n");
+  assert.equal(workBuddyInWindowsSession(processList, 100), null);
+  assert.equal(workBuddyInWindowsSession(processList, 123), false);
+  assert.equal(workBuddyInWindowsSession(processList.replace('"Console","2"', '"Console","1"'), 123), true);
+  for (const status of statuses) {
+    if (fixtureIndex++ === 0) continue;
+    metricsTracker.apply({
+      source: "workbuddy", sessionId: status.id, state: "working", event: "PreToolUse",
+    }, checkedAt);
+  }
+  reconcileWorkBuddyDesktopExit(config, null, checkedAt);
+  assert.ok(metricsTracker.sessionStatuses("workbuddy").every(row => !row.sessionClosed));
+  reconcileWorkBuddyDesktopExit(config, workBuddyInWindowsSession(processList, 123), checkedAt);
+  const byId = Object.fromEntries(metricsTracker.sessionStatuses("workbuddy").map(row => [row.id, row]));
+  assert.equal(byId["fixture-a"].sessionClosed, true);
+  assert.equal(byId["fixture-b"].sessionClosed, false);
+  assert.equal(published.at(-1).event, "DesktopExited");
+  hook("PostToolUse");
+  assert.equal(published.at(-1).event, "DesktopExited");
+  hook("SessionStart");
+  hook("UserPromptSubmit");
+  assert.equal(published.at(-1).state, "working");
+  assert.equal(metricsTracker.sessionStatuses("workbuddy").find(row => row.id === "fixture-a").sessionClosed, false);
 });

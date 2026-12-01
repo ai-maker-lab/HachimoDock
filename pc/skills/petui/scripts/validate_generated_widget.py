@@ -2185,6 +2185,7 @@ def validate_widget(
     *,
     verified_wasm_gameplay: bool = False,
     community_publication: bool = False,
+    publication_warnings: list[str] | None = None,
 ) -> list[str]:
     widget_dir = widget_dir.expanduser().resolve()
     # An explicitly empty device report grants no capabilities. Only omission
@@ -2346,7 +2347,10 @@ def validate_widget(
     if not wasm_canvas:
         validate_initial_preview(negative, runtime, errors, optional_visuals=community_publication)
     if not wasm_owns_gameplay:
-        validate_claimed_mechanics(manifest, negative, runtime, share, errors)
+        mechanics_notes = errors
+        if community_publication:
+            mechanics_notes = publication_warnings if publication_warnings is not None else []
+        validate_claimed_mechanics(manifest, negative, runtime, share, mechanics_notes)
     if not isinstance(share, dict):
         if share is not None:
             errors.append("share.json 必须是对象")
@@ -2363,16 +2367,17 @@ def main() -> int:
     parser.add_argument("--verified-wasm-gameplay", action="store_true", help="组件中的 WASM 已由发布端校验")
     parser.add_argument("--community-publication", action="store_true", help="社区发布仅检查影响使用的约束")
     args = parser.parse_args()
+    warnings: list[str] = []
     try:
         capabilities = load_capabilities(args.capabilities) if args.capabilities else None
         widget_dir = args.widget_dir.expanduser().resolve()
         errors = validate_widget(widget_dir, capabilities, verified_wasm_gameplay=args.verified_wasm_gameplay,
-                                 community_publication=args.community_publication)
+                                 community_publication=args.community_publication, publication_warnings=warnings)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         errors = [f"能力或路径读取失败: {error}"]
         widget_dir = args.widget_dir.expanduser()
     from device_text import device_text_warnings
-    warnings = device_text_warnings(widget_dir)
+    warnings.extend(device_text_warnings(widget_dir))
     if not args.json:
         for warning in warnings:
             print(warning, file=sys.stderr)

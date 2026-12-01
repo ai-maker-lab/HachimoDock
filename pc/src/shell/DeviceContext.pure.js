@@ -167,3 +167,11 @@ export function deriveDeviceReachability({ usb, wifi }) {
     : wifi?.boardDeviceId || "";
   return { deviceOnline, onlineBoardDeviceId };
 }
+
+export function preferredCompanionLinks(direct, pairedWifi) {
+  if (direct.connected && direct.transport !== "ble") return { usb: direct, wifi: null };
+  if (pairedWifi) {
+    return { usb: direct.connected ? normalizeUsbStatusPayload({ connected: false }) : direct, wifi: pairedWifi };
+  }
+  return { usb: direct, wifi: null };
+}

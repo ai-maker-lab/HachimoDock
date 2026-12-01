@@ -325,6 +325,7 @@ pub mod imp {
     }
 
     struct Runtime {
+        target: Mutex<Option<String>>,
         queue: DispatchRetained<DispatchQueue>,
         status: Mutex<BleStatus>,
         tx_queue: Mutex<BoundedLineQueue>,
@@ -335,6 +336,9 @@ pub mod imp {
     }
 
     impl Runtime {
+        fn enabled(&self) -> bool {
+            self.target.lock().is_ok_and(|target| target.is_some())
+        }
         fn emit_event(&self, event: BleEvent) {
             if let Ok(tx) = self.tx_event.lock() {
                 let _ = tx.send(event);
@@ -461,7 +465,7 @@ pub mod imp {
                 .lock()
                 .ok()
                 .is_some_and(|cb| cb.periph.is_none() && cb.scan_epoch == expected_epoch);
-            if !should_poll {
+            if !should_poll || !rt_clone.enabled() {
                 return;
             }
             let Some(owned) = CENTRAL.get() else { return };
@@ -484,6 +488,7 @@ pub mod imp {
             return;
         }
         let Some(rt) = runtime() else { return };
+        if !rt.enabled() { return; }
         if let Some(board) = find_connected_board_on_queue(rt, central) {
             connect_board_on_queue(delegate, central, &board);
             return;
@@ -518,6 +523,7 @@ pub mod imp {
         board: &CBPeripheral,
     ) {
         let Some(rt) = runtime() else { return };
+        if !rt.enabled() { return; }
         central.stopScan();
         board.setDelegate(Some(ProtocolObject::from_ref::<BleDelegate>(delegate)));
         if let Ok(mut cb) = rt.cb_state.lock() {
@@ -551,6 +557,7 @@ pub mod imp {
     /// Drain queued JSONL lines on `runtime().queue` using the live negotiated ATT MTU.
     fn pump_on_queue() {
         let Some(rt) = runtime() else { return };
+        if !rt.enabled() { return; }
         let (periph, ctl) = match rt.cb_state.lock() {
             Ok(cb) => (cb.periph.clone(), cb.ctl.clone()),
             Err(_) => return,
@@ -885,7 +892,18 @@ pub mod imp {
                 let Some(data) = ch.value() else { return };
                 let bytes = data.to_vec();
 
+                if !rt.enabled() { return; }
                 let probe = pure::probe_subscription(&bytes);
+                if probe.is_some() {
+                    let identity = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                    let matches = rt.target.lock().is_ok_and(|target| target.as_deref().is_some_and(|id|
+                        identity.as_ref().and_then(|v| v["boardDeviceId"].as_str()) == Some(id)));
+                    if !matches {
+                        mark_incompatible_on_queue(rt,p);
+                        cancel_peripheral_on_queue(p);
+                        return;
+                    }
+                }
                 if probe == Some(false) {
                     let retry = rt.cb_state.lock().is_ok_and(|mut cb| {
                         if cb.notification_rearm != NotificationRearm::Unused { return false; }
@@ -980,6 +998,7 @@ pub mod imp {
             let (ev_tx, ev_rx) = channel::<BleEvent>();
             let queue = DispatchQueue::new("com.hachimodock.ble", None);
             let rt = Arc::new(Runtime {
+                target: Mutex::new(None),
                 queue,
                 status: Mutex::new(BleStatus::default()),
                 tx_queue: Mutex::new(BoundedLineQueue::new(MAX_PENDING_LINES, MAX_PENDING_BYTES)),
@@ -1015,6 +1034,37 @@ pub mod imp {
             Self { runtime: rt }
         }
 
+        pub fn set_target(&self, target: Option<String>) {
+            let Ok(mut previous) = self.runtime.target.lock() else { return };
+            if *previous == target { return; }
+            *previous = target;
+            drop(previous);
+            if let Ok(mut status) = self.runtime.status.lock() {
+                if status.secure_bonded {
+                    let generation = status.generation;
+                    status.secure_bonded = false;
+                    status.hello = None;
+                    status.board_device_id = None;
+                    self.runtime.emit_event(BleEvent::Disconnected(generation));
+                }
+            }
+            self.clear_tx_queue();
+            let rt = self.runtime.clone();
+            rt.queue.clone().exec_async(move || {
+                let Some(owned) = CENTRAL.get() else { return };
+                let peripheral = rt.cb_state.lock().ok().and_then(|mut state| {
+                    state.scan_epoch = state.scan_epoch.wrapping_add(1);
+                    state.incompatible.clear();
+                    state.periph.clone()
+                });
+                unsafe {
+                    owned.central.stopScan();
+                    if let Some(p) = peripheral { cancel_peripheral_on_queue(&p); }
+                    else if rt.enabled() { start_scan_on_queue(&owned.delegate,&owned.central); }
+                }
+            });
+        }
+
         /// Start `CBCentralManager` on the dedicated serial GCD queue after the
         /// caller has registered all transport handles/backends.
         pub fn start_central(&self) {
@@ -1036,6 +1086,7 @@ pub mod imp {
         /// Enqueue a JSONL line strictly bound to `generation`; chunking and
         /// CoreBluetooth writes execute on the dedicated serial CB queue.
         pub fn send_line_bound(&self, generation: u64, line: &str) -> Result<(), String> {
+            if !self.runtime.enabled() { return Err("蓝牙数据连接已关闭".into()); }
             {
                 let status = self.runtime.status.lock().map_err(|_| "蓝牙状态不可用")?;
                 if !status.secure_bonded || status.generation != generation {

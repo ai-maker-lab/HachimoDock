@@ -20,48 +20,26 @@ export const BLUETOOTH_SHORTCUT_MODIFIERS = [
 // These modifiers are the eight bits defined by HID keyboard reports.
 // Existing saved Ctrl/Shift/Alt/Command chords already use the left-hand bits.
 export const BLUETOOTH_KEYBOARD_MODIFIERS = [
-  { mask: 1, label: "左 Ctrl", code: "ControlLeft" },
-  { mask: 16, label: "右 Ctrl", code: "ControlRight" },
-  { mask: 2, label: "Shift", code: "ShiftLeft" },
-  { mask: 32, label: "右 Shift", code: "ShiftRight" },
-  { mask: 4, label: "左 Alt / Option", code: "AltLeft" },
-  { mask: 64, label: "右 Alt / Option", code: "AltRight" },
-  { mask: 8, label: "Win / Command", code: "MetaLeft" },
-  { mask: 128, label: "右 Win / Command", code: "MetaRight" },
+  { mask: 1, label: "左 Ctrl" },
+  { mask: 16, label: "右 Ctrl" },
+  { mask: 2, label: "Shift" },
+  { mask: 32, label: "右 Shift" },
+  { mask: 4, label: "左 Alt / Option" },
+  { mask: 64, label: "右 Alt / Option" },
+  { mask: 8, label: "Win / Command" },
+  { mask: 128, label: "右 Win / Command" },
 ];
-const punctuationCodes = ["Enter", "Escape", "Backspace", "Tab", "Space", "Minus", "Equal", "BracketLeft",
-  "BracketRight", "Backslash", null, "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash"];
-const navigationCodes = ["PrintScreen", "ScrollLock", "Pause", "Insert", "Home", "PageUp", "Delete",
-  "End", "PageDown", "ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"];
 const extraKeys = [
-  [0x39, "Caps Lock", "CapsLock"],
-  [0x53, "Num Lock", "NumLock"],
+  [0x39, "Caps Lock"],
+  [0x53, "Num Lock"],
   ...["Divide", "Multiply", "Subtract", "Add", "Enter", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "Decimal"]
-    .map((name, index) => [0x54 + index, `数字键盘 ${name}`, `Numpad${name}`]),
-  [0x64, "非美式 \\", "IntlBackslash"],
+    .map((name, index) => [0x54 + index, `数字键盘 ${name}`]),
+  [0x64, "非美式 \\"],
 ];
 export const BLUETOOTH_KEYBOARD_KEYS = [
   ...BLUETOOTH_SHORTCUT_KEYS,
   ...extraKeys.map(([usage, label]) => ({ usage, label })),
 ].sort((a, b) => a.usage - b.usage);
-const keyByCode = new Map([
-  ...[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((key, i) => [`Key${key}`, 4 + i]),
-  ...[..."1234567890"].map((key, i) => [`Digit${key}`, 0x1e + i]),
-  ...punctuationCodes.flatMap((code, i) => code ? [[code, 0x28 + i]] : []),
-  ...Array.from({length: 12}, (_, i) => [`F${i + 1}`, 0x3a + i]),
-  ...navigationCodes.map((code, i) => [code, 0x46 + i]),
-  ["ContextMenu", 0x65],
-  ...extraKeys.map(([usage, , code]) => [code, usage]),
-]);
-const modifierByCode = new Map(BLUETOOTH_KEYBOARD_MODIFIERS.map(({ code, mask }) => [code, mask]));
-
-export function keyboardChordKey(code, extended) {
-  const mask = modifierByCode.get(code);
-  if (mask) return extended || mask <= 8 ? { mask, usage: 0 } : null;
-  const usage = keyByCode.get(code);
-  const keys = extended ? BLUETOOTH_KEYBOARD_KEYS : BLUETOOTH_SHORTCUT_KEYS;
-  return usage && keys.some(key => key.usage === usage) ? { mask: 0, usage } : null;
-}
 
 export function isKeyboardChordSupported(chord, extended) {
   if (!Number.isInteger(chord) || chord < 0 || chord > 0xffff) return false;

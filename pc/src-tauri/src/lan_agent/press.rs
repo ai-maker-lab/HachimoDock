@@ -36,12 +36,15 @@ pub(super) struct Poller { next_status:Instant, peer:Option<Peer> }
 impl Default for Poller {fn default()->Self{Self{next_status:Instant::now(),peer:None}}}
 impl Poller {
     pub(super) fn reset(&mut self) {invalidate();self.peer=None;self.next_status=Instant::now();}
-    pub(super) fn tick(&mut self,app:&tauri::AppHandle,usb:&UsbSerialManager,peer:&Peer)->bool {
+    pub(super) fn tick(&mut self,app:&tauri::AppHandle,usb:&UsbSerialManager,peer:&Peer,pairing:u64)->bool {
         if usb.status().connected {self.reset();return false;}
         if !self.peer.as_ref().is_some_and(|p|same_peer(p,peer)) {self.reset();self.peer=Some(peer.clone());}
         if Instant::now()>=self.next_status {
-            self.next_status=Instant::now()+Duration::from_secs(5);
-            let Ok(status)=query_status(peer) else {return false;};
+            let started = Instant::now();
+            self.next_status=started+Duration::from_secs(5);
+            let status = query_status(peer);
+            super::observe_route(usb, pairing, started, status.as_ref().ok());
+            let Ok(status)=status else {invalidate();return false;};
             if (status.rtc_key & 3)!=1 || !status.control_trusted || !status.wifi_connected ||
                 status.boot_id.len()!=16 || !status.boot_id.bytes().all(|b|b.is_ascii_hexdigit()) || status.board_device_id.len()!=15 {
                 invalidate();return false;

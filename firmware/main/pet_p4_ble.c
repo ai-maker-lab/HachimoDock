@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "esp_attr.h"
+#include "esp_mac.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -456,9 +457,12 @@ static int access_cb(uint16_t conn, uint16_t attr,
     return 0;
   }
   if (ctx->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-    const char *ready = g_ctl_subscribed ?
-      "{\"ble\":\"ready\",\"secure\":true,\"bonded\":1,\"notifyReady\":true}" :
-      "{\"ble\":\"ready\",\"secure\":true,\"bonded\":1,\"notifyReady\":false}";
+    uint8_t mac[6];
+    char ready[112];
+    if (esp_read_mac(mac, ESP_MAC_BASE) != ESP_OK) return BLE_ATT_ERR_UNLIKELY;
+    snprintf(ready,sizeof(ready),
+      "{\"ble\":\"ready\",\"secure\":true,\"bonded\":1,\"notifyReady\":%s,\"boardDeviceId\":\"p4-%02x%02x%02x%02x%02x%02x\"}",
+      g_ctl_subscribed ? "true" : "false",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
     return os_mbuf_append(ctx->om, ready, strlen(ready)) == 0
         ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
   }
@@ -469,9 +473,9 @@ static const struct ble_gatt_chr_def g_chrs[] = {
   {
     .uuid = &g_ctl_uuid.u,
     .access_cb = access_cb,
-    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_AUTHEN
+    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC
            | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP
-           | BLE_GATT_CHR_F_WRITE_AUTHEN | BLE_GATT_CHR_F_NOTIFY,
+           | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_NOTIFY,
     .val_handle = &g_ctl_handle,
   },
   {0},
@@ -586,7 +590,7 @@ int pet_p4_ble_register(void) {
 void pet_p4_ble_advertise_service(void) {
   if (!g_service_ready) return;
   struct ble_hs_adv_fields response = {
-    .uuids128 = &g_svc_uuid, .num_uuids128 = 1, .uuids128_is_complete = 1
+    .uuids128 = &g_svc_uuid, .num_uuids128 = pet_ble_data_enabled() ? 1 : 0, .uuids128_is_complete = pet_ble_data_enabled()
   };
   int rc = ble_gap_adv_rsp_set_fields(&response);
   if (rc) ESP_LOGW(TAG, "Unable to advertise desktop service: %d", rc);

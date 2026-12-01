@@ -314,6 +314,7 @@ class AgentSessionBus {
               ...session,
               state,
               statusUpdatedAt: status.updatedAt || 0,
+              ...(agentId === "workbuddy" ? { sessionClosed: status.sessionClosed === true } : {}),
               ...(typeof status.displayTitle === "string" && status.displayTitle
                 ? { displayTitle: status.displayTitle }
                 : {}),
@@ -363,6 +364,7 @@ class AgentSessionBus {
               cwd: typeof status.cwd === "string" ? status.cwd : undefined,
               lastModified: status.updatedAt || 0,
               statusUpdatedAt: status.updatedAt || 0,
+              ...(agentId === "workbuddy" ? { sessionClosed: status.sessionClosed === true } : {}),
               state,
               displayTitle: resolvedDisplayTitle,
               displayContent,

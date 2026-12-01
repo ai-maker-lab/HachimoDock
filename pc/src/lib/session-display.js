@@ -221,6 +221,7 @@ export function reconcileDeviceSessionQueue(
     const id = normalizedSessionId(previous);
     if (!id) continue;
     const current = incomingById.get(id);
+    if (current?.sessionClosed === true) continue;
     if (isActiveDeviceSession(current)) {
       append(withTransitionMetadata(previous, current, currentTime));
       continue;
@@ -306,6 +307,7 @@ export function reconcileDeviceSessionQueue(
   }
 
   for (const session of incoming) {
+    if (session?.sessionClosed === true) continue;
     if (isActiveDeviceSession(session)) {
       append(withTransitionMetadata(null, session, currentTime));
       continue;

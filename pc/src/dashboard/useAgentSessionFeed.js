@@ -5,7 +5,7 @@
  * [Sync] If this file changes, update `pc/src/dashboard/.folder.md` and `pc/src/.folder.md`.
  */
 
-import { useEffect, useReducer, useRef } from "react";
+import { useEffect, useMemo, useReducer, useRef } from "react";
 import { isActiveDeviceSession, isImplicitTerminalDeviceSession, isTerminalDeviceSession } from "../lib/session-display.js";
 import {
   fetchAgentSessionEvents,
@@ -44,7 +44,7 @@ function normalizeText(value) {
 }
 
 function needsPromptDispatch(session) {
-  return isTerminalDeviceSession(session) || isImplicitTerminalDeviceSession(session)
+  return session.sessionClosed === true || isTerminalDeviceSession(session) || isImplicitTerminalDeviceSession(session)
     || session.state === "waiting_user";
 }
 
@@ -178,7 +178,8 @@ export function useAgentSessionFeed({ agentId, displayEnabled, dismissedSessions
   const terminalQueuePendingRef = useRef(false);
   const matchesAgent = state.agentId === agentId;
   const sessions = matchesAgent ? state.sessions : EMPTY_SESSIONS;
-  const routingSessions = matchesAgent ? state.routingSessions : EMPTY_SESSIONS;
+  const mergedSessions = matchesAgent ? state.routingSessions : EMPTY_SESSIONS;
+  const routingSessions = useMemo(() => mergedSessions.filter(session => !session.sessionClosed), [mergedSessions]);
   const loaded = matchesAgent && state.loaded;
 
   terminalQueuePendingRef.current = sessions.some(isTerminalDeviceSession);

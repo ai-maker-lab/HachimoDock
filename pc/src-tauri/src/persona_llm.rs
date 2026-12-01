@@ -10,6 +10,7 @@
  * [Sync] If this file changes, update `pc/.folder.md` and `pc/docs/realtime-chat.md`.
  */
 
+mod spoken_failure;
 use crate::model_issue::{self, LLM};
 
 use futures_util::StreamExt;
@@ -160,8 +161,10 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
                 voice_confirmation_decision(cfg, user_text, &pending).await
             };
             if matches!(decision,VoiceDecision::Confirm|VoiceDecision::Cancel) {
+                let generation = crate::smart_home::cancellation_generation();
                 let result=crate::smart_home::resolve_voice_pending(session,pending["id"].as_str().unwrap_or(""),decision==VoiceDecision::Confirm).await?;
-                let text=home_receipt(&result).unwrap_or_else(||"没有执行，请重新说出你的需求。".into());
+                let text=spoken_home_receipt(cfg, system_prompt, &result).await.unwrap_or_else(||"没有执行，请重新说出你的需求。".into());
+                if generation != crate::smart_home::cancellation_generation() { return Err("对话任务已取消".into()); }
                 on_delta(&text); return Ok(text);
             }
             if decision==VoiceDecision::Unclear {
@@ -297,6 +300,7 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
         let read_only_batch=read_only_tool_batch(read_only_results,&calls);
         let single_call = calls.len() == 1;
         let mut native_local_receipts = Vec::new();
+        let mut local_write_failed = false;
         let mut grouped_result: Option<Result<Value,String>> = None;
         for (index, call) in calls.into_iter().enumerate() {
             if generation!=crate::smart_home::cancellation_generation() {return Err("对话任务已取消".into());}
@@ -337,7 +341,10 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
                 let receipt=if value["data"]["state"].is_object(){&value["data"]["state"]}else{&value["data"]};
                 let selected_track=receipt["current"]["key"].as_str().map(crate::music_player::diagnostic_track_ref);
                 crate::realtime_chat_log::record(session.unwrap_or(""),"local_tool_result",json!({"tool":tool_name,"operation":operation,"count":value["total"],"ok":value.get("error").is_none(),"elapsedMs":tool_started.elapsed().as_millis(),"generation":receipt["generation"],"requestedTrackRef":requested_track,"trackRef":selected_track}));
-                if let Some(receipt)=local_write_receipt(tool_name,&operation,&value) {native_local_receipts.push(receipt);}
+                if let Some(receipt)=local_write_receipt(tool_name,&operation,&value) {
+                    local_write_failed |= value["ok"] != true || value["mutated"] != true;
+                    native_local_receipts.push(receipt);
+                }
                 messages.push(json!({"role":"tool","tool_call_id":call["id"],"content":value.to_string()}));
                 continue;
             }
@@ -387,7 +394,8 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
                     Err(error)=>{
                         on_search(crate::web_search::Event::Failed(error.clone()));
                         // Do not ask the model to invent a fresh answer after failed search.
-                        let text=format!("这次没有查到可核实的最新信息。{error}"); on_delta(&text); return Ok(text);
+                        let text = spoken_failure::for_turn(cfg, system_prompt, spoken_failure::search_fact(&error), generation).await?;
+                        on_delta(&text); return Ok(text);
                     },
                 };
                 read_only_results=true;
@@ -435,7 +443,9 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
             messages.push(json!({"role":"tool","tool_call_id":call["id"],"content":content}));
         }
         if !native_local_receipts.is_empty() {
-            let reply=native_local_receipts.join(" ");on_delta(&reply);return Ok(reply);
+            let fact = native_local_receipts.join(" ");
+            let reply = if local_write_failed { spoken_failure::for_turn(cfg, system_prompt, &fact, generation).await? } else { fact };
+            on_delta(&reply); return Ok(reply);
         }
         if let Some(reply)=local_turn.grounded_media_reply() {
             on_delta(reply);return Ok(reply.into());
@@ -454,7 +464,8 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
                     result=crate::smart_home::bind_voice_pending(session,&result,generation).await?;
                 }
             }
-            if let Some(reply)=home_receipt(&result) {
+            if let Some(reply)=spoken_home_receipt(cfg, system_prompt, &result).await {
+                if generation != crate::smart_home::cancellation_generation() { return Err("对话任务已取消".into()); }
                 on_delta(&reply); full.push_str(&reply); return Ok(full);
             }
         }
@@ -544,8 +555,9 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
         }
         // A failed read-only lookup ends this answer; the microphone can keep listening.
         let notice = if spoken.is_empty() { "这次没能核实最新信息，可以再问我一次。" } else { "刚才的联网回答没有完整返回。" };
-        on_delta(notice);
-        spoken.push_str(notice);
+        let notice = spoken_failure::for_turn(cfg, system_prompt, notice, generation).await?;
+        on_delta(&notice);
+        spoken.push_str(&notice);
         return Ok(spoken);
     }
     let result = crate::web_search::search(cfg, query).await;
@@ -557,8 +569,11 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
     let evidence = match result {
         Ok(evidence) => evidence,
         Err(error) => {
-            let reply = format!("这次没有获取到可核实的最新信息。{error}");
+            let fact = spoken_failure::search_fact(&error);
             on_search(Event::Failed(error));
+            let reply = if crate::web_search::available(cfg) {
+                spoken_failure::for_turn(cfg, system_prompt, fact, generation).await?
+            } else { fact.to_owned() };
             on_delta(&reply);
             return Ok(reply);
         }
@@ -741,12 +756,22 @@ fn home_receipt(result: &Value) -> Option<String> {
     Some(match result["status"].as_str()? {
         "completed" => if result["results"].as_array().is_some_and(|rows| rows.iter().any(|r|r["result"]["status"]=="accepted")) {"指令已发送，设备已受理。"} else {"操作已完成。"}.into(),
         "awaiting_confirmation" => result["voicePrompt"].as_str().unwrap_or("这项任务需要确认，请核对待确认任务。").into(),
+        "cancelled" if result["results"].as_array().is_some_and(|rows| !rows.is_empty()) =>
+            "任务已经停下来了。前面的步骤已经尝试执行，剩下的步骤没有继续。".into(),
         "cancelled" => "已取消，不会执行这项任务。".into(),
         "saved" => "已保存为常用任务，没有执行设备操作。".into(),
         "needs_simplification" => "这项任务太长，无法清楚地逐项语音确认，请拆成更小的任务。尚未执行。".into(),
-        "stopped" | "unconfirmed" | "interrupted" => "操作未全部完成，请查看执行记录；我不会自动重试。".into(),
+        "stopped" | "unconfirmed" | "interrupted" => spoken_failure::home_fact(result),
         _ => return None,
     })
+}
+
+async fn spoken_home_receipt(cfg: &LlmConfig, persona: &str, result: &Value) -> Option<String> {
+    let fact = home_receipt(result)?;
+    if matches!(result["status"].as_str(), Some("stopped" | "unconfirmed" | "interrupted" | "needs_simplification"))
+        || (result["status"] == "cancelled" && result["results"].as_array().is_some_and(|r| !r.is_empty())) {
+        Some(spoken_failure::say(cfg, persona, &fact).await)
+    } else { Some(fact) }
 }
 
 #[derive(Debug,PartialEq)]
@@ -1592,6 +1617,9 @@ mod tests {
         assert_eq!(parse_voice_decision(r#"{"decision":"cancel"}"#),VoiceDecision::Cancel);
         assert_eq!(parse_voice_decision(r#"{"decision":"new_request"}"#),VoiceDecision::NewRequest);
         for value in ["yes",r#"{"decision":true}"#,r#"{"decision":"confirm","extra":true}"#] {assert_eq!(parse_voice_decision(value),VoiceDecision::Unclear);}
+        let offline = crate::miot_protocol::check_result(&json!({"code":-704042011})).unwrap_err();
+        assert_eq!(home_receipt(&json!({"status":"stopped","results":[{"error":offline}]})).as_deref(),
+            Some(crate::miot_protocol::OFFLINE_RECEIPT));
         assert!(home_receipt(&json!({"status":"completed","results":[{"result":{"status":"accepted"}}]})).unwrap().contains("受理"));
         assert!(!home_receipt(&json!({"status":"completed","results":[{"result":{"status":"accepted"}}]})).unwrap().contains("已经播放"));
         assert!(home_receipt(&json!({"status":"awaiting_confirmation","voicePrompt":"要执行吗？请说确认或取消。"})).unwrap().contains("确认或取消"));

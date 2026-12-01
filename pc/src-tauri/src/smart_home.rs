@@ -595,7 +595,10 @@ impl Home {
             match self.execute_step(step).await {
                 Ok(result) => rows.push(json!({"step":step,"result":result})),
                 Err(error) => {
-                    rows.push(json!({"step":step,"error":error}));
+                    let device = step["did"].as_str().and_then(|did| self.device(did).ok());
+                    let speaker = device.as_ref().and_then(|d| d["urn"].as_str())
+                        .is_some_and(|urn| urn.starts_with("urn:miot-spec-v2:device:speaker:"));
+                    rows.push(json!({"step":step,"error":error,"speaker":speaker}));
                     status = "stopped";
                     break;
                 }

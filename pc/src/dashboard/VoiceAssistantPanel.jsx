@@ -43,6 +43,9 @@ export function formatVoiceUserMessage(value) {
     ? withoutComposerEvidence(value).replace(/\bError:\s*/gi, "").trim()
     : "";
   if (!message) return "";
+  if (message.includes("Visible conversation identity is unavailable")) {
+    return "无法确认当前对话，语音未发送。请打开目标对话。如果输入框里已有这段文字，可以直接手动发送。";
+  }
   if (/设备麦克风.*信令.*USB.*送达|未通过 USB 送达/i.test(message)) {
     return "设备未收到语音监听指令，请确认 USB 连接后重试。";
   }

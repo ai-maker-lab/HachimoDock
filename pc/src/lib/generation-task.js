@@ -16,7 +16,7 @@ import { normalizeGenerationErrorMessage } from "./generation-issue.js";
 export { normalizeGenerationErrorMessage };
 import { replaceFamilyVideo, saveAppearance, prepareSavedAppearance } from "./appearance-store.js";
 import { recordDiagnostic } from "./avatar-pipeline/diagnostics.js";
-import { loadGenerationSession, saveGenerationSession, beginGenerationSession, publicGenerationConfig, resumeGenerationImageEdit, rejectedStartFrames, generationSessionNeedsProtection, summarizeGenerationSession, canAutoResume } from "./avatar-pipeline/session.js";
+import { loadGenerationSession, saveGenerationSession, beginGenerationSession, publicGenerationConfig, resumeGenerationImageEdit, rejectedStartFrames, unknownStartFrames, generationSessionNeedsProtection, summarizeGenerationSession, canAutoResume } from "./avatar-pipeline/session.js";
 import { loadProviderConfig, loadArkImageConfig } from "./avatar-pipeline/provider-config.js";
 
 /**
@@ -61,10 +61,7 @@ function scheduleResume(session) {
   const id=session.id;
   resumeTimer=setTimeout(async()=>{
     try {
-      const current=await loadGenerationSession();
-      if(current?.id!==id||isGenerationRunning()||!canAutoResume(current))return;
-      current.autoResumes=(current.autoResumes||0)+1;await saveGenerationSession(current);
-      await resumeGenerationTask('current', { automaticResume: true });
+      await resumeGenerationTask("current", { automaticResume: true, expectedId: id });
     }catch(error){console.warn('generation automatic recovery stopped',error.message);}
   },30000*Math.pow(2,session.autoResumes||0));
 }
@@ -110,7 +107,7 @@ export function initializeGenerationRecovery() {
   return initialization;
 }
 
-export async function resumeGenerationTask(key = "current", { automaticResume = false, regenerateRejected = false, expectedId } = {}) {
+export async function resumeGenerationTask(key = "current", { automaticResume = false, regenerateRejected = false, expectedId, confirmUnknownFrames } = {}) {
   if (isGenerationRunning() || sessionTransitionPending) return;
   sessionTransitionPending = true;
   let restoredInput;
@@ -119,14 +116,18 @@ export async function resumeGenerationTask(key = "current", { automaticResume = 
     if (!session || session.finished || session.dismissed) return;
     if (!["volcengine", "kling"].includes(session.config.provider)) throw new Error("自定义接口任务暂不支持跨重启恢复，避免将旧任务发送到不同服务；请在原服务核对结果。");
     if (expectedId && expectedId !== session.id) throw new Error("任务已变更，请刷新后重试。");
+    if (automaticResume && !canAutoResume(session)) return;
     const repairFamilies = regenerateRejected ? rejectedStartFrames(session) : null;
     if (regenerateRejected && !repairFamilies.length) throw new Error("没有可重做的首帧。");
-    if (session.phase === "partial" && !regenerateRejected) {
+    const unknownFrames = automaticResume || regenerateRejected ? [] : unknownStartFrames(session);
+    if (session.phase === "partial" && !regenerateRejected && !unknownFrames.length) {
       const { manualNotice } = summarizeGenerationSession(session);
       if (manualNotice) throw new Error(manualNotice);
     }
     const provider = session.config.provider;
     const saved = loadProviderConfig(provider);
+    const imageEdit = resumeGenerationImageEdit(session, loadArkImageConfig());
+    if (unknownFrames.length && !confirmUnknownFrames?.(unknownFrames.length)) return;
     const imageFile=session.original?.bytes?.byteLength
       ? new File([session.original.bytes],session.original.filename||'reference.png',{type:session.original.mime||'image/png'})
       : session.imageFile;
@@ -134,7 +135,9 @@ export async function resumeGenerationTask(key = "current", { automaticResume = 
       personality: session.personality, styleDescription: session.styleDescription || '', skipProcessing: session.skipProcessing, session, restoreArchived: key !== "current",
       manualReview: session.automatic !== true,
       retryReview: !automaticResume,
-      providerConfig: { ...saved, ...session.config, imageEdit: resumeGenerationImageEdit(session, loadArkImageConfig()) },
+      automaticResume,
+      confirmedUnknownFrames: unknownFrames,
+      providerConfig: { ...saved, ...session.config, imageEdit },
     };
   } finally {
     sessionTransitionPending = false;
@@ -348,6 +351,7 @@ async function runTask(input) {
   };
   session.dismissed = false;
   session.pausedByUser = false;
+  if (input.automaticResume) session.autoResumes = (session.autoResumes || 0) + 1;
   if (input.repairFamilies) session.frameRepair = { families: input.repairFamilies, started: {} };
   if (input.session && !input.restoreArchived) await saveGenerationSession(session);
   else await beginGenerationSession(session);
@@ -423,6 +427,7 @@ async function runTask(input) {
       checkpoint: saveGenerationSession,
       automatic: session.automatic,
       retryReview: input.retryReview === true,
+      confirmedUnknownFrames: input.confirmedUnknownFrames,
       confirmReference: session.automatic ? undefined : (reference) => awaitPreview("reference", reference.bytes, reference.mime,
         skipProcessing ? "当前直接使用原图，请确认主体、背景和杂物均符合预期。确认后生成提示词和一段试片。"
           : "请确认原人物或角色全身和随身物件完整，主体自身的手脚保留，无关背景、旁人和杂物已移除，背景为纯黑色。不符合时请取消，不继续生成视频。", activeController.signal),
@@ -449,6 +454,7 @@ async function runTask(input) {
         deferPreparation: true,
       });
       savedId = saved.id;
+      session.appearanceId = savedId;
     }
     session.allVideosReady = result.families.every(f => f.ok);
     session.phase='converting';await saveGenerationSession(session);

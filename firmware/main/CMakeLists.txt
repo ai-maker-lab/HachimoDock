@@ -610,14 +610,10 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{PET_P4_CHIP_FAMILY}" STREQU
     APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
 endif()
 
-# Only a provisioned v1 community catalog needs this additional OTA space.
-# Share register prologues in radio configuration and network feed workers.
+# Keep the v1 OTA reserve with the BLE and Mirui feature set. Reuse the
+# register prologues already used by provisioned v1 network workers.
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{PET_P4_CHIP_FAMILY}" STREQUAL "v1")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${community_public}")
-  file(STRINGS "${community_public}" community_signer REGEX "^#define PET_COMMUNITY_KEY_B64 " LIMIT_COUNT 1)
-  if(community_signer)
-    set_property(SOURCE "pet_p4_device_wifi.c" "pet_p4_wifi_clock.c" "pet_p4_wifi_data.c"
-      "pet_p4_wifi_data_cache.c" "pet_p4_wifi_data_sources.c" "pet_p4_live_tls.c" "pet_p4_mqtt_feed.c"
-      APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
-  endif()
+  set_property(SOURCE "pet_p4_device_wifi.c" "pet_p4_wifi_clock.c" "pet_p4_wifi_data.c"
+    "pet_p4_wifi_data_cache.c" "pet_p4_wifi_data_sources.c" "pet_p4_live_tls.c" "pet_p4_mqtt_feed.c"
+    APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
 endif()

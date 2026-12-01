@@ -3,7 +3,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { useDeviceContext } from "../shell/DeviceContext.jsx";
 import Card from "../shell/Card.jsx";
-import DisclosurePanel from "../shell/DisclosurePanel.jsx";
+import { ChevronDown, Radio, RefreshCw, Wifi } from "lucide-react";
 import "./wifi-pairing.css";
 import { boundedLanRead, matchesUsbPeer, publishLanAgentPairing } from "./lanAgentPairing.js";
 import { useExitProtection } from "../lib/exit-protection.js";
@@ -239,37 +239,47 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
       setBusy("");
     }
   };
-  return <Card title="Wi-Fi 设备配对" subtitle="电脑与设备位于同一局域网时，可通过 Wi-Fi 同步。USB 接入时优先使用 USB。">
+  return <Card id="wifi-device-pairing" title="Wi-Fi 设备配对" subtitle="电脑和设备连接同一局域网即可同步。插入 USB 后优先使用有线连接。">
     <div className="wifi-pairing">
       <section className="wifi-pairing__current" aria-label="当前配对">
-        <div>
+        <span className="wifi-pairing__symbol" aria-hidden="true"><Wifi size={20}/></span>
+        <div className="wifi-pairing__identity">
           <h3>{address && !deviceStatus ? "本机配对记录" : "当前配对"}</h3>
           {address ? <>
-            <strong>{deviceStatus?.boardDeviceId || address}</strong>
-            <p className="muted small">{[
-              deviceStatus?.boardDeviceId && address,
-              deviceStatus?.firmware,
-              deviceStatus && (deviceStatus.controlTrusted ? "已授权无线控制" : "只读连接"),
-              deviceStatus && (deviceStatus.wifiConnected ? "设备 Wi-Fi 已连接" : "设备 Wi-Fi 未连接"),
-              deviceStatus && (deviceStatus.clockSynchronized ? "已校时" : "待校时"),
-            ].filter(Boolean).join(" · ") || (savedPeerUnpaired
+            <strong className="wifi-pairing__name">{deviceStatus?.boardDeviceId || address}</strong>
+            {deviceStatus ? <>
+              <p className="wifi-pairing__metadata">
+                {[deviceStatus.boardDeviceId && address, deviceStatus.firmware].filter(Boolean).join(" · ")}
+              </p>
+              <div className="wifi-pairing__badges">
+                <span className="wifi-pairing__badge" data-online={deviceStatus.wifiConnected || undefined}>
+                  {deviceStatus.wifiConnected ? "设备 Wi-Fi 已连接" : "设备 Wi-Fi 未连接"}
+                </span>
+                <span className="wifi-pairing__badge">{deviceStatus.controlTrusted ? "已授权无线控制" : "只读连接"}</span>
+                <span className="wifi-pairing__badge">{deviceStatus.clockSynchronized ? "已校时" : "待校时"}</span>
+              </div>
+            </> : <p>{savedPeerUnpaired
               ? "本机有旧记录，设备报告尚未配对。可在下方重新配对。"
-              : "已保存本机配对，尚未验证设备连接。")}</p>
+              : "已保存本机配对，尚未验证设备连接。"}</p>}
           </> : <p role="status">{wifiPairing === false ? "配对记录暂时无法读取，正在重试。" : wifiPairing === null ? "尚未配对，从下方选择设备。" : "正在读取配对记录…"}</p>}
         </div>
         {(address || wifiReadError) && <button type="button" className="btn-secondary btn-sm" disabled={!!busy} onClick={checkStatus}>
-          {busy === "status" ? "正在读取…" : "刷新状态"}
+          <RefreshCw size={14} aria-hidden="true"/>{busy === "status" ? "正在读取…" : "刷新状态"}
         </button>}
       </section>
 
-      <section aria-label="附近设备">
+      {wifiReadError && <div className="wifi-pairing__diagnostic">
+        <p role="status">暂时读不到设备状态。请确认设备已联网，再点「刷新状态」。</p>
+        <details><summary><ChevronDown size={14}/>连接详情</summary><p>{wifiReadError}</p></details>
+      </div>}
+      <section className="wifi-pairing__nearby" aria-label="附近设备">
         <div className="wifi-pairing__section-head">
-          <h3>附近设备</h3>
+          <h3><Radio size={16} aria-hidden="true"/>附近设备</h3>
           <button type="button" className="btn-secondary btn-sm" disabled={!!busy || scanState === "scanning"} onClick={() => { setError(""); void scan(); }}>
             {scanState === "scanning" ? "正在发现…" : "重新扫描"}
           </button>
         </div>
-        <div className="wifi-pairing__list" role="radiogroup" aria-label="选择要配对的设备">
+        {devices.length > 0 && <div className="wifi-pairing__list" role="radiogroup" aria-label="选择要配对的设备">
           {devices.map(device => {
             const isCurrent = Boolean(address === device.ip && deviceStatus?.boardDeviceId === device.id);
             const label = isCurrent ? "当前配对" : device.ready ? (device.ip === address ? "可重新配对" : "可配对")
@@ -280,10 +290,10 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
                 checked={selected?.id === device.id && selected?.ip === device.ip}
                 onChange={() => setSelected(device)} />
               <span><strong>{device.id}</strong><small>{device.ip}</small></span>
-              <span className="api-settings__status">{label}</span>
+              <span className="wifi-pairing__badge" data-online={isCurrent || undefined}>{label}</span>
             </label>;
           })}
-        </div>
+        </div>}
         {scanState === "expired" && <p role="status">扫描结果已过期，请重新扫描。</p>}
         {scanError && <p role="alert">{scanError}</p>}
         {scanState === "done" && !devices.length && <p role="status" className="muted">暂未发现设备。确认双方连在同一局域网，再重新扫描。</p>}
@@ -291,16 +301,18 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
         {busy === "pair" && <p role="status">正在建立连接并保存配对。</p>}
       </section>
 
-      <DisclosurePanel summary="如何连接设备">
+      <div className="wifi-pairing__tools">
+      <details>
+        <summary><ChevronDown size={14}/>如何连接设备</summary>
         <ol>
           <li>在设备上长按 3 键，或从组件中心打开系统设置。</li>
           <li>进入 Wi-Fi 配置，选择网络并输入密码。</li>
           <li>让电脑加入同一局域网，在上方选择设备并确认配对。下次启动时，没有 USB 连接就会自动连接上次配对的设备。</li>
         </ol>
-      </DisclosurePanel>
+      </details>
 
       {(address || maintenanceRequest > 0) && <details ref={maintenance}>
-        <summary>设备维护与配对管理</summary>
+        <summary><ChevronDown size={14}/>设备维护与配对管理</summary>
         {deviceStatus && <p role="status">{deviceStatus.controlTrusted
           ? "此电脑已获无线控制授权。"
           : deviceStatus.rebootSupported ? "通过 USB 连接这台设备可授权无线控制。" : "当前固件仅支持读取无线状态。"}</p>}
@@ -327,11 +339,12 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
           {address && <button type="button" className="btn-secondary btn-sm" disabled={!!busy} onClick={forget}>忘记本机配对</button>}
         </div>
       </details>}
+      </div>
       {rebootMessage && <p role="status">{rebootMessage}</p>}
       {otaMessage && <p role="status">{otaMessage}</p>}
       {deliveryMessage && <p role="status">{deliveryMessage}</p>}
       {needsTrust && trustError && <p className="api-settings__result is-error" role="alert">{trustError}</p>}
-      {wifiReadError && <p className="api-settings__result is-error" role="status">{wifiReadError}</p>}
+
       {error && <p className="api-settings__result is-error" role="alert">{error}</p>}
     </div>
   </Card>;

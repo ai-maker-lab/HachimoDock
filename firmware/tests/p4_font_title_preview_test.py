@@ -39,7 +39,7 @@ def render(tmp, source, label):
 
 def test_mixed_scale2_pixels_preserved(tmp_path):
     current=(ROOT/'main/pet_p4_renderer.c').read_text()
-    # RGB565 reference from the renderer before remote bubble glyph support.
+    # RGB565 output from d7fbd4c, before the renderer gained remote bubble glyphs.
     expected = '749baea66eb84df74cc534a19bd49b11f1ea5bde4754ae03525650e8e1d95854'
     assert hashlib.sha256(render(tmp_path,current,'after')).hexdigest() == expected
 

@@ -54,14 +54,20 @@ function rejection(message) {
   return Object.assign(new Error(message), { code: "START_FRAME_REJECTED" });
 }
 
-async function generateAndCheckFrame({owner,actions,family,reference,cloudBackground,maxDimension,thinking,signal,commit,retryReview=false,generate=editImageBackgroundWithArk,normalize}){
+async function generateAndCheckFrame({owner,actions,family,reference,cloudBackground,maxDimension,thinking,signal,commit,retryReview=false,retryUnknownStartFrame=false,generate=editImageBackgroundWithArk,normalize}){
  const identityUrl=reference.master?.bytes?.byteLength?bytesToDataUrl(reference.master.bytes,reference.master.mime):reference.dataUrl;
  if(owner.startFrameApproved&&owner.startFrame?.bytes?.byteLength)return owner.startFrame;
  if(!owner.startFrame){
   if(!owner.startFrameRaw){
-   if(owner.startFrameIntent&&!owner.startFrameResult)throw Error('该动作首帧上次提交结果未知，已停止自动重试以避免重复收费；已有动画已保留。');
+   if(owner.startFrameIntent&&!owner.startFrameResult&&!retryUnknownStartFrame)throw Error('该动作首帧上次提交结果未知。请恢复任务并确认是否补交，原请求可能已计费。');
    if(!cloudBackground?.apiKey&&!owner.startFrameResult)throw Error('生成独立动作首帧需要已配置的图片处理服务');
-   if(!owner.startFrameResult){owner.startFrameIntent=true;await commit({});}
+   if(!owner.startFrameResult){
+    // Keep the old intent durable until the provider returns a receipt.
+    signal?.throwIfAborted();
+    owner.startFrameIntent=true;
+    await commit({});
+    signal?.throwIfAborted();
+   }
    const result=await generate({...cloudBackground,imageDataUrl:identityUrl,prompt:buildActionStartPrompt(family)+correctionPrompt(owner.correctionIssues)+' 保留参考图中已有物件及其原有连接或携带关系；有手持关系时继续持握，无手臂时沿用原有支撑或连接结构，不新增手脚。物件可以随主体整体运动，禁止把原有物件隐藏或丢弃。',signal,resumeResult:owner.startFrameResult,onResult:async result=>{owner.startFrameResult=result;await commit({});}});
    owner.startFrameRaw={bytes:result.bytes,mime:result.mime};await commit({});
   }

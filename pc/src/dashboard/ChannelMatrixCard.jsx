@@ -76,6 +76,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     appearances,
     enabledAgents,
     agentOptions,
+    agentScan,
     currentDisplay,
     usb,
     wifi,
@@ -156,7 +157,8 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
   const media = resolveDashboardPreviewMedia(appearance);
   let pickerHint = "";
   if (syncing) pickerHint = "当前同步完成后可更换形象。";
-  else if (!activeAgentId) pickerHint = "先在下方选择要跟随的 Agent。";
+  else if (!activeAgentId) pickerHint = agentScan?.scannedAt && !agentScan.detectedCount
+    ? "安装 Agent 后，点击重新扫描。" : "先在下方选择要跟随的 Agent。";
   else if (!canFollow) pickerHint = "设备连接 USB 或 Wi-Fi 后可更换形象。";
   const [playing, setPlaying] = useState(() => !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
@@ -181,6 +183,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
             </div>
           </div>
         ))}
+        {!activeAgentId && agentScan?.scannedAt > 0 && !agentScan.detectedCount && <p className="meta">暂无可跟随的 Agent</p>}
         <div className="companion-hero__actions">
           <button type="button" className="action" onClick={() => onOpenPersona(appearance)} aria-haspopup="dialog">
             <AudioLines size={15} /> 人设和声音

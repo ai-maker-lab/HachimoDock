@@ -6,7 +6,7 @@
  *          (`persona-voice.json`, normalized onto every record as `personaVoice`; new appearances are
  *          marked "persona setup pending" until saved). Successful saves refresh device-context
  *          consumers immediately and queue the saved persona/voice for an active conversation.
- *          New documents omit volume; realtime volume is persisted globally by the native layer.
+ *          Saved community profiles supply the local title and introduction. New documents omit volume; realtime volume is persisted globally by the native layer.
  * [Pos] lib node in pc/src/lib
  * [Sync] If this file changes, update this header and any UI components that consume the appearance manifest shape.
  */
@@ -40,6 +40,8 @@ import {
   clearPersonaSetupPending,
   markPersonaSetupPending,
   normalizePersonaVoice,
+  renamePersona,
+  withAppearancePersona,
   buildRealtimeChatStartInput,
   emitPersonaVoiceUpdated,
 } from "./persona-voice.js";
@@ -135,14 +137,15 @@ async function readPersonaVoiceDocument(appearanceId) {
 }
 
 function attachPersonaVoice(record, document) {
-  return {
-    ...record,
-    personaVoice: normalizePersonaVoice(document, {
-      name: record?.name,
-      description: record?.description,
-      isBuiltin: record?.type === "builtin",
-    }),
-  };
+  const personaVoice = normalizePersonaVoice(document, {
+    name: record.name, description: record.description, isBuiltin: record.type === "builtin",
+  });
+  const locallySaved = Boolean(document?.updated_at);
+  if (record.communityId && locallySaved && record.name !== personaVoice.persona.display_name) {
+    // Older versions persisted the original generated greeting when renaming a pet.
+    personaVoice.persona = renamePersona({ ...personaVoice.persona, display_name: record.name }, personaVoice.persona.display_name);
+  }
+  return withAppearancePersona(record, personaVoice, locallySaved);
 }
 
 /** Read the normalized 人设与声音 of one appearance (defaults when nothing is saved yet). */
@@ -182,7 +185,9 @@ export async function savePersonaVoice(appearanceId, input) {
       input: buildRealtimeChatStartInput({ id: appearanceId, personaVoice: saved }, ""),
     });
   } catch (error) {
-    throw new Error(`设置已保存，但当前对话更新失败，请重试保存：${error}`);
+    const failure = new Error("人设和音色已保存，当前对话未能应用。重新开始对话即可使用新设置。", { cause: error });
+    failure.personaSaved = true;
+    throw failure;
   }
   return saved;
 }

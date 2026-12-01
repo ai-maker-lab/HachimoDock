@@ -29,8 +29,9 @@ function retainNewerLifecycle(previous, incoming, merged, concurrentEvent = fals
   const versionedTie = sameEpoch && before === after && Number.isFinite(seqBefore) && Number.isFinite(seqAfter);
   const older = (before > 0 && after > 0 && after < before) || (versionedTie && seqBefore > seqAfter);
   const ambiguous = !incoming?.state || !after || (after === before && !(versionedTie && seqAfter > seqBefore));
-  if (!previous || !(older || (concurrentEvent && ambiguous))) return;
-  for (const key of ["state", "statusUpdatedAt", "displayTitle", "displayContent", "status", "active", "activitySource", "stateDetailUnknown", "epoch", "sourceSeq", "transitionRevision"]) {
+  const closeTransition = previous?.sessionClosed !== incoming?.sessionClosed && incoming?.sessionClosed === true;
+  if (!previous || !(older || (concurrentEvent && ambiguous && !closeTransition))) return;
+  for (const key of ["state", "statusUpdatedAt", "displayTitle", "displayContent", "status", "active", "activitySource", "stateDetailUnknown", "epoch", "sourceSeq", "transitionRevision", "sessionClosed"]) {
     if (Object.hasOwn(previous, key)) merged[key] = previous[key];
     else delete merged[key];
   }
@@ -118,6 +119,7 @@ export function mergeP4SessionSnapshot(previousSessions, incomingSessions, concu
       Number(next.statusUpdatedAt || 0),
     );
     retainNewerLifecycle(previous, session, next, concurrentIds?.has(id));
+    if (next.sessionClosed) delete next.displayContent;
     return next;
   });
   // A scan already in flight may omit a just-created session. Only preserve
@@ -148,6 +150,7 @@ export function mergeP4SessionEvent(previousSessions, incomingSession) {
     ),
   };
   retainNewerLifecycle(previous, incomingSession, merged);
+  if (merged.sessionClosed) delete merged.displayContent;
   return buildP4RoutingSessions([
     merged,
     ...(Array.isArray(previousSessions) ? previousSessions : [])
@@ -162,7 +165,7 @@ export function buildP4ConversationQueue(
   { authoritativeSnapshot = false, restoreRecentTerminal = false } = {},
 ) {
   const eligibleSessions = buildP4RoutingSessions(sessions).filter((session) => (
-    !isActiveDeviceSession(session) || p4SessionHasMeaningfulTitle(session)
+    session.sessionClosed || !isActiveDeviceSession(session) || p4SessionHasMeaningfulTitle(session)
   ));
   return reconcileDeviceSessionQueue(
     previousQueue,

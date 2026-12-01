@@ -181,6 +181,8 @@ static bool pet_app_store_preserve_with_lease(const char *id,int lease){
  assert(id&&lease==1&&!held&&!critical);if(++syncs==fail_sync)return false;
  durable_counter=saved_counter;return true;
 }
+static bool wasm_fail;
+static bool pet_p4_wasm_forget_save(const char *id){assert(id&&!held);return !wasm_fail;}
 static bool pet_app_store_forget_with_lease(const char *id,int lease){(void)id;assert(lease==1&&!held&&commits);forgets++;return !forget_fail;}
 ''' + function((ROOT/'main/pet_p4_wasm_trial.c').read_text(),'pet_p4_wasm_action_key') + function(code,'widget_install_stage_reset') + install + function(code,'commit_thumb_repair') + remove + r'''
 static void reset(void){
@@ -312,6 +314,11 @@ int main(void){
    assert(syncs==failure&&commits==failure-1&&g_catalog_count==3-failure&&!forgets);
    assert(held&&!g_storage_lane.occupied&&pet_storage_lane_leave(&g_storage_lane));
  }
+ reset();wasm_fail=true;assert(pet_storage_lane_enter(&g_storage_lane));
+ assert(!remove_component("book",error,sizeof(error),false)&&strstr(error,"WASM save"));
+ assert(!remove_component("book",error,sizeof(error),false)&&commits==1);
+ wasm_fail=false;assert(remove_component("book",error,sizeof(error),false)&&commits==1);
+ assert(pet_storage_lane_leave(&g_storage_lane));
  // A durable catalog deletion with a failed save-clear intent is partial,
  // never reported as successful clear-save. The retained lease still closes.
  reset();forget_fail=true;assert(pet_storage_lane_enter(&g_storage_lane));

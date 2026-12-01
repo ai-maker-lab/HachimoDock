@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
+import { canAutoResume, summarizeGenerationSession, unknownStartFrames } from "./avatar-pipeline/session.js";
 import { loadGenerationTaskFixture } from "../../tests/generation-task-fixture.js";
 
 function deferred() {
@@ -15,7 +16,7 @@ function harness(overrides = {}) {
     CUSTOM_GENERATION_FAMILIES: [{ family: "welcome" }],
     loadGenerationSession: async () => ({ id: "old", config: { provider: "volcengine" } }),
     saveGenerationSession: async () => {}, beginGenerationSession: () => new Promise(() => {}),
-    publicGenerationConfig: () => ({}), ...overrides });
+    publicGenerationConfig: () => ({}), canAutoResume, summarizeGenerationSession, unknownStartFrames, ...overrides });
   loadGenerationTaskFixture(context, "\nglobalThis.api={startGenerationTask,dismissGenerationSession,resumeGenerationTask,getGenerationTask};");
   return context.api;
 }
@@ -65,4 +66,29 @@ test("resume releases its reservation before starting the restored task", async 
     loadProviderConfig: () => ({}), loadArkImageConfig: () => ({}), resumeGenerationImageEdit: () => ({})});
   await api.resumeGenerationTask();
   assert.equal(api.getGenerationTask().status, "running");
+});
+
+test("a partial task with an unknown first frame only resumes after explicit consent", async () => {
+  const session = {
+    id: "existing", phase: "partial", appearanceId: "saved", distinctStartFrames: true, automatic: true,
+    config: { provider: "volcengine" },
+    actions: { welcome: { videoBytes: new Uint8Array([1]) }, done: { failed: true, startFrameIntent: true } },
+    manifest: { entries: [{ family: "welcome" }, { family: "done" }] },
+  };
+  const before = structuredClone(session);
+  const prompts = [];
+  const api = harness({
+    loadGenerationSession: async () => session,
+    loadProviderConfig: () => ({}), loadArkImageConfig: () => ({}), resumeGenerationImageEdit: () => ({}),
+    saveGenerationSession: () => new Promise(() => {}),
+  });
+  await api.resumeGenerationTask("current", { automaticResume: true, confirmUnknownFrames: () => assert.fail("automatic prompt") });
+  await api.resumeGenerationTask();
+  await api.resumeGenerationTask("current", { confirmUnknownFrames: count => { prompts.push(count); return false; } });
+  assert.deepEqual(session, before);
+  assert.equal(api.getGenerationTask().status, "idle");
+  await api.resumeGenerationTask("current", { confirmUnknownFrames: count => { prompts.push(count); return true; } });
+  assert.deepEqual(prompts, [1, 1]);
+  assert.equal(api.getGenerationTask().status, "running");
+  assert.equal(session.actions.done.startFrameIntent, true);
 });

@@ -124,7 +124,8 @@ try {
         }
         custom = { asr: { ...custom.asr, active: false }, tts: { ...custom.tts, active: false } };
         window.modelTestSettings.ttsProvider = savedSpeech.provider;
-        savedSpeech.savedProvider = savedSpeech.provider;
+        window.modelTestSettings.ttsConfigured = true;
+        savedSpeech = { ...savedSpeech, configured: true, savedProvider: savedSpeech.provider };
         return savedSpeech;
       }
       if (command === 'test_device_asr_settings' || command === 'test_device_tts_settings') {
@@ -148,6 +149,7 @@ try {
     window.showButtons = await mountSettings();
   };
   await page.evaluate(installFixture);
+  const overview = page.getByRole('region', { name: '模型配置概览' });
   const speech = page.locator('.card').filter({ has: page.getByRole('heading', { name: '语音识别与合成', exact: true }) });
   const speechKey = speech.locator('#api-settings-asr-key');
   const volcanoSpeech = speech.getByRole('radio', { name: '豆包语音', exact: true });
@@ -190,6 +192,8 @@ try {
     window.finishVoiceSettings();
   });
   await page.waitForFunction(() => document.querySelector('#api-settings-mimo-ttsModel').value === 'saved-tts-from-inactive-mimo');
+  await overview.getByText('3 / 3 类服务已配置', { exact: true }).waitFor();
+  await overview.getByText('语音服务目前仅配置了识别。', { exact: true }).waitFor();
   assert.equal(await fields.ttsVoice.inputValue(), '用户先输入的音色');
   assert.equal(await fields.model.inputValue(), 'draft-asr-before-read');
   await customSpeech.click();
@@ -407,7 +411,9 @@ try {
     ['test_device_asr_settings', 'mimo', last], ['test_device_tts_settings', 'mimo', last],
   ]);
   assert.equal(await page.getByRole('button', { name: /显示密钥|隐藏密钥/ }).count(), 0);
-  assert.equal(await page.getByRole('navigation', { name: '跳至模型配置项目' }).getByRole('button', { name: '云服务网络', exact: true }).count(), 1);
+  assert.deepEqual(await page.getByRole('navigation', { name: '跳至模型配置项目' }).getByRole('button').allTextContents(),
+    ['语音识别与合成', '对话大模型', '形象生成']);
+  assert.equal(await page.getByRole('heading', { name: '云服务网络', exact: true }).count(), 1);
   for (const id of ['volcengine','kling','custom']) {
     const section = page.locator('.api-settings__provider').filter({ has: page.locator('#api-settings-' + id + '-key') });
     const input = section.locator('#api-settings-' + id + '-key');
@@ -520,11 +526,14 @@ try {
   const emptyStage = { baseUrl: '', model: '', voice: '', active: false, configured: false };
   await reopen({ speech: { provider: 'volcengine', savedVolcengine: false, configured: false },
     voice: { ttsProvider: 'volcengine', ttsConfigured: false }, custom: { asr: emptyStage, tts: emptyStage } });
+  await overview.getByText('2 / 3 类服务已配置', { exact: true }).waitFor();
   await mimoSpeech.click();
   await checkCollapsed();
   await speechKey.fill('first-mimo-fixture');
   await saveSpeech.click();
   await bothPassed();
+  await overview.getByText('3 / 3 类服务已配置', { exact: true }).waitFor();
+  assert.equal(await overview.getByText(/语音服务目前仅配置了/).count(), 0);
   assert.deepEqual(await page.evaluate(() => window.speechTestSaves), [{ provider: 'mimo', apiKey: 'first-mimo-fixture', ...defaults }]);
   await customSpeech.click();
   assert.equal(await speechKey.count(), 0);
