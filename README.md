@@ -43,16 +43,16 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 
 | 项目 | 版本 | 下载 |
 | --- | --- | --- |
-| Windows x64 | **0.1.274** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.274/HachimiDock_0.1.274_Windows-x64-setup.exe) |
-| macOS Apple silicon | **0.1.274** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.274/HachimiDock_0.1.274_macOS-arm64.dmg) |
-| Ubuntu 24.04 x86_64 | **0.1.274** | [下载 DEB 安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.274/HachimiDock_0.1.274_linux-amd64.deb) |
-| 配套设备固件 | **0.7.129-p4-r318 / R318** | 客户端内置 OTA · [完整烧录包](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.274) |
+| Windows x64 | **0.1.282** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_Windows-x64-setup.exe) |
+| macOS Apple silicon | **0.1.282** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_macOS-arm64.dmg) |
+| Ubuntu 24.04 x86_64 | **0.1.282** | [下载 DEB 安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_linux-amd64.deb) |
+| 配套设备固件 | **0.7.132-p4-r321 / R321** | 客户端内置 OTA · [固件下载](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.282) |
 
 最多可跟随三个 Agent。宠物主屏上左右拨动摇杆可切换当前 Agent，上下拨动可查看会话气泡。各 Agent 共用当前桌宠形象。
 
-0.1.274 改进了 Wi-Fi 重连和语音发送确认。当设备里已有的形象与本机素材一致时，可直接切换形象。即使 Cursor 启动较慢，客户端也能先显示其他 Agent 的状态。
+0.1.282 改进了 Windows 按键语音的编辑器恢复，修复了退出 WorkBuddy 后旧任务气泡仍显示「工作中」的问题。形象画廊会显示社区形象下载进度，保存后在本地卡片上显示自定义名称。
 
-更新说明见 [0.1.274 发布页](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.274)。客户端内置 WiFi6 与 Pico 的 v1、v3 四种 R318 OTA 固件。Wi-Fi 配对后可脱离电脑 USB 数据连接，设备仍需供电，电脑协同功能仍需管理端运行；Pico 固件不包含 Wi-Fi／蓝牙。下载后可核对 Release 页面显示的 SHA-256。
+更新说明见 [0.1.282 发布页](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.282)。客户端内置 WiFi6 与 Pico 的 v1、v3 四种 R321 OTA 固件。Wi-Fi 配对后可脱离电脑 USB 数据连接，设备仍需供电，电脑协同功能仍需管理端运行；Pico 固件不包含 Wi-Fi／蓝牙。下载后可核对 Release 页面显示的 SHA-256。
 
 完整烧录包用于新设备或恢复出厂，会清除设置、形象和组件；请同时核对板型和芯片修订版，WiFi6 与 Pico、v1 与 v3 不可混刷。日常升级优先使用客户端内置 OTA。
 
@@ -60,14 +60,16 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 
 ### 按板型和芯片修订版下载完整烧录包
 
+首次烧录或恢复出厂请在 [R318 发布页](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.274) 下载下表对应的完整烧录包。完成后可在最新版客户端升级到 R321。
+
 **第一次烧录，建议直接用 ChatGPT、WorkBuddy 等 AI 工具协助。** 下载并解压下表中与设备匹配的完整包，把包内的 `README-FLASHING-CN.md` 交给工具，并告诉它你的电脑系统和板型。可以这样问：「请先帮我核对连接的设备和固件包是否匹配，再按这份说明带我完成首次烧录，并检查写入结果。」
 
 | 板型 | 芯片修订版 | R318 完整烧录包 |
 | --- | --- | --- |
-| WiFi6 | v1 | [下载 WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.274/HachimiDock_0.1.274_wifi6-v1_FULL-FACTORY.zip) |
-| WiFi6 | v3 | [下载 WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.274/HachimiDock_0.1.274_wifi6-v3_FULL-FACTORY.zip) |
-| Pico | v1 | [下载 Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.274/HachimiDock_0.1.274_pico-v1_FULL-FACTORY.zip) |
-| Pico | v3 | [下载 Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.274/HachimiDock_0.1.274_pico-v3_FULL-FACTORY.zip) |
+| WiFi6 | v1 | `HachimiDock_0.1.274_wifi6-v1_FULL-FACTORY.zip` |
+| WiFi6 | v3 | `HachimiDock_0.1.274_wifi6-v3_FULL-FACTORY.zip` |
+| Pico | v1 | `HachimiDock_0.1.274_pico-v1_FULL-FACTORY.zip` |
+| Pico | v3 | `HachimiDock_0.1.274_pico-v3_FULL-FACTORY.zip` |
 
 ## 你可以用它做什么
 
@@ -213,7 +215,7 @@ macOS 安装受阻时，先检查下载来源和校验值，再按系统“隐�
 
 ### 源码与发布对应关系
 
-[v0.1.274](https://github.com/ai-maker-lab/HachimoDock/tree/v0.1.274) 标签提供 0.1.274 / R318 的公开源码。安装包和固件的 SHA-256 见 [发布元数据](latest-release.json)。
+[v0.1.282](https://github.com/ai-maker-lab/HachimoDock/tree/v0.1.282) 标签提供 0.1.282 / R321 的公开源码。安装包和固件的 SHA-256 见 [发布元数据](latest-release.json)。
 
 资源保存在普通 Git 中，克隆不依赖 Git LFS。构建以锁定依赖和目标平台配置为准；不同发布包的源码对应关系以各 Release 说明为准。自行编译请查阅下列构建文档，并按实际板型选择配置。
 

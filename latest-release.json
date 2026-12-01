@@ -50,10 +50,22 @@
   ],
   "artifacts": [
     {
+      "file": "HachimiDock_0.1.282_macOS-arm64.dmg",
+      "role": "macos",
+      "bytes": 208156213,
+      "sha256": "484b0d0444d13b40e50b4b08c3e1f45a1cb0142bacb16ac49bef238f70f3729a"
+    },
+    {
       "file": "HachimiDock_0.1.282_Windows-x64-setup.exe",
       "role": "windows",
       "bytes": 151060559,
       "sha256": "2adbe78d26f5f17de8ee705a82e779f109401a496ead705a789cd590d925f741"
+    },
+    {
+      "file": "HachimiDock_0.1.282_linux-amd64.deb",
+      "role": "linux-amd64",
+      "bytes": 184692686,
+      "sha256": "bda434b330d5dcb1c73e28835fc562464666ef64ae569608a231f74e3d8d97b7"
     },
     {
       "file": "HachimiDock_0.1.282_OTA.zip",
