@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "product": "HachimiDock",
-  "desktopVersion": "0.1.274",
-  "firmwareVersion": "0.7.129-p4-r318",
-  "releaseTag": "v0.1.274",
-  "sourceRef": "refs/tags/v0.1.274",
+  "desktopVersion": "0.1.282",
+  "firmwareVersion": "0.7.132-p4-r321",
+  "releaseTag": "v0.1.282",
+  "sourceRef": "refs/tags/v0.1.282",
   "sourcePublished": true,
   "flashingTools": {
     "python": "3.10+",
@@ -14,83 +14,53 @@
     {
       "file": "firmware.bin",
       "boardModel": "wifi6",
-      "version": "0.7.129-p4-r318-wifi6",
-      "bytes": 3013728,
-      "sha256": "e0ef61b2db45dca7f34fecd6290fee731334e966bc43e598aca3237072faf1ff",
+      "version": "0.7.132-p4-r321-wifi6",
+      "bytes": 3013184,
+      "sha256": "d50150a7cdd187e19d65272025b04703e37df4bac739923e90c4afcd2fe48266",
       "minChipRevision": 1,
       "maxChipRevision": 199
     },
     {
       "file": "firmware-v3.bin",
       "boardModel": "wifi6",
-      "version": "0.7.129-p4-r318-wifi6",
-      "bytes": 3002208,
-      "sha256": "2f4659695a1b8e6d39aeaba96b23c1fab9c7977432d317aa385ee9c84c876fdb",
+      "version": "0.7.132-p4-r321-wifi6",
+      "bytes": 3003696,
+      "sha256": "91650d03093b9778cfe7dc034ba5d46f0206e319dcf65997d660e6faabbfdefb",
       "minChipRevision": 300,
       "maxChipRevision": 399
     },
     {
       "file": "firmware-pico-v1.bin",
       "boardModel": "pico",
-      "version": "0.7.129-p4-r318-pico",
-      "bytes": 2358768,
-      "sha256": "dbe28dcfccc4cce9dcad0407c4efa0b24a25563e65ffeff30f215633bfd5095f",
+      "version": "0.7.132-p4-r321-pico",
+      "bytes": 2359648,
+      "sha256": "00de44ca2e7b66260a86aa7fdb9ac01270bf8edfd50945275ff20a5634b6e663",
       "minChipRevision": 1,
       "maxChipRevision": 199
     },
     {
       "file": "firmware-pico-v3.bin",
       "boardModel": "pico",
-      "version": "0.7.129-p4-r318-pico",
-      "bytes": 2367648,
-      "sha256": "333b3569448d151e0fb915f2109da5464855fabca7d76753bcec2d0eb5739320",
+      "version": "0.7.132-p4-r321-pico",
+      "bytes": 2368400,
+      "sha256": "0e59f3df4795c89896c5aa436de2c231f38e2b2e2d7c76979211d4b4a1eb3834",
       "minChipRevision": 300,
       "maxChipRevision": 399
     }
   ],
   "artifacts": [
     {
-      "file": "HachimiDock_0.1.274_wifi6-v1_FULL-FACTORY.zip",
-      "role": "factory-v1",
-      "bytes": 28506223,
-      "sha256": "e06bc00b5b3bc6e85f365070994091aadef7a57aec13129bde7ca7e5d32b502f"
-    },
-    {
-      "file": "HachimiDock_0.1.274_wifi6-v3_FULL-FACTORY.zip",
-      "role": "factory-v3",
-      "bytes": 28485145,
-      "sha256": "416d517efe430155065cf763d39c2d7a3165e4714201a735a929324c8af5b6f8"
-    },
-    {
-      "file": "HachimiDock_0.1.274_pico-v1_FULL-FACTORY.zip",
-      "role": "factory-v1-pico",
-      "bytes": 27747387,
-      "sha256": "e20d561922954d4a74c97da60787d205d23790fedfd9e23d9ee76d0a6a138a60"
-    },
-    {
-      "file": "HachimiDock_0.1.274_pico-v3_FULL-FACTORY.zip",
-      "role": "factory-v3-pico",
-      "bytes": 27762907,
-      "sha256": "d54c41cf17d3b362c533cce1a8ccca20093f6d8280174acf6b03df6750bc27b7"
-    },
-    {
-      "file": "HachimiDock_0.1.274_macOS-arm64.dmg",
-      "role": "macos",
-      "bytes": 207473660,
-      "sha256": "9dfe2743cfe1d73f3c455c9db1aa6b0d77495aa05e4f3f09befc69933186e9bb"
-    },
-    {
-      "file": "HachimiDock_0.1.274_Windows-x64-setup.exe",
+      "file": "HachimiDock_0.1.282_Windows-x64-setup.exe",
       "role": "windows",
-      "bytes": 150853103,
-      "sha256": "e287a4096af1c4916741b1532b9a9dd123b0ab2df11d2adaa48876d65b663eca"
+      "bytes": 151060559,
+      "sha256": "2adbe78d26f5f17de8ee705a82e779f109401a496ead705a789cd590d925f741"
     },
     {
-      "file": "HachimiDock_0.1.274_linux-amd64.deb",
-      "role": "linux-amd64",
-      "bytes": 184732806,
-      "sha256": "a2e4eb1200a537f9a85d669b2324c2adc155c6111e77baa79ac6dc7c07f94ed3"
+      "file": "HachimiDock_0.1.282_OTA.zip",
+      "role": "firmware-ota",
+      "bytes": 7874165,
+      "sha256": "4b91012742f26ee8dde3785bf1aeb41afdd1ea491ef1925b968555c9a382005a"
     }
   ],
-  "releaseUrl": "https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.274"
+  "releaseUrl": "https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.282"
 }
