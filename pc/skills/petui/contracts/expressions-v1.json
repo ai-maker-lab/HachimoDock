@@ -21,5 +21,13 @@
   {"name":"unknown_field","sources":[],"context":{},"expression":{"op":"len","args":["abc"],"script":"x"},"reject":true},
   {"name":"mixed_sort_types","sources":[],"context":{},"expression":{"op":"sort","args":[{"literal":[1,"2"]}],"value":{"ref":"/row"}},"reject":true},
   {"name":"row_outside_iteration","sources":[],"context":{},"expression":{"ref":"/row"},"reject":true},
-  {"name":"literal_is_not_executed","sources":[],"context":{},"expression":{"literal":{"op":"shell","args":["not executed"]}},"expected":{"op":"shell","args":["not executed"]}}
+  {"name":"literal_is_not_executed","sources":[],"context":{},"expression":{"literal":{"op":"shell","args":["not executed"]}},"expected":{"op":"shell","args":["not executed"]}},
+  {"name":"truncate_fits_unchanged","sources":[],"context":{},"expression":{"op":"truncate","args":["abc",3,"…"]},"expected":"abc"},
+  {"name":"truncate_cjk_on_char_boundary","sources":[],"context":{},"expression":{"op":"truncate","args":["微博热搜第一名",10,"…"]},"expected":"微博…"},
+  {"name":"truncate_ascii_with_suffix","sources":[],"context":{},"expression":{"op":"truncate","args":["Hello, world",8,"..."]},"expected":"Hello..."},
+  {"name":"truncate_keeps_emoji_whole","sources":[],"context":{},"expression":{"op":"truncate","args":["读书🙂好",9]},"expected":"读书"},
+  {"name":"truncate_suffix_longer_than_limit","sources":[],"context":{},"expression":{"op":"truncate","args":["abcdef",2,"…"]},"reject":true},
+  {"name":"truncate_zero_limit","sources":[],"context":{},"expression":{"op":"truncate","args":["abc",0]},"reject":true},
+  {"name":"truncate_limit_above_512","sources":[],"context":{},"expression":{"op":"truncate","args":["abc",513]},"reject":true},
+  {"name":"truncate_non_string","sources":[],"context":{},"expression":{"op":"truncate","args":[5,10]},"reject":true}
 ]
