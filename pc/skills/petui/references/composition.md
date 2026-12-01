@@ -73,7 +73,7 @@ initial 只放可公开分发的空结构或默认值；真实个人记录经宿
 sub/div/mod/eq/ne/lt/lte/gt/gte/get 接受 2 参数；if/slice/clamp 为 3；
 not/len/str/sum 为 1。truncate 为 2–3：`[字符串, 字节数, 可选后缀]`，字节数 1–512 且含后缀，
 不超长时原样返回，超长时在 UTF-8 字符边界截断再接后缀，后缀长于字节数即拒绝；可用于把长标题压进
-设备字符串变量的 63/127 字节上限。filter/map/sort 为 `{op,args:[集合表达式],value:行表达式}`，
+绑定字符串变量的 63 字节上限，例如 `{op:"truncate",args:[标题,63,"…"]}`。filter/map/sort 为 `{op,args:[集合表达式],value:行表达式}`，
 行内可引用 `/row/...` 和 `/index`。sort 升序且稳定，仅同类型整数或字符串键。
 除法向零取整、余数同被除数符号；不把布尔值当整数、不隐式转换真假。
 if/and/or/coalesce 短路；未知运算、除零、溢出拒绝。AST 最深 12、最多 192 节点，
