@@ -50,6 +50,7 @@ fn arity(op: &str, n: usize) -> bool {
         "if" | "slice" | "clamp" => n == 3,
         "sub" | "div" | "mod" | "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "get" => n == 2,
         "not" | "len" | "str" | "sum" | "filter" | "map" | "sort" => n == 1,
+        "truncate" => n == 2 || n == 3,
         "add" | "mul" | "min" | "max" | "and" | "or" | "concat" | "coalesce" | "array" => {
             (1..=16).contains(&n)
         }
@@ -347,6 +348,28 @@ fn run(
                 .take(count as usize)
                 .cloned()
                 .collect::<Vec<_>>())
+        }
+        // Byte budget includes the suffix; cuts only on UTF-8 character boundaries.
+        "truncate" => {
+            let s = values[0].as_str().ok_or_else(bad)?;
+            let max = integer(&values[1])?;
+            let suffix = match values.get(2) {
+                Some(v) => v.as_str().ok_or_else(bad)?,
+                None => "",
+            };
+            if !(1..=512).contains(&max) || suffix.len() as i64 > max {
+                return Err(bad());
+            }
+            let max = max as usize;
+            if s.len() <= max {
+                json!(s)
+            } else {
+                let mut end = max - suffix.len();
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                json!(format!("{}{}", &s[..end], suffix))
+            }
         }
         "sum" => {
             let mut sum = 0i64;
