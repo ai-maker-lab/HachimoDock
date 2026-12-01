@@ -15,6 +15,9 @@ bool pet_p4_wasm_network_policy(unsigned revision, cJSON **policy);
 
 bool pet_p4_wasm_validate_install(const char *id, const uint8_t *module, size_t size,
                                   bool radio, char *error, size_t error_size);
+/* Clears the device save of a removed WASM component, including the worker's
+ * cached copy. True when no record of this id remains. */
+bool pet_p4_wasm_forget_save(const char *id);
 void pet_p4_wasm_trial_diagnostics(cJSON *parent);
 void pet_p4_wasm_trial_tick(bool visible);
 bool pet_p4_wasm_trial_pointer_active(void);

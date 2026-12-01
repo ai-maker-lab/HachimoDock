@@ -10719,6 +10719,10 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
     set_error(error,error_size,"component removed; private save clear intent could not be made durable; inspect before retry");
     return false;
   }
+  if (!preserve_save&&!pet_p4_wasm_forget_save(widget_id)){
+    set_error(error,error_size,"component removed; WASM save could not be cleared; inspect before retry");
+    return false;
+  }
   for(size_t target=1;package_cleanup_ok&&target<first_count;target++)
     package_cleanup_ok=storage_work_current()&&pet_file_cleanup_remove_at(&cleanup,target);
   for(size_t begin=first_count;package_cleanup_ok&&begin<MINIAPP_DELETE_TARGETS;begin+=PET_FILE_CLEANUP_MAX_TARGETS){

@@ -36,7 +36,7 @@ static atomic_uint dropped_inputs;
 static atomic_uint rendered_frames, frame_continuations;
 enum { INPUT_QUEUE_SIZE = 24, INPUT_EDGE_RESERVE = 4 };
 enum { FRAME_YIELD_MS = 2, MAX_FAST_CONTINUATIONS = 8 };
-static QueueHandle_t inputs, commands, install_checks;
+static QueueHandle_t inputs, commands, install_checks, save_forgets;
 static pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
 static portMUX_TYPE failure_lock = portMUX_INITIALIZER_UNLOCKED;
 static char last_failure_id[48], last_failure_hash[65], last_failure_error[128];
@@ -50,6 +50,21 @@ typedef struct {
   char error[128];
   uint8_t bytes[];
 } install_check_t;
+
+/* A removal that clears device saves. The worker owns the cached save of the
+ * active component, so it erases the record and drops that cache together. */
+typedef struct {
+  SemaphoreHandle_t done;
+  atomic_uint owners;
+  bool ok;
+  char id[48];
+} save_forget_t;
+
+static void release_save_forget(save_forget_t *forget) {
+  if (atomic_fetch_sub(&forget->owners, 1) != 1) return;
+  vSemaphoreDelete(forget->done);
+  free(forget);
+}
 
 static void release_install_check(install_check_t *check) {
   if (atomic_fetch_sub(&check->owners, 1) != 1) return;
@@ -138,6 +153,25 @@ static bool write_save(const char *id, const hachi_saves_t *slots) {
   bool saved=owned&&nvs_set_blob(handle,key,&record,sizeof(record))==ESP_OK&&nvs_commit(handle)==ESP_OK;
   nvs_close(handle);
   return saved;
+}
+
+/* Erases only a record owned by this exact id; a colliding key of another
+ * component is left alone. A missing record is already forgotten. */
+static bool erase_save(const char *id) {
+  nvs_handle_t handle;
+  esp_err_t opened=nvs_open("hachiwasm",NVS_READWRITE,&handle);
+  if(opened==ESP_ERR_NVS_NOT_FOUND)return true;
+  if(opened!=ESP_OK)return false;
+  char key[16];
+  save_key(id,key);
+  save_record_t record={0};
+  size_t size=0;
+  esp_err_t existing=nvs_get_blob(handle,key,NULL,&size);
+  bool ok=existing==ESP_ERR_NVS_NOT_FOUND
+    || (existing==ESP_OK && (!read_save(handle,key,id,&record)
+        || (nvs_erase_key(handle,key)==ESP_OK && nvs_commit(handle)==ESP_OK)));
+  nvs_close(handle);
+  return ok;
 }
 
 #if PET_P4_WASM_AUDIO
@@ -300,6 +334,11 @@ static void *worker(void *arg) {
     remember_failure("runtime","","runtime memory unavailable; retrying");
     for (unsigned retry=0;retry<20;++retry) {
       install_check_t *check;
+      save_forget_t *forget;
+      if(xQueueReceive(save_forgets,&forget,0)==pdTRUE){
+        forget->ok=erase_save(forget->id);
+        xSemaphoreGive(forget->done);release_save_forget(forget);
+      }
       if(xQueueReceive(install_checks,&check,pdMS_TO_TICKS(100))==pdTRUE){
         snprintf(check->error,sizeof(check->error),"WASM runtime recovering");
         xSemaphoreGive(check->done);release_install_check(check);
@@ -319,6 +358,18 @@ static void *worker(void *arg) {
   while (true) {
     install_check_t *check;
     if (xQueueReceive(install_checks, &check, 0) == pdTRUE) check_install(check);
+    save_forget_t *forget;
+    if (xQueueReceive(save_forgets, &forget, 0) == pdTRUE) {
+      forget->ok=erase_save(forget->id);
+      /* Drop the cache so a still-running copy cannot write the record back
+       * and a reinstall with the same id loads an empty save. */
+      if(forget->ok&&!strcmp(active_id,forget->id)){
+        active_id[0]=0;
+        memset(&saves,0,sizeof(saves));
+        memset(&persisted,0,sizeof(persisted));
+      }
+      xSemaphoreGive(forget->done);release_save_forget(forget);
+    }
     unsigned target=atomic_load(&requested);
     unsigned revision=atomic_load(&requested_revision);
     unsigned wait_ms = revision ? 30 : 80;
@@ -469,6 +520,7 @@ static bool start(void) {
   commands = xQueueCreate(8, sizeof(command_t));
   frame_lock = xSemaphoreCreateMutex();
   install_checks = xQueueCreate(1, sizeof(install_check_t *));
+  save_forgets = xQueueCreate(1, sizeof(save_forget_t *));
   esp_pthread_cfg_t saved;
   bool had_config = esp_pthread_get_cfg(&saved) == ESP_OK;
   esp_pthread_cfg_t config = esp_pthread_get_default_config();
@@ -485,7 +537,7 @@ static bool start(void) {
 #endif
   config.thread_name = "pet_wasm";
   pthread_t thread;
-  bool ready = inputs && commands && frame_lock && install_checks &&
+  bool ready = inputs && commands && frame_lock && install_checks && save_forgets &&
     esp_pthread_set_cfg(&config) == ESP_OK && pthread_create(&thread, NULL, worker, NULL) == 0;
   esp_pthread_cfg_t defaults = esp_pthread_get_default_config();
   esp_pthread_set_cfg(had_config ? &saved : &defaults);
@@ -493,7 +545,8 @@ static bool start(void) {
   else {
     if(inputs)vQueueDelete(inputs);if(commands)vQueueDelete(commands);
     if(install_checks)vQueueDelete(install_checks);if(frame_lock)vSemaphoreDelete(frame_lock);
-    inputs=commands=install_checks=NULL;frame_lock=NULL;
+    if(save_forgets)vQueueDelete(save_forgets);
+    inputs=commands=install_checks=save_forgets=NULL;frame_lock=NULL;
   }
   return ready;
 }
@@ -550,6 +603,26 @@ bool pet_p4_wasm_validate_install(const char *id, const uint8_t *module, size_t 
     snprintf(error, error_size, "%s: WASM first frame: %s; existing package preserved", id, why);
   }
   release_install_check(check);
+  return ok;
+}
+
+bool pet_p4_wasm_forget_save(const char *id) {
+  if (!id || !id[0] || strlen(id) >= sizeof(((save_forget_t *)0)->id)) return false;
+  /* No worker means no cached save; erase the record directly. */
+  if (!ensure_started(false)) return erase_save(id);
+  save_forget_t *forget = calloc(1, sizeof(*forget));
+  if (!forget) return false;
+  forget->done = xSemaphoreCreateBinary();
+  if (!forget->done) { free(forget); return false; }
+  atomic_init(&forget->owners, 2);
+  snprintf(forget->id, sizeof(forget->id), "%s", id);
+  if (xQueueSend(save_forgets, &forget, pdMS_TO_TICKS(500)) != pdTRUE) {
+    release_save_forget(forget);
+    release_save_forget(forget);
+    return false;
+  }
+  bool ok = xSemaphoreTake(forget->done, pdMS_TO_TICKS(2000)) == pdTRUE && forget->ok;
+  release_save_forget(forget);
   return ok;
 }
 
