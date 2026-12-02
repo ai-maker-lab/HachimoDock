@@ -97,9 +97,66 @@ fn row(id: &str, label: &str, value: String, detail: String, meta: &str) -> Data
         tone: 0,
     }
 }
+fn lan_ipv4() -> String {
+    // UDP "connect" only records the default route; no packet is sent.
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("8.8.8.8:80")?;
+            socket.local_addr()
+        })
+        .ok()
+        .and_then(|address| match address.ip() {
+            std::net::IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() => {
+                Some(v4.to_string())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+fn system_disk<'a>(disks: &'a sysinfo::Disks) -> Option<&'a sysinfo::Disk> {
+    let root = if cfg!(windows) {
+        std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())
+    } else {
+        "/".into()
+    };
+    let norm = |path: &std::path::Path| {
+        path.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    let want = norm(std::path::Path::new(&root));
+    disks
+        .list()
+        .iter()
+        .find(|disk| norm(disk.mount_point()) == want)
+        .or_else(|| disks.list().iter().max_by_key(|disk| disk.total_space()))
+}
+fn disk_row(disks: &sysinfo::Disks) -> DataRow {
+    let Some(disk) = system_disk(disks) else {
+        return row("disk", "磁盘", "—".into(), String::new(), "系统盘已用 / 总量");
+    };
+    let total = disk.total_space();
+    let used = total.saturating_sub(disk.available_space());
+    let gib = |bytes: u64| bytes as f64 / 1073741824.0;
+    let name = disk
+        .mount_point()
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_string();
+    let name = if name.is_empty() { "/".to_string() } else { name };
+    let percent = if total > 0 { used as f64 / total as f64 * 100.0 } else { 0.0 };
+    row(
+        "disk",
+        "磁盘",
+        format!("{name}: {:.0}G/{:.0}G", gib(used), gib(total)),
+        format!("{percent:.0}%"),
+        "系统盘已用 / 总量",
+    )
+}
 struct Sampler {
     system: sysinfo::System,
     networks: sysinfo::Networks,
+    disks: sysinfo::Disks,
     sampled: Instant,
     peak_cpu: f32,
 }
@@ -110,6 +167,7 @@ impl Sampler {
         Self {
             system,
             networks: sysinfo::Networks::new_with_refreshed_list(),
+            disks: sysinfo::Disks::new_with_refreshed_list(),
             sampled: Instant::now(),
             peak_cpu: 0.0,
         }
@@ -120,6 +178,7 @@ impl Sampler {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         self.networks.refresh(true);
+        self.disks.refresh(false);
         let down = self
             .networks
             .values()
@@ -158,6 +217,7 @@ impl Sampler {
                 ),
                 "已用 / 总量",
             ),
+            disk_row(&self.disks),
             row(
                 "down",
                 "网络接收",
@@ -171,6 +231,13 @@ impl Sampler {
                 rate(up, elapsed),
                 String::new(),
                 "含虚拟接口，非测速",
+            ),
+            row(
+                "ip",
+                "IP",
+                lan_ipv4(),
+                String::new(),
+                "本机局域网 IPv4",
             ),
             row(
                 "uptime",
@@ -326,13 +393,18 @@ mod tests {
         let first = sampler.sample();
         let result = sampler.sample();
         let ids: Vec<_> = result.rows.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["cpu", "memory", "down", "up", "uptime", "available", "swap", "peak_cpu"]);
+        assert_eq!(ids, ["cpu", "memory", "disk", "down", "up", "ip", "uptime", "available", "swap", "peak_cpu"]);
         let percent = |r: &DataRow| r.value.trim_end_matches('%').parse::<u32>().unwrap();
-        assert_eq!(percent(&result.rows[7]), percent(&first.rows[0]).max(percent(&result.rows[0])));
-        assert_eq!(result.rows[6].value, format!("{:.1} GiB", sampler.system.used_swap() as f64 / 1073741824.0));
+        assert_eq!(percent(&result.rows[9]), percent(&first.rows[0]).max(percent(&result.rows[0])));
+        assert_eq!(result.rows[8].value, format!("{:.1} GiB", sampler.system.used_swap() as f64 / 1073741824.0));
         if sampler.system.total_memory() > 0 {
-            assert_eq!(result.rows[5].value, format!("{:.1} GiB", sampler.system.available_memory() as f64 / 1073741824.0));
+            assert_eq!(result.rows[7].value, format!("{:.1} GiB", sampler.system.available_memory() as f64 / 1073741824.0));
         }
+        // "ip" is either empty (no route) or a dotted IPv4, never a hostname.
+        let ip = &result.rows[5].value;
+        assert!(ip.is_empty() || ip.split('.').count() == 4 && ip.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+        // "disk" is either empty or "<mount>: <used>G/<total>G" within bounds.
+        assert!(result.rows[2].value.contains('/') || result.rows[2].value == "—");
         for r in result.rows {
             assert!(
                 r.id.len() <= 23
@@ -341,6 +413,21 @@ mod tests {
                     && r.detail.len() <= 24
                     && r.meta.len() <= 63
             );
+        }
+    }
+    #[test]
+    fn lan_ipv4_is_empty_or_dotted_quad() {
+        let ip = lan_ipv4();
+        assert!(ip.is_empty() || ip.split('.').count() == 4);
+    }
+    #[test]
+    fn disk_row_formats_the_system_drive_within_bounds() {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let row = disk_row(&disks);
+        assert_eq!(row.id, "disk");
+        assert!(row.value.len() <= 24 && row.detail.len() <= 24);
+        if system_disk(&disks).is_some() {
+            assert!(row.value.contains('/'));
         }
     }
 }
