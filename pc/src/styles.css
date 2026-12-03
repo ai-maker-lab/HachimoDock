@@ -1843,6 +1843,12 @@ input.ui-control {
   color: var(--warning);
 }
 
+.message-banner--info {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent-strong);
+}
+
 .message-banner--error {
   background: var(--danger-soft);
   border-color: rgba(210, 74, 61, 0.18);
@@ -13685,6 +13691,30 @@ select.field__input {
 .channel-matrix-sync__cancel {
   grid-column: -2 / -1;
   justify-self: end;
+}
+
+.channel-matrix-sync__eta {
+  display: inline-flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.channel-matrix-sync__eta span {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--accent-strong);
+}
+
+.channel-matrix-sync__eta em {
+  color: var(--text-muted);
+  font-style: normal;
+}
+
+.formosa-picker__lock {
+  margin-bottom: 10px;
 }
 
 @media (max-width: 760px) {

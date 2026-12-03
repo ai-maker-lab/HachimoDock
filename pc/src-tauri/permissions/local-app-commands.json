@@ -8,6 +8,7 @@
         "allow": [
           "local_bridge_request",
           "usb_reconcile_appearance_unknown",
+          "usb_query_active_appearance",
           "usb_recover_appearance_serial",
           "usb_appearance_serial_reset_required",
           "reference_image_mount",

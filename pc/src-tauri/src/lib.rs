@@ -13391,6 +13391,7 @@ pub fn run() {
             lan_agent::trust::lan_trust_usb,
             lan_agent::lan_agent_sessions,
             appearance_recovery_ipc::usb_reconcile_appearance_unknown,
+            appearance_recovery_ipc::usb_query_active_appearance,
             usb_recover_appearance_serial,
             usb_appearance_serial_reset_required,
             reference_image::reference_image_mount,

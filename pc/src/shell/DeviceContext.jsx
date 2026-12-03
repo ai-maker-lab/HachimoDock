@@ -41,6 +41,7 @@ import {
   APPEARANCE_SYNC_CANCELLED_MESSAGE,
   FOLLOW_ASSIGNMENT_BUSY_MESSAGE,
 } from "../lib/desktop-pet-assignment.js";
+import { APPEARANCE_RETRY_STALE_MESSAGE, appearanceRetryMatches } from "../lib/appearance-switch-retry.js";
 import { fetchAgentBusStatus, fetchAgentSessions } from "../lib/agent-bus-client.js";
 import { ensureFollowQueueRuntime, updateFollowQueue, usbNavigationOrigin, workbuddyFollowSnapshot } from "../lib/follow-queue.js";
 import { wifiAppearanceProgress } from "../lib/appearance-delivery.js";
@@ -59,6 +60,7 @@ import {
   pairedWifiTarget,
   pairedWifiTargetsEqual,
   preferredCompanionLinks,
+  reconcileAppearanceFromDeviceObservation,
   usbStatusSnapshotsEqual,
 } from "./DeviceContext.pure.js";
 
@@ -168,12 +170,83 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     [activeComponentRevision, currentComponentTarget],
   );
   const [appearanceSync, setAppearanceSync] = useState(EMPTY_APPEARANCE_SYNC);
+  // One settled-switch result, published even when the switch outlives the dashboard
+  // that started it. It only carries device-confirmed success or an explicit failure;
+  // cancellations and superseded clicks stay inline. Session-scoped: it restarts with
+  // the provider, so a new session never toasts the previous one's outcome.
+  const [appearanceSettled, setAppearanceSettled] = useState(null);
+  const appearanceSettledSeqRef = useRef(0);
+  const publishAppearanceSettled = useCallback((result) => {
+    setAppearanceSettled({ ...result, seq: ++appearanceSettledSeqRef.current });
+  }, []);
   const [appearanceRecovery, setAppearanceRecovery] = useState(null);
   const appearanceSyncTokenRef = useRef(0);
   const appearanceAssignmentOwnerRef = useRef(null);
+  // The most recent explicit switch intent. It lets a failed switch's retry entry
+  // run only while that exact device, connection and boot are still the ones the
+  // user was switching on; a stale retry is refused instead of mutating a new session.
+  const appearanceRetryIntentRef = useRef(null);
   const appearanceUsbRef = useRef(usb);
   appearanceUsbRef.current = usb;
   useEffect(() => () => { appearanceAssignmentOwnerRef.current = null; }, []);
+  // 「当前形象」以设备实际 active pack 为权威（2026-12-02）：任何会改动设备形象
+  // 的同步（包括非本窗口发起的批量同步）都会让本地记录过期，因此在连接落定、
+  // 任意同步静默后做只读观察并跟随设备。只读、不重放、同步进行中不执行。
+  const appearanceReconcileTimerRef = useRef(null);
+  const appearanceReconcileInFlightRef = useRef(false);
+  const reconcileAppearanceFromDevice = useCallback(async () => {
+    if (appearanceReconcileInFlightRef.current || appearanceAssignmentOwnerRef.current) return;
+    const status = appearanceUsbRef.current;
+    if (!status?.connected || !status.boardDeviceId) return;
+    appearanceReconcileInFlightRef.current = true;
+    try {
+      const observation = await invoke("usb_query_active_appearance", {
+        expectedBoardDeviceId: status.boardDeviceId,
+      });
+      // 读取期间若新的点击已开始，展示由该点击自己的确认负责。
+      if (appearanceAssignmentOwnerRef.current) return;
+      const target = reconcileAppearanceFromDeviceObservation(observation, readActiveAppearanceId());
+      if (target) confirmAppearance(target.appearanceId);
+    } catch {
+      // 只读尽力而为：busy/隔离/未证明时保持现状，等下一次落定再对账。
+    } finally {
+      appearanceReconcileInFlightRef.current = false;
+    }
+  }, [confirmAppearance]);
+  const scheduleAppearanceReconcile = useCallback((delayMs = 1500) => {
+    if (appearanceReconcileTimerRef.current) clearTimeout(appearanceReconcileTimerRef.current);
+    appearanceReconcileTimerRef.current = setTimeout(() => {
+      appearanceReconcileTimerRef.current = null;
+      void reconcileAppearanceFromDevice();
+    }, delayMs);
+  }, [reconcileAppearanceFromDevice]);
+  useEffect(() => () => {
+    if (appearanceReconcileTimerRef.current) clearTimeout(appearanceReconcileTimerRef.current);
+  }, []);
+  // 连接代次（板卡+boot+连接 ID）落定后对账一次。
+  const usbBindScope = usb.connected && usb.boardDeviceId
+    ? `${usb.boardDeviceId}|${usb.bootId}|${usb.connectionId}` : "";
+  const appearanceReconcileScopeRef = useRef("");
+  useEffect(() => {
+    if (!usbBindScope) { appearanceReconcileScopeRef.current = ""; return; }
+    if (appearanceReconcileScopeRef.current === usbBindScope) return;
+    appearanceReconcileScopeRef.current = usbBindScope;
+    scheduleAppearanceReconcile(2500);
+  }, [usbBindScope, scheduleAppearanceReconcile]);
+  // 任意 USB 形象同步（含批量、非本窗口发起）进入静默期后对账一次。
+  useEffect(() => {
+    let unlisten = null;
+    let disposed = false;
+    listen("usb-sync-progress", () => scheduleAppearanceReconcile(10000))
+      .then((stop) => {
+        if (disposed) { try { stop(); } catch { /* already gone */ } } else { unlisten = stop; }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      try { unlisten?.(); } catch { /* keep the reconciliation result */ }
+    };
+  }, [scheduleAppearanceReconcile]);
   // 实时对话（2026-09-18）：Rust 持有会话，这里只镜像状态并把板端按键请求解析成当前形象。
   const [realtimeChat, setRealtimeChat] = useState({ active: false, state: "idle", error: "", reason: "" });
   const realtimeReconcilerRef = useRef(null);
@@ -513,11 +586,19 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   }, [appearanceId, enabledAgents, appearances, agentOptions, activeAgentId, wifi, wifiAppearance]);
   const deviceConnected = usb.connected;
 
-  const applyWifiDesktopPet = useCallback(async (appearance) => {
+  const applyWifiDesktopPet = useCallback(async (appearance, intentOptions = {}) => {
     if (!wifi?.appearanceCapacity) throw new Error("请更新设备固件后再通过 Wi-Fi 更换形象。");
     if (!wifi.controlTrusted) throw new Error("请通过 USB 连接同一台设备一次，授权无线控制后即可通过 Wi-Fi 更换形象。");
     if (!appearance?.id) throw new Error("请选择一个形象。");
     if (appearanceAssignmentOwnerRef.current) throw new Error(FOLLOW_ASSIGNMENT_BUSY_MESSAGE);
+    // A retry entry belongs to the session that failed; once the verified Wi-Fi
+    // device or boot changed, the entry refuses instead of mutating the new session.
+    const retryScope = { transport: "wifi", boardDeviceId: wifi.boardDeviceId, bootId: wifi.bootId };
+    if (intentOptions.requireRetryIntent && !appearanceRetryMatches(appearanceRetryIntentRef.current, retryScope)) {
+      throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
+    }
+    // Any other explicit switch is a new intent and invalidates a leftover retry entry.
+    if (intentOptions.requireRetryIntent !== true) appearanceRetryIntentRef.current = null;
     const owner = { boardDeviceId: wifi.boardDeviceId, bootId: wifi.bootId,
       requestId: createDesktopPetIntentId(), cancelRequested: false };
     appearanceAssignmentOwnerRef.current = owner;
@@ -526,6 +607,8 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       transport: "wifi", progress: { text: "正在核对本机素材和设备形象槽位…", indeterminate: true } });
     let unlisten;
     let verified = false;
+    let notice = "";
+    let result = null;
     try {
       unlisten = await listen("wifi-appearance-progress", ({ payload }) => {
         if (appearanceAssignmentOwnerRef.current !== owner || owner.cancelRequested) return;
@@ -541,13 +624,29 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       verified = true;
       setWifiAppearance({ boardDeviceId: wifi.boardDeviceId, bootId: wifi.bootId, appearanceId: appearance.id });
       confirmAppearance(appearance.id);
-      const notice = outcome === "alreadyActive" ? `已确认设备正在使用「${appearance.name}」`
+      notice = outcome === "alreadyActive" ? `已确认设备正在使用「${appearance.name}」`
         : outcome === "activated" ? `已切换至设备上的「${appearance.name}」`
           : `已通过 Wi-Fi 传输并激活「${appearance.name}」`;
-      return { notice };
+      result = { notice };
+      // Success is device-confirmed and must notify even if the starting view is gone.
+      publishAppearanceSettled({ ok: true, appearanceId: appearance.id, appearanceName: appearance.name, notice, transport: "wifi" });
     } catch (error) {
       if (!verified) {
         setWifiAppearance(current => current?.boardDeviceId === owner.boardDeviceId ? null : current);
+      }
+      if (error?.message === APPEARANCE_SYNC_CANCELLED_MESSAGE) {
+        error.userCancelled = true;
+      } else if (error?.message === FOLLOW_ASSIGNMENT_BUSY_MESSAGE) {
+        error.superseded = true;
+      } else {
+        error.appearanceName = appearance.name;
+        publishAppearanceSettled({
+          ok: false,
+          appearanceId: appearance.id,
+          appearanceName: appearance.name,
+          errorMessage: error?.message || String(error),
+          transport: "wifi",
+        });
       }
       throw error;
     } finally {
@@ -557,13 +656,29 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         setAppearanceSync(EMPTY_APPEARANCE_SYNC);
       }
     }
-  }, [confirmAppearance, wifi]);
+    return result;
+  }, [confirmAppearance, publishAppearanceSettled, wifi]);
 
   const applyDesktopPet = useCallback(
     async (appearance, options = {}) => {
-      if (wifi) return applyWifiDesktopPet(appearance);
+      if (wifi) return applyWifiDesktopPet(appearance, options);
       if (appearanceAssignmentOwnerRef.current) throw new Error(FOLLOW_ASSIGNMENT_BUSY_MESSAGE);
-      const { initialProgress, onProgress } = options;
+      // Anything but the explicit retry entry starts a fresh intent, which invalidates
+      // any retry left over from an earlier failure.
+      if (options.requireRetryIntent !== true) appearanceRetryIntentRef.current = null;
+      const { initialProgress, onProgress, requireRetryIntent = false } = options;
+      // Refuse a stale retry entry: the device, connection or boot must still be the
+      // ones the failed switch used, otherwise this click targets a new session.
+      const retryScope = {
+        transport: "usb",
+        boardDeviceId: usb.boardDeviceId || onlineBoardDeviceId || binding?.boardDeviceId || "",
+        connectionId: usb.connectionId || "",
+        bootId: usb.bootId || "",
+      };
+      if (requireRetryIntent && !appearanceRetryMatches(appearanceRetryIntentRef.current, retryScope)) {
+        throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
+      }
+      appearanceRetryIntentRef.current = retryScope;
       const syncToken = appearanceSyncTokenRef.current + 1;
       appearanceSyncTokenRef.current = syncToken;
       const owner = {
@@ -630,6 +745,13 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         confirmAppearance(appearance.id);
         setWifiAppearance(null);
         setAppearanceRecovery(current => current?.boardDeviceId === owner.boardDeviceId ? null : current);
+        publishAppearanceSettled({
+          ok: true,
+          appearanceId: appearance.id,
+          appearanceName: appearance.name,
+          notice,
+          transport: "usb",
+        });
         return { notice };
       } catch (error) {
         if (error?.code === "appearance-confirmation-required" || error?.message === APPEARANCE_SYNC_CANCELLED_MESSAGE) {
@@ -638,6 +760,24 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
             phase: "needed",
             checking: false,
             message: "暂时无法确认设备状态，本次未切换。请检查连接后再试。",
+          });
+        }
+        // Cancellations and clicks superseded by another switch keep their inline
+        // meaning; only a device outcome becomes a success or failure toast.
+        if (error?.message === APPEARANCE_SYNC_CANCELLED_MESSAGE) {
+          error.userCancelled = true;
+        } else if (error?.message === FOLLOW_ASSIGNMENT_BUSY_MESSAGE) {
+          error.superseded = true;
+        } else {
+          // Only an unconfirmed device result is published; invalid-target guards above
+          // still reach the caller inline without claiming a device outcome.
+          if (error && typeof error === "object") error.appearanceName = appearance.name;
+          publishAppearanceSettled({
+            ok: false,
+            appearanceId: appearance?.id || "",
+            appearanceName: appearance?.name || "",
+            errorMessage: error?.message || String(error),
+            transport: "usb",
           });
         }
         throw error;
@@ -651,10 +791,32 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
             ...appearanceSyncMeta,
           });
         }
+        // 设备侧可能已经切换（例如确认守卫在提交后失败）；落定后只读对账，
+        // 让「当前形象」始终等于设备实际形象。
+        scheduleAppearanceReconcile();
       }
     },
-    [confirmAppearance, applyWifiDesktopPet, binding, currentDisplay, activeAgentId, onlineBoardDeviceId, usb.boardDeviceId, usb.connectionId, usb.bootId, wifi],
+    [confirmAppearance, applyWifiDesktopPet, binding, currentDisplay, activeAgentId, onlineBoardDeviceId, usb.boardDeviceId, usb.connectionId, usb.bootId, wifi, scheduleAppearanceReconcile, publishAppearanceSettled],
   );
+
+  // --- Appearance switch retry entry -----------------------------------------
+  // A failed switch may offer "重试". The entry is valid only for the exact device,
+  // connection and boot that failed, and a retry may be consumed exactly once.
+  const retryAppearanceSwitch = useCallback(async (appearanceId) => {
+    const intent = appearanceRetryIntentRef.current;
+    const liveScope = wifi
+      ? { transport: "wifi", boardDeviceId: wifi.boardDeviceId || "", bootId: wifi.bootId || "" }
+      : { transport: "usb", boardDeviceId: usb.boardDeviceId || "", connectionId: usb.connectionId || "", bootId: usb.bootId || "" };
+    if (!appearanceRetryMatches(intent, liveScope)) {
+      throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
+    }
+    if (appearanceAssignmentOwnerRef.current) throw new Error(FOLLOW_ASSIGNMENT_BUSY_MESSAGE);
+    const appearance = appearances.find((row) => row?.id === appearanceId);
+    if (!appearance) throw new Error("形象已不存在，请重新选择形象后再试。");
+    // Consume the entry before re-entering; a second click cannot replay a stale failure.
+    appearanceRetryIntentRef.current = null;
+    return applyDesktopPet(appearance, { requireRetryIntent: true });
+  }, [appearances, applyDesktopPet, usb.boardDeviceId, usb.connectionId, usb.bootId, wifi]);
 
   const pushToast = useOptionalToast()?.push;
   // Serialize the session route and membership writes to the same profile.
@@ -939,6 +1101,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       currentComponent,
       currentComponentTarget,
       appearanceSync,
+      appearanceSettled,
       appearanceRecovery,
       realtimeChat,
       usageHelp,
@@ -946,6 +1109,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       startRealtimeChat,
       stopRealtimeChat,
       applyDesktopPet,
+      retryAppearanceSwitch,
       rememberAgent,
       enableQueuedAgent,
       removeQueuedAgent,
@@ -982,12 +1146,14 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       currentComponent,
       currentComponentTarget,
       appearanceSync,
+      appearanceSettled,
       appearanceRecovery,
       realtimeChat,
       usageHelp,
       startRealtimeChat,
       stopRealtimeChat,
       applyDesktopPet,
+      retryAppearanceSwitch,
       rememberAgent,
       enableQueuedAgent,
       removeQueuedAgent,

@@ -169,3 +169,57 @@ test("FormosaPickerModal CSS stays compact when only a few appearances exist", (
 test("The Agent list does not read, overwrite or expose the saved DeepSeek timeout", () => {
   assert.doesNotMatch(source, /(?:load|save)_dsh_approval_timeout|channel-row__approval-timeout|审批超时时间/);
 });
+
+test("Sync progress shows transferred files, megabytes and a remaining-time estimate", () => {
+  assert.match(source, /import \{[\s\S]*?describeTransferProgress,[\s\S]*?recordTransferSample,[\s\S]*?\} from "\.\.\/lib\/appearance-transfer-progress\.js"/);
+  assert.match(source, /function useTransferProgress\(appearanceSync, syncing\)/);
+  assert.match(source, /useTransferProgress\(appearanceSync, syncing\)/);
+  // The pure module owns the counters, percentage and ETA copy.
+  const progress = readFileSync(join(here, "../lib/appearance-transfer-progress.js"), "utf8");
+  assert.match(progress, /已传 \$\{files\.currentFile\}\/\$\{files\.totalFiles\} 个文件/);
+  assert.match(progress, /约剩余 \$\{formatDuration\(rate\.remainingSeconds\)\}/);
+  assert.match(source, /className="channel-matrix-sync__eta"/);
+  assert.match(source, /syncProgress\.remainingText/);
+  assert.match(source, /aria-valuenow=\{syncProgress\.percent\}/);
+  // A stage without byte counters names the step instead of showing a frozen 0%.
+  assert.match(source, /正在切换形象 · 形象素材传输中/);
+  const etaRule = extractCssRule(styles, ".channel-matrix-sync__eta");
+  assert.match(etaRule, /grid-column:\s*1 \/ -1/);
+  assert.match(extractCssRule(styles, ".channel-matrix-sync__eta span"), /font-variant-numeric:\s*tabular-nums/);
+});
+
+test("A transfer locks the appearance switch button and the picker against repeat clicks", () => {
+  // The hero switch button is disabled while pending and says so.
+  assert.match(source, /syncing \? <Loader size=\{15\} className="spin" \/> : <Repeat2 size=\{15\} \/>/);
+  assert.match(source, /syncing \? "形象传输中…" : "更换形象"/);
+  assert.match(source, /aria-busy=\{syncing \|\| undefined\}/);
+  assert.match(source, /形象正在传输，完成后才能更换；请勿重复点击。/);
+  // The picker modal blocks confirm, options, overlay close and Escape while pending.
+  assert.match(source, /const canConfirm = Boolean\(selected\) && !syncing/);
+  assert.match(source, /className="message-banner message-banner--info formosa-picker__lock" role="status"/);
+  assert.match(source, /形象正在传输，已锁定重复提交/);
+  assert.match(source, /onClick=\{syncing \? undefined : onClose\}/);
+  assert.match(source, /const dialogRef = useDialogFocus\(onClose, syncing\)/);
+  assert.match(source, /\{syncing \? "传输中…" : "确认"\}/);
+  const lockRule = extractCssRule(styles, ".formosa-picker__lock");
+  assert.match(lockRule, /margin-bottom:\s*10px/);
+  assert.match(extractCssRule(styles, ".message-banner--info"), /background:/);
+});
+
+test("Switching an appearance reports its outcome with the new name and a retry entry", () => {
+  assert.match(source, /push\(\{ tone: "success", title: `已切换形象：\$\{appearance\.name\}`, message: notice \|\| "设备已确认新形象生效" \}\)/);
+  // Failures explain the reason and offer a retry that re-runs the same appearance.
+  assert.match(source, /push\(describeAppearanceOutcome\(\{[\s\S]*?ok: false,[\s\S]*?appearanceName: appearance\.name,[\s\S]*?retry: \(\) => \{ void handleRetryAppearance\(appearance\.id, appearance\.name\); \}/);
+  assert.match(source, /const handleRetryAppearance = useCallback\(async \(appearanceId, appearanceName\) => \{/);
+  assert.match(source, /await retryAppearanceSwitch\(appearanceId\)/);
+  // A race with another transfer is never queued as a second sync.
+  assert.match(source, /msg === FOLLOW_ASSIGNMENT_BUSY_MESSAGE \|\| err\?\.superseded === true/);
+  assert.match(source, /已有形象切换正在处理/);
+  // An explicit cancellation keeps its own wording.
+  assert.match(source, /title: "形象传输已中断", message: "已停止本次操作。"/);
+  // Results confirmed from another view (gallery, other tab) surface here exactly once.
+  assert.match(source, /if \(!appearanceSettled\?\.seq \|\| consumedSettledRef\.current === appearanceSettled\.seq\) return;/);
+  assert.match(source, /consumedSettledRef\.current = appearanceSettled\.seq;/);
+  assert.match(source, /shouldToastSettledAppearance\(appearanceSettled\)/);
+  assert.match(source, /useEffect\(\(\) => \{[\s\S]*?appearanceSettled[\s\S]*?\}, \[appearanceSettled, push\]\);/);
+});

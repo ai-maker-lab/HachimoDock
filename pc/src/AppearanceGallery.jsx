@@ -363,6 +363,9 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
             text: "正在把设备恢复为内置默认形象…",
             percent: 0,
           },
+          // A retried reset must not mutate a different device session than the one
+          // the failed delete started on.
+          requireRetryIntent: true,
         });
       }
 

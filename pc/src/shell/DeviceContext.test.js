@@ -18,6 +18,7 @@ import {
   pairedWifiTarget,
   pairedWifiTargetsEqual,
   preferredCompanionLinks,
+  reconcileAppearanceFromDeviceObservation,
   resolveUsbRuntime,
   usbStatusSnapshotsEqual,
 } from "./DeviceContext.pure.js";
@@ -470,4 +471,37 @@ test("BLE transport metadata is preserved and foreground focus triggers link ref
   assert.ok(pollEffect, "expected USB/BLE status poll effect");
   assert.match(pollEffect[0], /window\.addEventListener\("focus",\s*requestRefresh\)/);
   assert.match(pollEffect[0], /document\.addEventListener\("visibilitychange",\s*onVisibilityRefresh\)/);
+});
+
+test("reconcileAppearanceFromDeviceObservation follows the device pack and fails closed", () => {
+  assert.deepEqual(
+    reconcileAppearanceFromDeviceObservation({ activeSlot: 1, appearanceId: "ap-b" }, "ap-a"),
+    { appearanceId: "ap-b" },
+  );
+  assert.deepEqual(
+    reconcileAppearanceFromDeviceObservation({ activeSlot: 0, appearanceId: "builtin-terrier" }, "ap-a"),
+    { appearanceId: "builtin-terrier" },
+  );
+  assert.equal(reconcileAppearanceFromDeviceObservation({ activeSlot: 1, appearanceId: "ap-a" }, "ap-a"), null);
+  assert.deepEqual(reconcileAppearanceFromDeviceObservation({ activeSlot: 1, appearanceId: "ap-a" }, ""), { appearanceId: "ap-a" });
+  assert.equal(reconcileAppearanceFromDeviceObservation({ activeSlot: 1, appearanceId: "" }, "ap-a"), null);
+  assert.equal(reconcileAppearanceFromDeviceObservation({ activeSlot: 2, appearanceId: "ap-b" }, "ap-a"), null);
+  assert.equal(reconcileAppearanceFromDeviceObservation({ activeSlot: 1 }, "ap-a"), null);
+  assert.equal(reconcileAppearanceFromDeviceObservation({ activeSlot: 1, appearanceId: "bad id" }, "ap-a"), null);
+  assert.equal(reconcileAppearanceFromDeviceObservation(null, "ap-a"), null);
+});
+
+test("display reconciliation is read-only, device-authoritative and never preempts a live click", () => {
+  assert.match(source, /usb_query_active_appearance/);
+  assert.match(source, /reconcileAppearanceFromDeviceObservation\(observation, readActiveAppearanceId\(\)\)/);
+  assert.match(source, /listen\("usb-sync-progress"/);
+  assert.match(source, /scheduleAppearanceReconcile\(\);/);
+  // The click path still confirms only after the native sync resolved.
+  const usbApply = source.slice(
+    source.indexOf("const applyDesktopPet = useCallback"),
+    source.indexOf("const pushToast"),
+  );
+  const confirmed = usbApply.indexOf("confirmAppearance(appearance.id)");
+  const resolved = usbApply.indexOf("applyDesktopPetAssignment({");
+  assert.ok(resolved >= 0 && confirmed > resolved, "confirmAppearance must stay after the awaited assignment");
 });
