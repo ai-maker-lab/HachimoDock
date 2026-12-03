@@ -39,6 +39,32 @@ python -m platformio run -e esp32_p4_evboard_v3
 
 首次构建会下载锁定平台、ESP-IDF 与工具链。Windows 建议纯 ASCII 的短工作路径，并使用 PowerShell；`tools/p4.ps1` 的默认目标为 v1，`setup` 和 `doctor` 可检查工具环境。测试依赖缺失应按实际报错处理，不要以空文件跳过资源检查。
 
+### Wi-Fi 6 v1 构建附加环境变量
+
+v1 Wi-Fi 6 目标（`esp32_p4_wifi6_system_settings_v1`）依赖一个兼容 v3 硬件循环重定位的链接器。构建前须设置：
+
+```sh
+export PET_P4_PRE_V3_LINKER_DIR=/path/to/ld-v3   # 包含 ld 可执行文件的目录
+# Windows PowerShell：
+$env:PET_P4_PRE_V3_LINKER_DIR = 'D:\pio\ld-v3'
+```
+
+`scripts/platformio_add_p4_toolchain.py` 会自动把工具链 `bin` 目录和链接器目录注入进程 PATH，构建时无需额外手动设置 PATH。
+
+### 切换 PLATFORMIO_CORE_DIR 或工具链后必须清除构建缓存
+
+CMakeCache.txt 会记住工具链的绝对路径。切换 `PLATFORMIO_CORE_DIR`、工具链版本或首次在新机器上构建时，必须清除目标环境的构建目录再重配：
+
+```sh
+# 清除特定环境的 cmake 缓存（以 v1 为例）
+rm -r firmware/.pio/build/esp32_p4_wifi6_system_settings_v1/CMakeCache.txt \
+      firmware/.pio/build/esp32_p4_wifi6_system_settings_v1/CMakeFiles
+# 再重新构建
+python -m platformio run -e esp32_p4_wifi6_system_settings_v1
+```
+
+不清缓存强行构建会导致 ldgen/objdump 路径错误，表现为 `sections.ld` 生成失败。
+
 ## 气泡字库与升级
 
 R302 起，完整烧录工具把 32 px MiSans 灰度字库写入组件资源分区。桌面客户端通过 USB 或已授权的配对 Wi-Fi 完成 OTA，确认新固件启动后再核对字库。目标设备缺少字库时，客户端会分块下发，设备校验 SHA-256 并加载成功后确认完成。断线后可重新连接，在固件升级栏重试字库同步。整个过程只写固定的字库文件，保留配对、组件和存档。

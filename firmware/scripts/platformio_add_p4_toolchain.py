@@ -113,11 +113,48 @@ env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", normalize_component_lock)
 atexit.register(normalize_component_lock,None,None,env)
 
 if toolchain_dir:
+    # ESP-IDF CMake find_program(CMAKE_OBJDUMP riscv32-esp-elf-objdump) looks in
+    # the same directory as the compiler (CMAKE_FIND_ROOT_PATH rules). The PIO
+    # package toolchain bin contains the binary without the triplet prefix name.
+    # Ensure the triplet-prefixed copy exists so CMake resolves it correctly.
+    suffix = ".exe" if os.name == "nt" else ""
+    pkg_bin = os.path.join(toolchain_dir, "bin")
+    tools_dirs = [
+        pkg_bin,
+        os.path.join(toolchain_dir, "riscv32-esp-elf", "bin"),
+    ]
+    # Look for the actual objdump (may be under tools/ sibling of packages/).
+    _core_dir = os.path.dirname(toolchain_dir)  # …/core/packages -> …/core
+    _tools_bin = os.path.join(_core_dir, "..", "tools",
+                              "toolchain-riscv32-esp", "bin")
+    objdump_name = f"riscv32-esp-elf-objdump{suffix}"
+    for _src_dir in [_tools_bin] + tools_dirs:
+        _src = os.path.join(_src_dir, objdump_name)
+        if os.path.isfile(_src):
+            # Idempotent copy into the package bin so CMake find_program hits.
+            _dst = os.path.join(pkg_bin, objdump_name)
+            if not os.path.isfile(_dst):
+                try:
+                    import shutil as _shutil
+                    _shutil.copy2(_src, _dst)
+                except OSError:
+                    pass
+            break
+
     candidates = [
-        os.path.join(toolchain_dir, "bin"),
+        pkg_bin,
         os.path.join(toolchain_dir, "riscv32-esp-elf", "bin"),
     ]
     for candidate in candidates:
         if os.path.isdir(candidate):
             env.PrependENVPath("PATH", candidate)
+            os.environ["PATH"] = candidate + os.pathsep + os.environ.get("PATH", "")
             break
+
+# For the v1 environment, also expose the linker shim directory so that
+# ldgen and any post-cmake subprocess can locate the compatible ld binary.
+if env["PIOENV"] == "esp32_p4_wifi6_system_settings_v1":
+    linker_dir = os.environ.get("PET_P4_PRE_V3_LINKER_DIR", "")
+    if linker_dir and os.path.isdir(linker_dir):
+        env.PrependENVPath("PATH", linker_dir)
+        os.environ["PATH"] = linker_dir + os.pathsep + os.environ.get("PATH", "")

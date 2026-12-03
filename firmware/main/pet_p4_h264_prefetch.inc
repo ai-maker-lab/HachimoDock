@@ -35,6 +35,7 @@ static void h264_frame_offer_begin(void){
   g_h264_frame_offer.storage_epoch=g_asset_prepare_storage_epoch;
   portEXIT_CRITICAL(&g_asset_prepare_mux);
 }
+#if !PET_P4_H264_EARLY_OFFER
 static bool h264_frame_offer_stage(pet_p4_asset_cache_entry_t *source,const char *path,
   int width,int height,bool restart,int frame){
   portENTER_CRITICAL(&g_asset_prepare_mux);
@@ -53,6 +54,7 @@ static bool h264_frame_offer_stage(pet_p4_asset_cache_entry_t *source,const char
   if(room)snprintf(g_h264_frame_offer.path,sizeof(g_h264_frame_offer.path),"%s",path?path:"");
   return room;
 }
+#endif
 /* Two PSRAM packed-YUV420 buffers (1.5 B/px at the logical frame size). The
  * "front" is g_h264_packed_current.data (render-thread readers only); the
  * "back" is job.packed (worker writer only, WORKING phase only). Static, so no
@@ -99,7 +101,7 @@ static void h264_prefetch_cancel_locked(void){
 
 static bool h264_prefetch_offer(pet_p4_asset_cache_entry_t *source,const char *path,
   int width,int height,bool restart,int frame){
-#if PET_P4_H264_WORKER_PACK
+#if PET_P4_H264_WORKER_PACK && !PET_P4_H264_EARLY_OFFER
   if(g_h264_frame_offer.active)return h264_frame_offer_stage(source,path,width,height,restart,frame);
 #endif
   pet_h264_prefetch_job_t next={.source=source,.width=width,.height=height,

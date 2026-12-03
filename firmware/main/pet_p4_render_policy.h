@@ -81,6 +81,16 @@
 #ifndef PET_P4_H264_WORKER_PACK
 #define PET_P4_H264_WORKER_PACK 0
 #endif
+/* Publish the next decode right after the finished frame is taken, instead of
+ * staging it until the whole render frame was submitted. The worker then decodes
+ * while the render thread converts, composes and scans out, so a decode-bound clip
+ * no longer waits for the 54 ms render frame between jobs. Default OFF. */
+#ifndef PET_P4_H264_EARLY_OFFER
+#define PET_P4_H264_EARLY_OFFER 0
+#endif
+#if PET_P4_H264_EARLY_OFFER && !PET_P4_H264_WORKER_PACK
+#error Early H264 offers require the worker-side pack buffers
+#endif
 #if PET_P4_H264_WORKER_PACK && !PET_P4_APP_PPA_COPY
 #error Worker-side H264 pack requires the PPA frame copy parent
 #endif
