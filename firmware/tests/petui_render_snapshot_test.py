@@ -197,6 +197,7 @@ typedef struct {char name[32],string_value[64];int type;int32_t int_value,int_mi
 typedef struct {
  char widget_id[48];int8_t mic_mode;bool active,app_host,side_enabled,media;pet_surface_t surface;pet_form_t form;
  miniapp_var_t vars[8];int var_count,current_state,current_page,button_count;
+ uint32_t credential_vars;
 #if PET_FORM_V2_ENABLED
  pet_form_text_config_t form_text;
 #endif

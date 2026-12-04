@@ -258,7 +258,7 @@ def test_real_package_targets_and_unused_sprite_generations(tmp_path, sprites):
     defines += f"\n#define PET_P4_MINIAPP_SPRITE_MAX {sprites}\n"
     delete = function(source, "remove_component")
     batch = delete[delete.index("  pet_file_cleanup_target_t targets[MINIAPP_DELETE_TARGETS];"):delete.index("  if (!package_cleanup_ok) {")].replace('"/spiffs', '"store')
-    batch = "static bool pet_p4_wasm_forget_save(const char *id){(void)id;abort();}\nstatic bool pet_app_store_forget_with_lease(const char *id,int lease){assert(id&&lease);abort();}\n#define g_storage_resource_lease 1\nstatic void set_error(char *e,size_t n,const char *s){(void)e;(void)n;(void)s;abort();}\nstatic bool cleanup_package(size_t removed_slot){char error[1];size_t error_size=sizeof(error);const char *widget_id=\"fixture\";bool preserve_save=true;\n" + batch + "return package_cleanup_ok;}\n"
+    batch = "static bool pet_p4_wasm_forget_save(const char *id){(void)id;abort();}\nstatic bool pet_component_vault_forget(const char *id){(void)id;abort();}\nstatic bool pet_app_store_forget_with_lease(const char *id,int lease){assert(id&&lease);abort();}\n#define g_storage_resource_lease 1\nstatic void set_error(char *e,size_t n,const char *s){(void)e;(void)n;(void)s;abort();}\nstatic bool cleanup_package(size_t removed_slot){char error[1];size_t error_size=sizeof(error);const char *widget_id=\"fixture\";bool preserve_save=true;\n" + batch + "return package_cleanup_ok;}\n"
     compile_run(tmp_path, f'#define PET_P4_MINIAPP_SPRITE_MAX {sprites}\n' + r'''
 #include <assert.h>
 #include <errno.h>

@@ -19,6 +19,7 @@
 typedef struct {
     bool active,app_host;
     pet_surface_t surface;
+    uint32_t credential_vars;
     miniapp_var_t vars[8];
     int var_count,text_count,current_state,current_page,button_count;
     char text_pool[4160];

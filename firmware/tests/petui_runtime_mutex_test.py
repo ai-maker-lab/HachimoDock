@@ -80,9 +80,13 @@ def test_runtime_task_mutex_contended_snapshots_and_fail_closed_guards(tmp_path)
     assert 'revision && g_runtime.active && revision == g_image_revision + 1' in locked
     assert 'cJSON_Parse(g_runtime.wasm_network)' in locked
     census = census.replace(policy, '', 1)
-    # 65: includes the merged WASM package/speech and filtered-center accessors.
-    # Preserve an exact census while the contention test below exercises snapshots.
-    assert census.count('miniapp_runtime_lock();') == 65
+    # Dispatch now keeps the original lock for ordinary actions and releases it
+    # before routing media actions to code that acquires its own lock.
+    dispatch = function(code, 'dispatch_action_observed')
+    media = dispatch.split('  if(media){', 1)[1].split('  if (!g_runtime.active)', 1)[0]
+    assert media.index('miniapp_runtime_unlock();') < media.index('pet_p4_miniapp_media_config(')
+    assert 'miniapp_runtime_lock();' not in media
+    assert census.count('miniapp_runtime_lock();') == 64
     for section in optional.split('miniapp_runtime_lock();')[1:]:
         locked=section.split('miniapp_runtime_unlock();',1)[0]
         assert all(operation not in locked for operation in

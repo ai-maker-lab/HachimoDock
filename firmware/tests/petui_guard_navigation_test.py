@@ -14,6 +14,8 @@ def test_guard_navigation_production_admission_and_execution(tmp_path):
     a=code.index('static bool runtime_has_transition_action(')
     b=code.index('static bool json_int_range(',a)
     prefix=policy_harness_prefix()
+    prefix=prefix.replace('bool has_else;miniapp_condition_t',
+                          'bool has_else;uint8_t credential_op,credential_result;miniapp_condition_t')
     prefix=prefix.replace('int var_index,source_var,op,int_value;', 'int var_index,source_var,op,int_value;char string_value[128];')
     prefix=prefix.replace('typedef struct {\n bool input_v1', 'typedef struct {int int_value,type,int_min,int_max;char name[32],string_value[128];}miniapp_var_t;\ntypedef struct {\n bool input_v1')
     prefix=prefix.replace('struct {int int_value,type;}vars[8];', 'miniapp_var_t vars[8];')
@@ -22,8 +24,14 @@ def test_guard_navigation_production_admission_and_execution(tmp_path):
     extra=r'''
 #include <assert.h>
 #include <limits.h>
+#include <stdlib.h>
 #define MINIAPP_MAX_VARS 8
 static miniapp_runtime_t g_runtime;
+enum { MINIAPP_CRED_WRITE = 1 };
+/* The navigation vectors declare no credential actions. */
+static int apply_credential(miniapp_runtime_t *runtime, const miniapp_transition_t *transition){
+ (void)runtime;(void)transition;abort();
+}
 static unsigned g_input_epoch;
 typedef int pet_p4_game_command_t;
 static void pet_p4_game_release(void*a,bool b,uint64_t c){(void)a;(void)b;(void)c;}
