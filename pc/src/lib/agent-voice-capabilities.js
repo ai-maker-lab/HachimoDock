@@ -1,4 +1,5 @@
 export function deviceVoicePlatformWarning(agentId, platform) {
+  if (agentId === "rex") return "Rex 支持终端任务状态跟随。";
   if (agentId === "kiro") return "Kiro 目前只支持状态与气泡跟随，暂不支持按键语音输入。";
   if (agentId === "antigravity" && platform !== "macos") return "Antigravity 按键语音输入目前支持 macOS 桌面版。";
   if (agentId === "mimocode" && platform !== "macos") {
@@ -12,7 +13,7 @@ export function deviceVoicePlatformWarning(agentId, platform) {
 export function deviceVoiceTransportReady(agentId, platform, cliReady) {
   // macOS Codex drafts use the native desktop input path. CLI readiness
   // describes a different transport; native permission/window checks run at use.
-  if (agentId === "kiro") return false;
+  if (agentId === "kiro" || agentId === "rex") return false;
   if (agentId === "antigravity") return platform === "macos" && cliReady === true;
   if (agentId === "devin") return platform === "windows";
   return (platform === "macos" && agentId === "codex")

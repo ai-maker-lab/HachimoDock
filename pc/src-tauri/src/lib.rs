@@ -720,6 +720,7 @@ fn agent_streams_voice_draft(agent_id: &str) -> bool {
 }
 
 fn device_voice_platform_block_reason(agent_id: &str, is_macos: bool) -> Option<&'static str> {
+    if agent_id == "rex" { return Some("Rex 支持终端任务状态跟随。"); }
     if agent_id == "kiro" {
         return Some("Kiro 支持状态跟随，暂不支持按键语音输入。");
     }
@@ -4123,7 +4124,7 @@ const BRIDGE_WINDOWS_LAUNCH_SCRIPT_FILE_NAME: &str = "run-status-bridge.ps1";
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
-const KNOWN_USB_STATE_SOURCES: [&str; 12] = [
+const KNOWN_USB_STATE_SOURCES: [&str; 13] = [
     "claude-code",
     "codex",
     "openclaw",
@@ -4133,6 +4134,7 @@ const KNOWN_USB_STATE_SOURCES: [&str; 12] = [
     "devin",
     "hermes",
     "cursor-agent",
+    "rex",
     "doubao-work",
     "trae",
     "kiro",
@@ -8060,6 +8062,20 @@ fn detect_desktop_work_agent(id: &str, name: &str, apps: &[&str]) -> DetectedAge
     }
 }
 
+fn detect_rex() -> DetectedAgent {
+    let home = get_home_dir().ok();
+    let bundled = home.map(|dir| dir.join("Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"));
+    let cli = bundled.filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| find_executable("rex", &[]));
+    let detected = cli.is_some();
+    DetectedAgent {
+        id: "rex".into(), label: "Rex".into(), detected, ready: detected,
+        status: if detected { "ready" } else { "missing" }.into(),
+        detail: if detected { "跟随 Rex 终端程序上报的任务状态" } else { "未检测到 Rex CLI" }.into(),
+        command_path: cli.unwrap_or_default(), config_path: String::new(), activity_path: String::new(), can_sync_hook: false,
+    }
+}
+
 fn detect_kiro() -> DetectedAgent {
     let home = get_home_dir().ok();
     let kiro_dir = home.as_ref().map(|path| path.join(".kiro"));
@@ -8304,6 +8320,7 @@ fn detect_local_agents_inner(devin_cloud_enabled: bool) -> Result<AgentDiscovery
         detect_hermes(),
         detect_antigravity(),
         detect_cursor(),
+        detect_rex(),
         detect_kiro(),
         #[cfg(not(target_os = "linux"))]
         detect_desktop_work_agent("doubao-work", "豆包工作", &["DoubaoWork"]),
@@ -11814,7 +11831,7 @@ fn normalize_agent_id(value: &str) -> Option<String> {
         "copilot" | "copilot-cli" => Some("copilot-cli".to_string()),
         "gemini" | "gemini-cli" => Some("gemini-cli".to_string()),
         "cursor" | "cursor-agent" | "cursor agent" => Some("cursor-agent".to_string()),
-        id @ ("doubao-work" | "trae") => Some(id.to_string()),
+        id @ ("doubao-work" | "trae" | "rex") => Some(id.to_string()),
         "kiro" | "kiro-ide" | "kiro-cli" => Some("kiro".to_string()),
         _ => {
             if normalized.is_empty() {
@@ -12269,7 +12286,7 @@ fn score_usb_source(source: &str) -> i32 {
         "deepseek-harness" => 25,
         "claude-code" => 20,
         "cursor-agent" => 18,
-        "kiro" => 16,
+        "rex" | "kiro" => 16,
         "mimocode" => 15,
         "workbuddy" => 15,
         "openclaw" => 10,
@@ -12312,6 +12329,7 @@ fn usb_source_display_name(source: &str) -> String {
         "hermes" => "Hermes Agent".to_string(),
         "antigravity" => "Antigravity".to_string(),
         "cursor" | "cursor-agent" | "cursor agent" => "Cursor".to_string(),
+        "rex" => "Rex".into(),
         "doubao-work" => "豆包工作".into(),
         "trae" => "TRAE".into(),
         "kiro" | "kiro-ide" | "kiro-cli" => "Kiro".to_string(),
@@ -13890,6 +13908,7 @@ fn build_bridge_profile_response(
 
 fn selected_agent_to_channel_id(value: &str) -> String {
     match value {
+        "rex" => "rex".into(),
         "claude-code" => "claude".to_string(),
         "codex" => "codex".to_string(),
         "openclaw" => "openclaw".to_string(),
@@ -13908,6 +13927,7 @@ fn selected_agent_to_channel_id(value: &str) -> String {
 
 fn normalize_pet_channel_id(value: String) -> String {
     match value.trim().to_lowercase().as_str() {
+        "rex" => "rex".into(),
         "codex" => "codex".to_string(),
         "claude" => "claude".to_string(),
         "openclaw" => "openclaw".to_string(),
@@ -17226,6 +17246,7 @@ mod tests {
                 "kiro".to_string(),
                 "mimocode".to_string(),
                 "openclaw".to_string(),
+                "rex".to_string(),
                 "trae".to_string(),
                 "workbuddy".to_string()
             ]

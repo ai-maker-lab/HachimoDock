@@ -43,6 +43,7 @@ test("the fixed Agent order lists WorkBuddy first and puts Antigravity after MiM
       "mimocode",
       "antigravity",
       "claude-code",
+      "rex",
       "doubao-work",
       "trae",
       "cursor-agent",
@@ -56,7 +57,7 @@ test("the fixed Agent order lists WorkBuddy first and puts Antigravity after MiM
     FIXED_AGENT_OPTIONS.map((agent) => agent.label),
     [
       "WorkBuddy", "ChatGPT（Codex）", "DeepSeek Harness", "MiMo Desktop / MiMoCode",
-      "Antigravity", "Claude", "豆包工作", "TRAE", "Cursor", "OpenClaw", "Hermes Agent", "Devin", "Kiro",
+      "Antigravity", "Claude", "Rex", "豆包工作", "TRAE", "Cursor", "OpenClaw", "Hermes Agent", "Devin", "Kiro",
     ],
   );
   assert.equal(

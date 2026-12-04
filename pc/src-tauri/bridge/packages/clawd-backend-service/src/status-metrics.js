@@ -82,6 +82,7 @@ function shouldPreserveTerminalState(payload, incomingState, previousState) {
   if (TERMINAL_TURN_STATES.has(incomingState)) return false;
   // Devin reports authoritative cloud snapshots, including resumed sessions.
   if (payload.source === "devin" && payload.event === "CloudStatus") return false;
+  if (payload.source === "rex" && payload.event === "RexProgramStatus") return false;
   return !isNewTurnStartSignal(payload);
 }
 
