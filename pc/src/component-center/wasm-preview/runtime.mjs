@@ -1,13 +1,15 @@
-export const WIDTH = 320;
-export const HEIGHT = 240;
+export const WIDTH = 640;
+export const HEIGHT = 480;
 export const NATIVE_CANVAS = "640x480-v1";
 export const HOST_PROFILE = "hachi-host-v1";
 export const AUDIO_PROFILE = "hachi-audio-v2";
 export const MAX_WASM_BYTES = 192 * 1024;
 export const NETWORK_PROFILE = "component-network-v1";
+export const VAULT_PROFILE = "component-vault-v1";
+const vaultImports = ["credential_write", "credential_read", "credential_erase"];
 const networkImports = ["service_submit", "service_poll", "service_read", "service_release"];
 const hostImports = ["clock_read", "uv_read", "random_u32"];
-const allowedImports = new Set(["canvas640", "text", "rect", "blit", "sprite", "tone", "sample", "load", "save", "media_cmd", ...hostImports, ...networkImports]);
+const allowedImports = new Set(["canvas640", "text", "rect", "blit", "sprite", "tone", "sample", "load", "save", "media_cmd", ...hostImports, ...networkImports, ...vaultImports]);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function checkProfile(bytes) {
@@ -26,12 +28,45 @@ export function checkProfile(bytes) {
     }
     throw new Error("WASM 区段编码无效");
   }
+  function vector(end) {
+    const size = u32(end);
+    if (offset + size > end) throw new Error("WASM 接口类型无效");
+    const start = offset;
+    offset += size;
+    return bytes.subarray(start, offset);
+  }
+  let typeSection;
   let memory = false;
   while (offset < bytes.length) {
     const id = bytes[offset++];
     const size = u32(bytes.length);
     const end = offset + size;
     if (end > bytes.length || id === 8) throw new Error("WASM 区段无效或包含 start");
+    if (id === 1) typeSection = [offset, end];
+    if (id === 2) {
+      const count = u32(end);
+      for (let n = 0; n < count; n++) {
+        vector(end);
+        const name = utf8.decode(vector(end));
+        if (offset >= end || bytes[offset++] !== 0) throw new Error("WASM 只支持函数导入");
+        const index = u32(end);
+        if (!vaultImports.includes(name)) continue;
+        const resume = offset;
+        if (!typeSection) throw new Error("WASM 凭据接口缺少类型声明");
+        const [start, limit] = typeSection;
+        offset = start;
+        if (index >= u32(limit)) throw new Error("WASM 凭据接口类型索引无效");
+        for (let i = 0; i <= index; i++) {
+          if (offset >= limit || bytes[offset++] !== 0x60) throw new Error("WASM 函数类型无效");
+          const params = vector(limit), results = vector(limit);
+          if (i === index && (params.length !== (name === "credential_erase" ? 1 : 3) ||
+              !params.every(type => type === 0x7f) || results.length !== 1 || results[0] !== 0x7f)) {
+            throw new Error("WASM 凭据接口签名不匹配");
+          }
+        }
+        offset = resume;
+      }
+    }
     if (id === 5) {
       if (memory || u32(end) !== 1 || u32(end) !== 1) throw new Error("模块必须声明固定内存");
       const pages = u32(end);
@@ -57,12 +92,11 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
     }
     names.add(item.name);
   }
-  const native = names.has("canvas640");
+  if (!names.has("canvas640")) throw new Error("组件需要按 640×480 原生画布重新构建");
   const hostProfile = hostImports.some(name => names.has(name)) ? HOST_PROFILE : undefined;
   const audioProfile = names.has("sample") ? AUDIO_PROFILE : undefined;
-  if (!native && names.has("text")) throw new Error("文字层要求原生画布");
-  const screenWidth = native ? 640 : WIDTH;
-  const screenHeight = native ? 480 : HEIGHT;
+  const screenWidth = WIDTH;
+  const screenHeight = HEIGHT;
   const required = { hachi_init: 0, hachi_event: 3, hachi_frame: 1 };
   const expectedExports = new Map(Object.keys(required).map(name => [name, "function"]));
   expectedExports.set("memory", "memory");
@@ -72,6 +106,17 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
     throw new Error("组件导出的入口无效");
   }
   const networkProfile = networkImports.some(name => names.has(name)) ? NETWORK_PROFILE : undefined;
+  const credentialProfile = vaultImports.some(name => names.has(name)) ? VAULT_PROFILE : undefined;
+  if (Object.hasOwn(host, "credentials") && credentialProfile !== host.credentials) {
+    throw new Error("WASM 模块与组件包的凭据存储声明不一致");
+  }
+  const credentials = new Array(8);
+  let credentialCalls = 0;
+  function credentialBuffer(slot, ptr, size) {
+    const memory = instance.exports.memory.buffer;
+    if (slot < 0 || slot >= credentials.length || ptr < 0 || size < 1 || size > 512 || ptr + size > memory.byteLength) return null;
+    return new Uint8Array(memory, ptr, size);
+  }
   let serviceCalls = 0;
   let pixels, texts, tones, saves, operations, area, textWork, frame;
   let sampleEvent, cue, music;
@@ -119,7 +164,7 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
     text(x, y, px, rgb, address, length) {
       const memory = instance.exports.memory.buffer;
       const offset = address >>> 0;
-      if (!frame || !native || x < 0 || x >= screenWidth || y < 0 || y >= screenHeight ||
+      if (!frame || x < 0 || x >= 640 || y < 0 || y >= 480 ||
           px < 12 || px > 48 || length < 1 || length > 127 || offset + length > memory.byteLength)
         throw new Error("文字参数无效");
       const value = utf8.decode(new Uint8Array(memory, offset, length));
@@ -130,6 +175,17 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
     },
     clock_read(kind, address) {
       const time = host.now ? host.now() : Date.now();
+      if (kind === 4) {
+        const weather = host.weather?.();
+        const status = snapshot(address, null);
+        if (!weather) return status;
+        const out = new DataView(instance.exports.memory.buffer, address >>> 0, 16);
+        out.setBigUint64(0, BigInt(weather.forecastMs), true);
+        out.setInt32(8, weather.temperatureCenti, true);
+        out.setUint16(12, weather.windDmps ?? 65535, true);
+        out.setUint8(14, weather.condition);
+        return 1;
+      }
       if (kind === 3) {
         const value = host.agentUsage?.();
         const status = snapshot(address, null);
@@ -222,6 +278,32 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
         tones.push({ hz, ms, volume });
       }
     },
+    credential_write(slot, ptr, len) {
+      if (++credentialCalls > 8) return -3;
+      const src = credentialBuffer(slot, ptr, len);
+      if (!src) return -2;
+      const value = src.slice();
+      credentials[slot]?.fill(0);
+      credentials[slot] = value;
+      return 0;
+    },
+    credential_read(slot, ptr, cap) {
+      if (++credentialCalls > 8) return -3;
+      const dst = credentialBuffer(slot, ptr, cap);
+      if (!dst) return -2;
+      const value = credentials[slot];
+      if (!value) return -1;
+      if (value.length > cap) return -2;
+      dst.set(value);
+      return value.length;
+    },
+    credential_erase(slot) {
+      if (++credentialCalls > 8) return -3;
+      if (slot < 0 || slot >= credentials.length) return -2;
+      credentials[slot]?.fill(0);
+      credentials[slot] = undefined;
+      return 0;
+    },
     service_submit(ptr, length) {
       if (!serviceRange(ptr, length, 8192)) return -3;
       return host.services ? mockResult(host.services.submit(new Uint8Array(instance.exports.memory.buffer, ptr, length).slice())) : -1;
@@ -259,7 +341,7 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
     sampleEvent = type === "frame" || (type === "event" && [1, 3, 4].includes(args[0]));
     cue = music = undefined;
     pixels = []; texts = []; tones = []; saves = [];
-    serviceCalls = 0; operations = 0; area = 0; textWork = 0; frame = type === "frame";
+    credentialCalls = 0; serviceCalls = 0; operations = 0; area = 0; textWork = 0; frame = type === "frame";
     const entry = { init: "hachi_init", event: "hachi_event", frame: "hachi_frame" }[type];
     if (!entry) throw new Error("未知组件事件");
     const before = { ...slots };
@@ -270,7 +352,7 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
       Object.assign(slots, before);
       throw error;
     }
-    return { hostProfile, audioProfile, networkProfile, cue, music, pixels, texts, tones, saves, width: screenWidth, height: screenHeight, frame, init: type === "init" };
+    return { hostProfile, audioProfile, networkProfile, credentialProfile, cue, music, pixels, texts, tones, saves, width: screenWidth, height: screenHeight, frame, init: type === "init" };
   }
   return run;
 }

@@ -143,10 +143,7 @@ def test_actual_packed_fallback_matches_original_i420_full_pixels_padding_alignm
 #define PET_P4_UI_HEIGHT 480
 typedef struct {const uint8_t *plane_y,*plane_u,*plane_v;uint8_t *packed;size_t packed_stride;int src_w,src_stride,row_begin,row_end;}pet_p4_h264_pack_job_t;
 static uint16_t framebuffer[640*480],reference[640*480];static uint16_t *g_framebuffer=framebuffer;
-static int destination_width,destination_height;
-static bool asset_fit_layout(int sw,int sh,int *x,int *y,int *w,int *h,float *scale){
- (void)sw;(void)sh;(void)scale;*w=destination_width;*h=destination_height;*x=(640-*w)/2;*y=(480-*h)/2;return true;
-}
+#include "pet_p4_asset_layout.h"
 static uint16_t rgb565(uint8_t r,uint8_t g,uint8_t b){return (uint16_t)(((r&248U)<<8)|((g&252U)<<3)|(b>>3));}
 '''+function(text,'clamp_u8')+function(text,'pack_h264_i420_rows')+function(text,'scale_h264_frame_cpu')+function(native,'scale_h264_packed_cpu')+r'''
 int main(void){
@@ -162,7 +159,6 @@ int main(void){
   pet_p4_h264_pack_job_t job={in,in+(size_t)stride*storage_h,in+(size_t)stride*storage_h*5/4,out,packed_stride,w,stride,0,storage_h/2};
   pack_h264_i420_rows(&job);job.row_begin=storage_h/2;job.row_end=storage_h;pack_h264_i420_rows(&job);
   pet_h264_packed_view_t view={0};assert(pet_h264_packed_view_init(&view,out,packed_size,packed_stride,w,h,storage_h));
-  destination_width=(i%2)?640:317;destination_height=(j%2)?480:239;
   scale_h264_frame_cpu(in,w,h,stride,storage_h);memcpy(reference,framebuffer,sizeof(reference));
   memset(framebuffer,0xff,sizeof(framebuffer));scale_h264_packed_cpu(&view);
   assert(!memcmp(reference,framebuffer,sizeof(reference)));assert(!memcmp(original,source,source_size+8));

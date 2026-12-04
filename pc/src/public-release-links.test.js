@@ -18,9 +18,15 @@ test("public download instructions reference published artifacts in both languag
     }
     assert.ok(text.includes(release.firmwareVersion) && text.includes(release.releaseUrl), page);
     assert.ok(text.includes("(latest-release.json)"), page);
+    const downloads = [
+      ...release.artifacts.map(asset => ({ ...asset, releaseTag: release.releaseTag })),
+      ...(release.retainedArtifacts ?? []),
+    ];
+    for (const asset of downloads.filter(asset => asset.role.startsWith("linux"))) {
+      assert.ok(text.includes(repository + "/releases/download/" + asset.releaseTag + "/" + asset.file), page + " Linux");
+    }
     for (const [, tag, file] of text.matchAll(/\/releases\/download\/([^/)]+)\/([^\s)]+)/g)) {
-      assert.equal(tag, release.releaseTag);
-      assert.ok(release.artifacts.some(asset => asset.file === file), file);
+      assert.ok(downloads.some(asset => asset.file === file && asset.releaseTag === tag), tag + "/" + file);
     }
   }
 });

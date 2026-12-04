@@ -10,7 +10,7 @@ capabilities are defined in the [PetUI 3D reference](../../../pc/skills/petui/re
 Enable the optional firmware renderer with `custom_p4_mirui_stack = 1`
 in the target PlatformIO environment, or `PET_P4_MIRUI_STACK=1`. Enable
 the matching desktop checker with `PETUI_MIRUI_STACK=1`. Both build and cache an archive from the pinned Mirui commit
-`3329cbcad1592a3da4d29419414f2da1736dda58` and locked Rust dependencies.
+`b54e9fbe7b14eb4cefc006a2c995ccda36250d83` and locked Rust dependencies.
 Install Python 3.12 or later and Rust through rustup before building:
 
 ```sh
@@ -65,7 +65,10 @@ to its `build.py`; append `--package` for the validated example package.
 `hachi_runtime.c` checks wire offsets and constructs native render requests.
 `port.rs` decodes SSK1 and projects stacks, `solid.rs` rasterizes opted-in solid
 voxels, `terrain.rs` manages shared terrain and world buffers, and `scene.rs`
-renders scene-specific geometry and decoration.
+renders scene-specific geometry and decoration. Opted-in perspective models
+use Mirui's closed voxel faces against the same depth buffer as walls and
+billboards. Models whose estimated face cost exceeds the remaining scene budget
+use the sparse-stack renderer.
 A WASM worker submits its finished image to the LCD compositor. On dual-core P4
 targets with this archive, the worker runs on the core opposite the main
 compositor. The render call itself is synchronous.

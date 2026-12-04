@@ -14,7 +14,7 @@ import tempfile
 
 
 UPSTREAM = "https://github.com/W-Mai/mirui.git"
-REVISION = "3329cbcad1592a3da4d29419414f2da1736dda58"
+REVISION = "b54e9fbe7b14eb4cefc006a2c995ccda36250d83"
 TARGET = "riscv32imafc-unknown-none-elf"
 TOOLCHAIN = os.environ.get("PETUI_MIRUI_TOOLCHAIN", "1.97.0")
 NATIVE = Path(__file__).resolve().parent
@@ -25,6 +25,27 @@ def use_esp_gcc_builtins(archive, archive_tool):
     # Use ESP-IDF's hard-float libgcc implementations of these integer routines.
     members = subprocess.check_output([archive_tool, "t", archive], text=True).splitlines()
     helpers = [name for name in members if name.endswith(("-bswapsi2.o", "-popcountsi2.o"))]
+    # A Rust staticlib also exports weak C library entry points. If one is
+    # selected before ESP-IDF's libc/libm, unrelated firmware calls can pull
+    # a second math implementation into flash. Keep every mixed-export member.
+    math_functions = ("atan atan2 ceil copysign cos exp exp2 fabs floor fmax fmin "
+                      "fmod hypot ldexp log log10 log2 pow rint round sin sqrt "
+                      "tan trunc").split()
+    sdk_functions = {"memcpy", "memmove", "memset", "memcmp", "strlen"}
+    sdk_functions.update(name + suffix for name in math_functions for suffix in ("", "f"))
+    ar = Path(archive_tool)
+    nm = ar.with_name(ar.stem.removesuffix("ar") + "nm" + ar.suffix)
+    symbols = subprocess.check_output([str(nm), "-A", "-g", "--defined-only", archive],
+                                      text=True)
+    candidates = {}
+    for line in symbols.splitlines():
+        parts = line.rsplit(":", 2)
+        if len(parts) != 3 or not parts[1].startswith("compiler_builtins-"):
+            continue
+        member, fields = parts[1], parts[2].split()
+        sdk_export = len(fields) == 3 and fields[1] == "W" and fields[2] in sdk_functions
+        candidates[member] = candidates.get(member, True) and sdk_export
+    helpers.extend(member for member, removable in candidates.items() if removable)
     if helpers:
         subprocess.run([archive_tool, "d", archive, *helpers], check=True)
 
@@ -57,6 +78,7 @@ def build(work, checkout, args, archive_name):
         (bridge / "src/bin").mkdir()
         shutil.copyfile(NATIVE / "pack.rs", bridge / "src/bin/mirui-pack-stack.rs")
     features = '["std"]' if args.host else "[]"
+    opt_level = 2 if args.host else '"s"'
     (bridge / "Cargo.toml").write_text(f"""[package]
 name = "pet-mirui-stack"
 version = "0.1.0"
@@ -71,7 +93,7 @@ mirui = {{ path = "../source", default-features = false, features = {features} }
 mirui-sprite-stack = {{ path = "../source/extensions/sprite-stack" }}
 
 [profile.release]
-opt-level = 2
+opt-level = {opt_level}
 lto = true
 codegen-units = 1
 panic = "abort"

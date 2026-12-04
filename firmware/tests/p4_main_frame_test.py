@@ -134,10 +134,7 @@ typedef struct {int width,height;uint32_t output_size;uint8_t *output;uint8_t *p
 static TaskHandle_t g_h264_pack_task;static SemaphoreHandle_t g_h264_pack_done;static pet_p4_h264_pack_job_t g_h264_pack_job;
 static bool pack_given;static unsigned split_packs,rows_packed;static int64_t clock_us;
 static uint16_t framebuffer[640*480],reference[640*480];static uint16_t *g_framebuffer=framebuffer;
-static int destination_width,destination_height;
-static bool asset_fit_layout(int sw,int sh,int *x,int *y,int *w,int *h,float *scale){
- (void)sw;(void)sh;(void)scale;*w=destination_width;*h=destination_height;*x=(640-*w)/2;*y=(480-*h)/2;return true;
-}
+#include "pet_p4_asset_layout.h"
 static uint16_t rgb565(uint8_t r,uint8_t g,uint8_t b){return (uint16_t)(((r&248U)<<8)|((g&252U)<<3)|(b>>3));}
 static int64_t esp_timer_get_time(void){return clock_us+=7;}
 static uint32_t elapsed_us_clamped(int64_t from,int64_t to){return to>=from?(uint32_t)(to-from):0;}
@@ -186,7 +183,6 @@ int main(void){
   memset(expected,0x5a,capacity+64);independent_reference(source,w,stride,storage_h,expected);
   assert(!memcmp(packed,expected,capacity+64)); /* exact bytes; nothing beyond `required` touched */
   pet_h264_packed_view_t view={0};assert(pet_h264_packed_view_init(&view,packed,capacity,(size_t)w*3/2,w,h,storage_h));
-  destination_width=(i%2)?640:317;destination_height=(j%2)?480:239;
   scale_h264_frame_cpu(source,w,h,stride,storage_h);memcpy(reference,framebuffer,sizeof(reference));
   memset(framebuffer,0xff,sizeof(framebuffer));scale_h264_packed_cpu(&view);
   assert(!memcmp(reference,framebuffer,sizeof(reference))); /* same pixels as the original I420 path */

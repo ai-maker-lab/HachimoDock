@@ -353,7 +353,7 @@ static void activate_key(void) {
       request(PET_WIFI_CONNECT);
       if (!page.request_busy) {
         clear_password();
-        page.screen = PET_SETTINGS_WIFI;
+        open_wifi_list(network_parent);
       }
       return;
     }

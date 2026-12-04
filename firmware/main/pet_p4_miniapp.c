@@ -1,4 +1,5 @@
 #include "pet_component_network_device.h"
+#include "pet_component_vault.h"
 #include "pet_p4_wasm_trial.h"
 #include "hachi_runtime.h"
 #include "mbedtls/sha256.h"
@@ -46,7 +47,7 @@
 #include "pet_p4_file_read.h"
 #include "pet_p4_file_exact.h"
 #include "pet_p4_app_host.h"
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include "pet_p4_device_wifi.h"
 #include "pet_p4_wifi_data.h"
 #endif
@@ -266,6 +267,7 @@ typedef struct {
 
 typedef struct {
   int8_t from_state;
+  uint8_t credential_op, credential_slot, credential_var, credential_result;
   int8_t to_state;
   int8_t page_op;
   pet_nav_rule_t navigation_rule;
@@ -408,6 +410,7 @@ typedef struct {
   uint8_t accessory;
   #endif
   int8_t mic_mode; /* 0 absent, -1 meter, 1..100 quiet threshold */
+  uint32_t credential_vars; /* includes both roles of a private text field */
   uint8_t var_count;
   miniapp_var_t vars[MINIAPP_MAX_VARS];
   uint8_t state_count;
@@ -471,9 +474,11 @@ typedef struct {
   uint16_t save_version;
   uint32_t save_vars; /* one bit per declared var, covers the v3 ceiling */
   bool save_page,app_expressions,app_host;
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   bool wifi_news;
   pet_wifi_data_feed_t wifi_feed;
+#endif
+#if PET_P4_SYSTEM_WIFI
   char wifi_playlist[PET_P4_MEDIA_WIFI_PLAYLIST_BYTES];
 #endif
   bool logic; /* p4-logic-v1 declared and accepted */
@@ -1631,7 +1636,7 @@ static bool parse_transitions(
     return false;
   }
   cJSON_ArrayForEach(item, array) {
-    static const char *const allowed[] = {"from", "on", "to", "set", "inc", "page", "from_page", "when", "else", "sfx", "cells"
+    static const char *const allowed[] = {"from", "on", "to", "set", "inc", "page", "from_page", "when", "else", "sfx", "cells", "credential"
 #if PET_P4_NOTIFY
       , "notify"
 #endif
@@ -2571,6 +2576,7 @@ static void resolve_value(
     return;
   }
   if (value->var_index < 0 || value->var_index >= runtime->var_count) return;
+  if (runtime->credential_vars & (UINT32_C(1) << value->var_index)) return;
   var = &runtime->vars[value->var_index];
   if (value->kind == MINIAPP_VALUE_VAR) {
     if (var->type == MINIAPP_VAR_INT) snprintf(out, out_size, "%ld", (long) var->int_value);
@@ -2947,7 +2953,9 @@ static bool save_app_runtime_workspace(miniapp_save_workspace_t *workspace){
   fruit=g_runtime.active&&g_runtime.slicing;
   if(fruit){memcpy(records,g_runtime.fruit.records,sizeof(records));mode=g_runtime.fruit.mode;copy_utf8(id,sizeof(id),g_runtime.widget_id);}
   version=g_runtime.save_version;mask=g_runtime.save_vars;count=g_runtime.var_count;
-  if(version){memcpy(vars,g_runtime.vars,sizeof(workspace->vars));copy_utf8(id,sizeof(id),g_runtime.widget_id);copy_utf8(state,sizeof(state),g_runtime.states[g_runtime.current_state]);}
+  if(version){
+    for(unsigned i=0;i<count;i++)if(mask&(UINT32_C(1)<<i))vars[i]=g_runtime.vars[i];
+    copy_utf8(id,sizeof(id),g_runtime.widget_id);copy_utf8(state,sizeof(state),g_runtime.states[g_runtime.current_state]);}
   if(version&&g_runtime.save_page)copy_utf8(page,sizeof(page),g_runtime.pages[g_runtime.current_page]);
 #if PET_P4_EVENTS
   char *alarms_text=workspace->alarms_text;
@@ -3292,6 +3300,8 @@ static bool longtext_writers_valid(const miniapp_runtime_t *r){
 }
 #endif
 
+#include "pet_p4_miniapp_credentials.inc"
+
 static bool wasm_declaration_valid(const cJSON *root, const pet_p4_miniapp_sprite_pack_t *pack) {
   const cJSON *decl=cJSON_GetObjectItemCaseSensitive(root,"hachiWasm");
   size_t bytes=pack?pack->wasm_size:0;
@@ -3304,6 +3314,9 @@ static bool wasm_declaration_valid(const cJSON *root, const pet_p4_miniapp_sprit
   const cJSON *terrain = cJSON_GetObjectItemCaseSensitive(root, "hachiTerrain");
   const cJSON *world = cJSON_GetObjectItemCaseSensitive(root, "hachiWorld");
   const cJSON *scene = cJSON_GetObjectItemCaseSensitive(root, "hachiScene");
+  const cJSON *credentials=cJSON_GetObjectItemCaseSensitive(root,"hachiCredentials");
+  if(credentials && (!cJSON_IsString(credentials) || strcmp(credentials->valuestring,HACHI_CREDENTIALS_PROFILE)
+      || credential_key_repeated(credentials))) return false;
   if(network){
 #if PET_COMPONENT_NETWORK_ENABLED
     pet_net_policy_t *policy=pet_net_alloc(sizeof *policy);
@@ -3321,6 +3334,8 @@ static bool wasm_declaration_valid(const cJSON *root, const pet_p4_miniapp_sprit
       ||pack->data_length>sizeof(pack->pixels)-bytes)return false;
   const uint8_t *module=pack->pixels+pack->data_length;
   unsigned char hash[32];
+  bool uses_credentials;
+  if (!hachi_module_credentials_profile(module,bytes,&uses_credentials) || uses_credentials != (credentials != NULL)) return false;
   bool native, services, uses_audio;
   if (!hachi_module_host_profile(module, bytes, &native, &services, &uses_audio)) return false;
   bool net=false;if(!hachi_module_network_profile(module,bytes,&net)||net!=(network!=NULL))return false;
@@ -3359,7 +3374,7 @@ static bool __attribute__((optimize("Oz"))) parse_runtime_impl(
 ) {
   PET_WIDGET_TRACE_SCOPE(trace_parse, PET_WTRACE_PARSE);
   static const char *const allowed[] = {
-    "accessory", "hardware", "schema_version", "vars", "states", "initial_state", "pages", "initial_page", "hachiWasm", "hachiCanvas", "hachiHost", "hachiNetwork", "hachiStack", "hachiTerrain", "hachiWorld", "hachiScene",
+    "accessory", "hardware", "schema_version", "vars", "states", "initial_state", "pages", "initial_page", "hachiWasm", "hachiCanvas", "hachiHost", "hachiCredentials", "hachiNetwork", "hachiStack", "hachiTerrain", "hachiWorld", "hachiScene",
 #if PET_P4_WASM_AUDIO
     "hachiAudio", "hachiAudioSha256",
 #endif
@@ -3712,7 +3727,7 @@ static bool __attribute__((optimize("Oz"))) parse_runtime_impl(
       }
     }
     if (wifi_feed) {
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
       if (!pet_wifi_data_feed_init(&parsed->wifi_feed, widget_id, json_string(data, "url"), response_map, http, connection)) {
         set_error(error, error_size, "invalid wifi.feed URL, connection, response_map or http"); goto fail;
       }
@@ -3721,7 +3736,7 @@ static bool __attribute__((optimize("Oz"))) parse_runtime_impl(
       }
       source = parsed->wifi_feed.source;
 #else
-      set_error(error, error_size, "wifi.feed requires WiFi6 firmware"); goto fail;
+      set_error(error, error_size, "wifi.feed requires component networking"); goto fail;
 #endif
     }
     copy_utf8(parsed->data_source, sizeof(parsed->data_source), source);
@@ -4030,6 +4045,7 @@ static bool __attribute__((optimize("Oz"))) parse_runtime_impl(
 #if PET_P4_LONGTEXT
   if(!longtext_writers_valid(parsed)){set_error(error,error_size,"longtext count_var conflicts with another writer");goto fail;}
 #endif
+  if (!parse_credentials(parsed,root,error,error_size)) goto fail;
   parsed->active = true;
   refresh_view(parsed);
   if (!private_scratch) {
@@ -4364,9 +4380,12 @@ static bool dispatch_action_observed(const char *action,uint64_t now_ms,const pe
     for(int i=0;i<g_runtime.transition_count;i++)if(!strcmp(g_runtime.transitions[i].action,action))media=true;
     if(!media) {miniapp_runtime_unlock();return false;}
   }
-  miniapp_runtime_unlock();
-  if(media){char source[48];if(pet_p4_miniapp_media_config(source,NULL))return pet_p4_media_live_action(source,action);return pet_p4_media_action(action);}
-  miniapp_runtime_lock();
+  if(media){
+    char source[48];
+    miniapp_runtime_unlock();
+    if(pet_p4_miniapp_media_config(source,NULL))return pet_p4_media_live_action(source,action);
+    return pet_p4_media_action(action);
+  }
   if (!g_runtime.active) goto done;
 #if PET_P4_APP_SHELL
   {
@@ -4395,6 +4414,11 @@ static bool dispatch_action_observed(const char *action,uint64_t now_ms,const pe
     pet_p4_game_command_t game_command;
     bool taken;
     if(!runtime_transition_branch(&g_runtime,transition,action,&taken))continue;
+    /* A form cancel can clear an uncommitted draft. Consume writes while
+     * their accepted input is still current; publish the result after effects. */
+    int write_status = 0;
+    if (taken && transition->credential_op == MINIAPP_CRED_WRITE)
+      write_status = apply_credential(&g_runtime,transition);
     const int8_t to_state = taken ? transition->to_state : transition->else_to_state;
     const int8_t page_op = taken ? transition->page_op : transition->else_page_op;
     const miniapp_effect_t *effects = taken ? transition->effects : transition->effects + transition->effect_count;
@@ -4468,6 +4492,11 @@ static bool dispatch_action_observed(const char *action,uint64_t now_ms,const pe
     } else if (!resuming&&game_command_for_action(&g_runtime.game, action, &game_command)) {
       changed |= pet_p4_game_command(&g_runtime.game.engine, game_command, now_ms);
       changed |= sync_game_runtime(&g_runtime);
+    }
+    if (taken && transition->credential_op) {
+      g_runtime.vars[transition->credential_result].int_value = transition->credential_op == MINIAPP_CRED_WRITE
+        ? write_status : apply_credential(&g_runtime,transition);
+      changed = true;
     }
     if (changed) refresh_view(&g_runtime);
     handled = true;
@@ -5195,14 +5224,20 @@ static bool app_surface_locked(pet_surface_t *surface,const pet_host_render_t *h
     char form2_labels[PET_FORM_FIELDS][121];
     if(g_runtime.form_text.enabled){
       pet_form_value_t values[PET_FORM_VARS];form2_values(&g_runtime,values);
-      for(unsigned i=0;i<g_runtime.form.count;i++)if(!pet_form2_text(&g_runtime.form,&g_runtime.form_text,values,i,form2_labels[i]))form2_labels[i][0]=0;
+      for(unsigned i=0;i<g_runtime.form.count;i++){
+        if((g_runtime.credential_vars & (UINT32_C(1)<<g_runtime.form.fields[i].var))
+            || !pet_form2_text(&g_runtime.form,&g_runtime.form_text,values,i,form2_labels[i]))form2_labels[i][0]=0;
+      }
     }
 #endif
 #if PET_FORM_V3_ENABLED
     char form3_labels[PET_FORM3_FIELDS][121];
     if(g_runtime.form3.enabled){
       pet_form3_value_t *values=form3_workspace_begin();form3_values(&g_runtime,values);
-      for(unsigned i=0;i<g_runtime.form3.count;i++)if(!pet_form3_text(&g_runtime.form3,values,i,form3_labels[i]))form3_labels[i][0]=0;
+      for(unsigned i=0;i<g_runtime.form3.count;i++){
+        if((g_runtime.credential_vars & (UINT32_C(1)<<g_runtime.form3.fields[i].var))
+            || !pet_form3_text(&g_runtime.form3,values,i,form3_labels[i]))form3_labels[i][0]=0;
+      }
       form3_workspace_end();
     }
 #endif
@@ -5251,6 +5286,7 @@ static bool app_surface_locked(pet_surface_t *surface,const pet_host_render_t *h
           const miniapp_var_t *value=&g_runtime.vars[v];
           n->bound_value=value->int_value;
           if(value->type==MINIAPP_VAR_INT)snprintf(n->text,sizeof(n->text),"%ld",(long)value->int_value);
+          else if(g_runtime.credential_vars & (UINT32_C(1)<<v))n->text[0]=0;
           else copy_utf8(n->text,sizeof(n->text),value->string_value);
         }
       }
@@ -5521,7 +5557,7 @@ bool pet_p4_miniapp_side_axis(int horizontal){
   miniapp_runtime_unlock();return active;
 }
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #if PET_P4_SCOPED_WRITE
 /* Serialize the installed component switch with a single nonblocking TLS write. */
 int pet_p4_miniapp_write_if_active(const uint8_t scope[32], int (*send)(void *), void *context) {
@@ -5546,8 +5582,11 @@ bool pet_p4_miniapp_private_feed(pet_private_feed_t *feed, pet_wifi_endpoint_t *
 }
 #endif
 
-void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected){
+void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected,bool usb_client_online){
   char media_source[PET_P4_MEDIA_SOURCE_MAX]="";
+#if !PET_P4_SYSTEM_WIFI
+  (void)usb_client_online;
+#endif
 #if PET_P4_SYSTEM_WIFI
   char media_widget[PET_P4_MINIAPP_WIDGET_ID_MAX] = "";
   static bool wifi_playlist_visible;
@@ -5590,7 +5629,12 @@ void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected)
   miniapp_d_drain_locked(visible);
 #endif
   if(g_runtime.active&&(g_runtime.app_host||!strncmp(g_runtime.data_source,"fetch.",6)))copy_utf8(id,sizeof(id),g_runtime.widget_id);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
+  const pet_component_route_t route = pet_component_route(pet_device_wifi_online(), usb_client_online);
+  if (route != component_network_route) {
+    component_network_route = route;
+    pet_p4_widget_data_set_route(route);
+  }
   const char *wifi_source = NULL;
   pet_wifi_data_feed_t wifi_feed = {0};
   if (g_runtime.active && g_runtime.wifi_feed.source[0]) {
@@ -5600,7 +5644,7 @@ void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected)
   } else if (visible && g_runtime.active) {
     if (g_runtime.wifi_news) {
       wifi_source = PET_WIFI_DATA_NEWS;
-      if (pet_device_wifi_online() || wifi_news_available(now_ms, true)) id[0] = 0;
+      if (component_network_route == PET_COMPONENT_DIRECT_WIFI) id[0] = 0;
     } else if (!strcmp(g_runtime.data_source, PET_WIFI_DATA_STOCKS)) wifi_source = PET_WIFI_DATA_STOCKS;
   }
 #endif
@@ -5609,7 +5653,7 @@ void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected)
   if(g_runtime.surface.service_bridge)memcpy(binding,g_runtime.host_contract,sizeof(binding));
 #endif
   miniapp_runtime_unlock();
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   if (wifi_feed.source[0]) pet_wifi_data_observe_feed(&wifi_feed);
   else pet_wifi_data_observe(wifi_source);
 #endif
@@ -8115,6 +8159,14 @@ static int catalog_visible_preferred_in(const miniapp_catalog_item_t *items,size
   for(size_t i=0;i<count;i++)if(catalog_item_visible(&items[i]))return (int)i;
   return -1;
 }
+static int catalog_removal_replacement(const miniapp_catalog_item_t *items, size_t count, size_t start) {
+  for (size_t offset = 0; offset < count; ++offset) {
+    const size_t index = (start + offset) % count;
+    if (items[index].resource_state == 1 && catalog_item_visible(&items[index])) return (int)index;
+  }
+  return -1;
+}
+
 static bool catalog_entry_visible(size_t index) {
   return index < g_catalog_count && catalog_item_visible(&g_catalog[index]);
 }
@@ -9783,6 +9835,7 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
             miniapp_checksum(g_staging.widget_json, g_staging.widget_len),
             sprite_pack_checksum(&g_staging.sprites))) {
       free(next);
+      widget_install_stage_reset();
       set_error(error, error_size, "resource repair requires bootstrap or exact committed damaged package; original data preserved");
       return false;
     }
@@ -9791,6 +9844,7 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
     if (!read_json_file(old_buttons_path, g_staging.buttons_json, sizeof(g_staging.buttons_json))
         || miniapp_checksum(g_staging.buttons_json, strlen(g_staging.buttons_json)) != g_catalog[repair_index].buttons_checksum) {
       free(next);
+      widget_install_stage_reset();
       set_error(error, error_size, "existing button configuration is damaged; automatic resource repair stopped");
       return false;
     }
@@ -10074,6 +10128,8 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
   }
 #endif
   PET_WIDGET_TRACE_SCOPE(trace_publish, PET_WTRACE_PUBLISH);
+  if (!new_component && !g_staging.repair_resources)
+    pet_net_device_retire(g_staging.widget_id);
   miniapp_runtime_lock();
 #if PET_P4_CAPABILITY_EXT
   if(ext_swap){
@@ -10549,7 +10605,7 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
     if (preserve_save) return true;
     if (!pet_storage_scope_unlock(&storage) ||
         !pet_app_store_forget_with_lease(widget_id,g_storage_resource_lease) ||
-        !pet_p4_wasm_forget_save(widget_id)) {
+        !pet_p4_wasm_forget_save(widget_id) || !pet_component_vault_forget(widget_id)) {
       set_error(error,error_size,"component removed; private save cleanup failed; retry removal");
       return false;
     }
@@ -10589,7 +10645,7 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
     set_error(error,error_size,"private save checkpoint failed; original component retained");return false;
   }
   if (removing_active) {
-    int visible=catalog_visible_preferred_in(next_catalog,next_count,(int)next_selected);
+    int visible=catalog_removal_replacement(next_catalog,next_count,next_selected);
     if (visible >= 0) {
       next_selected=(size_t)visible;
       copy_utf8(next_active_id, sizeof(next_active_id), next_catalog[next_selected].widget_id);
@@ -10612,7 +10668,7 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
   } else if (active_id[0] && catalog_find(next_catalog, next_count, active_id) >= 0) {
     copy_utf8(next_active_id, sizeof(next_active_id), active_id);
   } else if (next_count > 0) {
-    int visible=catalog_visible_preferred_in(next_catalog,next_count,0);
+    int visible=catalog_removal_replacement(next_catalog,next_count,0);
     if(visible>=0){next_selected=(size_t)visible;copy_utf8(next_active_id,sizeof(next_active_id),next_catalog[next_selected].widget_id);}
   }
   if(removing_active&&next_runtime&&(!storage_work_current()||!restore_component_runtime(next_runtime))){
@@ -10735,8 +10791,8 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
     for(size_t target=0;package_cleanup_ok&&target<count;target++)
       package_cleanup_ok=storage_work_current()&&pet_file_cleanup_remove_at(&cleanup,target);
   }
-  if (!preserve_save && !pet_p4_wasm_forget_save(widget_id)) {
-    set_error(error,error_size,"component removed; WASM save cleanup failed; retry removal");
+  if (!preserve_save && (!pet_p4_wasm_forget_save(widget_id) || !pet_component_vault_forget(widget_id))) {
+    set_error(error,error_size,"component removed; private data cleanup failed; retry removal");
     return false;
   }
   if (!package_cleanup_ok) {

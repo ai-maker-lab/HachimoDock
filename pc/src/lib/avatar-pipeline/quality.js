@@ -52,7 +52,7 @@ export function videoInspectionFailure(error) {
   }
   return {stage:'inspection',code:'VIDEO_INSPECTION_LOCAL_ERROR'};
 }
-function mediaEvent(video,event,signal,action,stage,presented=false) {
+function mediaEvent(video,event,signal,action,stage,presented,lastPresented) {
   return new Promise((resolve,reject)=>{
     let complete=false,eventSeen=false,frameSeen=!presented,callback;
     const finish=error=>{
@@ -79,14 +79,18 @@ function mediaEvent(video,event,signal,action,stage,presented=false) {
         }
         // Register before assigning src/loading or seeking. seeked alone does
         // not prove WebKit has made the new frame available to canvas.
-        const onPresented=()=>{
+        const onPresented=(_now, metadata)=>{
           if(complete)return;
-          if(video.seeking===true){
-            // This callback can still belong to the pre-seek frame. Keep the
-            // original operation/deadline and wait for a fresh presentation.
+          const mediaTime=metadata?.mediaTime;
+          // Chromium can present the new frame before seeked on a paused video.
+          // While seeking, an unchanged or unproven timestamp is still stale.
+          const fresh=Number.isFinite(mediaTime) && Number.isFinite(lastPresented.mediaTime)
+            && mediaTime!==lastPresented.mediaTime;
+          if(video.seeking===true && !fresh){
             try{callback=video.requestVideoFrameCallback(onPresented);}catch{bad();}
             return;
           }
+          if(Number.isFinite(mediaTime))lastPresented.mediaTime=mediaTime;
           frameSeen=true;maybeDone();
         };
         callback=video.requestVideoFrameCallback(onPresented);
@@ -171,7 +175,8 @@ async function inspectVideoOnce(blob, signal) {
     (document.body||document.documentElement).appendChild(video);
     url=URL.createObjectURL(blob);
     const presented=typeof video.requestVideoFrameCallback==='function';
-    await mediaEvent(video,'loadeddata',signal,()=>{video.src=url;video.load();},'load',presented);
+    const lastPresented={};
+    await mediaEvent(video,'loadeddata',signal,()=>{video.src=url;video.load();},'load',presented,lastPresented);
     stage='validate';
     if(!Number.isFinite(video.duration)||video.duration<1||video.duration>30||video.videoWidth<128||video.videoHeight<128) {
       throw videoInspectionError('VIDEO_INSPECTION_DIMENSIONS_INVALID',stage,'动画时长或尺寸不符合要求，已保留结果');
@@ -184,7 +189,7 @@ async function inspectVideoOnce(blob, signal) {
     const frames=[];
     for(const position of [0.02,0.5,0.98]){
       stage='seek';
-      await mediaEvent(video,'seeked',signal,()=>{video.currentTime=video.duration*position;},'seek',presented);
+      await mediaEvent(video,'seeked',signal,()=>{video.currentTime=video.duration*position;},'seek',presented,lastPresented);
       stage='frame';
       // Only browsers without rVFC keep the existing two-RAF compatibility path.
       // An advertised but missing presentation callback never becomes success.

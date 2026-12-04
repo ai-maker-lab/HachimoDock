@@ -332,27 +332,48 @@ impl Write for WindowWriter {
     }
     fn flush(&mut self)->io::Result<()>{Ok(())}
 }
-#[test]
-fn phase3_retirement_after_ready_never_writes_the_prepared_raw_body(){
-    let (manager,trace,_)=manager(Mode::Ack);let (send,receive)=mpsc::channel();let body=Arc::new(Mutex::new(vec![]));
-    {let mut c=manager.connection.lock().unwrap();let c=c.as_mut().unwrap();c.capabilities["transport"]=json!({"rawAssetReadyAck":true});c.writer=Box::new(WindowWriter{tx:send,pending:vec![],raw:None,trace:trace.clone(),body:body.clone(),event:None});}
-    let (cancel,capture)={let c=manager.connection.lock().unwrap();let c=c.as_ref().unwrap();(c.cancel_reader.clone(),c.capture_active.clone())};
-    let (paused,ready)=mpsc::channel();let (release,resume)=mpsc::channel();let worker=manager.clone();let callback=manager.clone();
-    let reader=std::thread::spawn(move||{
-        BEFORE_DISCONNECT.with(|slot|*slot.borrow_mut()=Some(Box::new(move||{paused.send(()).unwrap();resume.recv().unwrap();})));
-        let stop=cancel.clone();worker.read_connected(ChannelRead{rx:receive,bytes:vec![],offset:0},1,115200,cancel,capture,true,Some(NONCE.into()),move|topic,payload|{
-            if topic=="asset/ack"&&payload["phase"]=="raw-ready"{
-                callback.inbound_owner.retire(1);stop.store(true,Ordering::Release);
-                let c=callback.connection.lock().unwrap();assert!(c.as_ref().unwrap().connected);assert_eq!(c.as_ref().unwrap().connection_id,1);
-            }
-        });
+thread_local! {
+    static AFTER_RAW_READY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) fn after_raw_ready() {
+    AFTER_RAW_READY.with(|hook| {
+        if let Some(retire) = hook.borrow_mut().take() { retire(); }
     });
-    let result=manager.with_appearance_attempt(BOARD,||manager.send_asset_raw_chunk_checked("raw-retired","p4/a.h264",b"prepared-body",0));
-    ready.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert!(manager.connection.lock().unwrap().is_none(), "uncertain raw must close the retired writer");
+}
+
+#[test]
+fn phase3_retirement_after_ready_never_writes_the_prepared_raw_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut manager, trace, _) = manager(Mode::Ack);
+    manager.appearance_journal = Arc::new(appearance_safety::Journal::open(directory.path()).unwrap());
+    let (send, receive) = mpsc::channel();
+    let body = Arc::new(Mutex::new(vec![]));
+    let (cancel, capture) = {
+        let mut slot = manager.connection.lock().unwrap();
+        let c = slot.as_mut().unwrap();
+        c.capabilities["transport"] = json!({"rawAssetReadyAck":true});
+        c.writer = Box::new(WindowWriter { tx:send, pending:vec![], raw:None, trace:trace.clone(), body:body.clone(), event:None });
+        (c.cancel_reader.clone(), c.capture_active.clone())
+    };
+    let worker = manager.clone();
+    let reader = thread::spawn(move || worker.read_connected(
+        ChannelRead { rx:receive, bytes:vec![], offset:0 }, 1, 115200, cancel, capture,
+        true, Some(NONCE.into()), |_, _| {}
+    ));
+    // Retire at the writer's receipt of the actual reader ACK. The UI callback
+    // runs later and racing it against body submission tests a different ordering.
+    let owner = manager.inbound_owner.clone();
+    AFTER_RAW_READY.with(|hook| *hook.borrow_mut() = Some(Box::new(move || { owner.retire(1); })));
+    let result = manager.with_appearance_attempt(BOARD, || manager.send_asset_raw_chunk_checked(
+        "raw-retired", "p4/a.h264", b"prepared-body", 0
+    ));
+    assert!(result.is_err());
+    assert!(AFTER_RAW_READY.with(|hook| hook.borrow().is_none()));
+    assert!(manager.connection.lock().unwrap().is_none());
     assert!(!manager.status().connected);
-    assert!(result.is_err());assert!(body.lock().unwrap().is_empty());assert_eq!(trace.lock().unwrap().len(),1);
-    release.send(()).unwrap();reader.join().unwrap();
+    assert!(body.lock().unwrap().is_empty());
+    assert_eq!(trace.lock().unwrap().len(), 1);
+    reader.join().unwrap();
 }
 
 #[test]

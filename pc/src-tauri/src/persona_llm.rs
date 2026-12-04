@@ -189,7 +189,7 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
     body["tools"].as_array_mut().unwrap().extend(crate::local_tools::definitions());
     attach_desktop_tool(&mut body, desktop.is_some());
     if let Some(context)=desktop.as_ref() {
-        body["messages"].as_array_mut().unwrap().insert(1,json!({"role":"system","content":format!("设备当前跟随的桌面 Agent 是 {}。用户直接说任务即可，通常省略 desktop_agent.agent，让原生工具沿用当前跟随；不要要求用户再说‘让某个 Agent 帮我’。只有用户明确指定目标时才填写 agent；Work 是 WorkBuddy 的简称，对应 workbuddy。若当前跟随目标不支持派发，应说明限制，不擅自切换到 Codex 或 WorkBuddy。",context.default_agent())}));
+        body["messages"].as_array_mut().unwrap().insert(1,json!({"role":"system","content":format!("设备当前跟随的桌面 Agent 是 {}。用户直接说任务即可，通常省略 desktop_agent.agent，让原生工具沿用当前跟随；不要要求用户再说‘让某个 Agent 帮我’。Work 是 WorkBuddy 的简称。用户点名了其他 Agent 时，请用户先切换跟随目标。当前目标不支持派发时，如实告诉用户。",context.default_agent())}));
     }
     if let Some(snapshot) = desktop.as_ref().and_then(crate::desktop_agent::conversation_receipt) {
         attach_desktop_receipt(&mut body, snapshot);
@@ -321,7 +321,7 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
                     || (single_call && matches!(operation.as_str(),"status"|"result")) {
                     // Fixed native receipts cannot be turned into an invented
                     // completion claim by another model round, or resent on retry.
-                    let reply=value["error"].as_str().or(value["message"].as_str()).unwrap_or("任务结果尚未确认，请查看 Codex 原客户端。").to_string();
+                    let reply=value["error"].as_str().or(value["message"].as_str()).unwrap_or("还没收到任务结果，可以到当前 Agent 的对话里看看。").to_string();
                     on_delta(&reply);return Ok(reply);
                 }
                 // Static capability discovery contains no external/Agent text

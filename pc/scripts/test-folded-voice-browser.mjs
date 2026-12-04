@@ -62,7 +62,8 @@ try {
             case "load_device_asr_settings": return { configured: fixture.asrConfigured };
             case "load_device_bindings": return [{ boardDeviceId: board }];
             case "list_appearances": return [];
-            case "detect_local_agents": return { agents: [] };
+            case "detect_local_agents": return { agents: [{ id: "codex", detected: true }] };
+            case "load_bridge_profile": return { enabledAgents: ["codex"], selectedAgentId: "codex" };
             case "realtime_chat_status": return { ...chat };
             case "local_bridge_request": return { ok: true, agents: [], events: [], sessions: [], cursor: 0 };
             case "ensure_voice_runtime":

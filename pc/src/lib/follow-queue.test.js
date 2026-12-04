@@ -49,14 +49,13 @@ test("USB navigation with no session label uses only the current native connecti
 
 test("the first WorkBuddy switch payload carries the task or the unexpired reply", async () => {
   const { workbuddyFollowSnapshot } = await import("./follow-queue.js");
-  const { p4SessionActivitySignature } = await import("./p4-session-service.js");
   const row = { id: "s", name: "音频连接", displayContent: "北京攻略", state: "working", statusUpdatedAt: 1000 };
-  const active = workbuddyFollowSnapshot([row], {}, 2000);
+  const active = workbuddyFollowSnapshot([row], 0, 2000);
   assert.deepEqual(active.activeSessionIds, ["s"]);
   assert.equal(active.sessions[0].content, "北京攻略");
   assert.equal(active.sessions[0].title, "音频连接");
-  assert.equal(workbuddyFollowSnapshot([row], { s: p4SessionActivitySignature(row) }, 2000).count, 0);
+  assert.equal(workbuddyFollowSnapshot([row], 1500, 2000).count, 0);
   const done = { ...row, state: "done", displayContent: "已完成" };
-  assert.equal(workbuddyFollowSnapshot([done], {}, 60000).sessions[0].terminalRemainingMs, 1000);
-  assert.equal(workbuddyFollowSnapshot([done], {}, 61000).count, 0);
+  assert.equal(workbuddyFollowSnapshot([done], 0, 60000).sessions[0].terminalRemainingMs, 1000);
+  assert.equal(workbuddyFollowSnapshot([done], 0, 61000).count, 0);
 });

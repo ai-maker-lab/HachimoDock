@@ -425,7 +425,7 @@ def test_hello_hooks_and_audio_exclusivity_wiring():
     assert 'miniapp_ext_validate_bindings(parsed,root,buttons_json,error,error_size)' in runtime
     assert runtime.count('#if PET_P4_CAPABILITY_EXT') + runtime.count('#if PET_P4_EVENTS') + runtime.count('#if PET_P4_BIG_IMAGE') >= 20
     main = (FW / 'main/pet_p4_main.c').read_text()
-    assert 'pet_p4_miniapp_alarm_notification(alarm_title, alarm_text)' in main and '"通知"' in main
+    assert 'pet_p4_miniapp_alarm_notification(alarm_title, alarm_text)' in main and "pet_component_card_show(&g_state.component_card, alarm_title" in main
     renderer = (FW / 'main/pet_p4_renderer.c').read_text()
     assert '#include "pet_p4_renderer_ext.inc"' in renderer and 'renderer_ext_draw_clip(n,now_ms)' in renderer and 'renderer_ext_draw_big(n)' in renderer
     ext = (FW / 'main/pet_p4_renderer_ext.inc').read_text()

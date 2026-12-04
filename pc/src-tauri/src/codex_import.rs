@@ -487,19 +487,22 @@ fn bundled_ffmpeg_candidates() -> Vec<PathBuf> {
         out.push(PathBuf::from(configured));
     }
 
-    let Ok(executable) = std::env::current_exe() else {
-        return out;
-    };
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Ok(executable) = std::env::current_exe() {
+        #[cfg(target_os = "macos")]
+        if let Some(contents_dir) = executable.parent().and_then(Path::parent) {
+            out.push(contents_dir.join("Resources").join("tools").join("ffmpeg"));
+        }
 
-    #[cfg(target_os = "macos")]
-    if let Some(contents_dir) = executable.parent().and_then(Path::parent) {
-        out.push(contents_dir.join("Resources").join("tools").join("ffmpeg"));
+        #[cfg(windows)]
+        if let Some(install_dir) = executable.parent() {
+            out.push(install_dir.join("tools").join("ffmpeg.exe"));
+        }
     }
 
-    #[cfg(windows)]
-    if let Some(install_dir) = executable.parent() {
-        out.push(install_dir.join("tools").join("ffmpeg.exe"));
-    }
+    #[cfg(all(debug_assertions, any(windows, target_os = "macos")))]
+    out.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("generated-runtime")
+        .join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }));
 
     out
 }

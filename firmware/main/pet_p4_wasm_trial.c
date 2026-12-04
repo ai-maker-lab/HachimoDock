@@ -1,4 +1,5 @@
 #include "pet_component_network_device.h"
+#include "pet_component_vault.h"
 #include "pet_p4_wasm_trial.h"
 #include "pet_p4_widget_data.h"
 
@@ -93,10 +94,11 @@ void pet_p4_wasm_trial_diagnostics(cJSON *parent) {
 static SemaphoreHandle_t frame_lock;
 static uint16_t *shown, *drawing;
 static unsigned shown_session, shown_revision;
-static int shown_width;
 static EXT_RAM_BSS_ATTR hachi_text_layer_t shown_text, render_text;
 enum { FRAME_PIXELS = HACHI_NATIVE_W * HACHI_NATIVE_H };
 static bool started, attempted;
+static SemaphoreHandle_t worker_gate;
+static bool worker_requested;
 static const char *TAG = "wasm-trial";
 
 typedef struct { char id[48]; hachi_saves_t slots; } save_record_t;
@@ -143,19 +145,20 @@ static bool write_save(const char *id, const hachi_saves_t *slots) {
 /* Only the active worker owns dirty slots. Serialize its final flush with
  * uninstall so that an old session cannot recreate an erased record. */
 static pthread_mutex_t save_lock = PTHREAD_MUTEX_INITIALIZER;
+static char receiver_save_owner[48];
 static char save_owner[sizeof(((save_record_t *)0)->id)];
 
-static hachi_saves_t bind_worker_save(const char *id) {
+static hachi_saves_t bind_worker_save(const char *id, bool receiver) {
   pthread_mutex_lock(&save_lock);
   hachi_saves_t slots = load_save(id);
-  snprintf(save_owner, sizeof(save_owner), "%s", id);
+  snprintf(receiver ? receiver_save_owner : save_owner, sizeof save_owner, "%s", id);
   pthread_mutex_unlock(&save_lock);
   return slots;
 }
 
 static bool flush_worker_save(const char *id, const hachi_saves_t *slots) {
   pthread_mutex_lock(&save_lock);
-  bool ok = strcmp(save_owner, id) != 0 || write_save(id, slots);
+  bool ok = (strcmp(save_owner, id) && strcmp(receiver_save_owner, id)) || write_save(id, slots);
   pthread_mutex_unlock(&save_lock);
   return ok;
 }
@@ -163,6 +166,7 @@ static bool flush_worker_save(const char *id, const hachi_saves_t *slots) {
 bool pet_p4_wasm_forget_save(const char *id) {
   if (!id || !*id || strlen(id) >= sizeof(save_owner)) return false;
   pthread_mutex_lock(&save_lock);
+  if (!strcmp(receiver_save_owner,id)) receiver_save_owner[0] = 0;
   if (strcmp(save_owner, id) == 0) save_owner[0] = 0;
 
   nvs_handle_t handle;
@@ -223,6 +227,42 @@ static unsigned host_session, uv_session;
 static uint64_t uv_requested_at;
 static uint32_t uv_sample_seconds;
 static int32_t uv_index;
+static unsigned weather_session;
+static uint64_t weather_demand_ms, weather_received_ms;
+static hachi_snapshot_t weather;
+static bool weather_active(uint64_t now) {
+  return weather_session && weather_session == atomic_load(&requested) && atomic_load(&requested_revision)
+      && now >= weather_demand_ms && now - weather_demand_ms <= 8000;
+}
+bool pet_p4_weather_requested(uint64_t now) {
+  portENTER_CRITICAL(&host_lock);
+  bool active = weather_active(now);
+  portEXIT_CRITICAL(&host_lock);
+  return active;
+}
+static bool weather_field(const cJSON *item, const char *name, int min, int max, int *out) {
+  const cJSON *v = cJSON_GetObjectItemCaseSensitive(item, name);
+  if (!cJSON_IsNumber(v) || v->valuedouble != v->valueint || v->valueint < min || v->valueint > max) return false;
+  *out = v->valueint;
+  return true;
+}
+void pet_p4_weather_update(const cJSON *value, uint64_t now) {
+  hachi_snapshot_t next = {0};
+  int temp, condition, wind;
+  const cJSON *at = cJSON_GetObjectItemCaseSensitive(value, "at");
+  if (cJSON_IsNumber(at) && at->valuedouble >= 1577836800.0 && at->valuedouble <= 4102444799.0
+      && at->valuedouble == (double)(uint32_t)at->valuedouble
+      && weather_field(value, "temp", -10000, 7000, &temp)
+      && weather_field(value, "condition", 0, 7, &condition)
+      && weather_field(value, "wind", 0, 65535, &wind) && (wind <= 1500 || wind == 65535)) {
+    next.time_ms = (uint64_t)at->valuedouble * 1000;
+    next.value = temp;
+    next.age_ms = (uint32_t)wind | ((uint32_t)condition << 16);
+  }
+  portENTER_CRITICAL(&host_lock);
+  if (weather_active(now)) { weather = next; weather_received_ms = now; }
+  portEXIT_CRITICAL(&host_lock);
+}
 enum { UV_FRESH_MS = 30 * 60 * 1000, UV_STALE_MS = 60 * 60 * 1000 };
 
 __attribute__((optimize("Os")))
@@ -258,6 +298,17 @@ void pet_p4_wasm_uv_update(const cJSON *value) {
 __attribute__((optimize("Os")))
 static int read_host_snapshot(int kind, hachi_snapshot_t *out, bool request_uv) {
   uint64_t now_ms = esp_timer_get_time() / 1000;
+  if (kind == HACHI_HOST_WEATHER) {
+    if (!request_uv) return HACHI_HOST_UNAVAILABLE;
+    portENTER_CRITICAL(&host_lock);
+    if (weather_session != host_session) weather.time_ms = 0;
+    weather_session = host_session;
+    weather_demand_ms = now_ms;
+    bool ready = weather.time_ms && now_ms >= weather_received_ms && now_ms - weather_received_ms <= 8000;
+    if (ready) *out = weather;
+    portEXIT_CRITICAL(&host_lock);
+    return ready ? HACHI_HOST_READY : HACHI_HOST_UNAVAILABLE;
+  }
   if (kind == HACHI_HOST_AGENT_USAGE) {
     uint64_t counts[2];
     if (!pet_p4_widget_agent_usage(now_ms, &counts[0], &counts[1])) return HACHI_HOST_UNAVAILABLE;
@@ -332,8 +383,99 @@ static void module_hash(const uint8_t *bytes, size_t size, char hash[65]) {
     snprintf(hash + i * 2, 3, "%02x", digest[i]);
 }
 
+/* The worker serializes both guests. Their backing modules, saves and leases
+ * stay at stable addresses for their entire lifetime. */
+typedef struct {
+  hachi_runtime_t runtime;
+  pet_net_lease_t lease;
+  hachi_saves_t saves, persisted;
+  char id[48], hash[65];
+  uint8_t *module;
+  uint64_t last_write_ms;
+  unsigned session, revision;
+  bool resident;
+} wasm_guest_t;
+
+/* save_lock serializes owner revocation with the entire NVS operation.
+ * A hidden receiver also has to hold its original network generation. */
+static int guest_credential(void *context, hachi_credential_op_t op, unsigned slot,
+                            void *buffer, size_t size) {
+  wasm_guest_t *g = context;
+  if (!g->resident && (g->session != atomic_load(&requested) ||
+      g->revision != atomic_load(&requested_revision) ||
+      !pet_p4_wasm_package(NULL, 0, NULL, g->revision, NULL, NULL))) return -3;
+  int result = -3;
+  pthread_mutex_lock(&save_lock);
+  if (!g->id[0] || strcmp(g->resident ? receiver_save_owner : save_owner, g->id)) goto done;
+#if PET_COMPONENT_NETWORK_ENABLED
+  pet_net_host_t *host = g->resident ? g->lease.host : NULL;
+  if (g->resident && !host) goto done;
+  if (host) {
+    pthread_mutex_lock(&host->mutex);
+    if (!host->active || host->generation != g->lease.generation) goto release_host;
+  }
+#endif
+  switch (op) {
+    case HACHI_CREDENTIAL_WRITE: result = pet_component_vault_write(g->id, slot, buffer, size); break;
+    case HACHI_CREDENTIAL_READ:  result = pet_component_vault_read(g->id, slot, buffer, size); break;
+    case HACHI_CREDENTIAL_ERASE: result = pet_component_vault_erase(g->id, slot); break;
+  }
+#if PET_COMPONENT_NETWORK_ENABLED
+release_host:
+  if (host) pthread_mutex_unlock(&host->mutex);
+#endif
+done:
+  pthread_mutex_unlock(&save_lock);
+  return result;
+}
+
+static bool checkpoint_guest(wasm_guest_t *g) {
+  if (!g->id[0] || !memcmp(&g->saves,&g->persisted,sizeof g->saves)) return true;
+  if (!flush_worker_save(g->id,&g->saves)) {
+    remember_failure(g->id,g->hash,"save persistence failed; retrying");
+    return false;
+  }
+  g->persisted=g->saves;
+  return true;
+}
+
+static void close_guest(wasm_guest_t *g) {
+  if (g->lease.generation) pet_net_device_activate(NULL,NULL,&g->lease);
+  hachi_close(&g->runtime);
+  free(g->module);
+  memset(g,0,sizeof *g);
+}
+
+static void service_receiver(wasm_guest_t *g,bool hidden,uint64_t now,uint64_t *last) {
+#if PET_COMPONENT_NETWORK_ENABLED
+  if (!g->runtime.instance) return;
+  if (pet_net_generation(g->lease.host)!=g->lease.generation) {
+    close_guest(g);
+    return;
+  }
+  unsigned ticket=pet_net_device_take_reply(&g->lease);
+  bool ok=!ticket || hachi_event_run(&g->runtime,8,(int)ticket,0);
+  if (ok && hidden && now-*last >= 200) {
+    uint64_t elapsed = now-*last;
+    ok=hachi_event_run(&g->runtime,7,elapsed>60000?60000:(int)elapsed,0);
+    *last=now;
+  }
+  if (!hidden) *last=now;
+  if (!ok) {
+    remember_failure(g->id,g->hash,"background inbox callback failed");
+    close_guest(g);
+  } else if (now-g->last_write_ms>=2000) {
+    checkpoint_guest(g);
+    g->last_write_ms=now;
+  }
+#else
+  (void)g;(void)hidden;(void)now;(void)last;
+#endif
+}
+
 static void *worker(void *arg) {
   (void)arg;
+  xSemaphoreTake(worker_gate, portMAX_DELAY);
   const unsigned flags = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
   uint8_t *pool=NULL,*binary=NULL;
   for (;;) {
@@ -356,12 +498,10 @@ static void *worker(void *arg) {
   }
   atomic_store(&worker_failed,false);
 
-  hachi_runtime_t runtime = {0};
-  pet_net_lease_t network_lease={0};
-  hachi_saves_t saves={0}, persisted={0};
-  char active_id[48]="", active_hash[65]="";
+  static EXT_RAM_BSS_ATTR wasm_guest_t foreground, receiver;
+  wasm_guest_t *active=&foreground;
   unsigned session=0, loaded_revision=0;
-  uint64_t prior_ms=0,last_write_ms=0;
+  uint64_t prior_ms=0, receiver_ms=0;
   uint64_t frame_started_ms = 0;
   unsigned fast_continuations = 0;
   while (true) {
@@ -373,59 +513,87 @@ static void *worker(void *arg) {
     if (target!=session) {
       frame_started_ms = 0;
       fast_continuations = 0;
-      if (network_lease.generation) pet_net_device_activate(NULL, NULL, &network_lease);
-      if(active_id[0]&&memcmp(&saves,&persisted,sizeof(saves))){
-        if(!flush_worker_save(active_id,&saves)){
-          remember_failure(active_id,active_hash,"save persistence failed; retrying");
-          atomic_store(&failed_session,target);
-          vTaskDelay(pdMS_TO_TICKS(500));continue;
-        }
-        persisted=saves;
+      if (!checkpoint_guest(active)) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        continue;
       }
-      hachi_close(&runtime);
+      close_guest(&foreground);
+      active=&foreground;
       session=target;
       loaded_revision=revision;
-      char id[48]="";
+      char id[48]="", hash[65]="";
       bool radio=false;
       size_t bytes=0;
-      bool package=revision && pet_p4_wasm_package(binary,HACHI_MAX_MODULE,&bytes,revision,id,&radio);
-      if(package){
-        module_hash(binary, bytes, active_hash);
-        saves=persisted=bind_worker_save(id);
-        memcpy(active_id,id,sizeof(active_id));
-        if (!pet_p4_wasm_package(NULL,0,NULL,revision,NULL,NULL)) continue;
-        char error[128]="invalid WASM";
-        host_session = session;
-        cJSON *policy = NULL;
-        bool service_ready = pet_p4_wasm_network_policy(revision, &policy);
-        if (service_ready && policy)
-          service_ready = pet_net_device_activate(id, policy, &network_lease);
-        cJSON_Delete(policy);
-        hachi_service_fn service=NULL;
+      if (revision && pet_p4_wasm_package(binary,HACHI_MAX_MODULE,&bytes,revision,id,&radio)) {
+        module_hash(binary,bytes,hash);
+        cJSON *policy=NULL;
+        bool ready=pet_p4_wasm_network_policy(revision,&policy);
+        bool resident=ready && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(policy,"backgroundInbox"));
+        if (resident) active=&receiver;
+        bool resume=resident && receiver.runtime.instance && !strcmp(id,receiver.id) &&
+                    !strcmp(hash,receiver.hash);
 #if PET_COMPONENT_NETWORK_ENABLED
-        if(network_lease.generation)service=pet_net_call;
+        if (resume) resume=pet_net_generation(receiver.lease.host)==receiver.lease.generation;
 #endif
-        if(service_ready&&hachi_open_services(&runtime,binary,bytes,drawing,FRAME_PIXELS,&saves,
-                          read_host,esp_random,service,&network_lease,error,sizeof(error))){
-          atomic_store(&failed_session,0);
-          runtime.media_allowed=radio;
-          ESP_LOGI(TAG,"opened %s",id);
-        }else{
-          pet_net_device_activate(NULL,NULL,&network_lease);
-          ESP_LOGE(TAG,"%s: %s",id,error);
-          remember_failure(id, active_hash, error);
-          atomic_store(&failed_session, session);
+        if (!pet_p4_wasm_package(NULL,0,NULL,revision,NULL,NULL)) {
+          cJSON_Delete(policy);
+          active=&foreground;
+          continue;
         }
+        host_session=session;
+        if (resume) {
+          receiver.runtime.screen=drawing;
+          atomic_store(&failed_session,0);
+        } else {
+          if (!checkpoint_guest(active)) {
+            cJSON_Delete(policy);
+            active=&foreground;
+            session=0;
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+          }
+          close_guest(active);
+          active->saves=active->persisted=bind_worker_save(id,resident);
+          snprintf(active->id,sizeof active->id,"%s",id);
+          snprintf(active->hash,sizeof active->hash,"%s",hash);
+          active->resident=resident;
+          active->session=session;
+          active->revision=revision;
+          uint8_t *module=binary;
+          if (resident) {
+            active->module=heap_caps_malloc(bytes,flags);
+            if (active->module) memcpy(active->module,binary,bytes);
+            module=active->module;
+          }
+          if (ready && module && policy) ready=pet_net_device_activate(id,policy,&active->lease);
+          // Both bindings must belong to the installed revision when init starts.
+          ready = ready && pet_p4_wasm_package(NULL,0,NULL,revision,NULL,NULL);
+          hachi_service_fn service=NULL;
+#if PET_COMPONENT_NETWORK_ENABLED
+          if (active->lease.generation) service=pet_net_call;
+#endif
+          char error[128]="module or service unavailable";
+          if (ready && module && hachi_open_bound(&active->runtime,module,bytes,drawing,FRAME_PIXELS,
+              &active->saves,read_host,esp_random,service,&active->lease,guest_credential,active,error,sizeof error)) {
+            atomic_store(&failed_session,0);
+            active->runtime.media_allowed=radio;
+          } else {
+            remember_failure(id,hash,error);
+            close_guest(active);
+            atomic_store(&failed_session,session);
+          }
+        }
+        cJSON_Delete(policy);
       }
       prior_ms=esp_timer_get_time()/1000;
     }
     uint64_t clock_ms=esp_timer_get_time()/1000;
-    if(active_id[0]&&clock_ms-last_write_ms>=2000&&memcmp(&saves,&persisted,sizeof(saves))){
-      if(flush_worker_save(active_id,&saves))persisted=saves;
-      else remember_failure(active_id,active_hash,"save persistence failed; retrying");
-      last_write_ms=clock_ms;
+    service_receiver(&receiver,active!=&receiver,clock_ms,&receiver_ms);
+    if (active==&foreground && clock_ms-foreground.last_write_ms>=2000) {
+      checkpoint_guest(&foreground);
+      foreground.last_write_ms=clock_ms;
     }
-    if (runtime.instance && loaded_revision == revision) {
+    if (active->runtime.instance && loaded_revision == revision) {
       input_t input;
       bool ok = true;
 #if PET_P4_WASM_AUDIO
@@ -433,28 +601,24 @@ static void *worker(void *arg) {
 #endif
       for (int i = 0; i < 12 && xQueueReceive(inputs, &input, 0); ++i) {
         if (input.session != session) continue;
-        if (runtime.width == HACHI_W && (input.type <= 3 || input.type == 6)) {
-          input.a /= 2;
-          input.b /= 2;
-        }
-        if (!(ok = hachi_event_run(&runtime, input.type, input.a, input.b))) break;
-        apply_effects(&runtime, session);
+        if (!(ok = hachi_event_run(&active->runtime, input.type, input.a, input.b))) break;
+        apply_effects(&active->runtime, session);
 #if PET_P4_WASM_AUDIO
-        if (runtime.sample_index != HACHI_SAMPLE_NONE) sample_index = runtime.sample_index;
-        if (runtime.music_index != HACHI_SAMPLE_NONE) music_index = runtime.music_index;
+        if (active->runtime.sample_index != HACHI_SAMPLE_NONE) sample_index = active->runtime.sample_index;
+        if (active->runtime.music_index != HACHI_SAMPLE_NONE) music_index = active->runtime.music_index;
 #endif
       }
       uint64_t now_ms = esp_timer_get_time() / 1000;
       uint64_t dt = now_ms - prior_ms;
       prior_ms = now_ms;
-      if (ok && runtime.media_allowed) {
+      if (ok && active->runtime.media_allowed) {
         vTaskDelay(pdMS_TO_TICKS(10));
         continue;
       }
-      if (runtime.frame_continuation && !frame_started_ms) frame_started_ms = now_ms;
-      if (ok && hachi_frame_run(&runtime, dt > 80 ? 80 : (int)dt)) {
-        apply_effects(&runtime, session);
-        if (runtime.frame_pending) {
+      if (active->runtime.frame_continuation && !frame_started_ms) frame_started_ms = now_ms;
+      if (ok && hachi_frame_run(&active->runtime, dt > 80 ? 80 : (int)dt)) {
+        apply_effects(&active->runtime, session);
+        if (active->runtime.frame_pending) {
           atomic_fetch_add(&frame_continuations, 1);
           if (fast_continuations < MAX_FAST_CONTINUATIONS) {
             ++fast_continuations;
@@ -468,33 +632,36 @@ static void *worker(void *arg) {
           uint16_t *old = shown;
           shown = drawing;
           drawing = old;
-          shown_width = runtime.width;
-          shown_text.count = runtime.text.count;
-          memcpy(shown_text.items, runtime.text.items, shown_text.count * sizeof(shown_text.items[0]));
+          shown_text.count = active->runtime.text.count;
+          memcpy(shown_text.items, active->runtime.text.items, shown_text.count * sizeof(shown_text.items[0]));
           shown_session = session;
           shown_revision = revision;
           xSemaphoreGive(frame_lock);
-          runtime.screen = drawing;
+          active->runtime.screen = drawing;
           atomic_fetch_add(&rendered_frames, 1);
-          if (runtime.frame_continuation) {
-            const uint64_t work_ms = esp_timer_get_time() / 1000 - frame_started_ms;
-            const unsigned period = CONFIG_PET_P4_MAIN_RENDER_INTERVAL_MS;
-            wait_ms = work_ms + FRAME_YIELD_MS < period
-                ? period - (unsigned)work_ms : FRAME_YIELD_MS;
-            frame_started_ms = 0;
-            fast_continuations = 0;
-          }
         }
 #if PET_P4_WASM_AUDIO
-        if (runtime.sample_index != HACHI_SAMPLE_NONE) sample_index = runtime.sample_index;
-        if (runtime.music_index != HACHI_SAMPLE_NONE) music_index = runtime.music_index;
+        if (active->runtime.sample_index != HACHI_SAMPLE_NONE) sample_index = active->runtime.sample_index;
+        if (active->runtime.music_index != HACHI_SAMPLE_NONE) music_index = active->runtime.music_index;
         apply_sample(music_index, session, loaded_revision, true);
         apply_sample(sample_index, session, loaded_revision, false);
 #endif
+        // For the 33 ms profile, ordinary WASM should meet the same frame
+        // period as continuations instead of sleeping 30 ms after each draw.
+        if (!active->runtime.frame_pending &&
+            (active->runtime.frame_continuation || CONFIG_PET_P4_MAIN_RENDER_INTERVAL_MS == 33)) {
+          const uint64_t frame_start = active->runtime.frame_continuation ? frame_started_ms : now_ms;
+          const uint64_t work_ms = esp_timer_get_time() / 1000 - frame_start;
+          const unsigned period = CONFIG_PET_P4_MAIN_RENDER_INTERVAL_MS;
+          wait_ms = work_ms + FRAME_YIELD_MS < period
+              ? period - (unsigned)work_ms : FRAME_YIELD_MS;
+          frame_started_ms = 0;
+          fast_continuations = 0;
+        }
       } else {
-        const char *error = wasm_runtime_get_exception(runtime.instance);
-        remember_failure(active_id, active_hash, error);
-        ESP_LOGE(TAG, "%s trapped: %s", active_id, error);
+        const char *error = wasm_runtime_get_exception(active->runtime.instance);
+        remember_failure(active->id, active->hash, error);
+        ESP_LOGE(TAG, "%s trapped: %s", active->id, error);
 #if PET_P4_WASM_AUDIO
         pet_p4_audio_wasm_speech_stop(session);
 #endif
@@ -502,8 +669,7 @@ static void *worker(void *arg) {
         shown_session = 0;
         atomic_store(&failed_session, session);
         xSemaphoreGive(frame_lock);
-        pet_net_device_activate(NULL,NULL,&network_lease);
-        hachi_close(&runtime);
+        close_guest(active);
       }
     }
     const TickType_t wait_ticks = pdMS_TO_TICKS(wait_ms);
@@ -512,6 +678,7 @@ static void *worker(void *arg) {
 }
 
 static bool start(void) {
+  worker_gate = xSemaphoreCreateBinary();
   inputs = xQueueCreate(INPUT_QUEUE_SIZE, sizeof(input_t));
   commands = xQueueCreate(8, sizeof(command_t));
   frame_lock = xSemaphoreCreateMutex();
@@ -532,12 +699,15 @@ static bool start(void) {
 #endif
   config.thread_name = "pet_wasm";
   pthread_t thread;
-  bool ready = inputs && commands && frame_lock && install_checks &&
+  atomic_store(&worker_failed, false);
+  bool ready = worker_gate && inputs && commands && frame_lock && install_checks &&
     esp_pthread_set_cfg(&config) == ESP_OK && pthread_create(&thread, NULL, worker, NULL) == 0;
   esp_pthread_cfg_t defaults = esp_pthread_get_default_config();
   esp_pthread_set_cfg(had_config ? &saved : &defaults);
   if (ready) pthread_detach(thread);
   else {
+    if(worker_gate)vSemaphoreDelete(worker_gate);
+    worker_gate=NULL;
     if(inputs)vQueueDelete(inputs);if(commands)vQueueDelete(commands);
     if(install_checks)vQueueDelete(install_checks);if(frame_lock)vSemaphoreDelete(frame_lock);
     inputs=commands=install_checks=NULL;frame_lock=NULL;
@@ -545,7 +715,7 @@ static bool start(void) {
   return ready;
 }
 
-static bool ensure_started(bool needed) {
+static bool prepare_worker(bool needed, bool wake) {
   pthread_mutex_lock(&start_lock);
   static int64_t last_attempt;
   if (needed && (!attempted || (!started && esp_timer_get_time()-last_attempt>5000000))) {
@@ -554,10 +724,24 @@ static bool ensure_started(bool needed) {
     started = start();
     if (!started) atomic_store(&worker_failed, true);
   }
-  bool ready = started;
+  if (started && wake && !worker_requested) {
+    worker_requested = true;
+    xSemaphoreGive(worker_gate);
+  }
+  bool ready = started && worker_requested;
   pthread_mutex_unlock(&start_lock);
   return ready;
 }
+
+void pet_p4_wasm_reserve_worker(void) {
+#if HACHI_STACK_ENABLED
+  // Reserve the large native stack before networking fragments internal RAM.
+  // Keep the interpreter pool and framebuffers lazy until a component needs them.
+  (void)prepare_worker(true, false);
+#endif
+}
+
+static bool ensure_started(bool needed) { return prepare_worker(needed, needed); }
 
 bool pet_p4_wasm_validate_install(const char *id, const uint8_t *module, size_t size,
                                   bool radio, char *error, size_t error_size) {
@@ -690,19 +874,10 @@ pet_wasm_draw_state_t pet_p4_wasm_trial_draw(
   bool ready = shown_session == session && shown_revision == revision;
   bool failed = atomic_load(&failed_session) == session;
   render_text.count = 0;
-  if (ready && shown_width == HACHI_NATIVE_W) {
+  if (ready) {
     memcpy(frame, shown, FRAME_PIXELS * sizeof(*shown));
     render_text.count = shown_text.count;
     memcpy(render_text.items, shown_text.items, render_text.count * sizeof(render_text.items[0]));
-  } else if (ready) {
-    for (int y = 0; y < HACHI_H; ++y) {
-      uint32_t *row = (uint32_t *)(frame + y * 4 * HACHI_W);
-      for (int x = 0; x < HACHI_W; ++x) {
-        uint32_t pixel = shown[y * HACHI_W + x];
-        row[x] = pixel | (pixel << 16);
-      }
-      memcpy(row + HACHI_W, row, HACHI_W * sizeof(*row));
-    }
   }
   xSemaphoreGive(frame_lock);
   if (draw_text) {

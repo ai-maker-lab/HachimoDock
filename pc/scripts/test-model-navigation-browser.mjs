@@ -14,6 +14,9 @@ try {
   const content = page.locator(".app-content");
   const overflow = () => content.evaluate(el => getComputedStyle(el).overflowY);
   await openSettings.waitFor();
+  const otherSettings = page.getByTitle("其它设置", { exact: true });
+  await otherSettings.click();
+  await page.getByRole("heading", { name: "其它设置", exact: true }).waitFor();
   const otherPageOverflow = await overflow();
   await openSettings.click();
 
@@ -46,33 +49,30 @@ try {
   assert.equal(await content.evaluate(el => el.scrollTop), 0);
 
   await jump("形象生成", "model-settings-avatar");
-  const desktopHeight = (await nav.boundingBox()).height;
   await page.setViewportSize({ width: 375, height: 720 });
   await pinned();
-  assert.ok((await nav.boundingBox()).height > desktopHeight, "narrow navigation wraps");
+  assert.equal(await nav.getByRole("button").count(), 3);
+  assert.ok(await nav.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "all shortcuts fit at narrow width");
   await jump("对话大模型", "model-settings-dialogue");
   await page.mouse.move(200, 450);
   await page.mouse.wheel(0, 10000);
-  await current("云服务网络");
+  await current("形象生成");
   await pinned();
   assert.ok(await page.evaluate(() => Math.abs(window.scrollY + innerHeight - document.documentElement.scrollHeight) <= 1));
-  await page.mouse.wheel(0, -100);
-  await current("形象生成");
-  await jump("云服务网络", "model-settings-network");
+  await page.locator("#model-settings-network").waitFor();
 
   await page.setViewportSize({ width: 1280, height: 900 });
-  await current("云服务网络");
+  await current("形象生成");
   await pinned();
   await page.setViewportSize({ width: 1280, height: 1450 });
   await jump("形象生成", "model-settings-avatar");
-  await jump("云服务网络", "model-settings-network");
-  await page.getByTitle("其它设置", { exact: true }).click();
+  await otherSettings.click();
   await nav.waitFor({ state: "hidden" });
   await page.getByRole("heading", { name: "其它设置", exact: true }).waitFor();
   assert.equal(await overflow(), otherPageOverflow);
   await openSettings.click();
   await current("语音识别与合成");
-  console.log("PASS model navigation: document wheel scrolling, all four jumps, focus, short sections, bottom, resize and page switching");
+  console.log("PASS model navigation: all three shortcuts, document scrolling, focus, network section, resize and page switching");
 } finally {
   await browser.close();
 }

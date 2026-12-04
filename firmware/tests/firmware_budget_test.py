@@ -81,3 +81,9 @@ def test_relative_pio_filename_header_is_not_a_memory_section(tmp_path,monkeypat
     output+='\n'.join(f'{name} {row["size"]} {row["address"]}' for name,row in fixture().items())
     monkeypatch.setattr(budget.subprocess,'check_output',lambda *args,**kwargs:output)
     assert budget.check(binary,partitions,'unused')['internalStaticBytes']==345000
+
+
+def test_new_factory_partition_keeps_old_pico_ota_compatibility():
+    assert budget.supported_ota_capacity(0x300000, pico=True) == 0x280000
+    assert budget.supported_ota_capacity(0x240000, pico=True) == 0x240000
+    assert budget.supported_ota_capacity(0x300000) == 0x300000

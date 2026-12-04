@@ -1,3 +1,4 @@
+import {credentialVariables} from './credential-vault.mjs';
 import {textForm,TEXT_FORM_ENGINE} from './form-v3-core.mjs';
 // Opt-in local form state. No storage, host calls, or physical-key assumptions.
 import {mixedForm,MIXED_FORM_ENGINE} from './form-v2-core.mjs';
@@ -33,7 +34,9 @@ export function formApply(runtime,state,op){if(runtime.form?.engine===TEXT_FORM_
   state.formEpoch=(state.formEpoch||0)+1;
   return true;
 }
-export function formText(runtime,state,id){if(runtime.form?.engine===TEXT_FORM_ENGINE){return textForm(runtime,state,'text',id);}
+export function formText(runtime,state,id){
+  if(runtime.hachiCredentials && credentialVariables(runtime).has(runtime.form?.fields?.find(f=>f.id===id)?.var))return '';
+  if(runtime.form?.engine===TEXT_FORM_ENGINE){return textForm(runtime,state,'text',id);}
   if(runtime.form?.engine===MIXED_FORM_ENGINE)return mixedForm(runtime,state,'text',id);
   return runtime.form?legacyForm(runtime,state,'text',id):'';
 }

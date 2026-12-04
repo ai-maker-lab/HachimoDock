@@ -15,6 +15,9 @@ def test_physical_hold_owns_depression_without_legacy_ptt_or_release_replay(tmp_
     process = process[:process.index("void pet_p4_input_process(")]
     queue = source[source.index("static void queue_button_flags("):]
     queue = queue[:queue.index("static bool read_joystick_axes(")]
+    dispatch = source[source.index("void pet_p4_input_process("):]
+    envelope = dispatch[dispatch.index("    if (event.control == PET_P4_INPUT_CONTROL_SW1) {"):
+                        dispatch.index("    if (event.control == PET_P4_INPUT_CONTROL_SW1 &&")]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -23,9 +26,10 @@ def test_physical_hold_owns_depression_without_legacy_ptt_or_release_replay(tmp_
 #include <string.h>
 #include "pet_p4_input_core.h"
 #include "pet_p4_voice_feedback.h"
+#include "pet_p4_component_card.h"
 #define PET_P4_INPUT_EVENT_MAX 64
 #define PET_P4_PAGE_MAX 24
-typedef struct { char screen_page[24]; unsigned long long last_update_ms; bool approval_active, session_voice_active; pet_voice_feedback_t voice_feedback; } pet_p4_runtime_state_t;
+typedef struct { char screen_page[24]; pet_component_card_t component_card; unsigned long long last_update_ms; bool approval_active, session_voice_active; pet_voice_feedback_t voice_feedback; } pet_p4_runtime_state_t;
 #include "pet_p4_center_layout.h"
 static pet_center_filter_t pet_p4_miniapp_center_filter(void) {return PET_CENTER_ALL;}
 static bool pet_p4_miniapp_center_set_filter(pet_center_filter_t f) {(void)f;return true;}
@@ -67,8 +71,22 @@ static void dispatch_binding_event(pet_p4_runtime_state_t *s,pet_p4_send_line_fn
   if(b&&!strcmp(b->action,"voice_ptt"))voice_events++;
 }
 ''' + priority + process + r'''
+static unsigned replies;
+static bool pet_p4_envelope_allowed(const pet_p4_runtime_state_t *s,unsigned long long t){
+  (void)t;return !s->approval_active && !s->session_voice_active && !conversation;
+}
+static bool pet_net_device_quick_reply(unsigned ticket){assert(ticket);replies++;return true;}
+static bool envelope_consumes(pet_p4_runtime_state_t *state,pet_p4_input_event_t event){
+  static unsigned envelope_press;
+  do {
+''' + envelope + r'''
+    return false;
+  } while(false);
+  return true;
+}
 static void queue_event(pet_p4_input_control_t c,pet_p4_input_gesture_t g,int d){
   pet_p4_input_event_t e={c,g,d,now};
+  if(envelope_consumes(&state,e))return;
   if(g==PET_P4_INPUT_GESTURE_LONG_PRESS)g_pending_clicks[c].waiting=false;
   finish_pending_clicks(&state,NULL,NULL,now);
   process_button_event(&state,NULL,NULL,&e);
@@ -83,6 +101,13 @@ static void stroke(int ms){
 }
 static void reset(void){starts=releases=cancels=dispatched=voice_events=0;}
 int main(void){
+  // Enter through the debounce sampler while an independent envelope is visible.
+  strcpy(state.screen_page,"main");
+  state.component_card=(pet_component_card_t){.reply_ticket=1,.until_ms=now+10000};
+  stroke(140);assert(replies==1 && !voice_events && !dispatched);
+  state.component_card=(pet_component_card_t){.reply_ticket=2,.until_ms=now+10000};
+  stroke(950);assert(replies==1 && voice_events==2);
+  reset();state.component_card.until_ms=0;strcpy(state.screen_page,"app");
   // Default persisted legacy PTT must not block an app's explicit hold action.
   stroke(500);assert(starts==1&&releases==1&&dispatched==0&&voice_events==0);
   reset();stroke(1400);assert(starts==1&&releases==1&&dispatched==0&&voice_events==0);

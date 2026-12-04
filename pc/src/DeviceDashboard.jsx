@@ -85,7 +85,6 @@ export {
   filterDismissedP4Sessions,
   mergeP4SessionEvent,
   mergeP4SessionSnapshot,
-  p4SessionActivitySignature,
 } from "./lib/p4-session-service.js";
 export {
   cycleVoiceSessionId,
@@ -102,7 +101,6 @@ import {
 
 // ---------- Voice config storage + constants (re-exported for BoardButtonPanel) ----------
 
-const EMPTY_DISMISSALS = Object.freeze({});
 export const VOICE_CONFIG_STORAGE_KEY = DEVICE_BUTTON_CONFIG_STORAGE_KEY;
 export const DEFAULT_VOICE_CONFIG = { enabled: true, trigger: "encoder_button.hold" };
 export const P4_RUNTIME_ID = "esp-p4";
@@ -922,7 +920,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const [diagnosticsTargetBoardDeviceId, setDiagnosticsTargetBoardDeviceId] = useState("");
   const [diagnosticsWifiTarget, setDiagnosticsWifiTarget] = useState(null);
   const dismissScope = JSON.stringify([onlineBoardDeviceId, selectedAgentId]);
-  const dismissedP4Sessions = dismissedBySource[dismissScope] || EMPTY_DISMISSALS;
+  const clearedP4SessionsAt = dismissedBySource[dismissScope] || 0;
   const buttonConfigRevisionRef = useRef(0);
   const buttonConfigQueryTokenRef = useRef(0);
   const isP4Runtime = String(usb.runtime || "").toLowerCase() === P4_RUNTIME_ID;
@@ -1107,13 +1105,13 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     ? (usb.boardDeviceId || onlineBoardDeviceId || binding?.boardDeviceId || "")
     : "";
 
-  const mergeDismissedP4Sessions = useCallback((dismissed) => {
-    setDismissedBySource(current => ({ ...current, [dismissScope]: { ...current[dismissScope], ...dismissed } }));
+  const mergeDismissedP4Sessions = useCallback((clearedAt) => {
+    setDismissedBySource(current => ({ ...current, [dismissScope]: clearedAt }));
   }, [dismissScope]);
   const sessionFeed = useAgentSessionFeed({
     agentId: selectedAgentId,
     displayEnabled: true,
-    dismissedSessions: dismissedP4Sessions,
+    clearedAt: clearedP4SessionsAt,
   });
   const p4SessionSync = useP4SessionSync({
     enabled: isP4Runtime,
@@ -1127,7 +1125,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     sessions: sessionFeed.sessions,
     routingSessions: sessionFeed.routingSessions,
     sessionsLoaded: sessionFeed.loaded,
-    dismissedSessions: dismissedP4Sessions,
+    clearedAt: clearedP4SessionsAt,
     onDismissSessions: mergeDismissedP4Sessions,
     formatSessionOption: formatVoiceSessionOption,
     push,

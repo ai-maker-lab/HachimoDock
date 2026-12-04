@@ -1,8 +1,8 @@
 import { buildP4ConversationQueue, filterDismissedP4Sessions, p4SessionDisplayTitle } from "./p4-session-service.js";
 import { deviceSessionTerminalRemainingMs, deviceSessionTransitionRevision, isActiveDeviceSession } from "./session-display.js";
 
-export function workbuddyFollowSnapshot(rows, dismissed, now = Date.now()) {
-  const visible = buildP4ConversationQueue(filterDismissedP4Sessions(rows, dismissed), [], now,
+export function workbuddyFollowSnapshot(rows, clearedAt, now = Date.now()) {
+  const visible = buildP4ConversationQueue(filterDismissedP4Sessions(rows, clearedAt), [], now,
     { authoritativeSnapshot: true, restoreRecentTerminal: true });
   const sessions = visible.map(row => ({
     id: row.id, title: p4SessionDisplayTitle(row), content: row.displayContent || "", state: row.state,

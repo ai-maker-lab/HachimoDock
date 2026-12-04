@@ -1,4 +1,5 @@
 /** Bounded v4 tool simulator. Preview never calls host services or writes device saves. */
+import {applyCredential,credentialVariables,validateCredentialActions} from './credential-vault.mjs';
 import {validateFormWriters,validateDerivedWriters} from './app-writers.mjs';
 import {validateRuntimeTexts} from './texts-schema.mjs';
 import {validateBridgeSurface} from "./service-bridge.mjs";
@@ -30,7 +31,7 @@ function cellEffects(runtime,s,ops){
 }
 export function textAt(texts,index){return Number.isInteger(index)&&index>=0&&index<(texts?.length||0)?texts[index]:'';}
 export function initialApp(runtime) {
-  validateFormWriters(runtime);validateDerivedWriters(runtime);validateRuntimeTexts(runtime);
+  validateCredentialActions(runtime);validateFormWriters(runtime);validateDerivedWriters(runtime);validateRuntimeTexts(runtime);
   const serviceErrors=validateBridgeSurface(runtime.surface,runtime);if(serviceErrors.length)throw new TypeError(serviceErrors[0]);
   if(!persistenceFits(runtime))throw new TypeError("Persist subset exceeds its worst-case JSON budget");
   if(!deviceJsonStringsValidText(runtime))throw new TypeError('Device JSON strings cannot contain NUL or unpaired Unicode surrogates');
@@ -57,6 +58,7 @@ export function appAction(runtime,state,action) {
   if(op){const s=structuredClone(state);formApply(runtime,s,op);return s;}
   // A false guard without else behaves like an unavailable navigation rule: keep searching.
   const r=selectTransition(runtime,state,action);if(!r)return state;
+  const writeStatus=r.credential?.op==="write"?applyCredential(runtime,r.credential,state.vars):undefined;
   const s=formCancel(runtime,structuredClone(state));if(r.to&&r.to!==s.state){s.state=r.to;s.ticks.fill(s.clock);}
   navigate(runtime,s,r);
   // React may batch several actions into one render. Remember intermediate
@@ -64,6 +66,7 @@ export function appAction(runtime,state,action) {
   // This is transient preview state, never a component var or saved field.
   if(s.page!==state.page||s.state!==state.state)s.pointerEpoch=(s.pointerEpoch||0)+1;
   effects(runtime,s,r);
+  if(r.credential)s.vars[r.credential.result]=writeStatus??applyCredential(runtime,r.credential,s.vars);
   if(r.sfx)queueCue(s,r.sfx);
   if(runtime.form&&runtime.form.fields.some(q=>s.vars[q.var]!==state.vars[q.var]))s.formEpoch=(s.formEpoch||0)+1;
   return actionAccepted(runtime,s,action);
@@ -110,11 +113,17 @@ function value(rule,s,texts) {
   return leaf(rule,s,texts);
 }
 export function appDashboard(runtime,state) {
+  if(runtime.hachiCredentials){
+    const vars={...state.vars};
+    for(const key of credentialVariables(runtime))vars[key]="";
+    state={...state,vars};
+  }
   if(runtime.local)return {...runtime.dashboard,...localView(runtime,state)};
   return Object.fromEntries(Object.entries(runtime.dashboard||{}).map(([k,r])=>[k,k==="progress"?Math.max(0,Math.min(100,Number(state.vars[r?.pct_of])*100/(Number(state.vars[r?.of_max])||1))) :value(r,state,runtime.texts)]));
 }
 export function appPage(runtime,state){return Math.max(0,(runtime.pages||[]).findIndex(p=>p.id===state.page));}
 export function appNodeValue(node,snapshot,values={},runtime={}){
+  if(runtime.hachiCredentials && node.var_bind && credentialVariables(runtime).has(node.var_bind))return "";
   if(node.text_at)return textAt(runtime.texts,snapshot.vars?.[node.text_at]);
   if(node.field_bind)return formText(runtime,snapshot,node.field_bind);
   return node.var_bind?(snapshot.vars?.[node.var_bind]??""):node.bind?(values[node.bind]??""):(node.text??"");

@@ -1,6 +1,6 @@
 /**
  * [Input] Raw provider and per-family generation errors.
- * [Output] Regression coverage for model-specific permission errors, actionable failures, reference-image policy rejection, manual MP4 guidance and skipped-action summaries.
+ * [Output] Regression coverage for durable reference images, model-specific failures, manual MP4 guidance and skipped-action summaries.
  * [Pos] test node in pc/src/lib
  * [Sync] If this file changes, update `pc/src/.folder.md`.
  */
@@ -16,6 +16,8 @@ import {
   buildAllFamiliesFailedMessage,
   normalizeGenerationErrorMessage,
 } from "./generation-task.js";
+
+const sourceImage = new File([new Uint8Array([1, 2, 3])], "fixture.png", { type: "image/png" });
 
 test('automatic task saves every clip, converts once, and conversion-only recovery makes no model calls',async()=>{
   let stored, runs=0, saves=0, replacements=0, conversions=0, failConversion=true;
@@ -37,10 +39,12 @@ test('automatic task saves every clip, converts once, and conversion-only recove
     },
   });
   loadGenerationTaskFixture(context, '\nglobalThis.api={run:async(input)=>{activeController=new AbortController();return runTask(input);},getGenerationTask};');
-  const input={providerConfig:{provider:'volcengine'},appearanceName:'fixture',styleDescription:'水彩风格',referencePreview:{bytes:new Uint8Array([1]),dataUrl:'data:image/png;base64,AQ=='}};
+  const input={imageFile:sourceImage,providerConfig:{provider:'volcengine'},appearanceName:'fixture',styleDescription:'水彩风格',referencePreview:{bytes:new Uint8Array([1]),dataUrl:'data:image/png;base64,AQ=='}};
   await context.api.run(input);
   assert.equal(runs,1);assert.equal(saves,1);assert.equal(replacements,10);assert.equal(conversions,1);
   assert.equal(stored.phase,'conversion_failed');assert.equal(stored.finished,undefined);
+  assert.deepEqual(stored.original.bytes, new Uint8Array([1, 2, 3]));
+  assert.equal(stored.imageFile, undefined);
   failConversion=false;
   await context.api.run({...input,session:stored});
   assert.equal(runs,1);assert.equal(saves,1);assert.equal(replacements,10);assert.equal(conversions,2);
@@ -63,7 +67,11 @@ test("failed preprocessing releases durable task lock and a fresh request reache
     runAvatarPipeline:async()=>{runs++;throw Error('fixture preprocessing failure');},
   });
   loadGenerationTaskFixture(context, '\nglobalThis.api={run:async(input)=>{activeController=new AbortController();return runTask(input);},getGenerationTask};');
-  const input={appearanceName:'new',providerConfig:{provider:'volcengine'},skipProcessing:true};
+  const input={imageFile:sourceImage,appearanceName:'new',providerConfig:{provider:'volcengine'},skipProcessing:true};
+  const missing = { arrayBuffer: async () => { throw new DOMException("internal path", "NotReadableError"); } };
+  await assert.rejects(context.api.run({...input,imageFile:missing}), /重新选择图片.*尚未提交付费请求/);
+  assert.equal(runs, 0);
+  assert.equal(archived.length, 0);
   await context.api.run(input);
   assert.equal(runs,1);assert.equal(stored.dismissed,true);assert.equal(stored.terminalFailure,true);
   assert.equal(context.api.getGenerationTask().resumable,false);

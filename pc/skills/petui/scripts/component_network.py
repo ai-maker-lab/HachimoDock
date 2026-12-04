@@ -3,6 +3,7 @@ import json
 import re
 PROFILE = "component-network-v1"
 CREDENTIAL_PROFILE = "component-credentials-secure-v1"
+LOCAL_CREDENTIAL_PROFILE = "component-credentials-local-v1"
 
 def validate(policy):
     def obj(value, allowed):
@@ -13,7 +14,7 @@ def validate(policy):
             or not re.search("[a-z]", value)
             or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p) for p in value.split("."))):
             raise ValueError("Expected an explicit lowercase DNS host")
-    obj(policy, ("profile", "https", "mqtts", "credentials"))
+    obj(policy, ("profile", "https", "mqtts", "wss", "sessionCredentials", "localCredentials", "credentials", "sealedMessages", "backgroundInbox"))
     if policy.get("profile") != PROFILE:
         raise ValueError("Unsupported component network profile")
     if len(json.dumps(policy, ensure_ascii=False, separators=(",", ":")).encode()) >= 2048:
@@ -21,6 +22,16 @@ def validate(policy):
     https, mqtt = policy.get("https", []), policy.get("mqtts", [])
     if not isinstance(https, list) or len(https) > 4 or not isinstance(mqtt, list) or len(mqtt) > 2:
         raise ValueError("Network origin/broker limit")
+    sockets = policy.get("wss", [])
+    if "wss" in policy:
+        if not isinstance(sockets, list) or not 1 <= len(sockets) <= 2:
+            raise ValueError("Expected one or two secure WebSocket origins")
+        for url in sockets:
+            if not isinstance(url, str) or not url.startswith("wss://"):
+                raise ValueError("Expected secure WebSocket origin")
+            domain(url[6:])
+        if len(set(sockets)) != len(sockets):
+            raise ValueError("Duplicate WebSocket origin")
     seen = set()
     for origin in https:
         obj(origin, ("origin", "methods"))
@@ -50,11 +61,19 @@ def validate(policy):
                 parts = value.split("/")
                 if any(("+" in p and p != "+") or ("#" in p and (p != "#" or i != len(parts)-1)) for i, p in enumerate(parts)):
                     raise ValueError("Malformed MQTT wildcard")
-    credentials = policy.get("credentials")
-    if "credentials" in policy:
+    stores = [policy[key] for key in ("credentials", "sessionCredentials", "localCredentials") if key in policy]
+    if len(stores) > 1:
+        raise ValueError("只能选择一种凭据保存方式")
+    credentials = stores[0] if stores else None
+    if stores:
         obj(credentials, ("records", "totalBytes"))
         if any(type(credentials.get(k)) is not int or not 1 <= credentials[k] <= maximum for k, maximum in (("records", 8), ("totalBytes", 8192))):
             raise ValueError("Credential storage quota")
-    if not https and not mqtt and credentials is None:
+    if "backgroundInbox" in policy and (policy["backgroundInbox"] is not True or not (https or sockets or mqtt)):
+        raise ValueError("Background inbox requires a declared network destination")
+    if "sealedMessages" in policy and (policy["sealedMessages"] is not True or not https
+        or not credentials or credentials["totalBytes"] < 88):
+        raise ValueError("Sealed messages require an HTTPS origin and identity storage")
+    if not https and not mqtt and not sockets and credentials is None:
         raise ValueError("Empty network policy")
     return policy

@@ -157,6 +157,8 @@ static void lv_font_glyph_release_draw_data(lv_font_glyph_dsc_t*g){releases++;me
  code=code.replace('typedef struct{const lv_font_t*resolved_font;int adv_w,box_w,box_h,ofs_x,ofs_y,req_raw_bitmap;}lv_font_glyph_dsc_t;', 'struct glyph{const lv_font_t*resolved_font;int adv_w,box_w,box_h,ofs_x,ofs_y,req_raw_bitmap;bool is_placeholder;};')
  code=code.replace('={18,3},pet_p4_font_cn_32={36,6};','={18,3,bitmap},pet_p4_font_cn_32={36,6,bitmap};')
  code+=r'''
+#define g_component_font_active false
+#define draw_component_fixed(...) ((void)0)
 static bool draw_shared_bubble_glyph(uint32_t cp,int x,int y,uint16_t c,bool m){(void)cp;(void)x;(void)y;(void)c;(void)m;return false;}
 static bool draw_bubble_cell(uint32_t cp,int x,int y,uint16_t c,bool m){(void)cp;(void)x;(void)y;(void)c;(void)m;return false;}
 static unsigned pixels;static int min_x,min_y,max_x,max_y;

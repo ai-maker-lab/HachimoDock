@@ -9,20 +9,14 @@ static void draw_wasm_text(const hachi_text_t *text) {
     const int advance = glyph_width(cp, next);
     if (!advance) continue;
     lv_font_glyph_dsc_t glyph = {0};
-    const int hint = text->px >= 24 ? 2 : 1;
-    int source = hint;
-    if (!scaled_glyph_dsc(cp, next, &glyph, &source)) {
-      source = 1;
-      if (!scaled_glyph_dsc('?', 0, &glyph, &source)) continue;
-    }
-    const float scale = text->px / ((hint == 2 && source == 1) ? 32.0f : 16.0f);
-    const float left = pen + glyph.ofs_x * scale;
-    const float top = text->y + (scaled_glyph_baseline(&glyph, 1) - glyph.box_h - glyph.ofs_y) * scale;
+    int em, baseline;
+    const uint8_t *mask = component_glyph_bitmap(cp, next, text->px, &glyph, &em, &baseline);
+    const float origin = pen;
     pen += advance * (text->px / 16.0f);
-    if (!glyph.box_w || !glyph.box_h) continue;
-    glyph.req_raw_bitmap = 1;
-    const uint8_t *mask = glyph.resolved_font->get_glyph_bitmap(&glyph, NULL);
-    if (mask) {
+    if (mask && glyph.box_w && glyph.box_h) {
+      const float scale = (float)text->px / em;
+      const float left = origin + glyph.ofs_x * scale;
+      const float top = text->y + (baseline - glyph.box_h - glyph.ofs_y) * scale;
       const int x0 = fmaxf(0, floorf(left) - 1), y0 = fmaxf(0, floorf(top) - 1);
       const int x1 = fminf(PET_P4_UI_WIDTH, ceilf(left + glyph.box_w * scale) + 1);
       const int y1 = fminf(PET_P4_UI_HEIGHT, ceilf(top + glyph.box_h * scale) + 1);
@@ -47,6 +41,6 @@ static void draw_wasm_text(const hachi_text_t *text) {
         }
       }
     }
-    lv_font_glyph_release_draw_data(&glyph);
+    if (glyph.resolved_font) lv_font_glyph_release_draw_data(&glyph);
   }
 }

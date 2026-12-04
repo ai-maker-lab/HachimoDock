@@ -672,7 +672,7 @@ def build_default_appearance_tree(
         "codec": "h264",
         "container": "annex-b",
         "width": parse_int(appearance["width"]),
-        "height": parse_int(appearance["height"]),
+        "height": parse_int(appearance.get("codedHeight", appearance["height"])),
         "fps": parse_int(appearance["fps"]),
     }
     for key, expected in expected_contract.items():
@@ -717,7 +717,7 @@ def build_default_appearance_tree(
         frames, stream_bytes = parse_p4_h264_stream(
             ready_video_bytes,
             parse_int(appearance["width"]),
-            parse_int(appearance["height"]),
+            parse_int(appearance.get("codedHeight", appearance["height"])),
         )
         if frames != parse_int(family.get("frames", 0)):
             raise ValueError(f"P4 ready frame index mismatch: {logical_video}")

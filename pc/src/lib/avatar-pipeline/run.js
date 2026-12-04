@@ -331,7 +331,8 @@ export async function runAvatarPipeline({
   styleDescription = '',
   distinctStartFrames = false,
 }) {
-  if (!imageFile) throw new Error("imageFile is required");
+  const hasApprovedReference = session?.referenceApproved && session.reference?.bytes?.byteLength > 0;
+  if (!imageFile && !hasApprovedReference) throw new Error("imageFile is required");
   if (!providerConfig) throw new Error("providerConfig is required");
   const runtimeConfig = resolveGenerationSpeedConfig(providerConfig);
   const effectiveProviderConfig = runtimeConfig.providerConfig;
@@ -370,17 +371,17 @@ export async function runAvatarPipeline({
   emit();
 
   let originalImagePayload = session?.original;
-  if(!originalImagePayload) {
-    try {originalImagePayload=await buildImagePayload(imageFile);}
+  if(!originalImagePayload?.bytes?.byteLength) {
+    try {originalImagePayload=imageFile ? await buildImagePayload(imageFile) : null;}
     catch(error) {
       // Legacy WebKit File may reference a deleted blob backing file. Approved
       // reference bytes are sufficient for remaining video work; never edit or
       // regenerate them, and never pretend the processed image is the original.
-      if(!session?.referenceApproved || !session?.reference?.bytes?.byteLength)throw error;
+      if(!hasApprovedReference)throw error;
       originalImagePayload=null;
-      await commit({originalUnavailable:true});
     }
     if(originalImagePayload)await commit({original:originalImagePayload});
+    else if(!session?.originalUnavailable)await commit({originalUnavailable:true});
   }
 
   // Image processing: Ark background edit + local black-frame normalization.
@@ -448,7 +449,7 @@ export async function runAvatarPipeline({
   if (session?.manifest) {
     thinkingResult = { persona: session.manifest.persona, prompts: session.manifest.entries };
   } else if (dryRun) {
-    const dryRunResponse = buildDryRunResponse({ families: generationFamilies, sourceImageName: imageFile.name });
+    const dryRunResponse = buildDryRunResponse({ families: generationFamilies, sourceImageName: imageFile?.name || session?.reference?.filename || "reference.png" });
     thinkingResult = {
       persona: dryRunResponse.persona,
       prompts: dryRunResponse.prompts,

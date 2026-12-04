@@ -1,6 +1,6 @@
 #pragma once
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

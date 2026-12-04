@@ -28,6 +28,18 @@ test("WorkBuddy lifecycle reaches the device with bounded current-turn prose onl
   }
 });
 
+test("WorkBuddy login broadcasts leave historical sessions alone and approval prompts still reach the device", () => {
+  for (const session_id of [undefined, "old-1", "old-2", "old-3", "old-4"]) {
+    const event = { hook_event_name: "Notification", session_id, notification_type: "auth_success",
+      generation_id: "replay-" + session_id, message: "已登录" };
+    assert.equal(stateForHook(event), null);
+  }
+  const prompt = stateForHook({ hook_event_name: "Notification", session_id: "live",
+    notification_type: "permission_prompt", message: "允许继续吗？" });
+  assert.equal(prompt.state, "waiting_user");
+  assert.equal(prompt.display_content, "允许继续吗？");
+});
+
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pet-workbuddy-test-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));

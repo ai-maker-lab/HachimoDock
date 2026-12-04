@@ -63,7 +63,12 @@ def evaluate(binary_bytes, ota_bytes, sections):
     return result
 
 
-def check(binary, partitions, size_tool):
+def supported_ota_capacity(physical_bytes, *, pico=False):
+    # Existing Pico boards may still have the original 2.5 MiB application slots.
+    return min(physical_bytes, 0x280000) if pico else physical_bytes
+
+
+def check(binary, partitions, size_tool, *, pico=False):
     binary = Path(binary).resolve()
     capacities = []
     for row in csv.reader(Path(partitions).read_text().splitlines()):
@@ -83,7 +88,7 @@ def check(binary, partitions, size_tool):
             if len(fields) != 3 or not fields[1].isdigit() or not fields[2].isdigit() or fields[0] in sections:
                 raise ValueError('Malformed or duplicate ELF size row')
             sections[fields[0]] = {'size': int(fields[1]), 'address': int(fields[2])}
-    result = evaluate(binary.stat().st_size, min(capacities), sections)
+    result = evaluate(binary.stat().st_size, supported_ota_capacity(min(capacities), pico=pico), sections)
     binary.with_name('firmware-budget.json').write_text(json.dumps(result, indent=2) + '\n')
     print('Firmware budget:', json.dumps(result))
     return result

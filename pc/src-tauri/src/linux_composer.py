@@ -12,6 +12,8 @@ from gi.repository import Atspi
 APPLICATIONS = {
     "codex": {"codex", "chatgpt"},
     "claude-code": {"claude", "claude desktop"},
+    "trae": {"trae", "trae cn"},
+    "mimocode": {"xiaomi mimo"},
     "antigravity": {"antigravity"},
     "deepseek-harness": {"deepseek harness", "deepseek"},
     "devin": {"devin"},
@@ -149,10 +151,16 @@ class Recording:
 def main():
     Atspi.set_timeout(1200, 2000)
     recording = None
+    dispatched = False
     for line in sys.stdin:
         try:
             request = json.loads(line)
             kind = request["kind"]
+            if dispatched and kind != "release":
+                raise ComposerError("这次派发已结束，请先释放输入框")
+            if kind == "dispatch":
+                # Even an unacknowledged native send must never be replayed.
+                dispatched = True
             if kind == "frontmost":
                 reply = {"active": any(state(w, Atspi.StateType.ACTIVE) for w in agent_windows(request["agent"]))}
             elif kind == "begin":
@@ -163,14 +171,16 @@ def main():
             else:
                 reply = recording.handle(request)
             print(json.dumps({"ok": True, **reply}), flush=True)
-            if kind in ("release", "frontmost", "confirm", "dispatch"):
+            if kind in ("release", "frontmost", "confirm"):
                 break
         except ComposerError as error:
             print(json.dumps({"ok": False, "error": str(error)}), flush=True)
-            break
+            if not dispatched:
+                break
         except Exception:
             print(json.dumps({"ok": False, "error": "Linux 辅助功能服务无法确认当前操作"}), flush=True)
-            break
+            if not dispatched:
+                break
 
 
 if __name__ == "__main__":

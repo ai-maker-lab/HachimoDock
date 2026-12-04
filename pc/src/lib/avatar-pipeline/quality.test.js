@@ -157,7 +157,7 @@ async function videoFixture(options, run) {
    if(options.deliverOldFrame && this===video && this.callbacks.has(id))lateFrame=this.callbacks.get(id);
    stats.cancelled++;this.callbacks.delete(id);
   }
-  present(){trace.push('present');const callbacks=[...this.callbacks.values()];this.callbacks.clear();for(const cb of callbacks)cb(0,{mediaTime:this._time});}
+  present(mediaTime=this._time){trace.push('present');this.presentedTime=mediaTime;const callbacks=[...this.callbacks.values()];this.callbacks.clear();for(const cb of callbacks)cb(0,{mediaTime});}
   transition(event,missing=false){queueMicrotask(()=>{
    if(options.deliverOldFrame && this!==video && event==='seeked'){
     assert.ok(lateFrame);
@@ -171,11 +171,17 @@ async function videoFixture(options, run) {
    if(this===video && options.firstTimeout==='event')return;
    if(options.loadError)queueMicrotask(()=>this.dispatchEvent(new Event('error')));else this.transition('loadeddata');}}
   set currentTime(value){
-   this._time=value;trace.push('seek');options.onSeek?.();
-   if(options.staleWhileSeeking){
+   const previous=this.presentedTime??0;this._time=value;trace.push('seek');options.onSeek?.();
+   if(options.freshWhileSeeking){
     this.seeking=true;
     queueMicrotask(()=>{
-     this.present(); // stale callback must re-register, not count as the frame
+     this.present();trace.push('fresh-while-seeking');
+     this.seeking=false;this.dispatchEvent(new Event('seeked'));
+    });
+   }else if(options.staleWhileSeeking){
+    this.seeking=true;
+    queueMicrotask(()=>{
+     this.present(previous); // stale callback must re-register
      assert.equal(this.callbacks.size,1);trace.push('stale-rearmed');
      options.afterStale?.();this.seeking=false;
      if(options.freshBeforeSeeked){if(!options.missingFresh)this.present();this.dispatchEvent(new Event('seeked'));}
@@ -264,6 +270,14 @@ for(const freshBeforeSeeked of [false,true])test(`stale seeking callback waits f
  await videoFixture({staleWhileSeeking:true,freshBeforeSeeked},async({stats,trace,video,timers})=>{
   const result=await inspectVideo(new Uint8Array([1]));assert.equal(result.frames.length,3);
   assert.equal(trace.filter(t=>t==='seek').length,3);assert.equal(trace.filter(t=>t==='stale-rearmed').length,3);assert.equal(stats.operationTimers,4);
+  assert.equal(stats.draws,3);assert.equal(video.callbacks.size,0);assert.equal(timers.size,0);
+  assert.equal(stats.removed,1);assert.equal(stats.revoked,1);
+ });
+});
+test('a fresh frame presented while seeking is accepted once seeked arrives',async()=>{
+ await videoFixture({freshWhileSeeking:true},async({stats,trace,video,timers})=>{
+  const result=await inspectVideo(new Uint8Array([1]));assert.equal(result.frames.length,3);
+  assert.equal(trace.filter(t=>t==='fresh-while-seeking').length,3);assert.equal(stats.operationTimers,4);
   assert.equal(stats.draws,3);assert.equal(video.callbacks.size,0);assert.equal(timers.size,0);
   assert.equal(stats.removed,1);assert.equal(stats.revoked,1);
  });

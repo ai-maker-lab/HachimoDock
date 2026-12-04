@@ -1,5 +1,5 @@
 /* p4-notify-v1: bounded component notifications on the shared widget/notify
- * topic. One payload shape in both directions (PC -> device bubble, device ->
+ * topic. One payload shape in both directions (PC -> device notice card, device ->
  * PC toast): exact keys componentId, title, optional text, optional badge.
  * At most one notification per component every 30 s; the limiter is tiny,
  * fixed-memory and shared by both ends. No IO, no heap. */
@@ -61,7 +61,7 @@ static inline bool pet_notify_admit(pet_notify_limiter_t *l,const char *componen
   memset(s,0,sizeof(*s));strcpy(s->component,component);s->last_ms=now_ms;s->used=true;return true;
 }
 /* Bubble text: "title · badge" when a badge is present, otherwise the title. */
-static inline void pet_notify_bubble_title(const pet_notify_t *n,char *out,unsigned capacity){
+static inline void pet_notify_card_title(const pet_notify_t *n,char *out,unsigned capacity){
   if(!out||!capacity)return;
   if(n->has_badge)snprintf(out,capacity,"%s · %ld",n->title,(long)n->badge);
   else snprintf(out,capacity,"%s",n->title);

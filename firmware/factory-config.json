@@ -6,13 +6,14 @@
     "clipsDir": "../pc/public/terrier-clips",
     "width": 640,
     "height": 480,
-    "fps": 15,
-    "maxFrames": 225,
-    "h264Crf": 27,
-    "readyProfile": "v9-640x480-15fps-225f-h264-crf27",
-    "packId": "0509b28de7e7cee192e6d4a6939fc833af71a8f83cf37de2fe02f21d8bf0dba7",
+    "fps": 24,
+    "maxFrames": 384,
+    "h264Crf": 28,
+    "readyProfile": "v11-640x480-24fps-384f-h264-crf28",
+    "packId": "2ef64766bd8ecc4a3d93c918e9b035c9f763ad97b8e08ebb8cb115edad91a3d5",
     "slot": 0,
-    "audioSampleRate": 16000
+    "audioSampleRate": 16000,
+    "codedHeight": 368
   },
   "components": {
     "packagesDir": "../pc/builtin-clawpkgs",

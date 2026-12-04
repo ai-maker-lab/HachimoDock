@@ -6,11 +6,62 @@ from app_navigation import allowed as navigation_allowed,apply as navigate
 from app_form import initialize as form_initialize,operation as form_operation,apply as form_apply,cancel as form_cancel,text as form_text,structural_disabled
 from input_policy import cooldown_allowed,action_accepted
 
+from pack_hachiapp import validate_vault, vault_private_vars, vault_text_limit
+
+
+class VaultState(dict):
+    """Branch-local preview slots, excluded from snapshot fields and device saves."""
+    def __init__(self, state):
+        super().__init__(state)
+        self.slots = {}
+
+
+def credential(runtime, state, operation):
+    slots = state.slots
+    slot, op = operation["slot"], operation["op"]
+    if op == "erase":
+        slots.pop(slot, None)
+        return 0
+    name = operation["var"]
+    limit = vault_text_limit(runtime, name)
+    if op == "read":
+        state["vars"][name] = ""
+        if slot not in slots:
+            return -1
+        value = slots[slot]
+        size = len(value.encode("utf-8"))
+        if size > limit or (form_text_restricted(runtime, name) and not editor_text(value)):
+            return -2
+        state["vars"][name] = value
+        return size
+    value = state["vars"][name]
+    try:
+        if not value or "\0" in value or len(value.encode("utf-8")) > limit:
+            return -2
+    except UnicodeEncodeError:
+        return -2
+    slots[slot] = value
+    return 0
+
+
+def form_text_restricted(runtime, name):
+    form = runtime.get("form", {})
+    return form.get("engine") == "p4-app-form-v2" or any(
+        name in (f.get("var"), f.get("draft_var")) for f in form.get("fields", [])
+    )
+
+
+def editor_text(value):
+    return all(ord(c) >= 32 and not 127 <= ord(c) < 160 for c in value)
+
+
 def initial(runtime):
+    validate_vault(runtime)
     if not strings_valid_text(runtime):raise ValueError('Device JSON strings cannot contain NUL or unpaired Unicode surrogates')
     if not value_within_depth(runtime):raise ValueError(f'Device JSON exceeds container depth budget ({DEVICE_JSON_MAX_DEPTH})')
-    return form_initialize(runtime,{'state':runtime['initial_state'],'page':runtime.get('initial_page',runtime['pages'][0]['id'] if runtime.get('form') else ''),
-            'vars':{k:v.get('init',0 if v['type']=='int' else '') for k,v in runtime['vars'].items()},'ms':0,'ticks':[0]*len(runtime['tick'])})
+    state = {'state':runtime['initial_state'],'page':runtime.get('initial_page',runtime['pages'][0]['id'] if runtime.get('form') else ''),
+            'vars':{k:v.get('init',0 if v['type']=='int' else '') for k,v in runtime['vars'].items()},'ms':0,'ticks':[0]*len(runtime['tick'])}
+    return form_initialize(runtime, VaultState(state) if 'hachiCredentials' in runtime else state)
 
 _COMPARE={'lte':lambda a,b:a<=b,'lt':lambda a,b:a<b,'gte':lambda a,b:a>=b,'gt':lambda a,b:a>b,'eq':lambda a,b:a==b,'ne':lambda a,b:a!=b}
 def condition_holds(when,variables):
@@ -43,6 +94,8 @@ def action(runtime,state,name):
         if taken and not navigation_allowed(runtime,s,found):continue
         if not taken and not found.get('else'):continue
         r=found if taken else {**found['else'],'on':found['on'],'from':found['from']}
+        operation = r.get("credential")
+        written = credential(runtime, s, operation) if operation and operation["op"] == "write" else None
         form_cancel(runtime,s)
         if r.get('to',s['state'])!=s['state']:
             s['state']=r['to'];s['ticks']=[s['ms']]*len(s['ticks'])
@@ -53,7 +106,10 @@ def action(runtime,state,name):
                 i=pages.index(s['page']) if s['page'] in pages else 0
                 s['page']=pages[(i+1)%len(pages)] if r['page']=='next' else pages[(i-1)%len(pages)] if r['page']=='prev' else r['page']
                 if 'navigation' in runtime:s['history']=[]
-        effects(runtime,s,r);action_accepted(runtime,s,name);break
+        effects(runtime,s,r)
+        if operation:
+            s["vars"][operation["result"]] = written if written is not None else credential(runtime, s, operation)
+        action_accepted(runtime,s,name);break
     return s
 
 def advance(runtime,state,ms):
@@ -69,13 +125,17 @@ def advance(runtime,state,ms):
 
 def dashboard(runtime,state):
     from validate_generated_widget import evaluate_dashboard_value
-    return {k:evaluate_dashboard_value(v,state=state['state'],page=state['page'],variables=state['vars']) for k,v in runtime['dashboard'].items()}
+    variables = state['vars']
+    if 'hachiCredentials' in runtime:
+        variables = {**variables, **dict.fromkeys(vault_private_vars(runtime), '')}
+    return {k:evaluate_dashboard_value(v,state=state['state'],page=state['page'],variables=variables) for k,v in runtime['dashboard'].items()}
 
 def visible(runtime,state):
     from app_viewport import project
     values=dashboard(runtime,state)
     page=max(0,next((i for i,p in enumerate(runtime.get('pages',[])) if p['id']==state['page']),0))
     result=[]
+    private = vault_private_vars(runtime) if 'hachiCredentials' in runtime else set()
     for i,n in enumerate(runtime['surface']['elements']):
         projected=project(runtime['surface'],n,state['vars'])
         if projected is None:continue
@@ -91,6 +151,7 @@ def visible(runtime,state):
                 frame=max(0,min(cols-1,v*cols//total)) if total>0 else 0
             else:frame=v%cols
         value=form_text(runtime,state,n['field_bind']) if n.get('field_bind') else state['vars'].get(n['var_bind'],'') if n.get('var_bind') else values.get(n.get('bind')) if n.get('bind') else n.get('text',n.get('color'))
+        if n.get('var_bind') in private:value=''
         if n['type']=='meter' and n.get('var_bind'):value=max(0,min(100,value))
         result.append((i,value,frame,(projected['x'],projected['y'])) if n.get('in_view') or 'view' in n else (i,value,frame))
     return result
@@ -139,7 +200,7 @@ def smoke(runtime,buttons):
     actions=[a for a in actions if a not in host_actions]
     disabled=structural_disabled(runtime);required=set(actions)-set(disabled)
     queue=deque([(initial(runtime),0)]);seen=set();effective=set();progressed=False;completion=set();truncated=False
-    def key(s):return (s['state'],s['page'],tuple(s.get('history',[])),tuple(sorted(s['vars'].items())),tuple(cooldown_allowed(runtime,s,a) for a in actions))
+    def key(s):return (s['state'],s['page'],tuple(s.get('history',[])),tuple(sorted(s['vars'].items())),tuple(sorted(getattr(s, 'slots', {}).items())),tuple(cooldown_allowed(runtime,s,a) for a in actions))
     def enqueue(s,depth):
         nonlocal truncated
         if key(s) in seen:return

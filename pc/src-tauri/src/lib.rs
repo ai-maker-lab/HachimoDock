@@ -16,6 +16,7 @@
  *          USB desktop identity propagation,
  *          foreground-Agent-first / device-bubble-fallback append-only-across-recordings visible-composer
  *          voice drafts consumed only by an explicit same-board global Confirm action,
+ *          plus exact selected-card routing for authenticated Wi-Fi dictation,
  *          formal local component latest-version listing/deletion with game/tool kind
  *          and manifest descriptions for component-center card summaries, without a manual import command,
  *          .clawpkg USB/SSH installs with per-component button-function
@@ -58,11 +59,14 @@ mod startup_supervision;
 mod dsh_approval;
 mod dsh_auth;
 mod bridge_capability;
+#[cfg(target_os = "macos")]
+mod legacy_bridge_agent;
 mod dsh_desktop;
 mod dsh_paths;
 mod dsh_windows_acl;
 mod clawpkg;
 mod component_network;
+mod component_vault;
 mod wasm_audio;
 mod json_canonical;
 mod app_shell;
@@ -1202,7 +1206,15 @@ fn should_use_current_visible_session(
             || matches!(agent_id, "workbuddy" | "devin" | "codex" | "deepseek-harness" | "antigravity" | "doubao-work" | "trae"))
 }
 
-fn voice_needs_current_composer(target: &P4SessionBinding, frontmost: bool, empty_queue: bool) -> bool {
+fn voice_needs_current_composer(
+    target: &P4SessionBinding,
+    frontmost: bool,
+    empty_queue: bool,
+    wireless: bool,
+) -> bool {
+    if wireless && !empty_queue {
+        return false;
+    }
     // A queued display entry is not evidence of an addressable session. Fresh
     // Codex chats can have a visible composer before the session feed has an ID.
     // Let the existing AX bridge validate and pin the unique visible composer;
@@ -1260,6 +1272,12 @@ fn device_voice_target_is_current(context: &DeviceVoiceContext) -> bool {
     }
     if let Some(route) = &context.wireless_route {
         if !route.is_current() || resolve_usb_inject_agent_id() != context.target.agent_id { return false; }
+        if !context.session_queue_empty_at_start {
+            return lan_agent::voice_target(&context.board_device_id, &context.boot_id)
+                .is_some_and(|target| target.agent_id == context.target.agent_id
+                    && target.session_id == context.target.session_id
+                    && !target.session_id.is_empty());
+        }
         if context.target.session_id.is_empty() { return true; }
         return lan_agent::voice_target(&context.board_device_id, &context.boot_id)
             .is_some_and(|target| device_voice_binding_matches(&context.target, &target));
@@ -2484,7 +2502,7 @@ fn start_device_voice_context(
     // Publish the capture before doing any desktop work. The USB reader can
     // then drain incoming PCM into the existing bounded pending queue.
     let use_current_visible_session = voice_needs_current_composer(
-        &target, false, session_queue_empty_at_start,
+        &target, false, session_queue_empty_at_start, wireless_route.is_some(),
     );
     let context = Arc::new(DeviceVoiceContext {
         emitter: emitter.clone(),
@@ -2601,7 +2619,7 @@ fn start_device_voice_context(
             }
             startup_context.use_current_visible_session.store(
                 voice_needs_current_composer(&startup_context.target, agent_is_frontmost,
-                    startup_context.session_queue_empty_at_start),
+                    startup_context.session_queue_empty_at_start, startup_context.wireless_route.is_some()),
                 Ordering::SeqCst,
             );
             continue_device_voice_context_start(startup_context, agent_is_frontmost);
@@ -2674,6 +2692,16 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
         return;
     }
     let session_queue_empty_at_start = context.session_queue_empty_at_start;
+    let use_selected_wireless_session = context.wireless_route.is_some() && !session_queue_empty_at_start;
+    let bound_target_is_addressable =
+        device_voice_bound_target_is_addressable(session_queue_empty_at_start, &context.target);
+    if use_selected_wireless_session
+        && (context.target.agent_id == "mimocode"
+            || (agent_uses_visible_composer(&context.target.agent_id) && !bound_target_is_addressable))
+    {
+        fail_device_voice_context(&context, "无法定位设备选中的会话，语音草稿未写入。");
+        return;
+    }
     emit_device_voice_transcript(&context, "listening", 0, "", false, true, "");
 
     #[cfg(target_os = "macos")]
@@ -2729,8 +2757,6 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
         );
     }
 
-    let bound_target_is_addressable =
-        device_voice_bound_target_is_addressable(session_queue_empty_at_start, &context.target);
     let visible_target_is_addressable =
         device_voice_uses_current_visible_session(&context) || bound_target_is_addressable;
     if agent_uses_visible_composer(&context.target.agent_id) && visible_target_is_addressable {
@@ -2872,6 +2898,25 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                         }
                         Err(error) => Err(error),
                     }
+                } else if use_selected_wireless_session {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    {
+                        codex_composer::CodexComposerBridge::start_selected_retained(
+                            &startup_context.target.agent_id,
+                            &startup_context.target.session_id,
+                            &startup_context.target.session_title,
+                            &startup_context.target.session_cwd,
+                            move |event| callback(event),
+                        ).map(|startup| {
+                            current_startup_error = startup.readiness.err();
+                            startup.bridge
+                        }).map_err(|error| {
+                            current_no_writer_proven = true;
+                            error.into_message()
+                        })
+                    }
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    start_bound(callback.clone())
                 } else {
                     start_bound(callback.clone())
                 };
@@ -4075,8 +4120,6 @@ const BRIDGE_LOG_FILE_NAME: &str = "status-bridge.log";
 const BRIDGE_PID_FILE_NAME: &str = "status-bridge.pid";
 const BRIDGE_LAUNCH_SCRIPT_FILE_NAME: &str = "run-status-bridge.sh";
 const BRIDGE_WINDOWS_LAUNCH_SCRIPT_FILE_NAME: &str = "run-status-bridge.ps1";
-#[cfg(target_os = "macos")]
-const BRIDGE_LAUNCH_AGENT_LABEL: &str = "com.petmanager.status-bridge";
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
@@ -4922,21 +4965,18 @@ fn detect_local_outgoing_ip(peer_hint: Option<&str>) -> Option<String> {
         } else {
             format!("{}:53", probe)
         };
-        let socket = match UdpSocket::bind("0.0.0.0:0") {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if socket.connect(&target).is_err() {
-            continue;
-        }
-        if let Ok(addr) = socket.local_addr() {
-            let ip = addr.ip().to_string();
-            if !ip.starts_with("127.") && ip != "0.0.0.0" {
-                return Some(ip);
-            }
+        if let Some(ip) = local_ipv4_for_route(&target) {
+            return Some(ip);
         }
     }
     None
+}
+
+fn local_ipv4_for_route(target: impl std::net::ToSocketAddrs) -> Option<String> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect(target).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
 }
 
 fn resolve_audio_bridge_pc_ip(
@@ -6259,8 +6299,14 @@ fn ensure_bridge_runtime_blocking(
         .map_err(|_| "Bridge 生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
     let force_restart = input.unwrap_or_default().force_restart;
     let lifecycle_started = Instant::now();
-    let _profile_gate = bridge_profile_write_gate().lock().map_err(|_| "profile update unavailable".to_string())?;
     let config_path = get_bridge_profile_path()?;
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = get_home_dir() {
+        if let Err(error) = legacy_bridge_agent::retire(&home, &config_path) {
+            eprintln!("[bridge-runtime] legacy login item cleanup: {error}");
+        }
+    }
+    let _profile_gate = bridge_profile_write_gate().lock().map_err(|_| "profile update unavailable".to_string())?;
     let raw_profile = read_bridge_profile(&config_path)?.unwrap_or_default();
     // Check if the profile was explicitly saved (has a real desktop_device_id),
     // not just filled in by defaults.
@@ -6323,20 +6369,12 @@ fn ensure_bridge_runtime_blocking(
     let bridge_assets = resolve_bridge_assets(&app_handle)?;
     let node_path = resolve_node_path(&app_handle)?;
 
-    // Best-effort: write the launch script for manual debugging; don't block
-    // bridge startup if this fails (e.g. macOS permission issues).
-    let _ = write_launch_script(
-        &runtime_paths.launch_script_path,
-        &runtime_paths.log_path,
-        &profile,
-        &bridge_assets,
-        &node_path,
-    );
+    #[cfg(windows)]
     let auto_start_installed =
         install_bridge_autostart(&runtime_paths, &profile, &bridge_assets, &node_path)
             .unwrap_or(false);
-
-    stop_bridge_launch_agent(&runtime_paths);
+    #[cfg(not(windows))]
+    let auto_start_installed = false;
 
     if force_restart {
         stop_managed_bridge(&runtime_paths.pid_path);
@@ -6446,8 +6484,6 @@ fn stop_bridge_runtime(
         .unwrap_or(false);
     let pid_before = read_pid(&runtime_paths.pid_path);
     let running_before = probe_bridge_running(DEFAULT_BRIDGE_PORT);
-
-    stop_bridge_launch_agent(&runtime_paths);
 
     if pid_before.is_some() {
         stop_managed_bridge(&runtime_paths.pid_path);
@@ -9604,7 +9640,11 @@ fn prepare_p4_appearance_by_id(
             .join(appearance_id);
         dir
     };
-    usb_serial::prepare_p4_appearance(&appearance_dir, &app_local_data_dir)
+    usb_serial::prepare_p4_appearance_from_source(
+        &appearance_dir,
+        &app_local_data_dir,
+        (appearance_id == "builtin-terrier").then_some(clips_dir.as_path()),
+    )
 }
 
 #[tauri::command]
@@ -13318,7 +13358,7 @@ pub fn run() {
             todos::configure(app.path().app_data_dir()?);
             auth_provider::configure(app.path().app_data_dir()?);
             shared_location::configure(app.path().app_local_data_dir()?);
-            local_widget_data::start(usb_for_auto.clone());
+            local_widget_data::start(usb_for_auto.clone(), app.path().app_local_data_dir()?);
             music_player::configure(app.path().app_data_dir()?,usb_for_auto.clone());
             component_media::configure(app.path().app_data_dir()?,usb_for_auto.clone());
             component_app::configure(app.path().app_data_dir()?,usb_for_auto.clone(),app.handle().clone());
@@ -13377,6 +13417,7 @@ pub fn run() {
             lan_agent::test_message::send_device_test_message,
             lan_agent::appearance::lan_sync_appearance,
             lan_agent::appearance::lan_read_appearance_slot,
+            lan_agent::appearance::lan_query_active_appearance,
             lan_agent::appearance::lan_sync_global_audio_cues,
             lan_agent::lan_volume_request,
             lan_agent::lan_volume_result,
@@ -13391,6 +13432,7 @@ pub fn run() {
             lan_agent::trust::lan_trust_usb,
             lan_agent::lan_agent_sessions,
             appearance_recovery_ipc::usb_reconcile_appearance_unknown,
+            appearance_recovery_ipc::usb_query_active_appearance,
             usb_recover_appearance_serial,
             usb_appearance_serial_reset_required,
             reference_image::reference_image_mount,
@@ -13640,7 +13682,6 @@ fn stop_background_runtimes_on_exit() {
     };
 
     if let Ok(runtime_paths) = resolve_bridge_runtime_paths(&config_path) {
-        stop_bridge_launch_agent(&runtime_paths);
         if read_pid(&runtime_paths.pid_path).is_some() {
             stop_managed_bridge(&runtime_paths.pid_path);
         } else if probe_bridge_running(DEFAULT_BRIDGE_PORT) {
@@ -14223,79 +14264,30 @@ fn write_launch_script(
     write_private_executable(script_path, script.as_bytes())
 }
 
+#[cfg(windows)]
 fn install_bridge_autostart(
     runtime_paths: &BridgeRuntimePaths,
     profile: &BridgeProfileFile,
     bridge_assets: &ResolvedBridgeAssets,
     node_path: &Path,
 ) -> Result<bool, String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(agent_path) = runtime_paths.launch_agent_path.as_ref() {
-            if let Some(parent) = agent_path.parent() {
-                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
-
-            let plist = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{script_path}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>WorkingDirectory</key>
-  <string>{working_dir}</string>
-  <key>StandardOutPath</key>
-  <string>{log_path}</string>
-  <key>StandardErrorPath</key>
-  <string>{log_path}</string>
-</dict>
-</plist>
-"#,
-                label = BRIDGE_LAUNCH_AGENT_LABEL,
-                script_path = runtime_paths.launch_script_path.display(),
-                working_dir = runtime_paths.config_dir.display(),
-                log_path = runtime_paths.log_path.display(),
-            );
-
-            fs::write(agent_path, plist).map_err(|error| error.to_string())?;
-            return Ok(true);
+    if let Some(agent_path) = runtime_paths.launch_agent_path.as_ref() {
+        if let Some(parent) = agent_path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-    }
 
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(agent_path) = runtime_paths.launch_agent_path.as_ref() {
-            if let Some(parent) = agent_path.parent() {
-                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
+        let launcher_path = windows_bridge_launch_script_path(runtime_paths);
+        let launcher = build_windows_bridge_launcher_script(
+            runtime_paths,
+            profile,
+            bridge_assets,
+            node_path,
+        );
+        write_powershell_script_utf8_bom(&launcher_path, &launcher)?;
 
-            let launcher_path = windows_bridge_launch_script_path(runtime_paths);
-            let launcher = build_windows_bridge_launcher_script(
-                runtime_paths,
-                profile,
-                bridge_assets,
-                node_path,
-            );
-            write_powershell_script_utf8_bom(&launcher_path, &launcher)?;
-
-            let startup_script = build_windows_bridge_startup_script(&launcher_path);
-            fs::write(agent_path, startup_script).map_err(|error| error.to_string())?;
-            return Ok(true);
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (runtime_paths, profile, bridge_assets, node_path);
+        let startup_script = build_windows_bridge_startup_script(&launcher_path);
+        fs::write(agent_path, startup_script).map_err(|error| error.to_string())?;
+        return Ok(true);
     }
 
     Ok(false)
@@ -14784,7 +14776,16 @@ fn launch_bridge_runtime(
     #[cfg(target_os = "windows")]
     let fallback_script_path = windows_bridge_launch_script_path(runtime_paths);
     #[cfg(not(target_os = "windows"))]
-    let fallback_script_path = runtime_paths.launch_script_path.clone();
+    let fallback_script_path = {
+        write_launch_script(
+            &runtime_paths.launch_script_path,
+            &runtime_paths.log_path,
+            profile,
+            bridge_assets,
+            node_path,
+        )?;
+        runtime_paths.launch_script_path.clone()
+    };
 
     let fallback_pid = start_bridge_process(
         &fallback_script_path,
@@ -14910,47 +14911,6 @@ fn build_voice_agent_env_exports(profile: &BridgeProfileFile) -> String {
 fn stop_process_on_port(port: u16) {
     for pid in find_listening_pids_on_port(port) {
         let _ = stop_process(pid);
-    }
-}
-
-fn stop_bridge_launch_agent(runtime_paths: &BridgeRuntimePaths) {
-    #[cfg(target_os = "macos")]
-    {
-        let Some(agent_path) = runtime_paths.launch_agent_path.as_ref() else {
-            return;
-        };
-        let uid = command_for_host("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    String::from_utf8(output.stdout).ok()
-                } else {
-                    None
-                }
-            })
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let Some(uid) = uid else {
-            return;
-        };
-
-        let gui_domain = format!("gui/{uid}");
-        let gui_service = format!("{gui_domain}/{BRIDGE_LAUNCH_AGENT_LABEL}");
-        let _ = command_for_host("launchctl")
-            .args(["bootout", gui_service.as_str()])
-            .status();
-        if let Some(path) = agent_path.to_str() {
-            let _ = command_for_host("launchctl")
-                .args(["bootout", gui_domain.as_str(), path])
-                .status();
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = runtime_paths;
     }
 }
 
@@ -15440,16 +15400,6 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
 }
 
 fn resolve_launch_agent_path() -> Result<Option<PathBuf>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        Ok(Some(
-            get_home_dir()?
-                .join("Library")
-                .join("LaunchAgents")
-                .join(format!("{BRIDGE_LAUNCH_AGENT_LABEL}.plist")),
-        ))
-    }
-
     #[cfg(target_os = "windows")]
     {
         let startup_dir = env::var_os("APPDATA")
@@ -15463,7 +15413,7 @@ fn resolve_launch_agent_path() -> Result<Option<PathBuf>, String> {
         Ok(Some(startup_dir.join(BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME)))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(windows))]
     {
         Ok(None)
     }
@@ -16190,16 +16140,27 @@ mod tests {
     }
 
     #[test]
+    fn wifi_voice_with_cards_keeps_the_selected_session_when_codex_is_frontmost() {
+        let target = P4SessionBinding {
+            agent_id: "codex".into(), session_id: "device-card".into(), ..Default::default()
+        };
+        assert!(!voice_needs_current_composer(&target, true, false, true));
+        assert!(!voice_needs_current_composer(&target, false, false, true));
+        assert!(voice_needs_current_composer(&target, true, true, true));
+        assert!(voice_needs_current_composer(&target, true, false, false));
+    }
+
+    #[test]
     fn queued_display_without_session_id_uses_validated_current_composer() {
         let mut target = P4SessionBinding { agent_id: "codex".into(), ..Default::default() };
-        assert!(voice_needs_current_composer(&target, false, false));
+        assert!(voice_needs_current_composer(&target, false, false, false));
         assert!(!device_voice_bound_target_is_addressable(false, &target));
         target.session_id = "known-session".into();
-        assert!(voice_needs_current_composer(&target, false, false));
+        assert!(voice_needs_current_composer(&target, false, false, false));
         assert!(!device_voice_bound_target_is_addressable(false, &target)); // no verified title
         target.agent_id = "openclaw".into();
         target.session_id.clear();
-        assert!(!voice_needs_current_composer(&target, false, false));
+        assert!(!voice_needs_current_composer(&target, false, false, false));
     }
 
     #[test]

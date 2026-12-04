@@ -1,6 +1,7 @@
 #include "hachi_runtime.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if HACHI_STACK_ENABLED && defined(ESP_PLATFORM)
@@ -54,7 +55,7 @@ static const uint8_t *read_name(const uint8_t **p, const uint8_t *end, uint32_t 
 }
 
 static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canvas,
-    bool *host_services, bool *audio, bool *network, bool *frame_continuation, bool *sprite_stack, bool *terrain, bool *world, bool *half_resolution_world, bool *scene) {
+    bool *host_services, bool *audio, bool *network, bool *frame_continuation, bool *sprite_stack, bool *terrain, bool *world, bool *half_resolution_world, bool *scene, bool *credentials) {
     static const uint8_t header[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
     if (size < sizeof(header) || size > HACHI_MAX_MODULE ||
         memcmp(bytes, header, sizeof(header)) != 0) return false;
@@ -67,6 +68,7 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
         "canvas640", "text", "rect", "blit", "sprite", "tone", "load", "save", "media_cmd",
         "clock_read", "uv_read", "random_u32",
         "sample",
+        "credential_write", "credential_read", "credential_erase",
 #if HACHI_NETWORK_ENABLED
         "service_submit", "service_poll", "service_read", "service_release",
 #endif
@@ -140,12 +142,12 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
     }
     bool native = (imports_seen & 1u) != 0;
     bool has_audio = (imports_seen & (1u << 12)) != 0;
-    if (!has_memory || (half_resolution && !canvas) ||
-        (((imports_seen & 2u) || continuation || stack || field || canvas || expanded_scene) && !native)) return false;
+    if (!has_memory || !native || (half_resolution && !canvas)) return false;
     if (native_canvas) *native_canvas = native;
+    if (credentials) *credentials = ((imports_seen >> 13) & 7u) != 0;
     if (host_services) *host_services = ((imports_seen >> 9) & 7u) != 0;
     if (audio) *audio = has_audio;
-    if (network) *network = HACHI_NETWORK_ENABLED && ((imports_seen >> 13) & 15u) != 0;
+    if (network) *network = HACHI_NETWORK_ENABLED && ((imports_seen >> 16) & 15u) != 0;
     if (frame_continuation) *frame_continuation = continuation;
     if (sprite_stack) *sprite_stack = stack;
     if (terrain) *terrain = field;
@@ -155,10 +157,13 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
     return true;
 }
 
-bool hachi_module_host_profile(const uint8_t *bytes,size_t size,bool *native,bool *host,bool *audio){return module_profiles(bytes,size,native,host,audio,NULL,NULL,NULL,NULL,NULL,NULL,NULL);}
-bool hachi_module_network_profile(const uint8_t *bytes,size_t size,bool *network){return module_profiles(bytes,size,NULL,NULL,NULL,network,NULL,NULL,NULL,NULL,NULL,NULL);}
+bool hachi_module_host_profile(const uint8_t *bytes,size_t size,bool *native,bool *host,bool *audio){return module_profiles(bytes,size,native,host,audio,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);}
+bool hachi_module_network_profile(const uint8_t *bytes,size_t size,bool *network){return module_profiles(bytes,size,NULL,NULL,NULL,network,NULL,NULL,NULL,NULL,NULL,NULL,NULL);}
+bool hachi_module_credentials_profile(const uint8_t *module, size_t size, bool *uses) {
+    return module_profiles(module, size, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, uses);
+}
 bool hachi_module_stack_profile(const uint8_t *bytes, size_t size, bool *stack, bool *terrain, bool *world, bool *scene) {
-    return module_profiles(bytes, size, NULL, NULL, NULL, NULL, NULL, stack, terrain, world, NULL, scene);
+    return module_profiles(bytes, size, NULL, NULL, NULL, NULL, NULL, stack, terrain, world, NULL, scene, NULL);
 }
 bool hachi_module_profile(const uint8_t *bytes, size_t size, bool *native_canvas) {
     return hachi_module_host_profile(bytes, size, native_canvas, NULL, NULL);
@@ -176,6 +181,7 @@ static void clear_screen(hachi_runtime_t *rt) {
 
 static bool region(hachi_runtime_t *rt, wasm_exec_env_t env, int x, int y,
                    int w, int h, region_t *box) {
+    if (rt->inbox_callback) return false;
     if (++rt->operations > 128) {
         wasm_runtime_set_exception(wasm_runtime_get_module_inst(env), "drawing operation limit");
         return false;
@@ -258,8 +264,8 @@ static int32_t stack_draw(wasm_exec_env_t env, uint32_t offset) {
     hachi_stack_scene_t scene;
     memcpy(&scene, wire, sizeof(scene));
     if (!scene.count || scene.count > HACHI_STACK_OBJECTS ||
-        !scene.width || scene.width > 160 || !scene.height || scene.height > 120 ||
-        !scene.pixel_scale || scene.pixel_scale > 4) return -1;
+        !scene.pixel_scale || scene.pixel_scale > 4 || !scene.width || !scene.height ||
+        scene.width > HACHI_NATIVE_W / scene.pixel_scale || scene.height > HACHI_NATIVE_H / scene.pixel_scale) return -1;
 
     hachi_stack_object_t objects[HACHI_STACK_OBJECTS];
     if (!read_objects(module, scene.instances, scene.count, HACHI_STACK_OBJECTS, objects)) return -1;
@@ -282,7 +288,7 @@ static int32_t terrain_draw(wasm_exec_env_t env, uint32_t offset) {
     const uint8_t *planes = stack_memory(module, scene.planes, HACHI_TERRAIN_BYTES);
     const uint8_t *palette = stack_memory(module, scene.palette, HACHI_TERRAIN_COLORS * 3);
     if (!planes || !palette) return -1;
-    if (!rt->terrain_context) rt->terrain_context = pet_terrain_create(false);
+    if (!rt->terrain_context) rt->terrain_context = pet_terrain_create_native();
     if (!rt->terrain_context) return -3;
     region_t box;
     if (!region(rt, env, 0, 0, HACHI_NATIVE_W, HACHI_NATIVE_H, &box)) return -1;
@@ -303,13 +309,12 @@ static int32_t world_draw(wasm_exec_env_t env, uint32_t offset) {
     const uint8_t *palette = stack_memory(module, scene.terrain.palette, HACHI_TERRAIN_COLORS * 3);
     hachi_stack_object_t objects[HACHI_STACK_OBJECTS];
     if (!planes || !palette || !read_objects(module, scene.instances, scene.count, HACHI_STACK_OBJECTS, objects)) return -1;
-    void **context = rt->half_resolution_world ? &rt->world_160_context : &rt->terrain_context;
-    if (!*context) *context = pet_terrain_create(rt->half_resolution_world);
-    if (!*context) return -3;
+    if (!rt->terrain_context) rt->terrain_context = pet_terrain_create_native();
+    if (!rt->terrain_context) return -3;
     region_t box;
     if (!region(rt, env, 0, 0, HACHI_NATIVE_W, HACHI_NATIVE_H, &box)) return -1;
     uint32_t timing[3];
-    int result = pet_world_render(*context, &scene.terrain, planes, palette,
+    int result = pet_world_render(rt->terrain_context, &scene.terrain, planes, palette,
                                   objects, scene.count, rt->screen, timing);
 #if defined(ESP_PLATFORM)
     if (result == 0) {
@@ -321,7 +326,7 @@ static int32_t world_draw(wasm_exec_env_t env, uint32_t offset) {
 
 static int32_t scene_draw(wasm_exec_env_t env, uint32_t offset, uint32_t width, uint32_t height) {
     if (!((width == 160 && height == 120) || (width == 240 && height == 180) ||
-          (width == 320 && height == 240))) return -1;
+          (width == 320 && height == 240) || (width == HACHI_NATIVE_W && height == HACHI_NATIVE_H))) return -1;
     hachi_runtime_t *rt = wasm_runtime_get_user_data(env);
     if (!rt->drawing_frame || rt->width != HACHI_NATIVE_W || rt->stack_drawn || rt->terrain_drawn)
         return -2;
@@ -360,12 +365,12 @@ static int32_t scene_draw(wasm_exec_env_t env, uint32_t offset, uint32_t width, 
     }
     hachi_stack_object_t objects[HACHI_SCENE_MAX_STACKS];
     if (!read_objects(module, scene.instances, scene.count, HACHI_SCENE_MAX_STACKS, objects)) return -1;
-    if (!rt->scene_context) rt->scene_context = pet_terrain_create(true);
-    if (!rt->scene_context) return -3;
+    if (!rt->terrain_context) rt->terrain_context = pet_terrain_create_native();
+    if (!rt->terrain_context) return -3;
     region_t box;
     if (!region(rt, env, 0, 0, HACHI_NATIVE_W, HACHI_NATIVE_H, &box)) return -1;
     uint32_t timing[3];
-    int result = pet_scene_render(rt->scene_context, &scene, &assets, objects, rt->screen, timing, width);
+    int result = pet_scene_render(rt->terrain_context, &scene, &assets, objects, rt->screen, timing, HACHI_NATIVE_W);
 #if defined(ESP_PLATFORM)
     if (result == 0) {
         for (size_t i = 0; i < 3; ++i) atomic_store_explicit(&world_us[i], timing[i], memory_order_relaxed);
@@ -476,8 +481,8 @@ static void text(wasm_exec_env_t env, int32_t x, int32_t y, int32_t px,
                  int32_t rgb, uint32_t address, uint32_t length) {
     hachi_runtime_t *rt = wasm_runtime_get_user_data(env);
     wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
-    if (!rt->drawing_frame || rt->width != HACHI_NATIVE_W || px < 12 || px > 48 ||
-        x < 0 || x >= rt->width || y < 0 || y >= rt->height ||
+    if (!rt->drawing_frame || px < 12 || px > 48 ||
+        x < 0 || x >= HACHI_NATIVE_W || y < 0 || y >= HACHI_NATIVE_H ||
         !length || length > HACHI_TEXT_BYTES ||
         !wasm_runtime_validate_app_addr(inst, address, length)) goto invalid;
     const uint8_t *source = wasm_runtime_addr_app_to_native(inst, address);
@@ -554,14 +559,14 @@ static int32_t read_snapshot(wasm_exec_env_t env, int kind, uint32_t offset) {
         wasm_runtime_set_exception(inst, "invalid host snapshot call");
         return HACHI_HOST_UNAVAILABLE;
     }
-    int status = rt->host_read && kind >= HACHI_HOST_LOCAL && kind <= HACHI_HOST_AGENT_USAGE
+    int status = rt->host_read && kind >= HACHI_HOST_LOCAL && kind <= HACHI_HOST_WEATHER
         ? rt->host_read(kind, &snapshot) : HACHI_HOST_UNAVAILABLE;
     memcpy(wasm_runtime_addr_app_to_native(inst, offset), &snapshot, sizeof(snapshot));
     return status;
 }
 
 static int32_t clock_read(wasm_exec_env_t env, int32_t kind, uint32_t offset) {
-    return read_snapshot(env, kind == HACHI_HOST_LOCAL || kind == HACHI_HOST_MONOTONIC || kind == HACHI_HOST_AGENT_USAGE ? kind : -1,
+    return read_snapshot(env, kind == HACHI_HOST_LOCAL || kind == HACHI_HOST_MONOTONIC || kind == HACHI_HOST_AGENT_USAGE || kind == HACHI_HOST_WEATHER ? kind : -1,
                          offset);
 }
 
@@ -574,31 +579,92 @@ static uint32_t random_u32(wasm_exec_env_t env) {
     return rt->host_random ? rt->host_random() : 0;
 }
 
-#if HACHI_NETWORK_ENABLED
-static bool service_range(wasm_exec_env_t env,uint32_t offset,uint32_t n){
- if(!n)return false;
- wasm_module_inst_t instance=wasm_runtime_get_module_inst(env);
- if(wasm_runtime_validate_app_addr(instance,offset,n))return true;
- /* Invalid buffers are recoverable service errors, not guest execution traps. */
- wasm_runtime_clear_exception(instance);return false;
+static bool guest_range(wasm_exec_env_t env, uint32_t offset, uint32_t size) {
+    if (!size) return false;
+    wasm_module_inst_t instance = wasm_runtime_get_module_inst(env);
+    if (wasm_runtime_validate_app_addr(instance, offset, size)) return true;
+    /* Let the guest handle the ABI error for an invalid buffer. */
+    wasm_runtime_clear_exception(instance);
+    return false;
 }
+#if HACHI_NETWORK_ENABLED
 static int32_t service_submit(wasm_exec_env_t env,uint32_t offset,uint32_t n){
- hachi_runtime_t *rt=wasm_runtime_get_user_data(env);if(n>8192||!service_range(env,offset,n)||++rt->service_calls>8)return -3;
+ hachi_runtime_t *rt=wasm_runtime_get_user_data(env);if(n>8192||!guest_range(env,offset,n)||++rt->service_calls>8)return -3;
  return rt->service?rt->service(rt->service_context,1,wasm_runtime_addr_app_to_native(rt->instance,offset),n,NULL,0):-1;
 }
 static int32_t service_poll(wasm_exec_env_t env,uint32_t offset,uint32_t n){
- hachi_runtime_t *rt=wasm_runtime_get_user_data(env);if(n>512||!service_range(env,offset,n)||++rt->service_calls>8)return -3;
+ hachi_runtime_t *rt=wasm_runtime_get_user_data(env);if(n>512||!guest_range(env,offset,n)||++rt->service_calls>8)return -3;
  return rt->service?rt->service(rt->service_context,2,NULL,0,wasm_runtime_addr_app_to_native(rt->instance,offset),n):-1;
 }
 static int32_t service_read(wasm_exec_env_t env,uint32_t handle,uint32_t at,uint32_t offset,uint32_t n){
- hachi_runtime_t *rt=wasm_runtime_get_user_data(env);if(n>4096||!service_range(env,offset,n)||++rt->service_calls>8)return -3;
+ hachi_runtime_t *rt=wasm_runtime_get_user_data(env);if(n>4096||!guest_range(env,offset,n)||++rt->service_calls>8)return -3;
  uint32_t input[2]={handle,at};return rt->service?rt->service(rt->service_context,3,input,sizeof input,wasm_runtime_addr_app_to_native(rt->instance,offset),n):-1;
 }
 static int32_t service_release(wasm_exec_env_t env,uint32_t handle){hachi_runtime_t *rt=wasm_runtime_get_user_data(env);if(++rt->service_calls>8)return -3;return rt->service?rt->service(rt->service_context,4,&handle,sizeof handle,NULL,0):-1;}
 
 #endif
 
+/* Install checks and desktop previews get private scratch slots on first write. */
+struct hachi_preview_vault {
+    uint16_t lengths[HACHI_CREDENTIAL_SLOTS];
+    uint8_t bytes[HACHI_CREDENTIAL_SLOTS][HACHI_CREDENTIAL_BYTES];
+};
+
+static void clear_bytes(void *buffer, size_t size) {
+    volatile uint8_t *p = buffer;
+    while (size--) *p++ = 0;
+}
+
+static int preview_credential(hachi_runtime_t *rt, hachi_credential_op_t op, unsigned slot,
+                              void *buffer, size_t size) {
+    struct hachi_preview_vault *v = rt->preview_vault;
+    if (op == HACHI_CREDENTIAL_WRITE && !v) {
+        v = rt->preview_vault = calloc(1, sizeof(*v));
+        if (!v) return -3;
+    }
+    if (op == HACHI_CREDENTIAL_READ) {
+        if (!v || !v->lengths[slot]) return -1;
+        if (size < v->lengths[slot]) return -2;
+        memcpy(buffer, v->bytes[slot], v->lengths[slot]);
+        return v->lengths[slot];
+    }
+    if (v) {
+        clear_bytes(v->bytes[slot], v->lengths[slot]);
+        if (op == HACHI_CREDENTIAL_WRITE) memcpy(v->bytes[slot], buffer, size);
+        v->lengths[slot] = (uint16_t)size;
+    }
+    return 0;
+}
+
+static int32_t credential_call(wasm_exec_env_t env, hachi_credential_op_t op, uint32_t slot,
+                               uint32_t offset, uint32_t size) {
+    hachi_runtime_t *rt = wasm_runtime_get_user_data(env);
+    if (rt->credential_calls >= HACHI_CREDENTIAL_CALLS) return -3;
+    ++rt->credential_calls;
+    if (slot >= HACHI_CREDENTIAL_SLOTS) return -2;
+    void *buffer = NULL;
+    if (op != HACHI_CREDENTIAL_ERASE) {
+        if (size > HACHI_CREDENTIAL_BYTES || !guest_range(env, offset, size)) return -2;
+        buffer = wasm_runtime_addr_app_to_native(rt->instance, offset);
+    }
+    return rt->credential ? rt->credential(rt->credential_context, op, slot, buffer, size) :
+                            preview_credential(rt, op, slot, buffer, size);
+}
+
+static int32_t credential_write(wasm_exec_env_t env, uint32_t slot, uint32_t offset, uint32_t size) {
+    return credential_call(env, HACHI_CREDENTIAL_WRITE, slot, offset, size);
+}
+static int32_t credential_read(wasm_exec_env_t env, uint32_t slot, uint32_t offset, uint32_t size) {
+    return credential_call(env, HACHI_CREDENTIAL_READ, slot, offset, size);
+}
+static int32_t credential_erase(wasm_exec_env_t env, uint32_t slot) {
+    return credential_call(env, HACHI_CREDENTIAL_ERASE, slot, 0, 0);
+}
+
 static NativeSymbol imports[] = {
+    {"credential_write", (void *)credential_write, "(iii)i", NULL},
+    {"credential_read", (void *)credential_read, "(iii)i", NULL},
+    {"credential_erase", (void *)credential_erase, "(i)i", NULL},
     {"canvas640", (void *)canvas640, "()", NULL},
     {"text", (void *)text, "(iiiiii)", NULL},
     {"rect", (void *)rect, "(iiiii)", NULL},
@@ -690,7 +756,7 @@ static wasm_function_inst_t entry(hachi_runtime_t *rt, const char *name, uint32_
 
 static bool run(hachi_runtime_t *rt, wasm_function_inst_t fn, uint32_t count, uint32_t *args) {
     hachi_saves_t original = *rt->saves;
-    rt->tone_count = rt->operations = rt->area = rt->writes = rt->service_calls = 0;
+    rt->tone_count = rt->operations = rt->area = rt->writes = rt->service_calls = rt->credential_calls = 0;
     rt->media_command = 0;
     rt->sample_index = rt->music_index = HACHI_SAMPLE_NONE;
 #if HACHI_STACK_ENABLED
@@ -719,15 +785,23 @@ bool hachi_open_host(hachi_runtime_t *rt, uint8_t *wasm, uint32_t size, uint16_t
 bool hachi_open_services(hachi_runtime_t *rt, uint8_t *wasm, uint32_t size, uint16_t *screen,
                      size_t screen_pixels, hachi_saves_t *saves, hachi_host_read_fn read,
                      uint32_t (*random)(void),hachi_service_fn service,void *context, char *error, size_t error_size) {
-    *rt = (hachi_runtime_t){.service=service,.service_context=context,.host_read = read, .host_random = random, .screen = screen, .saves = saves};
-    bool native;
-    if (!module_profiles(wasm, size, &native, NULL, NULL, NULL, &rt->frame_continuation, NULL, NULL, NULL,
-                         &rt->half_resolution_world, NULL)) {
+    return hachi_open_bound(rt, wasm, size, screen, screen_pixels, saves, read, random,
+                            service, context, NULL, NULL, error, error_size);
+}
+
+bool hachi_open_bound(hachi_runtime_t *rt, uint8_t *wasm, uint32_t size, uint16_t *screen,
+                      size_t screen_pixels, hachi_saves_t *saves, hachi_host_read_fn read,
+                      uint32_t (*random)(void), hachi_service_fn service, void *context,
+                      hachi_credential_fn credential, void *credential_context,
+                      char *error, size_t error_size) {
+    *rt = (hachi_runtime_t){.credential=credential,.credential_context=credential_context,.service=service,.service_context=context,.host_read = read, .host_random = random, .screen = screen, .saves = saves};
+    if (!module_profiles(wasm, size, NULL, NULL, NULL, NULL, &rt->frame_continuation, NULL, NULL, NULL,
+                         NULL, NULL, NULL)) {
         snprintf(error, error_size, "invalid module profile");
         return false;
     }
-    rt->width = native ? HACHI_NATIVE_W : HACHI_W;
-    rt->height = native ? HACHI_NATIVE_H : HACHI_H;
+    rt->width = HACHI_NATIVE_W;
+    rt->height = HACHI_NATIVE_H;
     if (screen_pixels < (size_t)rt->width * rt->height) {
         snprintf(error, error_size, "framebuffer too small");
         return false;
@@ -764,9 +838,11 @@ fail:
 bool hachi_event_run(hachi_runtime_t *rt, int type, int a, int b) {
     uint32_t args[] = {(uint32_t)type, (uint32_t)a, (uint32_t)b};
     /* Only completed gestures or explicit presses may request a clip. */
+    rt->inbox_callback = type == 7 || type == 8;
     rt->sample_event = type == 1 || type == 3 || type == 4;
     bool ok = run(rt, rt->event, 3, args);
     rt->sample_event = false;
+    rt->inbox_callback = false;
     return ok;
 }
 
@@ -790,11 +866,13 @@ bool hachi_frame_run(hachi_runtime_t *rt, int elapsed_ms) {
 }
 
 void hachi_close(hachi_runtime_t *rt) {
+    if (rt->preview_vault) {
+        clear_bytes(rt->preview_vault, sizeof(*rt->preview_vault));
+        free(rt->preview_vault);
+    }
 #if HACHI_STACK_ENABLED
     pet_stack_destroy(rt->stack_context);
     pet_terrain_destroy(rt->terrain_context);
-    pet_terrain_destroy(rt->world_160_context);
-    pet_terrain_destroy(rt->scene_context);
 #endif
     if (rt->env) wasm_runtime_destroy_exec_env(rt->env);
     if (rt->instance) wasm_runtime_deinstantiate(rt->instance);
@@ -804,7 +882,7 @@ void hachi_close(hachi_runtime_t *rt) {
 
 uint32_t hachi_screen_hash(const uint16_t *screen) {
     uint32_t hash = 2166136261u;
-    for (int i = 0; i < HACHI_W * HACHI_H; ++i) {
+    for (int i = 0; i < HACHI_NATIVE_W * HACHI_NATIVE_H; ++i) {
         hash = (hash ^ (screen[i] & 255u)) * 16777619u;
         hash = (hash ^ (screen[i] >> 8)) * 16777619u;
     }

@@ -31,7 +31,8 @@ test('form source mirrors exactly; UI exposes physical controls and discards hid
   const source=fs.readFileSync(new URL('./app-form.js',import.meta.url),'utf8');
   // The mechanical mirror changes only the module suffix, as with the other
   // shared modules; every executable body must remain byte-for-byte identical.
-  assert.equal(source.replaceAll('./form-v1-core.js','./form-v1-core.mjs').replaceAll('./form-v2-core.js','./form-v2-core.mjs').replaceAll('./form-v3-core.js','./form-v3-core.mjs'),fs.readFileSync(new URL('../../skills/petui/scripts/app-form.mjs',import.meta.url),'utf8'));
+  const normalized = source.replace(/^(import .+ from '\.\/[\w-]+)\.js';$/gm, "$1.mjs';");
+  assert.equal(normalized, fs.readFileSync(new URL('../../skills/petui/scripts/app-form.mjs',import.meta.url),'utf8'));
   const ui=fs.readFileSync(new URL('./AppSurface.jsx',import.meta.url),'utf8');
   assert.ok(ui.includes('表单实体按键预览'));assert.ok(ui.includes('p.editingContext!==editingContext'));
   assert.ok(ui.includes('if(document.hidden)discard()'));

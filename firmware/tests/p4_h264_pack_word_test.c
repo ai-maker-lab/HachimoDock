@@ -12,7 +12,16 @@ static bool counted_pack(uint8_t *out,const uint8_t *y,const uint8_t *uv){
  attempts++;bool ok=pet_h264_pack8_word_io(out,y,uv);successes+=ok;return ok;
 }
 #if PET_P4_H264_PACK_WORD_IO
-#define pet_h264_pack8_word_io counted_pack
+static bool counted_alignment(const uint8_t *out, const uint8_t *y, const uint8_t *uv) {
+  attempts++;
+  return pet_h264_pack_row_is_aligned(out, y, uv);
+}
+static void counted_aligned(uint8_t *out, const uint8_t *y, const uint8_t *uv) {
+  successes++;
+  pet_h264_pack8_aligned(out, y, uv);
+}
+#define pet_h264_pack_row_is_aligned counted_alignment
+#define pet_h264_pack8_aligned counted_aligned
 #endif
 /* ACTUAL_ROW_KERNEL */
 static uint8_t luma[660*12+32] __attribute__((aligned(4)));
@@ -44,7 +53,7 @@ int main(void){
   independent_reference(&j,expected+offset);attempts=successes=0;
   int split=height/2;j.row_end=split;pack_h264_i420_rows(&j);j.row_begin=split;j.row_end=height;pack_h264_i420_rows(&j);
   assert(!memcmp(output,expected,sizeof(output)));
-  assert(attempts==(PET_P4_H264_PACK_WORD_IO?(unsigned)height*(width/8):0));
+  assert(attempts==(PET_P4_H264_PACK_WORD_IO?(unsigned)height:0));
   unsigned aligned=0;
   for(int row=0;row<height;row++){
    const uint8_t *y=j.plane_y+(size_t)row*stride,*uv=((row&1)?j.plane_v:j.plane_u)+(size_t)(row/2)*(stride/2);

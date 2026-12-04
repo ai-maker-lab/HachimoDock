@@ -1,6 +1,6 @@
 # PC 客户端 / Desktop client
 
-当前源码版本以 `pc/package.json` 为准（当前 **0.1.261**），当前公开发布与配套固件版本以根目录 [latest-release.json](../latest-release.json) 为准（**0.1.260** / **0.7.121-p4-r310**）。`main` 可包含安装包发布后的修正；正式安装包见 [GitHub Releases](https://github.com/ai-maker-lab/HachimoDock/releases/latest)。公开构建不提供服务 Key，运行时凭据由用户在 API 配置中保存。
+桌面源码版本见 [package.json](package.json)，公开安装包和配套固件版本见[发布清单](../latest-release.json)。`main` 可包含安装包发布后的修正；正式安装包见 [GitHub Releases](https://github.com/ai-maker-lab/HachimoDock/releases/latest)。公开构建不提供服务 Key，运行时凭据由用户在 API 配置中保存。
 
 Pet Manager 用于连接设备、管理形象和组件，以及将 Agent 状态与语音输入同步到桌面小屏。支持 macOS arm64 与 Windows x64。
 

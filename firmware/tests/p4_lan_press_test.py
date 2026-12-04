@@ -74,6 +74,13 @@ def test_component_descriptors_reuse_usb_build_and_storage_limits():
     assert "pet_p4_add_bundle_capabilities(capabilities)" in full
     assert "pet_p4_add_component_capabilities(caps)" in report and "pet_p4_add_bundle_capabilities(caps)" in report
     assert "full ? LAN_MAX_BODY - 2 : 1024" in report
+    # Local storage is a network-host capability in the full install descriptor.
+    # Keep the legacy compact reply size and hardware-ready secure guarantee.
+    assert "widgetLocalCredentials" not in compact
+    assert re.search(r'#if PET_COMPONENT_NETWORK_ENABLED\s+cJSON_AddStringToObject\(capabilities, '
+                     r'"widgetLocalCredentials", "component-credentials-local-v1"\);\s+#endif', full)
+    assert re.search(r'if \(pet_net_device_storage_ready\(\)\) \{\s+cJSON_AddStringToObject\(capabilities, '
+                     r'"widgetComponentCredentials", "component-credentials-secure-v1"\);', compact)
     for key, limit in [("widgetWasmMaxBytes", "HACHI_MAX_MODULE"), ("widgetWasmMemoryPages", "HACHI_MAX_MEMORY_PAGES"),
                        ("widgetTransferChunkBytes", "PET_P4_WIDGET_CHUNK_BYTES"), ("widgetTransferMaxFiles", "WIDGET_TRANSFER_FILES_MAX"),
                        ("widgetTransferMaxBytes", "WIDGET_TRANSFER_BYTES_MAX"), ("widgetWasmAudioMaxBytes", "PET_CEXT_SPEECH_MAX_BYTES")]:

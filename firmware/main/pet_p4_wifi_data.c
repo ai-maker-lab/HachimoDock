@@ -1,6 +1,6 @@
 #include "pet_p4_wifi_data.h"
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -152,7 +152,7 @@ static bool feed_current(void *ctx) {
   portENTER_CRITICAL(&lock);
   bool current = visible == SOURCE_FEED && visible_generation == run->generation;
   portEXIT_CRITICAL(&lock);
-  return current && pet_device_wifi_online() &&
+  return current && pet_live_feed_online() &&
     (!run->feed->private.kind || run->credential_epoch == pet_private_storage_epoch());
 }
 
@@ -435,11 +435,10 @@ static void wifi_data_worker(void *unused) {
     /* A user refresh respects a short minimum interval and failure backoff. */
     if (manual && !job->failures && job->due > now + MANUAL_INTERVAL_MS)
       job->due = now + MANUAL_INTERVAL_MS;
-    uint64_t utc, age;
-    int32_t offset;
-    if (now < job->due || (source == SOURCE_FEED && now < next_feed_attempt) || !pet_device_wifi_online()
-        || !pet_wifi_clock_read(now, &utc, &offset, &age) || age > 86400000ULL
-        || time(NULL) < MIN_TLS_EPOCH) continue;
+    uint64_t utc;
+    if (now < job->due || (source == SOURCE_FEED && now < next_feed_attempt) ||
+        !(source == SOURCE_FEED ? pet_live_feed_online() : pet_device_wifi_online())
+        || !pet_live_feed_clock(now, &utc)) continue;
     if (source == SOURCE_FEED) {
       if (!feed_current(&run)) continue;
       next_feed_attempt = now + MANUAL_INTERVAL_MS;

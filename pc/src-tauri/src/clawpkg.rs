@@ -47,8 +47,26 @@ impl ComponentSyncRequirements {
         if runtime["media"]["source"] == "audio.player" {
             result.blocked_reason = Some(LEGACY_AUDIO_SYNC_BLOCK);
         }
+        if runtime.get("hachiCredentials").is_some() {
+            result.usb_capabilities.insert("widgetCredentialStore", HACHI_CREDENTIAL_STORE);
+        }
         if runtime.get("hachiNetwork").is_some() {
             result.usb_capabilities.insert("widgetWasmNetwork", crate::component_network::PROFILE);
+            if runtime["hachiNetwork"]["backgroundInbox"] == true {
+                result.usb_capabilities.insert("widgetBackgroundInbox", "component-inbox-v1");
+            }
+            if runtime["hachiNetwork"]["sealedMessages"] == true {
+                result.usb_capabilities.insert("widgetSealedMessages", "component-box-v1");
+            }
+            if runtime["hachiNetwork"].get("localCredentials").is_some() {
+                result.usb_capabilities.insert("widgetLocalCredentials", crate::component_network::LOCAL_CREDENTIAL_PROFILE);
+            }
+            if runtime["hachiNetwork"].get("sessionCredentials").is_some() {
+                result.usb_capabilities.insert("widgetSessionCredentials", "component-credentials-boot-v1");
+            }
+            if runtime["hachiNetwork"].get("wss").is_some() {
+                result.usb_capabilities.insert("widgetWasmWss", crate::component_network::WSS_PROFILE);
+            }
             if runtime["hachiNetwork"].get("credentials").is_some() {
                 result.usb_capabilities.insert("widgetComponentCredentials", crate::component_network::CREDENTIAL_PROFILE);
             }
@@ -58,6 +76,7 @@ impl ComponentSyncRequirements {
         for profile in HACHI_RENDER_PROFILES {
             if runtime[profile.declaration] == profile.version {
                 result.usb_capabilities.insert(profile.capability, profile.version);
+                result.usb_capabilities.insert("widgetWasmRaster", HACHI_NATIVE_CANVAS);
             }
         }
         if runtime["hachiAudio"] == crate::wasm_audio::PROFILE {
@@ -124,7 +143,10 @@ impl ComponentSyncRequirements {
         if missing.is_empty() {
             Ok(())
         } else {
-            Err(format!("当前设备未声明组件所需能力：{}。请检查实际固件版本和设备握手。", missing.join("、")))
+            let missing_storage = ["widgetCredentialStore", "widgetLocalCredentials", "widgetComponentCredentials", "widgetSessionCredentials"]
+                .iter().any(|&key| self.usb_capabilities.get(key).is_some_and(|&v| capabilities[key] != v));
+            let hint = if missing_storage { "请升级设备固件。" } else { "请检查实际固件版本和设备握手。" };
+            Err(format!("当前设备未声明组件所需能力：{}。{hint}", missing.join("、")))
         }
     }
 
@@ -2481,6 +2503,8 @@ fn validate_clawpkg_collected(
 
 pub(crate) const HACHI_MAX_MODULE_BYTES: usize = 192 * 1024;
 pub(crate) const HACHI_NATIVE_CANVAS: &str = "640x480-v1";
+pub(crate) const HACHI_CREDENTIAL_STORE: &str = "component-vault-v1";
+const VAULT_IMPORTS: [&[u8]; 3] = [b"credential_write", b"credential_read", b"credential_erase"];
 pub(crate) const HACHI_HOST_PROFILE: &str = "hachi-host-v1";
 #[derive(Clone, Copy)]
 pub(crate) struct WasmRenderProfile {
@@ -2536,11 +2560,28 @@ pub(crate) fn wasm_profile_details(bytes: &[u8]) -> Option<(bool, bool, u8, bool
           imports.contains(b"sample".as_slice())))
 }
 
+// Vault imports accept only the published i32 signatures. Resolve their actual
+// type indices so an unused or differently typed import cannot impersonate the ABI.
+fn vault_signature(mut types: &[u8], index: u32, name: &[u8]) -> Option<()> {
+    if index >= wasm_u32(&mut types)? { return None; }
+    for entry in 0..=index {
+        types = types.strip_prefix(&[0x60])?;
+        let params = wasm_name(&mut types)?;
+        let results = wasm_name(&mut types)?;
+        if entry == index {
+            let expected: &[u8] = if name == b"credential_erase" { &[0x7f] } else { &[0x7f; 3] };
+            return (params == expected && results == [0x7f]).then_some(());
+        }
+    }
+    None
+}
+
 fn wasm_imports(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>)> {
     if bytes.len() > HACHI_MAX_MODULE_BYTES { return None; }
     let mut cursor = bytes.strip_prefix(b"\0asm\x01\0\0\0")?;
     let mut pages = None;
     let mut saw_imports = false;
+    let mut types = &[][..];
     let mut imports = std::collections::HashSet::new();
     while let Some((&id, rest)) = cursor.split_first() {
         cursor = rest;
@@ -2548,16 +2589,18 @@ fn wasm_imports(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>)> 
         let mut section = cursor.get(..size)?;
         cursor = &cursor[size..];
         match id {
+            1 => types = section,
             8 => return None,
             2 => {
                 let count = wasm_u32(&mut section)?;
-                if saw_imports || count > 21 { return None; }
+                if saw_imports || count > 21 + VAULT_IMPORTS.len() as u32 { return None; }
                 saw_imports = true;
                 for _ in 0..count {
                     if wasm_name(&mut section)? != b"hachi" { return None; }
                     let name = wasm_name(&mut section)?;
                     if !matches!(name, b"canvas640" | b"text" | b"rect" | b"blit" | b"sprite" |
                         b"tone" | b"load" | b"save" | b"media_cmd" | b"clock_read" | b"uv_read" | b"random_u32" | b"sample" | b"service_submit" | b"service_poll" | b"service_read" | b"service_release")
+                        && !VAULT_IMPORTS.contains(&name)
                         && !HACHI_RENDER_PROFILES.iter().any(|profile| profile.import == name)
                     {
                         return None;
@@ -2566,7 +2609,8 @@ fn wasm_imports(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>)> 
                         return None;
                     }
                     section = section.strip_prefix(&[0])?;
-                    wasm_u32(&mut section)?;
+                    let type_index = wasm_u32(&mut section)?;
+                    if VAULT_IMPORTS.contains(&name) { vault_signature(types, type_index, name)?; }
                 }
                 if !section.is_empty() { return None; }
             }
@@ -2581,17 +2625,10 @@ fn wasm_imports(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>)> 
             _ => {}
         }
     }
-    if !imports.contains(b"canvas640".as_slice()) && (imports.contains(b"text".as_slice())
-        || HACHI_RENDER_PROFILES.iter().any(|profile| imports.contains(profile.import))) {
+    if !imports.contains(b"canvas640".as_slice()) {
         return None;
     }
     Some((pages?, imports))
-}
-
-pub(crate) fn wasm_network_profile(bytes: &[u8]) -> Option<bool> {
-    let (_, imports) = wasm_imports(bytes)?;
-    Some([b"service_submit".as_slice(), b"service_poll", b"service_read", b"service_release"]
-        .iter().any(|name| imports.contains(name)))
 }
 
 pub(crate) fn wasm_render_profiles(bytes: &[u8]) -> Option<impl Iterator<Item = (WasmRenderProfile, bool)> + '_> {
@@ -2611,8 +2648,19 @@ pub(crate) fn validate_wasm_render_declarations(widget: &serde_json::Value, modu
     Ok(())
 }
 
-pub(crate) fn validate_network_declaration(widget: &serde_json::Value, module: Option<&[u8]>) -> Result<(), String> {
-    let used = module.and_then(wasm_network_profile).unwrap_or(false);
+pub(crate) fn validate_component_services(widget: &serde_json::Value, module: Option<&[u8]>) -> Result<(), String> {
+    crate::component_vault::validate(widget, module.is_some() || widget.get("hachiWasm").is_some())?;
+    let declared = widget.get("hachiCredentials");
+    if declared.is_some_and(|profile| profile != HACHI_CREDENTIAL_STORE) {
+        return Err("hachiCredentials 必须是 component-vault-v1".into());
+    }
+    let imports = module.map(|bytes| wasm_imports(bytes).map(|(_, names)| names)
+        .ok_or("WASM 模块或导入无效")).transpose()?.unwrap_or_default();
+    if module.is_some() && declared.is_some() != VAULT_IMPORTS.iter().any(|name| imports.contains(name)) {
+        return Err("WASM 凭据接口与 hachiCredentials 声明不匹配".into());
+    }
+    let used = [b"service_submit".as_slice(), b"service_poll", b"service_read", b"service_release"]
+        .iter().any(|name| imports.contains(name));
     match (used, widget.get("hachiNetwork")) {
         (false, None) => Ok(()),
         (true, Some(policy)) => crate::component_network::validate(policy),
@@ -2633,7 +2681,10 @@ fn decode_hachi_cover(bytes: &[u8]) -> Option<image::DynamicImage> {
 
 pub(crate) fn require_publication_cover(bytes: Option<&[u8]>) -> Result<(), String> {
     let image = decode_hachi_cover(bytes.ok_or("交付包缺少封面 pc/cover.png，请添加实际组件画面")?)
-        .ok_or("封面需为可解码的 320×240 或 640×480 PNG，且不超过 256 KiB")?;
+        .ok_or("封面需为可解码的 640×480 PNG，且不超过 256 KiB")?;
+    if image.width() != 640 || image.height() != 480 {
+        return Err("请从组件原生画面导出 640×480 PNG 封面".into());
+    }
     let tile = crate::usb_serial::center_thumb::encode(&image);
     let color = |index:u8| &tile[usize::from(index)*2..usize::from(index)*2+2];
     let first = color(tile[32] >> 4);
@@ -2682,11 +2733,11 @@ fn validate_hachiapp_files(files: &HashMap<String, Vec<u8>>, errors: &mut Vec<St
                     errors.push("WASM 画布或宿主能力声明与模块不匹配".into());
                 }
             } else {
-                errors.push("WASM 文件格式、固定内存或导入接口无效，请用当前 PetUI 工具重新构建".into());
+                errors.push("WASM 须使用 640×480 原生画布、固定内存及支持的接口，请用当前 PetUI 重新构建".into());
             }
         },
     }
-    if let Err(error) = validate_network_declaration(&widget, files.get("runtime/app.wasm").map(Vec::as_slice)) {
+    if let Err(error) = validate_component_services(&widget, files.get("runtime/app.wasm").map(Vec::as_slice)) {
         errors.push(error);
     }
     if let Err(error) = validate_wasm_render_declarations(&widget, files.get("runtime/app.wasm").map(Vec::as_slice)) {
@@ -2749,26 +2800,66 @@ pub fn render_component_dashboard_payload(dashboard: &HashMap<String, String>) -
 }
 
 #[cfg(test)]
+#[test]
+fn credential_vault_requires_exact_declaration_and_independent_capability() {
+    use serde_json::json;
+    let declaration = json!({"hachiCredentials": HACHI_CREDENTIAL_STORE});
+    let req = ComponentSyncRequirements::from_runtime(&declaration);
+    req.check_usb(&json!({"widgetCredentialStore": HACHI_CREDENTIAL_STORE})).unwrap();
+    assert!(req.check_usb(&json!({"widgetLocalCredentials":"component-credentials-local-v1"})).is_err());
+    assert!(req.check_unnegotiated_transport().is_err());
+    validate_component_services(&declaration, None).unwrap();
+    for value in [json!(null), json!(true), json!("component-network-v1")] {
+        assert!(validate_component_services(&json!({"hachiCredentials":value}), None).is_err());
+    }
+    let canvas = wasm_profile_fixture(&[b"canvas640"], 2);
+    assert!(validate_component_services(&declaration, Some(&canvas)).is_err());
+    for name in VAULT_IMPORTS {
+        let mut module = wasm_profile_fixture(&[b"canvas640", name], 2);
+        let index = module.windows(name.len()).position(|s| s == name).unwrap() + name.len() + 1;
+        module[index] = 1;
+        // () -> () for canvas, the credential import references type 1.
+        let argc = if name == b"credential_erase" { 1 } else { 3 };
+        let mut types = vec![1, 8 + argc, 2, 0x60, 0, 0, 0x60, argc];
+        types.extend(std::iter::repeat_n(0x7f, usize::from(argc)));
+        types.extend([1, 0x7f]);
+        module.splice(8..14, types);
+        validate_component_services(&declaration, Some(&module)).unwrap();
+        assert!(validate_component_services(&json!({}), Some(&module)).is_err());
+        module[8 + 9 + usize::from(argc)] = 0x7e; // wrong result type
+        assert!(wasm_profile(&module).is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wasm_profile_fixture(names: &[&[u8]], pages: u8) -> Vec<u8> {
+    let mut imports = vec![names.len() as u8];
+    for name in names {
+        imports.extend_from_slice(b"\x05hachi");
+        imports.push(name.len() as u8);
+        imports.extend_from_slice(name);
+        imports.extend_from_slice(&[0, 0]);
+    }
+    let mut module = b"\0asm\x01\0\0\0".to_vec();
+    module.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]); // Function type for the imports.
+    module.extend_from_slice(&[2, imports.len() as u8]);
+    module.extend(imports);
+    module.extend_from_slice(&[5, 4, 1, 1, pages, pages]);
+    module
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn mirui_imports_require_canvas_and_exact_manifest_and_device_profiles() {
         use serde_json::json;
         use super::{validate_wasm_render_declarations, wasm_render_profiles, HACHI_RENDER_PROFILES};
 
-        let module_with = |names: &[&[u8]]| {
-            let mut imports = vec![names.len() as u8];
-            for name in names {
-                imports.extend_from_slice(b"\x05hachi");
-                imports.push(name.len() as u8);
-                imports.extend_from_slice(name);
-                imports.extend_from_slice(&[0, 0]);
-            }
-            let mut module = b"\0asm\x01\0\0\0".to_vec();
-            module.extend_from_slice(&[2, imports.len() as u8]);
-            module.extend(imports);
-            module.extend_from_slice(&[5, 4, 1, 1, 2, 2]);
-            module
-        };
+        let module_with = |names: &[&[u8]]| super::wasm_profile_fixture(names, 2);
+
+        assert!(wasm_render_profiles(&module_with(&[b"text"])).is_none());
+        assert!(wasm_render_profiles(&module_with(&[b"text", b"canvas640"])).is_some());
+        assert!(wasm_render_profiles(&module_with(&[b"rect"])).is_none());
 
         for profile in HACHI_RENDER_PROFILES {
             assert!(wasm_render_profiles(&module_with(&[profile.import])).is_none());
@@ -2784,6 +2875,8 @@ mod tests {
             capabilities[profile.capability] = json!("wrong-profile");
             assert!(requirements.check_usb(&capabilities).is_err());
             capabilities[profile.capability] = json!(profile.version);
+            assert!(requirements.check_usb(&capabilities).is_err());
+            capabilities["widgetWasmRaster"] = json!(super::HACHI_NATIVE_CANVAS);
             requirements.check_usb(&capabilities).unwrap();
         }
     }

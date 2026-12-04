@@ -1,5 +1,6 @@
 /* Trusted PC text provider for the bounded local form, not a commit shortcut. */
 import React,{useEffect,useRef,useState} from 'react';
+import {credentialVariables} from './credential-vault.js';
 import {formContext} from './app-form.js';
 import {TEXT_FORM_ENGINE} from './form-v3-core.js';
 import {MIXED_FORM_ENGINE} from './form-v2-core.js';
@@ -19,7 +20,7 @@ export function FormTextEditor({runtime,snapshot,enabled,onReplace}){
     if([...text].some(c=>{const n=c.codePointAt(0);return n<32||(n>=127&&n<160)||(n>=0xd800&&n<=0xdfff);})){setError('不支持控制字符或不完整字符；未修改草稿');return;}
     setError('');onReplace(field.id,text,identity);
   };
-  return <div aria-label="文本草稿输入"><label>文本草稿（确认后保存）<input type="text" aria-label="文本草稿" autoComplete="off" spellCheck={false}
+  return <div aria-label="文本草稿输入"><label>文本草稿（确认后保存）<input type={runtime.hachiCredentials && credentialVariables(runtime).has(field.var) ? "password" : "text"} aria-label="文本草稿" autoComplete="off" spellCheck={false}
     value={composition!==null?composition:snapshot.vars[field.draft_var]}
     onChange={event=>{if(composing.current!==null)setComposition(event.target.value);else submit(event.target.value,context);}}
     onCompositionStart={event=>{composing.current=context;setComposition(event.currentTarget.value);setError('');}}

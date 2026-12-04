@@ -191,7 +191,11 @@ def test_approval_invalidates_actual_private_final_frame_retention(tmp_path):
 #define PET_P4_UI_WIDTH 640
 #define PET_P4_UI_HEIGHT 480
 #define ESP_OK 0
-typedef struct {bool active;} state_t;
+#include "pet_p4_component_card.h"
+typedef struct {bool active; pet_component_card_t component_card;} state_t;
+static bool realtime_mode, g_last_component_card_visible;
+static unsigned envelope_ticket;
+static bool pet_p4_envelope_allowed(const state_t *s,uint64_t now) {(void)now;return !s->active && !realtime_mode;}
 static bool pet_p4_state_approval_pending(const state_t *s,unsigned long long now) {(void)now;return s->active;}
 static unsigned clears;
 static uint16_t rgb565(int r,int g,int b) {return (uint16_t)(r+g+b);}
@@ -202,7 +206,7 @@ static pet_logical_retention_t g_app_final_retention;
 static pet_compact_underlay_t g_main_compact_underlay={.valid=true,.painted=true};
 static pet_logical_common_plan_t g_app_common_plan;
 static void frame(bool active,bool expected_reuse,bool expected_publish) {
-  state_t actual={active};const state_t *state=&actual;
+  state_t actual={.active=active,.component_card={.until_ms=envelope_ticket ? 2000 : 0,.reply_ticket=envelope_ticket}};const state_t *state=&actual;
   const unsigned long long now_ms=1000;
   const char *page="app";int lcd_err=ESP_OK;
   g_app_may_retain=pet_logical_retention_begin(&g_app_final_retention,g_app_common_plan,true,true,true);
@@ -221,6 +225,55 @@ int main(void) {
   frame(false,false,true);assert(clears==2);
   assert(!g_main_compact_underlay.valid && !g_main_compact_underlay.painted);
   frame(false,true,true);
+  envelope_ticket=1;frame(false,false,false);
+  frame(true,false,false);
+  envelope_ticket=0;frame(false,false,true);
+  frame(false,true,true);
 }
 '''
     compile_run(tmp_path, harness + gate + main)
+
+
+def test_state_replay_preserves_session_title_and_active_agent(tmp_path):
+    source = (ROOT / "main/pet_p4_protocol.c").read_text()
+    prelude = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "cJSON.h"
+#include "pet_p4_protocol.h"
+#define PET_P4_JSON_SAFE_INTEGER_MAX 9007199254740991ULL
+#define esp_timer_get_time() 0
+#define mark_current_session_terminal(...) ((void)0)
+#define pet_p4_stats_update(...) ((void)0)
+#define pet_p4_miniapp_sync_stats(...) ((void)0)
+#define pet_p4_test_message_check_view(...) ((void)0)
+#define note_remote_lifecycle(s, was_done) ((void)(was_done))
+'''
+    main = r'''
+static void send(pet_p4_runtime_state_t *s,const char *topic,const char *body) {
+  cJSON *j=cJSON_Parse(body); assert(j); handle_state_topic(s,topic,j); cJSON_Delete(j);
+}
+int main(void) {
+  pet_p4_runtime_state_t s={0};
+  strcpy(s.current_speech,"休息中");
+  strcpy(s.current_title,"北京攻略");
+  send(&s,"state/active","{}");
+  send(&s,"state/active","{\"source\":\"active\"}");
+  assert(!s.active_agent[0] && !strcmp(s.current_speech,"休息中"));
+  send(&s,"state/active","{\"source\":\"workbuddy\",\"state\":\"working\"}");
+  assert(!strcmp(s.active_agent,"workbuddy") && !s.current_speech[0]);
+  assert(!strcmp(s.current_title,"北京攻略"));
+  send(&s,"state/codex","{\"state\":\"working\"}");
+  send(&s,"state/active","{\"source\":\"workbuddy\",\"state\":\"done\"}");
+  assert(!strcmp(s.active_agent,"codex") && !strcmp(s.current_state,"working"));
+  strcpy(s.current_session_id,"real");
+  strcpy(s.current_speech,"休息中");
+  send(&s,"state/active","{\"source\":\"codex\",\"state\":\"working\"}");
+  assert(!strcmp(s.current_speech,"休息中"));
+}
+'''
+    names = ["copy_text", "runtime_lifecycle", "lifecycle_is", "json_string", "json_u64", "handle_state_topic"]
+    compile_run(tmp_path, prelude + "\n".join(function(source, n) for n in names) + main,
+                ROOT / "tests/vendor/cjson/cJSON.c")

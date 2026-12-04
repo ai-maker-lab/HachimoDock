@@ -196,7 +196,6 @@ bool pet_device_wifi_request(pet_wifi_operation_t operation, const pet_wifi_ap_t
   last_operation = operation;
   requested_target = *ap;
   if (operation == PET_WIFI_CONNECT) {
-    assert(strcmp(ap->ssid, "fixture-network") == 0);
     snprintf(submitted, sizeof(submitted), "%s", password);
   }
   return true;
@@ -310,6 +309,16 @@ static void test_saved_network_actions(void) {
   wifi.saved[0].auto_join = true;
   pet_settings_touch(&state, 120, 245, 8);
   assert(last_operation == PET_WIFI_AUTO_OFF && requested_target.security == PET_WIFI_PERSONAL);
+
+  // Submitting a change from saved networks returns to that list.
+  pet_settings_touch(&state, 120, 395, 8);
+  for (unsigned i = 0; i < 8; ++i) pet_settings_touch(&state, 38, 185, 8);
+  pet_settings_touch(&state, 567, 430, 8);
+  pet_settings_snapshot(&view);
+  assert(last_operation == PET_WIFI_CONNECT && view.screen == PET_SETTINGS_WIFI_SAVED);
+  assert(!strcmp(requested_target.ssid, "shared") && requested_target.security == PET_WIFI_PERSONAL);
+  assert(view.selected == 0 && !view.password_length);
+  pet_settings_touch(&state, 100, 150, 8);
 
   unsigned before = requests;
   wifi.request_pending = true;
@@ -461,7 +470,7 @@ int main(void) {
   assert(view.password_length == 8);
   pet_settings_touch(&state, 560, 429, 15);
   assert(last_operation == PET_WIFI_CONNECT && requests == 2);
-  assert(strcmp(submitted, "!qqqqqqq") == 0);
+  assert(strcmp(requested_target.ssid, "fixture-network") == 0 && strcmp(submitted, "!qqqqqqq") == 0);
   pet_settings_snapshot(&view);
   assert(view.screen == PET_SETTINGS_WIFI && view.password_length == 0);
 

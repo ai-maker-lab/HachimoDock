@@ -18,6 +18,8 @@ def test_resource_identity_coverage_and_block_bounds():
     assert (magic,size,count,cmap)==(b'MSF32A2\0',len(data),6988,128)
     codes=struct.unpack_from(f'<{count}H',data,cmap)
     assert list(codes)==sorted(set(codes)) and all(ord(c) in codes for c in '中文字体任务完成，精密测量。小恐龙')
+    han = {chr(cp) for cp in codes if 0x4e00 <= cp <= 0x9fff}
+    assert han == {chr(cp) for cp in range(0x4e00, 0xa000) if chr(cp).encode("gb2312", errors="ignore")}
     pos=directory+16*blocks
     total=0
     for block in range(blocks):
@@ -74,3 +76,35 @@ def test_resource_delivery_ownership_and_interruption(tmp_path):
     font = ROOT / "assets/fonts/bubble32-v1.fpk"
     subprocess.run([str(exe), str(font)], cwd=tmp_path, check=True)
     assert (tmp_path / "bubble32-v1.tmp").read_bytes() == font.read_bytes()
+
+
+def test_stride_starts_each_padded_row_at_its_first_bit(tmp_path):
+    from p4_render_trace_test import function
+    code = """
+#include <assert.h>
+#include <stdint.h>
+enum {LV_FONT_GLYPH_FORMAT_A1=1, LV_FONT_GLYPH_FORMAT_A2=2, LV_FONT_GLYPH_FORMAT_A4=4, LV_FONT_GLYPH_FORMAT_A8=8};
+typedef struct {int box_w, box_h, stride, format;} lv_font_glyph_dsc_t;
+"""
+    code += function((ROOT / "main/pet_p4_renderer.c").read_text(), "glyph_alpha_at")
+    code += """
+int main(void) {
+    for (unsigned bpp=1; bpp<=8; bpp*=2) {
+        unsigned max=(1u<<bpp)-1;
+        for (unsigned stride=0; stride<=5; stride+=5) {
+            uint8_t data[20]={0};
+            lv_font_glyph_dsc_t glyph={3,4,(int)stride,(int)bpp};
+            for (unsigned y=0; y<4; ++y) for (unsigned x=0; x<3; ++x) {
+                unsigned bit=stride ? y*stride*8+x*bpp : (y*3+x)*bpp;
+                data[bit/8]|=((x+y)&max)<<(8-bpp-bit%8);
+            }
+            for (unsigned y=0; y<4; ++y) for (unsigned x=0; x<3; ++x)
+                assert(glyph_alpha_at(data,&glyph,x,y)==((x+y)&max)*(255/max));
+        }
+    }
+}
+"""
+    src, exe = tmp_path / "rows.c", tmp_path / "rows"
+    src.write_text(code)
+    subprocess.run(["cc", "-Wall", "-Werror", str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

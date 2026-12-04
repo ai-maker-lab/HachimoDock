@@ -32,16 +32,32 @@ def visible_text(obj, path):
 
 def device_text_warnings(root):
     warnings = []
+    fallback = {}
     for name in ("negative-screen.json", "runtime/widget.json", "buttons.json", "pc/application.json"):
         try:
             obj = json.loads((root / name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        surface = obj.get("surface") if isinstance(obj, dict) else None
+        fonts = surface.get("fonts") if isinstance(surface, dict) else None
+        authored = set()
+        for font in fonts if isinstance(fonts, list) else []:
+            if isinstance(font, dict) and isinstance(font.get("chars"), str):
+                authored.update(font["chars"])
         for path, text in visible_text(obj, name):
+            for ch in text:
+                # The shipped 32 px face includes precisely the GB2312 Han set.
+                if (len(fallback) < 8 and "\u4e00" <= ch <= "\u9fff" and supported(ch)
+                        and not ch.encode("gb2312", errors="ignore")
+                        and not (ch in authored and ".surface." in path)):
+                    fallback.setdefault(ch, path)
             missing = list(dict.fromkeys(ch for ch in text if not supported(ch)))
             if missing:
                 chars = "、".join(f"{ch} (U+{ord(ch):04X})" for ch in missing[:8])
                 warnings.append(f"{path} 含设备字库缺少的字符：{chars}")
                 if len(warnings) == 20:
                     return warnings
+    if fallback:
+        examples = "、".join(f"{ch}（{path}）" for ch, path in fallback.items())
+        warnings.append(f"这些汉字将使用 16 像素备用字形，放大时清晰度较低：{examples}")
     return warnings

@@ -2,7 +2,7 @@
 
 #include "pet_p4_wifi_data_sources.h"
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 /* Wi-Fi data worker only. The ordered list binds a stock record to its watchlist. */
 bool pet_wifi_data_cache_restore(const char *source, const pet_wifi_watchlist_t *list,
                                 uint64_t now_ms, uint64_t revision);

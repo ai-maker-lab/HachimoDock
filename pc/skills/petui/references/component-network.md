@@ -3,8 +3,7 @@
 Installation requires an exact `widgetWasmNetwork="component-network-v1"` device
 handshake. A `credentials` declaration also requires
 `widgetComponentCredentials="component-credentials-secure-v1"`. Use the USB handshake or a trusted Wi-Fi capability
-snapshot bound to the current device, boot and network association. Older profiles and an unavailable secure backend
-cannot install credential-bearing packages.
+snapshot bound to the current device, boot and network association. Each package requires the exact capability for its declared storage mode.
 
 The component owns its UI, remote payloads and parsing. Provision user-configured
 long-lived secrets through the trusted host. Firmware owns bounded transport and
@@ -31,6 +30,32 @@ topic. Policy JSON is less than 2048 UTF-8 bytes. No redirects, private IPv4 rou
 plain HTTP, certificate bypass, arbitrary sockets or foreign credential namespaces.
 The candidate resolves IPv4, rejects non-public answers and connects to the validated
 numeric address while verifying the original TLS hostname with the certificate bundle.
+
+## USB transport and background notifications
+
+A WASM component declares its remote origins once. With a Wi-Fi association the
+device connects directly. Without one, a standard desktop client connected by
+physical USB can forward the encrypted stream. TLS verification, credentials
+and application messages stay on the device. Issue the same service call on both
+routes. An interrupted write can have an unknown outcome. Use a stable message
+ID and confirm the result with the service before sending again.
+
+A component that receives events while another screen is visible adds
+`"backgroundInbox": true` inside `hachiNetwork`. Check for
+`widgetBackgroundInbox="component-inbox-v1"`. Opening that component starts
+the receiver. The host keeps one receiver active alongside the foreground
+component. Opening another receiver replaces it.
+
+In `hachi_event(HACHI_BACKGROUND_TICK, elapsed_ms, 0)`, poll pending service
+events. Draw in the foreground frame callback. To notify the user, submit
+`{"op":"inbox.notice","title":"…","text":"…"}` and retain its positive return
+value with the application message it represents. The host shows a separate
+envelope for ten seconds when the screen can accept it. The latest notice
+replaces the previous one. A short SW1 press on that envelope delivers
+`hachi_event(HACHI_QUICK_REPLY, ticket, 0)` once. Match the ticket before
+acting. The component chooses the recipient, reply content and whether its
+notification preferences allow the notice. Delivery confirmation and remote
+deduplication belong to its messaging protocol.
 
 ## Asynchronous ABI
 
@@ -125,3 +150,61 @@ diagnostics, and its write operation returns queue admission. A USB connection
 blocks wireless writes. Neither transport returns stored values. The guest
 cannot invoke either host provisioning channel. The existing private-feed service
 retains its own contract.
+
+## Secure WebSocket
+
+Declare one or two exact origins, e.g. `"wss":["wss://events.example.org"]`.
+Negotiate `widgetWasmWss=component-wss-v1`. On Wi-Fi hosts a worker resolves the
+declared name, pins a public IPv4 address and verifies TLS for the named origin.
+The reserved origin `community.hachimodock.invalid` in HTTPS and WSS declarations
+selects the official community host from the firmware build configuration.
+
+Submit `{"op":"wss.open","origin":"wss://events.example.org","path":"/events"}`.
+An optional `bearerCredential` references a record bound to that WSS origin.
+An open completion with status zero confirms the upgrade. Send UTF-8 text with
+`wss.send` and a `payload` of at most 4096 bytes. Use `wss.close` to end the
+session. Both operations take the same origin. Incoming `wss.text` and
+`wss.binary` events use the usual read/release handles. Incoming messages,
+including fragments, are limited to 64 KiB. A remote close or loss of the
+Wi-Fi association emits `wss.closed`. Opening another component cancels this
+session. An explicit new open is required after disconnect. Retrying a send
+requires knowing whether the application protocol has already accepted it.
+
+### Choose one credential store
+
+Declare at most one of these fields in `hachiNetwork`. Each takes the same quota
+object, for example `{"records": 2, "totalBytes": 4096}`. Both fields are
+required integers. Allow 1–8 records and 1–8192 total bytes.
+
+| Field | Required capability | What happens on restart |
+|---|---|---|
+| `credentials` | `widgetComponentCredentials=component-credentials-secure-v1` | The secure backend retains the credentials. |
+| `localCredentials` | `widgetLocalCredentials=component-credentials-local-v1` | The device retains the credentials locally. This mode makes no hardware-backed storage guarantee. |
+| `sessionCredentials` | `widgetSessionCredentials=component-credentials-boot-v1` | RAM records expire. |
+
+The host scopes records to the component and destination. A quota declaration
+contains only limits. Keep credential values out of packages and community metadata.
+If older firmware omits the selected capability, sync requires firmware that
+advertises it. Import and offline validation can proceed before connecting a device.
+
+## Sealed peer messages
+
+Declare `"sealedMessages":true`, at least one HTTPS origin and one credential
+slot with at least 88 bytes. Require `widgetSealedMessages=component-box-v1`.
+A component can bind its identity to one declared HTTPS origin. `box.public`
+takes that origin and returns its 32-byte X25519 public key in standard base64.
+The host generates an independent random bearer in the same vault record.
+Use credential reference `!box` for HTTPS authorization or WSS to the same
+host. The guest never receives the private scalar or bearer.
+
+`box.seal` takes `origin`, `peerKey` (base64), `pair` and `id` (each 16 bytes
+in lowercase hex), and `text` (1–256 UTF-8 bytes). `box.open` takes the same
+fields with `envelope` instead of `text`. Both return status 200 and a response
+handle on success. Verify successful decryption before acknowledging delivery.
+To interoperate, use X25519 followed by HKDF-SHA256 with the raw pair ID as salt
+and ASCII info `hachidock-box-aesgcm-v1`. The envelope is base64 of version 1
+(one byte), a random 12-byte nonce, AES-256-GCM ciphertext and a 16-byte tag.
+Associated data is the raw pair ID followed by the raw message ID. Erasing the
+component erases its identity. A component may also submit
+`{"op":"box.erase","origin":"https://events.example.org"}` after unlinking the
+peer and closing the socket. Status 204 confirms that the identity is absent. With session credentials it also expires on reboot.

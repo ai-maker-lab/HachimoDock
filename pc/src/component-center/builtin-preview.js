@@ -23,7 +23,7 @@ export function latestBuiltinPreview(component){
     featureManifest:builtinFeatureManifest(component.id,runtime,applications[`${root}/pc/application.json`],extensions[`${root}/pc/extension.json`]),
     builtin:true,author:COMPONENT_AUTHORS[component.id]||manifest.author||'哈基米',
     wasmPreview:runtime.hachiWasm?{
-      sha256:runtime.hachiWasm,canvas:runtime.hachiCanvas,host:runtime.hachiHost,
+      sha256:runtime.hachiWasm,canvas:runtime.hachiCanvas,host:runtime.hachiHost,credentials:runtime.hachiCredentials,
       resolveUrl:wasmModules[`${root}/runtime/app.wasm`],
       audioSha256:runtime.hachiAudioSha256,resolveAudioUrl:wasmAudio[`${root}/assets/speech.hab`],
     }:null,

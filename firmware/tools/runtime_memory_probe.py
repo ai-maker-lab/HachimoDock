@@ -23,6 +23,8 @@ RUNTIME_FIELDS = (
     'inputDroppedEvents', 'touchDroppedEvents', 'audioReady',
     'audioPlaybackReady', 'audioPlaybackActive', 'miniappActive',
 )
+WASM_RENDER_FIELDS = ('wasmFramesPublished', 'wasmFrameContinuations', 'wasmDroppedInputs',
+                      'wasmWorldTerrainUs', 'wasmWorldModelsUs', 'wasmWorldResolveUs')
 BOOT_STAGES = ('entry', 'storage', 'catalog', 'builtins', 'manifest', 'transport',
                'display', 'audio', 'first_frame', 'rx_tasks', 'afe', 'ready')
 BOOT_FIELDS = ('uptimeMs', 'freeInternalBytes', 'minimumFreeInternalBytes',
@@ -70,12 +72,19 @@ def sanitize(payload):
         raise ValueError('Incomplete device diagnostics; cannot accept as a baseline')
     numeric = lambda obj: {k: v for k, v in obj.items()
                            if type(v) in (int, float) and v >= 0}
+    scanout = runtime.get('lcdScanout')
+    underruns = scanout.get('underruns') if isinstance(scanout, dict) else None
+    render_counters = {k: payload[k] for k in WASM_RENDER_FIELDS
+                       if type(payload.get(k)) is int and payload[k] >= 0}
+    if type(underruns) is int and underruns >= 0:
+        render_counters['lcdScanoutUnderruns'] = underruns
     return {
         'boardFingerprint': hashlib.sha256(board.encode()).hexdigest()[:16],
         'bootCount': payload['bootCount'],
         'faultResetCount': payload.get('faultResetCount'),
         'runtime': {k: runtime[k] for k in RUNTIME_FIELDS if k in runtime},
         'memory': numeric(memory),
+        **({'renderCounters': render_counters} if render_counters else {}),
         'protocolMemory': numeric(payload.get('protocolMemory', {})),
         **optional_memory_details(payload),
     }

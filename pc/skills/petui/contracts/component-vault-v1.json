@@ -1,0 +1,128 @@
+{
+  "runtime": {
+    "hachiCredentials": "component-vault-v1",
+    "vars": {
+      "secret": {
+        "type": "string",
+        "init": ""
+      },
+      "value": {
+        "type": "string",
+        "init": ""
+      },
+      "draft": {
+        "type": "string",
+        "init": ""
+      },
+      "buffer": {
+        "type": "string",
+        "init": ""
+      },
+      "status": {
+        "type": "int",
+        "init": 0
+      },
+      "editing": {
+        "type": "int",
+        "init": 0
+      }
+    },
+    "limits": {
+      "status": [
+        -3,
+        63
+      ]
+    },
+    "form": {
+      "fields": [
+        {
+          "var": "value",
+          "draft_var": "draft",
+          "kind": "text",
+          "max_bytes": 11
+        }
+      ],
+      "active_var": "editing",
+      "actions": {
+        "accept": "form.accept"
+      },
+      "keyboard": {
+        "buffer_var": "buffer"
+      }
+    },
+    "transitions": [
+      {
+        "from": "*",
+        "on": "store",
+        "credential": {
+          "op": "write",
+          "slot": 7,
+          "var": "draft",
+          "result": "status"
+        }
+      },
+      {
+        "from": "*",
+        "on": "restore",
+        "credential": {
+          "op": "read",
+          "slot": 7,
+          "var": "secret",
+          "result": "status"
+        }
+      },
+      {
+        "from": "*",
+        "on": "clear",
+        "credential": {
+          "op": "erase",
+          "slot": 7,
+          "result": "status"
+        }
+      }
+    ],
+    "tick": []
+  },
+  "cases": [
+    {"name": "undeclared profile", "valid": false, "patch": {"/hachiCredentials": "unknown"}},
+    {"name": "wrong slot type", "valid": false, "patch": {"/transitions/0/credential/slot": true}},
+    {"name": "fractional slot", "valid": false, "patch": {"/transitions/0/credential/slot": 1.5}},
+    {"name": "negative slot", "valid": false, "patch": {"/transitions/0/credential/slot": -1}},
+    {"name": "overflow slot", "valid": false, "patch": {"/transitions/0/credential/slot": 8}},
+    {"name": "literal", "valid": false, "patch": {"/transitions/0/credential/var": "not a variable"}},
+    {"name": "extra field", "valid": false, "patch": {"/transitions/0/credential/value": "abc"}},
+    {"name": "erase takes no source", "valid": false, "patch": {"/transitions/2/credential/var": "value"}},
+    {"name": "result type", "valid": false, "patch": {"/transitions/0/credential/result": "secret"}},
+    {"name": "input type", "valid": false, "patch": {"/transitions/0/credential/var": "status"}},
+    {"name": "restricted negative range", "valid": false, "patch": {"/limits/status": [-2, 63]}},
+    {"name": "restricted read result", "valid": false, "patch": {"/limits/status": [-3, 62]}},
+    {"name": "larger quota needs larger result", "valid": false, "patch": {"/quota": "p4-quota-v3"}},
+    {"name": "host action", "valid": false, "patch": {"/host": true}},
+    {"name": "mixed host-owned input", "valid": false, "patch": {"/host": true, "/ownership": {"host": ["draft"]}}},
+    {"name": "mixed host action", "valid": false, "patch": {"/host": true, "/ownership": {"host": []}, "/transitions/0/on": "host.store"}},
+    {"name": "keyboard buffer", "valid": false, "patch": {"/transitions/0/credential/var": "buffer"}},
+    {"name": "form control result", "valid": false, "patch": {"/transitions/0/credential/result": "editing"}},
+    {"name": "non-text field result", "valid": false, "patch": {"/form/fields": [{"kind": "choice", "var": "status", "draft_var": "editing"}]}},
+    {"name": "program output", "valid": false, "patch": {"/program": {"outputs": ["status"]}}},
+    {"name": "derived count", "valid": false, "patch": {"/surface": {"elements": [{"type": "longtext", "count_var": "status"}]}}},
+    {"name": "reserved form action", "valid": false, "patch": {"/transitions/0/on": "form.accept"}},
+    {"name": "reserved tab action", "valid": false, "patch": {"/transitions/0/on": "tab.prev"}},
+    {"name": "program handler", "valid": false, "patch": {"/program": {"actions": {"store": []}}}},
+    {"name": "local preset", "valid": false, "patch": {"/local": {"source": "tools"}}},
+    {"name": "side-scene handler", "valid": false, "patch": {"/scene": {"engine": "p4-side-scene-v1"}}},
+    {"name": "wasm transition", "valid": false, "patch": {"/hachiWasm": "module"}},
+    {"name": "private initial value", "valid": false, "patch": {"/vars/secret/init": "value"}},
+    {"name": "committed alias initial value", "valid": false, "patch": {"/vars/value/init": "value"}},
+    {"name": "persist alias", "valid": false, "patch": {"/persist": {"vars": ["value"]}}},
+    {"name": "else placement", "valid": false, "patch": {"/transitions/0/else": {"credential": {"op": "erase", "slot": 7, "result": "status"}}}},
+    {"name": "tick placement", "valid": false, "patch": {"/tick": [{"credential": {"op": "erase", "slot": 7, "result": "status"}}]}},
+    {"name": "tick completion placement", "valid": false, "patch": {"/tick": [{"then": {"credential": {"op": "erase", "slot": 7, "result": "status"}}}]}},
+    {"name": "main literal", "valid": false, "patch": {"/transitions/0/set": {"secret": "value"}}},
+    {"name": "else literal", "valid": false, "patch": {"/transitions/0/else": {"set": {"value": "string"}}}},
+    {"name": "completion literal", "valid": false, "patch": {"/tick": [{"then": {"set": {"draft": "value"}}}]}},
+    {"name": "local form field capacity", "valid": true, "patch": {"/transitions/1/credential/var": "value", "/limits/status": [-3, 11]}},
+    {"name": "larger quota", "valid": true, "patch": {"/quota": "p4-quota-v3", "/limits/status": [-3, 127]}},
+    {"name": "empty literal", "valid": true, "patch": {"/transitions/1/set": {"secret": ""}}},
+    {"name": "mixed local action", "valid": true, "patch": {"/host": true, "/ownership": {"host": ["editing"]}}}
+  ]
+}

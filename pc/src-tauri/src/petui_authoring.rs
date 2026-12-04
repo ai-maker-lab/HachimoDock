@@ -535,7 +535,7 @@ fn pack_with_trace(
     clawpkg::complete_p4_runtime_containers(&mut widget);
     clawpkg::validate_p4_runtime_shell(&Value::Object(widget.clone()))?;
     let require_game = compiled_source && component["kind"] == "game";
-    clawpkg::validate_network_declaration(&Value::Object(widget.clone()), module.as_deref())?;
+    clawpkg::validate_component_services(&Value::Object(widget.clone()), module.as_deref())?;
     if let Some(module) = module {
         let (canvas, host, _, _, audio) =
             clawpkg::wasm_profile_details(&module).ok_or("WASM 格式、宿主导入或固定内存无效")?;
@@ -829,7 +829,7 @@ mod tests {
         ] {
             fs::write(source.join(name), serde_json::to_vec(&value).unwrap()).unwrap();
         }
-        image::RgbImage::from_fn(320, 240, |x,y| image::Rgb([24, if x<60 && y<60 {180} else {40}, 80]))
+        image::RgbImage::from_fn(640, 480, |x,y| image::Rgb([24, if x<60 && y<60 {180} else {40}, 80]))
             .save(source.join("pc/cover.png"))
             .unwrap();
         source
@@ -907,8 +907,10 @@ mod tests {
         assert!(component_library::publish_authored(&home,&source).unwrap_err().contains("缺少封面"));
         assert!(component_library::publish_source(&home,&source).unwrap().valid);
         fs::write(source.join("hachiapp.json"),br#"{"format":"hachiapp/1","id":"rust-authoring-test"}"#).unwrap();
+        image::RgbImage::from_fn(320, 240, |x, _| image::Rgb([x as u8, 40, 80])).save(&file).unwrap();
+        assert!(pack(&source,None,&out).unwrap_err().contains("640×480"));
         for alpha in [0,255] {
-            image::RgbaImage::from_fn(320,240, |x,_| image::Rgba([if alpha==0 {x as u8} else {12},34,56,alpha])).save(&file).unwrap();
+            image::RgbaImage::from_fn(640,480, |x,_| image::Rgba([if alpha==0 {x as u8} else {12},34,56,alpha])).save(&file).unwrap();
             assert!(pack(&source,None,&out).unwrap_err().contains("纯色"));
             assert!(component_library::publish_authored(&home,&source).unwrap_err().contains("纯色"));
         }

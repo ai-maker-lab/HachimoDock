@@ -83,7 +83,7 @@ void pet_stack_destroy(void *context);
 int pet_stack_render(void *context, const hachi_stack_scene_t *scene,
                      const hachi_stack_object_t *objects, uint16_t *screen,
                      size_t screen_width, size_t screen_height);
-void *pet_terrain_create(bool half_resolution);
+void *pet_terrain_create_native(void);
 void pet_terrain_destroy(void *context);
 int pet_terrain_render(void *context, const hachi_terrain_scene_t *scene,
                        const uint8_t *planes, const uint8_t *palette, uint16_t *screen);

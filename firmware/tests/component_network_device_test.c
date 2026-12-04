@@ -17,6 +17,9 @@ static void fake_freeaddrinfo(struct addrinfo *);
 #include "../main/pet_component_network_device.c"
 #undef getaddrinfo
 #undef freeaddrinfo
+static uint32_t association = 1;
+static bool change_network_on_open;
+uint32_t pet_device_wifi_association(void) { return association; }
 static bool secure_ready = true;
 static void *worker_arg;
 static unsigned subscriptions;
@@ -177,7 +180,7 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char *key) {
 }
 esp_err_t nvs_erase_all(nvs_handle_t h) {
   (void)h;
-  stored = 0;
+  if (!strcmp(active_ns, store_ns)) stored = 0;
   return ESP_OK;
 }
 esp_err_t nvs_commit(nvs_handle_t h) {
@@ -228,6 +231,7 @@ int esp_http_client_open(esp_http_client_handle_t c, int n) {
   (void)c;
   (void)n;
   opens++;
+  if (change_network_on_open) association++;
   return ESP_OK;
 }
 int esp_http_client_write(esp_http_client_handle_t c, const char *data, int n) {
@@ -247,7 +251,7 @@ int esp_http_client_get_status_code(esp_http_client_handle_t c) {
 int esp_http_client_read(esp_http_client_handle_t c, char *out, int n) {
   (void)c;
   if (switch_on_read) {
-    pet_net_activate(host, "replacement", switch_on_read);
+    pet_net_activate(host[FOREGROUND_LANE], "replacement", switch_on_read);
     switch_on_read = NULL;
   }
   int remaining = (int)strlen(http_body) - read_offset;
@@ -331,7 +335,85 @@ static int request(pet_net_job_t *j, const char *s) {
   cJSON_Delete(r);
   return result;
 }
-int main(void) {
+static void check_resident_envelope(void) {
+  cJSON *policy = cJSON_Parse("{\"profile\":\"component-network-v1\",\"backgroundInbox\":true,"
+                              "\"https\":[{\"origin\":\"https://api.example.org\",\"methods\":[\"GET\"]}]}");
+  const char *notice = "{\"op\":\"inbox.notice\",\"title\":\"Inbox\",\"text\":\"Hello\"}";
+  pet_net_lease_t old = {0}, current = {0};
+  pet_component_card_t card = {0};
+  assert(pet_net_device_activate("receiver", policy, &old));
+  int first = pet_net_call(&old, PET_SERVICE_SUBMIT, notice, strlen(notice), NULL, 0);
+  assert(first > 0);
+  pet_net_device_envelope(&card, 100, false);
+  assert(!card.reply_ticket);
+  pet_net_device_envelope(&card, 101, true);
+  assert(card.reply_ticket == (unsigned)first && !strcmp(card.text, "Hello"));
+  assert(pet_net_device_quick_reply(card.reply_ticket));
+  assert(!pet_net_device_quick_reply(card.reply_ticket));
+  assert(pet_net_device_take_reply(&old) == card.reply_ticket);
+  assert(!pet_net_device_take_reply(&old));
+  pet_net_device_retire("receiver");
+  assert(pet_net_device_activate("receiver", policy, &current));
+  assert(!pet_net_device_activate(NULL, NULL, &old));
+  int second = pet_net_call(&current, PET_SERVICE_SUBMIT, notice, strlen(notice), NULL, 0);
+  assert(second > first && !pet_net_device_quick_reply(first));
+  pet_net_device_retire("receiver");
+  pet_net_device_envelope(&card, 200, true);
+  assert(!card.reply_ticket && !pet_component_card_visible(&card, 200));
+  assert(!pet_net_device_quick_reply(second));
+  free(worker_arg);
+  worker_arg = NULL;
+  atomic_store(&inbox_host, NULL);
+  pet_net_destroy(host[INBOX_LANE]);
+  free(host[INBOX_LANE]);
+  host[INBOX_LANE] = NULL;
+  cJSON_Delete(policy);
+}
+
+/* Only the fake NVS image crosses this process boundary. All leases, workers
+ * and RAM credentials start empty on the second invocation. */
+static int cold_boot_pairing(const char *operation, const char *image) {
+  secure_ready = false;
+  const bool create = !strcmp(operation, "pair");
+  assert(create || !strcmp(operation, "reboot"));
+  cJSON *policy = cJSON_Parse("{\"profile\":\"component-network-v1\","
+      "\"https\":[{\"origin\":\"https://api.example.org\",\"methods\":[\"POST\"]}],"
+      "\"localCredentials\":{\"records\":1,\"totalBytes\":88},\"sealedMessages\":true}");
+  pet_net_lease_t lease;
+  const char *owner = "hachimi-mailbox", *origin = "https://api.example.org";
+  assert(pet_net_device_activate(owner, policy, &lease));
+  pet_net_job_t job = {0};
+  strcpy(job.owner, owner);
+  job.generation = lease.generation;
+  assert(pet_net_policy_parse(policy, &job.policy));
+  const char record[] = "synthetic-mailbox-identity";
+  FILE *file = fopen(image, create ? "wb" : "rb");
+  assert(file);
+  if (create) {
+    assert(credential_change(&job, "!box", record, origin) == 204);
+    assert(fwrite(store_ns, sizeof store_ns, 1, file) == 1);
+    assert(fwrite(store_key, sizeof store_key, 1, file) == 1);
+    assert(fwrite(store, 1, stored, file) == stored);
+  } else {
+    assert(!stored);
+    assert(fread(store_ns, sizeof store_ns, 1, file) == 1);
+    assert(fread(store_key, sizeof store_key, 1, file) == 1);
+    stored = fread(store, 1, sizeof store, file);
+    assert(stored && feof(file));
+    uint8_t *data = NULL;
+    size_t size = 0;
+    assert(job_credential_get(&job, "!box", origin, &data, &size) == 200);
+    assert(size == sizeof record - 1 && !memcmp(data, record, size));
+    pet_net_zero_free(data, size + 1);
+  }
+  assert(!fclose(file));
+  cJSON_Delete(policy);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc == 3) return cold_boot_pairing(argv[1], argv[2]);
+  assert(argc == 1);
   const char *policy =
       "{\"profile\":\"component-network-v1\",\"https\":[{\"origin\":\"https://"
       "api.example.org\",\"methods\":[\"GET\"]}],\"mqtts\":[{\"host\":\"events.example.org\","
@@ -343,6 +425,49 @@ int main(void) {
   assert(!pet_net_device_activate("sensor-panel", p, &lease));
   assert(pet_net_device_provision("sensor-panel","token","private")==PET_NET_STORAGE);
   assert(!stored);
+  cJSON *boot = cJSON_Parse("{\"profile\":\"component-network-v1\",\"wss\":[\"wss://events.example.org\"],"
+                            "\"sessionCredentials\":{\"records\":1,\"totalBytes\":16}}");
+  assert(pet_net_device_activate("volatile-test", boot, &lease));
+  assert(pet_net_device_provision("volatile-test","ticket","sample") > 0);
+  pet_net_job_t *volatile_job = calloc(1, sizeof *volatile_job);
+  assert(volatile_job && pet_net_take(host[FOREGROUND_LANE], volatile_job));
+  pet_net_job_t identity = *volatile_job;
+  execute_job(volatile_job);
+  uint8_t *copy = NULL; size_t size = 0;
+  assert(job_credential_get(&identity,"ticket","wss://events.example.org",&copy,&size)==200);
+  assert(size==6 && !memcmp(copy,"sample",6) && !stored);
+  pet_net_zero_free(copy,size+1);
+  assert(job_credential_get(&identity,"ticket","wss://other.example.org",&copy,&size)==PET_NET_DENIED);
+  strcpy(identity.owner,"other");
+  assert(job_credential_get(&identity,"ticket",NULL,NULL,NULL)==404);
+  pet_net_device_forget("volatile-test");
+  strcpy(identity.owner,"volatile-test");
+  assert(job_credential_get(&identity,"ticket",NULL,NULL,NULL)==404);
+  free(volatile_job); cJSON_Delete(boot);
+  cJSON *local = cJSON_Parse("{\"profile\":\"component-network-v1\",\"wss\":[\"wss://events.example.org\"],"
+                             "\"localCredentials\":{\"records\":1,\"totalBytes\":16}}");
+  const char *origin = "wss://events.example.org";
+  assert(pet_net_device_activate("paired-component", local, &lease));
+  pet_net_job_t durable = {0};
+  strcpy(durable.owner, "paired-component");
+  assert(pet_net_policy_parse(local, &durable.policy));
+  durable.generation = lease.generation;
+  assert(credential_change(&durable, "!box", "pair-identity", origin) == 204);
+  assert(store_ns[0] == 'l');
+  assert(credential_change(&durable, "second", "excess", origin) == PET_NET_STORAGE);
+  pet_net_device_retire(durable.owner);
+  assert(pet_net_device_activate(durable.owner, local, &lease));
+  durable.generation = lease.generation;
+  assert(job_credential_get(&durable, "!box", origin, &copy, &size) == 200);
+  assert(size == 13 && !memcmp(copy, "pair-identity", size));
+  pet_net_zero_free(copy, size+1);
+  copy = NULL;
+  assert(job_credential_get(&durable, "!box", "wss://other.example.org", &copy, &size) == PET_NET_STORAGE && !copy);
+  assert(credential_get(true, "another-component", "!box", origin, &copy, &size) == 404);
+  assert(credential_get(false, durable.owner, "!box", origin, &copy, &size) == PET_NET_STORAGE);
+  assert(pet_net_device_forget(durable.owner));
+  assert(job_credential_get(&durable, "!box", NULL, NULL, NULL) == 404);
+  cJSON_Delete(local);
   secure_ready = true;
 #ifdef PET_TEST_REAL_VAULT
   pet_private_storage_init();
@@ -363,12 +488,12 @@ int main(void) {
   free(status_json);
   cJSON_Delete(status);
   pet_net_job_t queued;
-  assert(pet_net_take(host, &queued));
+  assert(pet_net_take(host[FOREGROUND_LANE], &queued));
   assert(queued.id == (uint32_t)provisioned && !strcmp(queued.owner, "sensor-panel"));
   execute_job(&queued);
   const char *get = "{\"op\":\"credential.get\",\"key\":\"token\"}";
   int get_id = pet_net_call(&lease,PET_SERVICE_SUBMIT,get,strlen(get),NULL,0);
-  assert(get_id>0 && pet_net_take(host,&queued));
+  assert(get_id>0 && pet_net_take(host[FOREGROUND_LANE],&queued));
   execute_job(&queued);
   for (int i=0;i<2;i++) {
     char meta[512], byte=0;
@@ -390,34 +515,40 @@ int main(void) {
   assert(credential_change(j, "token", "private", target) == 204);
   uint8_t *data = NULL;
   size_t n = 0;
-  assert(credential_get("sensor-panel", "token", target, &data, &n) == 200 && n == 7 &&
+  assert(credential_get(false, "sensor-panel", "token", target, &data, &n) == 200 && n == 7 &&
          !memcmp(data, "private", 7));
   pet_net_zero_free(data, n + 1);
   data = NULL;
+  /* Updating an already-paired component to a local-capable manifest must
+   * reopen the existing secure identity, without rewriting or downgrading it. */
+  assert(credential_get(true, "sensor-panel", "token", target, &data, &n) == 200);
+  assert(n == 7 && !memcmp(data, "private", n) && store_ns[0] == 'c');
+  pet_net_zero_free(data, n+1);
+  data = NULL;
   for (size_t i=0;i+7<=stored;i++) assert(memcmp(store+i,"private",7));
-  assert(credential_get("sensor-panel","token",NULL,NULL,NULL)==200);
-  assert(credential_get("sensor-panel","token",NULL,&data,&n)==PET_NET_STORAGE && !data);
-  assert(credential_get("sensor-panel","token","mqtts://api.example.org",&data,&n)==PET_NET_STORAGE);
-  assert(credential_get("sensor-panel","token","https://other.example.org",&data,&n)==PET_NET_STORAGE);
+  assert(credential_get(false, "sensor-panel","token",NULL,NULL,NULL)==200);
+  assert(credential_get(false, "sensor-panel","token",NULL,&data,&n)==PET_NET_STORAGE && !data);
+  assert(credential_get(false, "sensor-panel","token","mqtts://api.example.org",&data,&n)==PET_NET_STORAGE);
+  assert(credential_get(false, "sensor-panel","token","https://other.example.org",&data,&n)==PET_NET_STORAGE);
   ((credential_t *)store)->target[8] ^= 1;
-  assert(credential_get("sensor-panel","token",NULL,NULL,NULL)==PET_NET_STORAGE);
+  assert(credential_get(false, "sensor-panel","token",NULL,NULL,NULL)==PET_NET_STORAGE);
   ((credential_t *)store)->target[8] ^= 1;
   store[stored-1] ^= 1;
-  assert(credential_get("sensor-panel","token",target,&data,&n)==PET_NET_STORAGE);
+  assert(credential_get(false, "sensor-panel","token",target,&data,&n)==PET_NET_STORAGE);
   store[stored-1] ^= 1;
   assert(credential_change(j, "second", "value", target) == PET_NET_STORAGE);
-  assert(credential_get("different-panel", "token", target, &data, &n) == 404);
+  assert(credential_get(false, "different-panel", "token", target, &data, &n) == 404);
   commit_fail = true;
   assert(!pet_net_device_forget("sensor-panel"));
   commit_fail = false;
-  lease.generation = pet_net_activate(host, "sensor-panel", p);
+  lease.generation = pet_net_activate(host[FOREGROUND_LANE], "sensor-panel", p);
   assert(credential_change(j, "token", "stale", target) == PET_NET_STALE);
   j->generation = lease.generation;
 #ifndef PET_TEST_REAL_VAULT
   hash_collision = true;
   stored = 0;
   assert(credential_change(j, "token", "private", target) == 204);
-  assert(!credential_forget_inner("different-panel") && stored);
+  assert(!credential_forget_inner("different-panel", false) && stored);
   stored = 0;
   hash_collision = false;
 #endif
@@ -426,6 +557,17 @@ int main(void) {
   assert(http_request(j, r, &data, &n) == 200 && n == 5 && !memcmp(data, "hello", 5));
   pet_net_zero_free(data, n + 1);
   data = NULL;
+  int before = opens;
+  association = 0;
+  assert(http_request(j, r, &data, &n) == PET_NET_UNAVAILABLE && opens == before);
+  association = 2;
+  change_network_on_open = true;
+  cJSON *post = cJSON_Parse("{\"op\":\"http\",\"origin\":\"https://api.example.org\",\"method\":\"POST\",\"path\":\"/items\",\"body\":\"hello\"}");
+  int before_writes = writes;
+  assert(http_request(j, post, &data, &n) == PET_NET_STALE);
+  assert(opens == before + 1 && writes == before_writes && !data);
+  cJSON_Delete(post);
+  change_network_on_open = false;
   private_dns = true;
   int prior = opens;
   assert(http_request(j, r, &data, &n) == PET_NET_DENIED && opens == prior);
@@ -449,16 +591,16 @@ int main(void) {
                         .data = "abc",
                         .data_len = 3,
                         .total_data_len = 6};
-  void *cookie = (void *)atomic_load(&active_cookie);
+  void *cookie = (void *)atomic_load(&active_cookie[FOREGROUND_LANE]);
   mqtt_event(cookie,NULL,MQTT_EVENT_CONNECTED,&e);
   char connected[512];
   assert(pet_net_call(&lease, PET_SERVICE_POLL, NULL, 0, connected, 512)>0);
   mqtt_event(cookie, NULL, MQTT_EVENT_DATA, &e);
-  assert(mqtt.used == 3 && mqtt.message);
+  assert(mqtt[FOREGROUND_LANE].used == 3 && mqtt[FOREGROUND_LANE].message);
   e.current_data_offset = 3;
   e.data = "def";
   mqtt_event(cookie, NULL, MQTT_EVENT_DATA, &e);
-  assert(!mqtt.message && host->retained == 6);
+  assert(!mqtt[FOREGROUND_LANE].message && host[FOREGROUND_LANE]->retained == 6);
   char event[512];
   assert(pet_net_call(&lease, 2, NULL, 0, event, 512) > 0);
   cJSON *v = cJSON_Parse(event);
@@ -470,20 +612,20 @@ int main(void) {
   e.current_data_offset = 0;
   e.total_data_len = PET_NETWORK_MESSAGE_BYTES + 1;
   mqtt_event(cookie, NULL, MQTT_EVENT_DATA, &e);
-  assert(!mqtt.message);
+  assert(!mqtt[FOREGROUND_LANE].message);
   e.total_data_len = 6;
   e.topic = "other/one/report";
   e.topic_len = 16;
   mqtt_event(cookie, NULL, MQTT_EVENT_DATA, &e);
-  assert(!mqtt.message);
+  assert(!mqtt[FOREGROUND_LANE].message);
   e.topic = "sensors/one/report";
   e.topic_len = 18;
   e.current_data_offset = 0;
   mqtt_event(cookie, NULL, MQTT_EVENT_DATA, &e);
-  assert(mqtt.message);
+  assert(mqtt[FOREGROUND_LANE].message);
   e.current_data_offset = 4;
   mqtt_event(cookie, NULL, MQTT_EVENT_DATA, &e);
-  assert(!mqtt.message);
+  assert(!mqtt[FOREGROUND_LANE].message);
   for (int i = 0; i < 8; i++) {
     char s[160];
     snprintf(s, sizeof s,
@@ -497,9 +639,9 @@ int main(void) {
   assert(subscriptions == 8);
   e.current_data_offset=0;
   mqtt_event(cookie,NULL,MQTT_EVENT_DATA,&e);
-  assert(mqtt.message);
+  assert(mqtt[FOREGROUND_LANE].message);
   mqtt_event(cookie,NULL,MQTT_EVENT_DISCONNECTED,&e);
-  assert(!mqtt.message && !atomic_load(&mqtt_ready));
+  assert(!mqtt[FOREGROUND_LANE].message && !atomic_load(&mqtt_ready[FOREGROUND_LANE]));
   mqtt_event(cookie,NULL,MQTT_EVENT_CONNECTED,&e);
   mqtt_maintain(j->generation);
   assert(subscriptions==16);
@@ -507,25 +649,26 @@ int main(void) {
    * before completion. Neither its body nor its status reaches the new app. */
   const char *http = "{\"op\":\"http\",\"origin\":\"https://api.example.org\",\"method\":\"GET\",\"path\":\"/\"}";
   assert(pet_net_call(&lease,PET_SERVICE_SUBMIT,http,strlen(http),NULL,0)>0);
-  assert(pet_net_take(host,&queued));
+  assert(pet_net_take(host[FOREGROUND_LANE],&queued));
   switch_on_read=p;
   execute_job(&queued);
-  assert(!switch_on_read && !host->retained);
+  assert(!switch_on_read && !host[FOREGROUND_LANE]->retained);
   assert(pet_net_call(&lease,PET_SERVICE_POLL,NULL,0,event,sizeof event)==PET_NET_STALE);
-  lease.generation=pet_net_generation(host);
+  lease.generation=pet_net_generation(host[FOREGROUND_LANE]);
   assert(pet_net_call(&lease,PET_SERVICE_POLL,NULL,0,event,sizeof event)==0);
   mqtt_maintain(lease.generation);
-  assert(!mqtt.client && !atomic_load(&mqtt_ready));
+  assert(!mqtt[FOREGROUND_LANE].client && !atomic_load(&mqtt_ready[FOREGROUND_LANE]));
   mqtt_event(cookie,NULL,MQTT_EVENT_CONNECTED,&e);
-  assert(!atomic_load(&mqtt_ready));
+  assert(!atomic_load(&mqtt_ready[FOREGROUND_LANE]));
 #ifdef PET_TEST_REAL_VAULT
   assert(pet_net_device_forget("sensor-panel"));
   check_legacy_feed(false);
 #endif
   free(worker_arg);
-  pet_net_destroy(host);
-  free(host);
-  host = NULL;
+  check_resident_envelope();
+  pet_net_destroy(host[FOREGROUND_LANE]);
+  free(host[FOREGROUND_LANE]);
+  host[FOREGROUND_LANE] = NULL;
   free(j);
   cJSON_Delete(p);
   puts("Backend DNS pinning, TLS settings, quotas, isolation, deletion failure and MQTT fragments "

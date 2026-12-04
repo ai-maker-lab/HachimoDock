@@ -108,6 +108,7 @@ export default function PersonaVoiceModal(props) {
 function PersonaVoiceEditor({ appearance, required = false, onClose, onSaved, onOpenApiSettings, previewAvailable: previewAvailableProp, onPreview = playPersonaPreview }) {
   const isBuiltin = appearance?.type === "builtin";
   const [form, setForm] = useState(() => initialFormState(appearance));
+  const titleName = (!isBuiltin && form.persona.display_name.trim()) || appearance?.name || "宠物";
   const [savedForm, setSavedForm] = useState(() => initialFormState(appearance));
   const [confirmingClose, setConfirmingClose] = useState(false);
   const { status, error: previewReadError, loading } = usePersonaTtsSettings();
@@ -296,10 +297,10 @@ function PersonaVoiceEditor({ appearance, required = false, onClose, onSaved, on
 
   return (
     <div className="modal-backdrop" onClick={closeAllowed ? requestClose : undefined}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={`人设与声音 · ${appearance?.name || "宠物"}`} tabIndex={-1} className="modal-card modal-card--wide persona-voice-modal" onClick={(event) => event.stopPropagation()}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={`人设与声音 · ${titleName}`} tabIndex={-1} className="modal-card modal-card--wide persona-voice-modal" onClick={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <div>
-            <h3 className="modal-title">人设与声音 · {appearance?.name}</h3>
+            <h3 className="modal-title">人设与声音 · {titleName}</h3>
             <div className="modal-subtitle">
               {required
                 ? "先为新形象设置人设与声音，让它在「实时对话」中按你喜欢的方式聊天。"

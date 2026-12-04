@@ -5,6 +5,7 @@ import React,{useEffect,useLayoutEffect,useId,useState,useMemo,useRef,useCallbac
 import {rgb565} from "./media-surface-model.js";
 import {initialApp,appAction,appAdvance,appDashboard,appPage,appVisible,appTile,appNodeValue,appNodeMeter} from "./app-runtime.js";
 import icons from "./app-icons.json";
+import {loadSurfaceFace} from "./surface-font.mjs";
 import {glyphs,keyHint} from './app-typography.js';
 import {ClassicGameLayer} from './ClassicGameLayer.jsx';
 import {createClassicCore} from './classic-core.js';
@@ -35,44 +36,111 @@ const fontFamily='"PingFang SC","Microsoft YaHei",sans-serif';
 const emptyImages=Object.freeze([]);
 const ProgramAppPreview=React.lazy(()=>import('./ProgramAppPreview.jsx'));
 let measureContext;
-function measure(text,size,weight=400,atlas){
-  if(atlas?.size)return [...text].reduce((sum,c)=>sum+(atlas.has(c)?atlas.get(c).metrics[0]*size/32:measure(c,size,weight)),0);
+const symbolAdvances = new Map([["·",6], ["°",8], ["℃",18], ["–",10], ["−",10], ["—",16], ["…",16]]);
+function advance(c, next, size, weight, atlas, face) {
+  if (atlas?.has(c)) return atlas.get(c).metrics[0] * size / 32;
+  if (face) return (symbolAdvances.get(c) ?? face.advance(c.codePointAt(0), next?.codePointAt(0))) * size / 16;
+  return measure(c, size, weight);
+}
+function measure(text,size,weight=400,atlas,face){
+  if(atlas?.size || face)return [...text].reduce((sum,c,i,chars)=>sum+advance(c,chars[i+1],size,weight,atlas,face),0);
   measureContext ||= typeof document!=="undefined"?document.createElement("canvas").getContext("2d"):null;
   if(measureContext){measureContext.font=`${weight} ${size}px ${fontFamily}`;return measureContext.measureText(text).width;}
   return [...text].reduce((s,c)=>s+(c.codePointAt(0)>255?size:size*.55),0);
 }
-function wrap(text,width,size,max,weight,atlas){
+function wrap(text,width,size,max,weight,atlas,face,fixed=false){
+  if (face) {
+    const chars = Array.from(String(text ?? ""));
+    const step = (c, next) => {
+      if (!fixed) return advance(c, next, size, weight, atlas, face);
+      const w = face.advance(c.codePointAt(0), next?.codePointAt(0));
+      return w ? (w+1)*size/16 : 0;
+    };
+    const dots = step(".", ".")*2 + step(".");
+    const rows = [];
+    for (let pos=0; pos<chars.length && rows.length<max;) {
+      const start=pos;
+      let used=0;
+      while (pos<chars.length) {
+        const w=step(chars[pos],chars[pos+1]);
+        if (used+w>width) break;
+        used+=w;
+        pos++;
+      }
+      if (rows.length===max-1 && pos<chars.length) {
+        while (pos>start && used+dots>width) {
+          pos--;
+          used-=step(chars[pos],chars[pos+1]);
+        }
+        rows.push(chars.slice(start,pos).join("")+(dots<=width?"...":""));
+        break;
+      }
+      rows.push(chars.slice(start,pos).join(""));
+      if (pos===start) break;
+    }
+    return rows;
+  }
   const chars=[...String(text??"")],rows=[];let line="";
   for(let i=0;i<chars.length;i++){
-    if(measure(line+chars[i],size,weight,atlas)>width){
-      if(rows.length===max-1){while(line&&measure(line+"...",size,weight,atlas)>width)line=[...line].slice(0,-1).join("");return [...rows,line+"..."];}
+    if(measure(line+chars[i],size,weight,atlas,face)>width){
+      if(rows.length===max-1){while(line&&measure(line+"...",size,weight,atlas,face)>width)line=[...line].slice(0,-1).join("");return [...rows,line+"..."];}
       rows.push(line);line="";
     }line+=chars[i];
   }return [...rows,line].slice(0,max);
 }
 function Icon({name,x,y,size,color}){return <g transform={`translate(${x} ${y}) scale(${size/24})`} fill="none" stroke={color} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">{icons[name]?.map((points,i)=><polyline key={i} points={points.map(p=>p.join(",")).join(" ")}/>)}</g>;}
-function AtlasLine({text,atlas,x,y,size,color,weight,id}){
-  const scale=size/32,characters=[...text],bounds=characters.map(c=>atlas.get(c)?.metrics).filter(m=>m&&m[1]!==m[2]);
+function AtlasLine({text,atlas,face,x,y,size,color,weight,id,fixed=false}){
+  const scale=size/32,characters=[...text],bounds=characters.map(c=>{
+    const authored = atlas?.get(c);
+    if (authored) return authored.metrics;
+    const cp = c.codePointAt(0), base = face?.font16;
+    const glyph = base?.glyphs[base.lookup[cp]];
+    if (!glyph || !glyph[3]) return null;
+    const top = 2 * (base.baseline - glyph[3] - glyph[5]);
+    return [0, top, top + 2 * glyph[3]];
+  }).filter(m=>m&&m[1]!==m[2]);
   const top=bounds.length?Math.min(...bounds.map(m=>m[1])):0,bottom=bounds.length?Math.max(...bounds.map(m=>m[2])):32;
-  const gy=y-(bottom-top)*scale/2-top*scale;let pen=x;
-  return characters.map((c,i)=>{const g=atlas.get(c),at=pen;pen+=measure(c,size,weight,atlas);
+  const gy=fixed?y:y-(bottom-top)*scale/2-top*scale;let pen=x;
+  return characters.map((c,i)=>{const g=atlas?.get(c),at=pen;if (fixed) {
+      const w=face.advance(c.codePointAt(0),characters[i+1]?.codePointAt(0));
+      if (w) pen+=(w+1)*size/16;
+    } else pen+=advance(c,characters[i+1],size,weight,atlas,face);
+    if (!g && face && symbolAdvances.has(c)) {
+      const factor=size/16;
+      const shape = c==="·" ? <circle cx="3" cy="8" r="1"/> :
+        c==="…" ? [3,8,13].map(cx=><circle key={cx} cx={cx} cy="13" r="1"/>) :
+        (c==="°" || c==="℃") ? <circle cx="4" cy="4" r="1.8" fill="none" stroke={color} strokeWidth="1.3"/> :
+        <path d={c==="—"?"M1 8h14":"M1 8h8"} stroke={color} strokeWidth="1.3" strokeLinecap="round"/>;
+      return <g key={i}><g fill={color} transform={`translate(${at} ${gy}) scale(${factor})`}>{shape}</g>
+        {c==="℃" && <AtlasLine text="C" face={face} x={at+8*factor} y={gy} size={size} color={color} weight={weight} id={id+"-C-"+i} fixed/>}</g>;
+    }
+    if (!g && face) {
+      const cp = c.codePointAt(0);
+      if (cp === 0xfe0f || cp === 0x200d) return null;
+      const ink = face.ink(cp, size), url = face.mask(ink, weight === 600);
+      if (!url) return null;
+      const [, , w, h, dx, dy] = ink.glyph, scale = size/ink.em;
+      const box = {x:at+dx*scale, y:gy+(ink.font.baseline-h-dy)*scale, width:w*scale, height:h*scale};
+      const key = id+"-"+i;
+      return <g key={i}><defs><mask id={key} maskUnits="userSpaceOnUse" {...box} style={{maskType:"alpha"}}><image href={url} {...box}/></mask></defs><rect {...box} fill={color} mask={`url(#${key})`}/></g>;
+    }
     if(!g)return <text key={i} x={at} y={y} dominantBaseline="central" fill={color} fontSize={size} fontWeight={weight} fontFamily={fontFamily}>{c}</text>;
     const key=`${id}-${i}`;
     const sourceScale=size/g.cellHeight,width=g.cellWidth*sourceScale;
     return <g key={i}><defs><clipPath id={`${key}-clip`}><rect x={at} y={gy} width={width} height={size}/></clipPath><mask id={key} maskUnits="userSpaceOnUse" x={at} y={gy} width={width} height={size} style={{maskType:'alpha'}}><image href={g.dataUrl} x={at-g.x*sourceScale} y={gy-g.y*sourceScale} width={g.frame_width*sourceScale} height={g.frame_height*sourceScale}/></mask></defs><rect x={at} y={gy} width={width} height={size} fill={color} mask={`url(#${key})`} clipPath={`url(#${key}-clip)`}/></g>;
   });
 }
-function GraphicLabel({node:n,value,atlas}){
+function GraphicLabel({node:n,value,atlas,face}){
   const id=useId().replaceAll(':','');
   const size=n.font_size||16,lh=n.line_height||Math.ceil(size*1.25),button=n.type==="button",pad=n.padding??(button?16:0),weight=n.weight||400;
   const isz=n.icon_size||20,gap=n.gap??9,iw=button&&n.icon?isz+(String(value||"").length?gap:0):0;
   const width=n.w-2*pad-iw;
   if(width<1)return null; // draw_app_label also skips labels with no usable width.
-  const rows=n._flowLine?[String(value??'')]:wrap(value,width,size,button?1:Math.max(1,Math.min(8,Math.floor(n.h/lh))),weight,atlas);
+  const rows=n._flowLine?[String(value??'')]:wrap(value,width,size,button?1:Math.max(1,Math.min(8,Math.floor(n.h/lh))),weight,atlas,face);
   const va=n.valign||(button?"center":"top"),align=n.align||(button?"center":"left"),block=rows.length*lh;
   const y=n.y+(va==="center"?(n.h-block)/2:va==="bottom"?n.h-block:0),color=rgb565(button?(n.foreground??n.color):n.color);
-  return rows.map((row,i)=>{const textWidth=measure(row,size,weight,atlas),total=textWidth+(i===0?iw:0),x=n.x+pad+(align==="center"?(n.w-2*pad-total)/2:align==="right"?n.w-2*pad-total:0),tx=x+(i===0?iw:0),ty=y+i*lh+lh/2;
-    return <g key={i} data-label={row}>{i===0&&iw>0&&<Icon name={n.icon} x={x} y={n.y+(n.h-isz)/2} size={isz} color={color}/>}<rect data-text-box x={tx} y={ty-size/2} width={textWidth} height={size} fill="transparent"/><title>{row}</title>{atlas?.size?<AtlasLine text={row} atlas={atlas} x={tx} y={ty} size={size} color={color} weight={weight} id={`${id}-${i}`}/>:<text x={tx} y={ty} dominantBaseline="central" fill={color} fontSize={size} fontWeight={weight} fontFamily={fontFamily}>{row}</text>}</g>;
+  return rows.map((row,i)=>{const textWidth=measure(row,size,weight,atlas,face),total=textWidth+(i===0?iw:0),x=n.x+pad+(align==="center"?(n.w-2*pad-total)/2:align==="right"?n.w-2*pad-total:0),tx=x+(i===0?iw:0),ty=y+i*lh+lh/2;
+    return <g key={i} data-label={row}>{i===0&&iw>0&&<Icon name={n.icon} x={x} y={n.y+(n.h-isz)/2} size={isz} color={color}/>}<rect data-text-box x={tx} y={ty-size/2} width={textWidth} height={size} fill="transparent"/><title>{row}</title>{(atlas?.size||face)?<AtlasLine face={face} text={row} atlas={atlas} x={tx} y={ty} size={size} color={color} weight={weight} id={`${id}-${i}`}/>:<text x={tx} y={ty} dominantBaseline="central" fill={color} fontSize={size} fontWeight={weight} fontFamily={fontFamily}>{row}</text>}</g>;
   });
 }
 
@@ -119,6 +187,12 @@ export function AppSurface({componentId,runtime,snapshot,images=emptyImages,bind
     return()=>{stopped=true;off?.();clearTimeout(timer);};
   },[componentId,previewOwner]);
   useEffect(()=>{onConfirmationChange?.(!!confirmation);return()=>onConfirmationChange?.(false);},[!!confirmation,onConfirmationChange]);
+  const [face, setFace] = useState(null);
+  useEffect(() => {
+    let active = true;
+    loadSurfaceFace().then(value => { if (active) setFace(value); });
+    return () => { active = false; };
+  }, []);
   const atlas=useMemo(()=>glyphs(surface,images),[surface,images]);
   const values=runtime.ownership?{...snapshot.values,...appDashboard(runtime,snapshot)}:{...appDashboard(runtime,snapshot),...snapshot.values},page=appPage(runtime,snapshot);
   const stateIndex=runtime.states.indexOf(snapshot.state);
@@ -237,9 +311,12 @@ export function AppSurface({componentId,runtime,snapshot,images=emptyImages,bind
           {(n.big!==undefined||n.type==="clip")&&<SurfaceMediaLayer node={n} surface={surface} vars={snapshot.vars} images={images} active={active}/>}
           {n.type==="image"&&n.big===undefined&&<image href={serviceImage(n,snapshot)||keyframeImage(images,surface,n,snapshot.clock)?.dataUrl} x={n.x-(tile?.index||0)*n.w} y={n.y-(tile?.row||0)*n.h+(active&&n.motion?3*Math.sin(snapshot.clock/6000*Math.PI*2):0)} width={n.w*(tile?.columns||1)} height={n.h*(tile?.rows||1)} preserveAspectRatio="none"/>}
           {(n.type==="panel"||n.type==="button")&&<><defs><linearGradient id={`${clip}-shade`} x2={n.gradient==="vertical"?"0":"1"} y2={n.gradient==="vertical"?"1":"0"}><stop stopColor={color} stopOpacity={(n.opacity??255)/255}/><stop offset="1" stopColor={color} stopOpacity={(n.opacity_end??n.opacity??255)/255}/></linearGradient></defs><rect x={n.x} y={n.y} width={n.w} height={n.h} rx={n.radius||0} fill={`url(#${clip}-shade)`}/>{n.stroke_width>0&&<rect x={n.x+n.stroke_width/2} y={n.y+n.stroke_width/2} width={n.w-n.stroke_width} height={n.h-n.stroke_width} rx={Math.max(0,(n.radius||0)-n.stroke_width/2)} fill="none" stroke={rgb565(n.stroke??n.color)} strokeWidth={n.stroke_width}/>}</>}
-          {surface.graphics&&(n.type==="text"||n.type==="button")&&<GraphicLabel node={n} atlas={atlas} value={n.key_for?keyHint(n.key_for,bindings):nodeValue}/>}
+          {surface.graphics&&(n.type==="text"||n.type==="button")&&<GraphicLabel node={n} atlas={atlas} face={face} value={n.key_for?keyHint(n.key_for,bindings):nodeValue}/>}
           {n.type==="icon"&&<Icon name={n.icon} x={n.x} y={n.y} size={Math.min(n.w,n.h)} color={color}/>}
-          {!surface.graphics&&n.type==="text"&&lines(n.bind?values[n.bind]:n.text,n.w,scale,n.h).map((line,j)=><text key={j} x={n.x} y={n.y+(j*32+16)*scale} fill={color} fontSize={16*scale} letterSpacing={scale} fontFamily="sans-serif">{line}</text>)}
+          {!surface.graphics&&n.type==="text"&&(face
+            ? wrap(nodeValue,n.w,16*scale,Math.floor(n.h/(32*scale)),400,null,face,true).map((line,j)=>
+              <AtlasLine key={j} id={clip+"-line-"+j} text={line} face={face} x={n.x} y={n.y+j*32*scale} size={16*scale} color={color} fixed/>)
+            : lines(nodeValue,n.w,scale,n.h).map((line,j)=><text key={j} x={n.x} y={n.y+(j*32+16)*scale} fill={color} fontSize={16*scale} letterSpacing={scale} fontFamily="sans-serif">{line}</text>))}
           {n.type==="meter"&&<rect x={n.x} y={n.y} width={n.w*appNodeMeter(n,snapshot,values)/100} height={n.h} fill={color}/>}
         </g>
         {disabled&&<rect x={n.x} y={n.y} width={n.w} height={n.h} rx={n.radius||0} fill="#808080" opacity={.43}/>}
@@ -263,6 +340,10 @@ export function AppSurface({componentId,runtime,snapshot,images=emptyImages,bind
   </svg>{visibleToast&&<div role="status" aria-live="polite">{visibleToast.bubble}{visibleToast.text?`：${visibleToast.text}`:''}</div>}</>;
 }
 export function ComponentAppPreview({component,active,interactive,hostSnapshot,onHostAction}){
+  // Each mounted preview owns its volatile vault, even for two previews of the same package.
+  const runtime=component.appRuntime;
+  const previewRuntime=useMemo(()=>runtime?.hachiCredentials?{...runtime}:runtime,[runtime,component.id,component.versionHash]);
+  if(previewRuntime!==runtime)component={...component,appRuntime:previewRuntime};
   if(component.appRuntime?.program)return <React.Suspense fallback={<div role="status">正在准备受限程序预览</div>}><ProgramAppPreview component={component} active={active} interactive={interactive} hostSnapshot={hostSnapshot} onHostAction={onHostAction}/></React.Suspense>;
   if(component.appRuntime?.scene?.engine==='p4-side-scene-v1')return <SideAppPreview component={component} active={active} interactive={interactive}/>;
   if(component.appRuntime?.surface?.scene_view)return <SceneAppPreview component={component} active={active} interactive={interactive}/>;

@@ -100,7 +100,7 @@ static bool ble_topic_allowed(const char *line) {
       "widget-install-ack\"",
       "widget/",
       "keyboard/config-state\"",
-      "wasm/uv_request\"",
+      "wasm/uv_request\"", "wasm/weather_request\"",
       "media/status\"", /* passive playback status broadcast only */
       "audio/volume-state\"",
       "data/",

@@ -48,6 +48,7 @@
     {"id": "program-resume-v2", "group": "resume", "when": {"/runtime/program/engine": "p4-component-program-v2", "/runtime/program/background": true, "/runtime/program/timers/0": "*"}, "label": "授权恢复组件定时程序", "paths": ["device"], "requires": {"widgetProgram": "p4-component-program-v2", "widgetLocalProgramResume": "p4-local-program-v1"}, "grant": "本机独立授权，冷启动等待有效 UTC"},
     {"id": "program-v1", "group": "program", "when": {"/runtime/program/engine": "p4-component-program-v1"}, "label": "设备本地程序与私有状态", "paths": ["device"], "requires": {"widgetProgram": "p4-component-program-v1"}},
     {"id": "program-v2", "group": "program", "when": {"/runtime/program/engine": "p4-component-program-v2"}, "label": "设备本地程序与私有状态", "paths": ["device"], "requires": {"widgetProgram": "p4-component-program-v2"}},
+    {"id": "credential-store", "group": "credential-store", "when": {"/runtime/hachiCredentials": "component-vault-v1"}, "label": "在设备上保存和读取此组件的凭据", "paths": ["device"], "requires": {"widgetCredentialStore": "component-vault-v1"}},
     {"id": "save", "group": "save", "when": {"/runtime/persist/version": "*"}, "label": "保存和恢复组件状态", "paths": ["device"], "requires": {"widgetState": "p4-app-state-v1"}},
     {"id":"optional-narration","group":"speech","when":{"/app/autoRead":true},"label":"可选朗读（电脑需配置 TTS）","paths":["pc"],"optional":true},
     {"id": "local", "group": "fallback", "when": {}, "label": "设备本地运行", "paths": ["device"]}
@@ -55,6 +56,11 @@
   "capabilities": [
     {"when": "/runtime/data/response_map", "requires": {"widgetWifiFeedMap": "p4-wifi-feed-map-v1"}, "group": "feed"},
     {"when": "/runtime/data/http", "requires": {"widgetWifiFeedHttp": "p4-wifi-feed-http-v1"}, "group": "feed"},
+    {"when": "/runtime/hachiNetwork/localCredentials", "requires": {"widgetLocalCredentials": "component-credentials-local-v1"}, "group": "wasm"},
+    {"when": "/runtime/hachiNetwork/sessionCredentials", "requires": {"widgetSessionCredentials": "component-credentials-boot-v1"}, "group": "wasm"},
+    {"when": "/runtime/hachiNetwork/backgroundInbox", "requires": {"widgetBackgroundInbox": "component-inbox-v1"}, "group": "wasm"},
+    {"when": "/runtime/hachiNetwork/sealedMessages", "requires": {"widgetSealedMessages": "component-box-v1"}, "group": "wasm"},
+    {"when": "/runtime/hachiNetwork/wss", "requires": {"widgetWasmWss": "component-wss-v1"}, "group": "wasm"},
     {"when": "/runtime/hachiNetwork", "requires": {"widgetWasmNetwork": "component-network-v1"}, "group": "wasm"},
     {"when": "/runtime/hachiNetwork/credentials", "requires": {"widgetComponentCredentials": "component-credentials-secure-v1"}, "group": "wasm"},
     {"when": "/runtime/hachiAudio", "requires": {"widgetWasmAudio": "hachi-audio-v2"}, "group": "wasm"},

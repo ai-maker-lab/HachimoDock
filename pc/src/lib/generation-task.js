@@ -1,7 +1,7 @@
 /**
  * [Input] Wizard hands off `{ imageFile, providerConfig, ... }`; UI subscribes to state.
  * [Output] Module-level singleton that owns the current custom avatar-generation run so it
- *   survives navigation, distinguishes reference-image moderation and skipped actions,
+ *   survives navigation, snapshots reference images before cloud work, distinguishes moderation and skipped actions,
  *   identifies unavailable models by request stage and actual model ID,
  *   replaces conversion progress with a truthful terminal summary, and guards
  *   terminal-result acknowledgement by completion epoch, with retryable checkpoint reads and exclusive transitions.
@@ -12,6 +12,7 @@
 
 import { resolveThinkingModelName, runAvatarPipeline } from "./avatar-pipeline/run.js";
 import { CUSTOM_GENERATION_FAMILIES } from "./avatar-pipeline/families.js";
+import { buildImagePayload } from "./avatar-pipeline/image.js";
 import { normalizeGenerationErrorMessage } from "./generation-issue.js";
 export { normalizeGenerationErrorMessage };
 import { replaceFamilyVideo, saveAppearance, prepareSavedAppearance } from "./appearance-store.js";
@@ -128,10 +129,7 @@ export async function resumeGenerationTask(key = "current", { automaticResume = 
     const saved = loadProviderConfig(provider);
     const imageEdit = resumeGenerationImageEdit(session, loadArkImageConfig());
     if (unknownFrames.length && !confirmUnknownFrames?.(unknownFrames.length)) return;
-    const imageFile=session.original?.bytes?.byteLength
-      ? new File([session.original.bytes],session.original.filename||'reference.png',{type:session.original.mime||'image/png'})
-      : session.imageFile;
-    restoredInput = { imageFile, repairFamilies, appearanceName: session.appearanceName,
+    restoredInput = { imageFile: session.imageFile, repairFamilies, appearanceName: session.appearanceName,
       personality: session.personality, styleDescription: session.styleDescription || '', skipProcessing: session.skipProcessing, session, restoreArchived: key !== "current",
       manualReview: session.automatic !== true,
       retryReview: !automaticResume,
@@ -258,10 +256,12 @@ export function startGenerationTask(input) {
 
   // Don't `await` — fire-and-forget. Errors are funneled into state.
   void runTask(input).catch((err) => {
-    console.error("generation-task unexpected error:", err);
+    activeController = null;
+    const cancelled = err?.name === "AbortError";
     setState({
       status: "failed",
-      error: normalizeGenerationErrorMessage(err),
+      progress: null,
+      error: cancelled ? "生成已停止。" : normalizeGenerationErrorMessage(err),
       completionEpoch: state.completionEpoch + 1,
     });
   });
@@ -327,7 +327,6 @@ function moveManualResultToHistory(session) {
 
 async function runTask(input) {
   const {
-    imageFile,
     appearanceName,
     personality,
     providerConfig,
@@ -336,19 +335,38 @@ async function runTask(input) {
     // outside the component.
     skipProcessing,
   } = input;
+  const converting = input.session?.appearanceId && ["converting", "conversion_failed"].includes(input.session.phase);
+  let original = input.session?.original;
+  let imageFile;
+  if (!converting) {
+    // Picker files can become unreadable even while the File object remains alive.
+    if (!original?.bytes?.byteLength && input.imageFile) {
+      original = await buildImagePayload(input.imageFile).catch(() => null);
+    }
+    activeController.signal.throwIfAborted();
+    if (original?.bytes?.byteLength) {
+      imageFile = new File([original.bytes], original.filename || "reference.png", { type: original.mime || "image/png" });
+    } else if (!input.session?.referenceApproved || !input.session.reference?.bytes?.byteLength) {
+      throw new Error(input.session
+        ? "旧任务的原始参考图已无法读取，已有结果仍保留。请重新选择图片并新建任务。"
+        : "选中的参考图已无法读取，请重新选择图片。此次生成尚未提交付费请求。");
+    }
+  }
 
   // Incremental persistence mirrors the previous in-wizard behaviour: create
   // the appearance record on the first successful family, then append each
   // subsequent one. Keeps earlier successes safe even if the run is aborted
   // or the final family stalls in the provider's queue.
   const session = input.session || {
-    id: crypto.randomUUID(), config: publicGenerationConfig(providerConfig), imageFile,
+    id: crypto.randomUUID(), config: publicGenerationConfig(providerConfig),
     appearanceName, personality, styleDescription: input.styleDescription || '', skipProcessing, actions: {}, createdAt: Date.now(),
     distinctStartFrames: !skipProcessing && providerConfig.provider==='volcengine',
     autoCorrectStartFrames: !skipProcessing && providerConfig.provider === 'volcengine' && input.manualReview !== true,
     ...(input.referencePreview?.bytes?.byteLength && !skipProcessing ? {reference:input.referencePreview} : {}),
     automatic: input.manualReview !== true,
   };
+  if (original?.bytes?.byteLength) session.original = original;
+  if (!converting) delete session.imageFile;
   session.dismissed = false;
   session.pausedByUser = false;
   if (input.automaticResume) session.autoResumes = (session.autoResumes || 0) + 1;
@@ -402,7 +420,7 @@ async function runTask(input) {
   };
 
   try {
-    if(['converting','conversion_failed'].includes(session.phase)&&savedId){
+    if(converting){
       setState({progress:{...summarizeGenerationSession(session),stage:'saving',message:'复用已保存动画，正在准备设备格式…'}});
       await prepareSavedAppearance(savedId);
       session.phase=session.allVideosReady?'completed':'partial';session.finished=!!session.allVideosReady;

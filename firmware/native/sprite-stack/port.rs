@@ -12,7 +12,7 @@ use core::{ptr, slice};
 use mirui::types::{Fixed, Fixed64};
 use mirui_sprite_stack::{
     PreparedSpriteStack, SparseLevel, StackSample,
-    raster::{Frame, Projection, SceneCanvas, Workspace, sprites::{ProjectedStack, StackTransform}},
+    raster::{Frame, Projection, SceneCanvas, SolidStack, Workspace, sprites::{ProjectedStack, StackTransform}},
 };
 
 #[cfg(target_os = "none")]
@@ -51,8 +51,8 @@ mod device {
     }
 }
 
-const WIDTH: usize = 160;
-const HEIGHT: usize = 120;
+const WIDTH: usize = 640;
+const HEIGHT: usize = 480;
 const MAX_LAYERS: usize = 16;
 const MAX_SAMPLES: usize = 4096;
 const MAX_SCENE_SAMPLES: usize = 8192;
@@ -162,13 +162,15 @@ fn draw_stack(
     samples: &mut Vec<StackSample>,
     model: &Model<'_>,
     object: &Object,
-    camera: &Projection, fog: Option<scene::Fog>,
+    camera: &Projection, fog: Option<scene::Fog>, face_budget: &mut usize,
 ) -> Option<()> {
     samples.clear();
     samples.extend(model.samples.iter().map(|&[x, y, color]| StackSample { x, y, color }));
     let layers = usize::from(model.extent[2]);
     let level = [SparseLevel::new(1, &model.offsets[..=layers], samples)?];
-    let stack = PreparedSpriteStack::new(model.extent, model.pivot, model.spacing, model.palette, &level)?;
+    let closed = model.palette.last() == Some(&solid::PALETTE_TAG);
+    let palette = if closed { &model.palette[..model.palette.len() - 1] } else { model.palette };
+    let stack = PreparedSpriteStack::new(model.extent, model.pivot, model.spacing, palette, &level)?;
     let transform = StackTransform {
         origin: object.origin_q8.map(q8),
         axes: object.axes_q8.map(|axis| axis.map(q8)),
@@ -177,6 +179,18 @@ fn draw_stack(
         depth_radius: Fixed::from_int(i32::from(model.extent[1])) * q8(object.scale_q8),
     };
     let amount = fog.map_or(0, |fog| fog.at(transform.origin[1]));
+    let mut remaining = *face_budget;
+    let occupancy_bytes = usize::from(model.extent[1]) * layers * size_of::<u64>();
+    if closed && solid::reserve_perspective_faces(model, camera, &transform, tile.color.clip, &mut remaining)
+        && let Ok(solid) = SolidStack::new(&stack, occupancy_bytes)
+    {
+        solid.draw(tile, camera, &transform, |rgba, _| {
+            let color = u32::from_le_bytes(rgba);
+            fog.map_or(color, |fog| fog.shade(color, amount))
+        });
+        *face_budget = remaining;
+        return Some(());
+    }
     if let Some(projected) = ProjectedStack::<MAX_LAYERS>::new(
         &stack, transform, camera, Fixed::from_int(3), |_, _| Some(Fixed::ZERO),
     ) {
@@ -208,10 +222,11 @@ fn draw_objects_shaded(
         { return None; }
         let model = Model::read(unsafe { slice::from_raw_parts(object.model, object.model_bytes) })?;
         budget = budget.checked_sub(model.samples.len())?;
-        if camera.perspective.is_zero() && model.palette.last() == Some(&solid::PALETTE_TAG) {
+        let closed = model.palette.last() == Some(&solid::PALETTE_TAG);
+        if camera.perspective.is_zero() && closed {
             solid::draw(tile, &mut scratch.solid_rows, &model, object, camera, fog, &mut face_budget)?;
         } else {
-            draw_stack(tile, &mut scratch.samples, &model, object, camera, fog)?;
+            draw_stack(tile, &mut scratch.samples, &model, object, camera, fog, &mut face_budget)?;
         }
     }
     Some(())
@@ -242,20 +257,22 @@ unsafe extern "C" fn pet_stack_render(
     else { return -1 };
     let (width, height, scale) = (scene.width as usize, scene.height as usize, scene.pixel_scale as usize);
     let count = scene.count as usize;
-    if !(1..=WIDTH).contains(&width) || !(1..=HEIGHT).contains(&height) || !(1..=4).contains(&scale)
+    if !(1..=WIDTH).contains(&width) || !(1..=HEIGHT).contains(&height) || !(1..=4).contains(&scale) || width * scale > WIDTH || height * scale > HEIGHT
         || !(1..=MAX_OBJECTS).contains(&count) || objects.is_null() || screen.is_null()
         || screen_width > 640 || screen_height > 480
-        || !(64..=2048).contains(&scene.scale_q8) || !(0..=8192).contains(&scene.perspective_q16)
+        || !(64..=8192).contains(&scene.scale_q8) || !(0..=8192).contains(&scene.perspective_q16)
         || !(-512..=512).contains(&scene.slope_q8)
-        || !(-40960..=81920).contains(&scene.center_x_q8) || !(-30720..=61440).contains(&scene.center_y_q8)
+        || !(-163840..=327680).contains(&scene.center_x_q8) || !(-122880..=245760).contains(&scene.center_y_q8)
         || !(-640..640).contains(&scene.x) || !(-480..480).contains(&scene.y)
     { return -1; }
+    // Historic scene descriptors express the viewport in scaled layout coordinates.
+    let (width, height) = (width * scale, height * scale);
     let objects = unsafe { slice::from_raw_parts(objects, count) };
     let camera = Projection {
         perspective: Fixed64::from_ratio(i64::from(scene.perspective_q16), 65536),
         slope: q8(scene.slope_q8),
-        scale: q8(scene.scale_q8),
-        center: [q8(scene.center_x_q8), q8(scene.center_y_q8)],
+        scale: q8(scene.scale_q8) * scale as i32,
+        center: [q8(scene.center_x_q8), q8(scene.center_y_q8)].map(|v| v * scale as i32),
     };
     let ok = context.workspace.with_extent(
         &mut context.frame, [width, height], [width, height], [0, 0],
@@ -271,15 +288,11 @@ unsafe extern "C" fn pet_stack_render(
     let output = unsafe { slice::from_raw_parts_mut(screen, screen_width * screen_height) };
     for (i, pixel) in pixels.bytes()[..width * height * 4].chunks_exact(4).enumerate() {
         if pixel[3] == 0 { continue; }
-        let x = scene.x + ((i % width) * scale) as i32;
-        let y = scene.y + ((i / width) * scale) as i32;
-        let left = x.clamp(0, screen_width as i32) as usize;
-        let right = (x + scale as i32).clamp(0, screen_width as i32) as usize;
-        let rgb = (u16::from(pixel[0] & 248) << 8) | (u16::from(pixel[1] & 252) << 3)
-            | (u16::from(pixel[2]) >> 3);
-        for row in y.max(0)..(y + scale as i32).min(screen_height as i32) {
-            let start = row as usize * screen_width;
-            output[start + left..start + right].fill(rgb);
+        let x = scene.x + (i % width) as i32;
+        let y = scene.y + (i / width) as i32;
+        if (0..screen_width as i32).contains(&x) && (0..screen_height as i32).contains(&y) {
+            output[y as usize * screen_width + x as usize] = (u16::from(pixel[0] & 248) << 8)
+                | (u16::from(pixel[1] & 252) << 3) | (u16::from(pixel[2]) >> 3);
         }
     }
     0

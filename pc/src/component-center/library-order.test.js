@@ -63,6 +63,24 @@ test("USB preflight checks the declared service requirements against the current
   assert.equal(componentInstallBlockedReason({id:"ordinary"}, {}), "");
 });
 
+test("credential packages require their own exact firmware capability and only suggest upgrading", () => {
+  const modes = [
+    {widgetCredentialStore: "component-vault-v1"},
+    {widgetLocalCredentials: "component-credentials-local-v1"},
+    {widgetComponentCredentials: "component-credentials-secure-v1"},
+    {widgetSessionCredentials: "component-credentials-boot-v1"},
+  ];
+  for (const mode of modes) {
+    const component = {syncRequirements: {usbCapabilities: mode}};
+    const check = capabilities => componentInstallBlockedReason(component, {connected:true, boardDeviceId:"p4-a", capabilities});
+    const [key] = Object.keys(mode);
+    assert.equal(check(mode), "");
+    for (const caps of [{}, {[key]: true}, {[key]: "unknown"}, ...modes.filter(other => other !== mode)]) {
+      assert.equal(check(caps), "当前固件不支持此组件需要的凭据保存方式，请升级设备固件。");
+    }
+  }
+});
+
 test("PC and firmware share the curated default component order", () => {
   const factory = JSON.parse(readFileSync(new URL("../../../firmware/factory-config.json", import.meta.url)));
   const firstEntries=["city-radio", "inkline-gomoku", "wooden-fish", "stock-watchlist", "wasm-piano", "cozy-pop-stars", "xiangqi", "snake-turn"];

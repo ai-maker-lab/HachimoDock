@@ -7,11 +7,15 @@
 #define UNEXPECTED(name) int name(void) { abort(); }
 UNEXPECTED(hachi_module_host_profile)
 UNEXPECTED(hachi_module_network_profile)
+UNEXPECTED(hachi_module_credentials_profile)
 bool hachi_module_stack_profile(const uint8_t *module,size_t size,bool *stack,bool *terrain,
                                 bool *world,bool *scene) {
   (void)module; (void)size; (void)stack; (void)terrain; (void)world; (void)scene;
   abort();
 }
+UNEXPECTED(pet_host_render_variable)
+UNEXPECTED(pet_host_render_enabled)
+UNEXPECTED(pet_app_host_view)
 UNEXPECTED(pet_app_host_action)
 UNEXPECTED(pet_app_host_confirmed_action)
 UNEXPECTED(pet_app_host_context)
@@ -73,6 +77,101 @@ bool pet_app_store_read_cached(const char *id,char out[PET_APP_SAVE_BYTES]) {
   return pet_app_store_read(id,out);
 }
 
+/* Single-slot fake checks that validation and UI queries never touch storage. */
+static unsigned vault_calls;
+static unsigned char stored[PET_VAULT_BYTES];
+static size_t stored_size;
+static bool unavailable;
+static void vault_call(const char *owner,int slot) {
+  assert(!strcmp(owner,"vault-demo") && slot==7);
+  ++vault_calls;
+}
+int pet_component_vault_write(const char *owner,int slot,const void *bytes,size_t size) {
+  vault_call(owner,slot);
+  assert(size && size<=sizeof(stored));
+  memcpy(stored,bytes,size);
+  stored_size=size;
+  return 0;
+}
+int pet_component_vault_read(const char *owner,int slot,void *bytes,size_t capacity) {
+  vault_call(owner,slot);
+  if (unavailable) return PET_VAULT_ERROR;
+  if (!stored_size) return PET_VAULT_MISSING;
+  if (stored_size>capacity) return PET_VAULT_INVALID;
+  memcpy(bytes,stored,stored_size);
+  return (int)stored_size;
+}
+int pet_component_vault_erase(const char *owner,int slot) {
+  vault_call(owner,slot);
+  stored_size=0;
+  return 0;
+}
+
+void pet_p4_widget_data_view(const char *source,int32_t page,uint64_t now,pet_p4_data_view_t *out) {
+  (void)page; (void)now; (void)out; assert(!source[0]);
+}
+
+static int exercise_private_form(void) {
+  finish_component_restore(&g_runtime);
+  assert(!vault_calls);
+  assert(pet_p4_miniapp_dispatch_action("form.accept",1000));
+  for (unsigned i=0;i<7;i++) assert(pet_p4_miniapp_dispatch_action("text.append",1001+i));
+  assert(!strcmp(g_runtime.vars[find_var(&g_runtime,"nameDraft")].string_value,"aaaaaaa"));
+  pet_surface_t *surface=calloc(1,sizeof *surface);
+  assert(surface && app_surface_locked(surface,NULL));
+  bool private_field=false;
+  for (unsigned i=0;i<surface->count;i++) {
+    const pet_surface_node_t *node=&surface->nodes[i];
+    if (!strcmp(node->field_bind,"name")) private_field=true;
+    assert(!strstr(node->text,"aaaaaaa"));
+  }
+  assert(private_field && !g_runtime.view.headline[0] && !vault_calls);
+  free(surface);
+  assert(pet_p4_miniapp_dispatch_action("store",1010));
+  assert(vault_calls==1 && stored_size==7 && !memcmp(stored,"aaaaaaa",7));
+  assert(!g_runtime.vars[find_var(&g_runtime,"rc")].int_value);
+  assert(save_app_runtime());
+  return 0;
+}
+
+static int exercise_vault(void) {
+  miniapp_var_t *token=&g_runtime.vars[find_var(&g_runtime,"token")];
+  miniapp_var_t *rc=&g_runtime.vars[find_var(&g_runtime,"rc")];
+  miniapp_var_t *value=&g_runtime.vars[find_var(&g_runtime,"value")];
+  pet_p4_miniapp_observation_t before,after;
+  pet_p4_miniapp_view_t view;
+  assert(pet_p4_miniapp_observe(&before,&view));
+  assert(!vault_calls && runtime_action_enabled(&g_runtime,"read"));
+  assert(!pet_p4_miniapp_dispatch_action("unknown",1000) && !vault_calls);
+  strcpy(token->string_value,"unpersisted-密");
+  assert(pet_p4_miniapp_dispatch_action("write",1001) && rc->int_value==0 && vault_calls==1);
+  token->string_value[0]=0;
+  assert(pet_p4_miniapp_dispatch_action("read",1002) && rc->int_value==(int)stored_size);
+  assert(!strcmp(token->string_value,"unpersisted-密") && !g_runtime.view.headline[0]);
+  assert(pet_p4_miniapp_observe(&after,&view) && !view.headline[0]);
+  assert(before.persist_digest==after.persist_digest);
+  assert(save_app_runtime() && vault_calls==2);
+  value->int_value=1;
+  assert(pet_p4_miniapp_dispatch_action("erase",1003) && vault_calls==2 && !value->int_value);
+  assert(pet_p4_miniapp_dispatch_action("erase",1004) && !rc->int_value && vault_calls==3);
+  assert(pet_p4_miniapp_dispatch_action("read",1005) && rc->int_value==-1 && !token->string_value[0]);
+  stored_size=g_runtime.quota_v3 ? 127 : 63;
+  memset(stored,'x',stored_size);
+  assert(pet_p4_miniapp_dispatch_action("read",1006) && rc->int_value==(int)stored_size);
+  assert(strlen(token->string_value)==stored_size);
+  stored_size++;
+  assert(pet_p4_miniapp_dispatch_action("read",1006) && rc->int_value==-2 && !token->string_value[0]);
+  stored_size=2;
+  stored[0]=0xc0;
+  assert(pet_p4_miniapp_dispatch_action("read",1007) && rc->int_value==-2 && !token->string_value[0]);
+  stored[0]=0;
+  assert(pet_p4_miniapp_dispatch_action("read",1008) && rc->int_value==-2 && !token->string_value[0]);
+  unavailable=true;
+  strcpy(token->string_value,"stale");
+  assert(pet_p4_miniapp_dispatch_action("read",1010) && rc->int_value==-3 && !token->string_value[0]);
+  return 0;
+}
+
 int main(int argc,char **argv) {
   if (argc!=4 && argc!=5) return 2;
   char error[160]={0};
@@ -81,6 +180,8 @@ int main(int argc,char **argv) {
   free(sprites);
   if (!ok) { fprintf(stderr,"%s\n",error); return 1; }
   g_runtime_mutex=(void *)1;
+  if (argc==5 && !strcmp(argv[4],"formvault")) return exercise_private_form();
+  if (argc==5 && !strcmp(argv[4],"vault")) return exercise_vault();
   if (argc==5 && !strcmp(argv[4],"restore") && !restore_app_runtime(&g_runtime)) return 1;
   for (unsigned i=0;i<3;i++) {
     printf("%s|%s|%s|%u\n",g_runtime.states[g_runtime.current_state],

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { appearanceRequest, coverBytes, getAppearanceDownloads, subscribeAppearanceDownloads, installAppearance, mediaUrl, publishAppearance } from "./lib/community-appearance.js";
+import { appearanceRequest, coverBytes, readPreviewFile, getAppearanceDownloads, subscribeAppearanceDownloads, installAppearance, mediaUrl, publishAppearance } from "./lib/community-appearance.js";
+import { readSubmissionPreview } from "./lib/submission-preview.js";
 import { shareVoice, importVoice } from "./lib/community-appearance-voice.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
 import { Bookmark, Check, Film, ImagePlus, Plus, Play, X } from "lucide-react";
@@ -101,9 +102,10 @@ function Persona({value}) {
     .map(([key,label])=>value?.[key] && <React.Fragment key={key}><dt>{label}</dt><dd>{value[key]}</dd></React.Fragment>)}</dl>;
 }
 
-function CommunityMedia({ hash, playing, ownerPreview, name }) {
+function CommunityMedia({ hash, playing, ownerPreview, name, family, localItems }) {
   const [privateMedia, setPrivateMedia] = useState(null);
   const [attempt, setAttempt] = useState(0);
+  const [remoteFailure, setRemoteFailure] = useState(null);
   const placeholder = useRef(null);
   const [visible, setVisible] = useState(false);
   useEffect(() => {
@@ -117,16 +119,28 @@ function CommunityMedia({ hash, playing, ownerPreview, name }) {
   useEffect(() => {
     if (!ownerPreview || !visible) return;
     let active = true, url;
-    appearanceRequest("appearanceOwnerPreview", { id: hash }).then(encoded => {
-      if (!active) return;
-      const bytes = Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0));
-      url = URL.createObjectURL(new Blob([bytes], { type: playing ? "video/mp4" : "image/jpeg" }));
-      setPrivateMedia({ url });
-    }).catch(error => { if (active) setPrivateMedia({ error: message(error) }); });
+    appearanceRequest("appearanceOwnerPreview", { id: hash })
+      .then(encoded => active && Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0)))
+      .then(bytes => {
+        if (!active) return;
+        url = URL.createObjectURL(new Blob([bytes], { type: playing ? "video/mp4" : "image/jpeg" }));
+        setPrivateMedia({ url });
+      }).catch(error => { if (active) setRemoteFailure({ error: message(error) }); });
     return () => { active = false; if (url) URL.revokeObjectURL(url); };
   }, [hash, playing, ownerPreview, visible, attempt]);
+  useEffect(() => {
+    if (!ownerPreview || !visible || !remoteFailure) return;
+    let active = true, url;
+    readSubmissionPreview(hash, family, localItems, readPreviewFile, () => active).then(bytes => {
+      if (!active) return;
+      if (!bytes) { setPrivateMedia(remoteFailure); return; }
+      url = URL.createObjectURL(new Blob([bytes], {type: playing ? "video/mp4" : "image/jpeg"}));
+      setPrivateMedia({url});
+    }).catch(() => { if (active) setPrivateMedia(remoteFailure); });
+    return () => { active = false; if (url) URL.revokeObjectURL(url); };
+  }, [ownerPreview, visible, remoteFailure, hash, family, localItems, playing]);
   if (ownerPreview && privateMedia?.error) return <button type="button" className="pet-media-status"
-    title={privateMedia.error} onClick={() => { setPrivateMedia(null); setAttempt(n => n + 1); }}>预览读取失败，重试</button>;
+    title={privateMedia.error} onClick={() => { setRemoteFailure(null); setPrivateMedia(null); setAttempt(n => n + 1); }}>预览读取失败，重试</button>;
   const src = ownerPreview ? privateMedia?.url : mediaUrl(hash);
   if (!src) return <span ref={placeholder} className="pet-media-status" role="status">正在读取预览…</span>;
   return playing ? <video controls autoPlay muted playsInline src={src}/> : <img src={src} alt={name + "封面"} loading="lazy"/>;
@@ -196,7 +210,8 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
       const description = [intro, item.reason?.trim()].filter(Boolean).join("\n");
       return <article className="pet-community-card" key={libraryId}>
         {(published || ownerPreview) && (mediaUrl(item.cover) || clips.length > 0) && <div className="pet-media-frame">
-          {mediaUrl(hash) && <CommunityMedia key={hash} hash={hash} playing={playing} ownerPreview={ownerPreview} name={item.name}/>}
+          {mediaUrl(hash) && <CommunityMedia key={hash} hash={hash} playing={playing} ownerPreview={ownerPreview} name={item.name}
+            family={playing ? clips.find(clip => clip.video === hash)?.family : null} localItems={localItems}/>}
           {!playing && clips.length > 0 &&
             <button type="button" className="pet-media-preview" onClick={() => setPreview({id:libraryId, hash:clips[0].video})}>
               <Play size={12} fill="currentColor"/>预览动作

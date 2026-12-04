@@ -64,6 +64,7 @@
 #include "pet_p4_media.h"
 #include "pet_p4_ota.h"
 #include "pet_p4_protocol.h"
+#include "pet_component_network_device.h"
 #include "pet_p4_board_probe.h"
 #include "pet_p4_system_settings.h"
 #include "pet_p4_lan.h"
@@ -2278,8 +2279,9 @@ static void boot_catalog_with_animation(bool display_ready, unsigned long long *
 }
 
 void app_main(void) {
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   pet_private_storage_init();
+  pet_net_device_seed();
 #endif
   pet_boot_dma_link_anchor();
   (void)pet_boot_trace_begin();
@@ -2304,6 +2306,7 @@ void app_main(void) {
   unsigned long long last_logged_update = 0;
   unsigned long long last_hello_ms = 0;
   unsigned long long last_render_ms = 0;
+  unsigned long long last_rendered_update_ms = 0;
   unsigned long long last_transfer_render_ms = 0;
   unsigned long long last_lcd_keepalive_ms = 0;
   unsigned long long last_rx_health_warning_ms = 0;
@@ -2523,6 +2526,7 @@ void app_main(void) {
   pet_p4_send_hello(&g_state, transport_send_line, NULL);
   xSemaphoreGive(g_state_mutex);
 #endif
+  pet_p4_wasm_reserve_worker();
   pet_p4_audio_send_status();
   if (lcd_err != ESP_OK || render_err != ESP_OK
       || usb_rx_created != pdPASS || uart_rx_created != pdPASS) {
@@ -2616,6 +2620,7 @@ void app_main(void) {
     g_state.ble_only_desktop = false;
 #endif
     pet_p4_touch_process(&g_state, transport_send_line, NULL);
+    pet_net_device_envelope(&g_state.component_card,now_ms,pet_p4_envelope_allowed(&g_state,now_ms));
     pet_p4_input_process(&g_state, transport_send_line, NULL);
     pet_p4_miniapp_hardware_guard(!strcmp(g_state.screen_page, "app") && !g_state.approval_active
       && !pet_p4_conversation_active(&g_state) && !g_state.asset_transfer_active
@@ -2624,7 +2629,7 @@ void app_main(void) {
     int64_t loop_host_started_us = pet_p4_gap_clock_us();
 #endif
     pet_p4_miniapp_host_process(now_ms,!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state),
-        pet_p4_state_host_connected(&g_state,now_ms));
+        pet_p4_state_host_connected(&g_state,now_ms), pet_p4_state_usb_client_connected(&g_state,now_ms));
 #if PET_P4_GAP_PEAK_CONTEXT
     loop_miniapp_us += (uint32_t)(pet_p4_gap_clock_us() - loop_host_started_us);
 #endif
@@ -2681,13 +2686,10 @@ void app_main(void) {
       &&!pet_p4_ota_transfer_active()&&!pet_p4_audio_conversation_active());
 #if PET_P4_EVENTS
     {
-      /* p4-events-v1 background alarm: same bubble fields as p4-notify-v1 (title/text/"通知"). */
+      /* Background alarms share the dedicated component message card. */
       char alarm_title[64], alarm_text[41];
       if (!pet_p4_conversation_active(&g_state) && pet_p4_miniapp_alarm_notification(alarm_title, alarm_text)) {
-        snprintf(g_state.current_title, sizeof(g_state.current_title), "%s", alarm_title);
-        snprintf(g_state.current_speech, sizeof(g_state.current_speech), "%s", alarm_text);
-        snprintf(g_state.current_status_text, sizeof(g_state.current_status_text), "%s", "通知");
-        g_state.last_update_ms = now_ms;
+        pet_component_card_show(&g_state.component_card, alarm_title, alarm_text, now_ms);
       }
     }
 #endif
@@ -2742,13 +2744,29 @@ void app_main(void) {
       keep_lcd_awake = true;
       last_lcd_keepalive_ms = now_ms;
     }
+    const uint64_t since_render = now_ms - last_render_ms;
+    const bool main_page = !strcmp(g_state.screen_page, "main");
+    const bool animated_component = !strcmp(g_state.screen_page, "app") &&
+      (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated());
+    const bool pet_animation = main_page && !pet_p4_conversation_active(&g_state) &&
+      pet_p4_renderer_appearance_animating();
+    const uint64_t render_interval = pet_animation || animated_component || !strcmp(g_state.screen_page, "touch_test")
+      ? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS;
+    // Leave PSRAM bandwidth for the pending decode. A state update or touch
+    // uses the normal refresh rate, and time-based overlays refresh by 66 ms.
+    const bool defer_repeat = main_page && since_render < 66ULL &&
+      g_state.last_update_ms == last_rendered_update_ms &&
+      pet_p4_renderer_appearance_frame_pending() &&
+      !pet_p4_state_touch_feedback_active(&g_state, now_ms);
+    // Measure both paths from the render start. The next decode overlaps
+    // conversion and scanout, so a second delay after LCD completion is idle time.
+    const bool render_due = since_render >= render_interval &&
+      (!defer_repeat || pet_p4_renderer_appearance_frame_due(now_ms));
     if (lcd_err == ESP_OK && transfer_active
         && now_ms - last_transfer_render_ms >= 500ULL) {
       render_transfer_frame = true;
       last_transfer_render_ms = now_ms;
-    } else if (lcd_err == ESP_OK && !transfer_active
-        && now_ms - last_render_ms >= ((!strcmp(g_state.screen_page,"app") && (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated())) || !strcmp(g_state.screen_page, "touch_test")
-          ? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS)) {
+    } else if (lcd_err == ESP_OK && !transfer_active && render_due) {
       memcpy(g_render_state, &g_state, sizeof(*g_render_state));
       bool test_notice = pet_p4_test_message_visible(&g_state, now_ms);
       if (test_notice) g_render_state->session_queue_count = 0;
@@ -2769,6 +2787,7 @@ void app_main(void) {
 #endif
       render_frame = true;
       last_render_ms = now_ms;
+      last_rendered_update_ms = g_state.last_update_ms;
     }
     xSemaphoreGive(g_state_mutex);
 #if PET_P4_SYSTEM_WIFI

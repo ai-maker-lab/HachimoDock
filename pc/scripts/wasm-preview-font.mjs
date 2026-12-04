@@ -17,8 +17,39 @@ function field(source, key) {
   return Number(value);
 }
 
+const sharedFile = new URL("assets/fonts/bubble32-v1.fpk", firmware);
+async function loadSharedFace() {
+  const bytes = await readFile(sharedFile);
+  const count = bytes.readUInt32LE(12), directory = bytes.readUInt32LE(16);
+  const blocks = bytes.readUInt32LE(20), cmap = bytes.readUInt32LE(28);
+  if (bytes.subarray(0, 8).toString("ascii") !== "MSF32A2\0" ||
+      bytes.readUInt32LE(8) !== bytes.length || blocks !== Math.ceil(count / 64)) {
+    throw new Error("Invalid shared device font");
+  }
+  const codes = Array.from({length: count}, (_, i) => bytes.readUInt16LE(cmap + 2*i));
+  const glyphs = [[0, 0, 0, 0, 0, 0]], bitmaps = [];
+  let offset = 0;
+  for (let block = 0; block < blocks; block++) {
+    const d = directory + block * 16;
+    const start = bytes.readUInt32LE(d), length = bytes.readUInt32LE(d + 4);
+    const raw = inflateSync(bytes.subarray(start, start + length));
+    const n = Math.min(64, count - block * 64);
+    if (raw.length !== bytes.readUInt32LE(d + 8)) throw new Error("Invalid shared font block");
+    const bitmap = raw.subarray(8*n);
+    for (let i = 0; i < n; i++) {
+      const at = i*8, index = raw.readUInt16LE(at), w = raw[at+4], h = raw[at+5];
+      if (index + Math.ceil(w*h/4) > bitmap.length) throw new Error("Invalid shared glyph");
+      glyphs.push([offset + index, raw.readUInt16LE(at+2), w, h, raw.readInt8(at+6), raw.readInt8(at+7)]);
+    }
+    bitmaps.push(bitmap);
+    offset += bitmap.length;
+  }
+  return { glyphs, mappings: [[0, 65536, 1, codes]], baseline: 30, kerning: null,
+    bpp: 2, bitmap: Buffer.concat(bitmaps).toString("base64") };
+}
+
 export async function loadPreviewFonts() {
-  return Promise.all(names.map(async (name, index) => {
+  const resident = await Promise.all(names.map(async (name, index) => {
     const size = index ? 32 : 16;
     const [source, packed] = await Promise.all([
       readFile(new URL(`main/${name}.c`, firmware), "utf8"),
@@ -47,6 +78,7 @@ export async function loadPreviewFonts() {
     return { glyphs, mappings, bitmap: bitmap.toString("base64"), bpp, kerning,
       baseline: field(source, "line_height") - field(source, "base_line") };
   }));
+  return [...resident, await loadSharedFace()];
 }
 
 export function wasmPreviewFontPlugin() {
@@ -56,6 +88,7 @@ export function wasmPreviewFontPlugin() {
     resolveId(source) { return source === "virtual:p4-wasm-font" ? id : null; },
     async load(source) {
       if (source !== id) return null;
+      this.addWatchFile(sharedFile.pathname);
       for (const name of names) this.addWatchFile(new URL(`main/${name}.c`, firmware).pathname);
       for (const size of [16, 32]) this.addWatchFile(new URL(`assets/fonts/pet_cn_${size}.deflate`, firmware).pathname);
       return `export default ${JSON.stringify(await loadPreviewFonts())};`;

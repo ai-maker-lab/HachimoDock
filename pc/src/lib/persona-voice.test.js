@@ -170,3 +170,22 @@ test("local community profile is consistent across presentation, greeting, voice
   assert.equal(input.voice.volume, 0.6);
   assert.equal(normalizePersonaVoice({ persona: {...persona, intro:""} }).persona.intro, "");
 });
+
+test("saved local names replace generated placeholders on reload and after animation repairs", () => {
+  const manifest = { id: "fixture", type: "custom", name: "未命名形象", description: "" };
+  const defaults = createDefaultPersonaVoice(manifest);
+  const saved = normalizePersonaVoice({ persona: { ...defaults.persona, display_name: "花花" } }, manifest);
+  const record = withAppearancePersona(manifest, saved, true);
+  assert.equal(record.name, "花花");
+  assert.equal(record.personaVoice.persona.intro, "花花，一个住在你桌上的小伙伴。");
+  assert.equal(record.personaVoice.persona.greeting, "嗨，我是花花，今天想聊点什么？");
+  assert.equal(record.sourceName, "未命名形象");
+  assert.deepEqual(withAppearancePersona(record, saved, true), record);
+  assert.equal(withAppearancePersona(manifest, saved, false).name, manifest.name);
+  assert.equal(withAppearancePersona({ ...manifest, type: "builtin" }, saved, true).name, manifest.name);
+  const written = { ...saved.persona, intro: "我喜欢花。", greeting: "欢迎回来！" };
+  const updated = renamePersona(written, "小花");
+  assert.equal(updated.intro, written.intro);
+  assert.equal(updated.greeting, written.greeting);
+  assert.equal(renamePersona(record.personaVoice.persona, "小花").intro, "小花，一个住在你桌上的小伙伴。");
+});

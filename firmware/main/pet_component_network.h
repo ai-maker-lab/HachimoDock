@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #define PET_NETWORK_PROFILE "component-network-v1"
+#define PET_WSS_PROFILE "component-wss-v1"
 #define PET_NETWORK_POLICY_BYTES 2048
 #define PET_NETWORK_REQUEST_BYTES 8192
 #define PET_NETWORK_RESPONSE_BYTES (192u * 1024u)
@@ -36,6 +37,9 @@ typedef struct {
 typedef struct {
   pet_net_origin_t https[4];
   pet_net_broker_t mqtt[2];
+  char wss[2][96];
+  bool session_credentials, local_credentials, sealed_messages, background_inbox;
+  unsigned sockets;
   unsigned origins, brokers, records, credential_bytes;
 } pet_net_policy_t;
 typedef struct {
@@ -56,6 +60,9 @@ typedef struct {
   pthread_mutex_t mutex;
   uint32_t generation, next_id;
   bool active, overflow;
+  unsigned envelope_ticket, reply_ticket;
+  char envelope_title[80], envelope_text[121];
+  bool envelope_unread;
   char owner[48];
   pet_net_policy_t policy;
   pet_net_job_t jobs[PET_NETWORK_QUEUE];

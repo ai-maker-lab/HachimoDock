@@ -15,7 +15,8 @@ env.Replace(COMPILATIONDB_INCLUDE_TOOLCHAIN=False,
             COMPILATIONDB_PATH=os.path.join(env.subst("$BUILD_DIR"), "platformio_compile_commands.json"))
 env["ENV"]["PET_P4_PROJECT_DIR"] = project_dir
 env["ENV"]["PET_P4_SYSTEM_WIFI"] = env.GetProjectOption("custom_p4_system_wifi", "0")
-if env["ENV"]["PET_P4_SYSTEM_WIFI"] == "1":
+env["ENV"]["PET_P4_USB_NETWORK"] = env.GetProjectOption("custom_p4_usb_network", "0")
+if env["ENV"]["PET_P4_SYSTEM_WIFI"] == "1" or env["ENV"]["PET_P4_USB_NETWORK"] == "1":
     # SCons can reuse a CMake database without reconfiguration. Regenerate even
     # with an unset input so a public incremental build drops candidate trust.
     config_input = os.environ.get("PETUI_COMMUNITY_CONFIG_INPUT", "")
@@ -120,4 +121,7 @@ if toolchain_dir:
     for candidate in candidates:
         if os.path.isdir(candidate):
             env.PrependENVPath("PATH", candidate)
+            # ESP-IDF also launches CMake outside the SCons child environment.
+            paths = os.environ.get("PATH", "").split(os.pathsep)
+            os.environ["PATH"] = os.pathsep.join([candidate, *(path for path in paths if path != candidate)])
             break

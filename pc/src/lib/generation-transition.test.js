@@ -20,7 +20,8 @@ function harness(overrides = {}) {
   loadGenerationTaskFixture(context, "\nglobalThis.api={startGenerationTask,dismissGenerationSession,resumeGenerationTask,getGenerationTask};");
   return context.api;
 }
-const input = { appearanceName: "new", providerConfig: { provider: "volcengine" } };
+const image = new Uint8Array([1]);
+const input = { imageFile: new File([image], "fixture.png"), appearanceName: "new", providerConfig: { provider: "volcengine" } };
 
 test("new generation cannot overtake a pending dismissal read", async () => {
   const read = deferred(), api = harness({ loadGenerationSession: () => read.promise });
@@ -61,7 +62,7 @@ test("dismissal cannot race a resume loading its checkpoint", async () => {
 });
 
 test("resume releases its reservation before starting the restored task", async () => {
-  const api = harness({loadGenerationSession: async () => ({id: "old", config: {provider: "volcengine"}, skipProcessing:true}),
+  const api = harness({loadGenerationSession: async () => ({id: "old", original: { bytes: image }, config: {provider: "volcengine"}, skipProcessing:true}),
     saveGenerationSession: () => new Promise(() => {}),
     loadProviderConfig: () => ({}), loadArkImageConfig: () => ({}), resumeGenerationImageEdit: () => ({})});
   await api.resumeGenerationTask();
@@ -71,6 +72,7 @@ test("resume releases its reservation before starting the restored task", async 
 test("a partial task with an unknown first frame only resumes after explicit consent", async () => {
   const session = {
     id: "existing", phase: "partial", appearanceId: "saved", distinctStartFrames: true, automatic: true,
+    original: { bytes: image },
     config: { provider: "volcengine" },
     actions: { welcome: { videoBytes: new Uint8Array([1]) }, done: { failed: true, startFrameIntent: true } },
     manifest: { entries: [{ family: "welcome" }, { family: "done" }] },

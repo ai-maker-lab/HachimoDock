@@ -1508,7 +1508,7 @@ async fn run_session(
             Err(error) => { finish(&app, &usb, &session, "config", &error).await; return; }
         }
         if recognizer.is_none() && !vad.in_speech && vad.speech_run==0 && pending_speech.is_none() && deferred_audio.is_empty() {
-            if let Some(message)=crate::desktop_agent::take_notification(&session.id,&board) {
+            if let Some(message)=crate::desktop_agent::take_notification(&session.id,&board, desktop_conversation.selected_agent()) {
                 diagnostics::record(&session.id,"desktop_receipt",json!({"stage":"playback_started", "chars":message.chars().count()}));
                 desktop_conversation.push("desktop_receipt", &message);
                 let notification_turn=format!("{}-desktop-{}",session.id,now_ms());
@@ -1535,7 +1535,7 @@ async fn run_session(
                 hud(&usb,&board,&session.id,"listening",&name,"");
                 continue;
             }
-            let progress=crate::desktop_agent::progress(&session.id,&board).unwrap_or_default();
+            let progress=crate::desktop_agent::progress(&session.id,&board, desktop_conversation.selected_agent()).unwrap_or_default();
             if progress!=desktop_progress {
                 hud(&usb,&board,&session.id,"listening",&name,&progress);
                 desktop_progress=progress;
@@ -2194,14 +2194,18 @@ async fn answer_turn(
     let mut splitter = SentenceSplitter::for_buffered_tts(crate::voice_chat_settings::buffered_speech(&tts.config().tts_provider));
     let llm_cfg = llm_cfg.clone();
     let prompt = format!("{}{}", system_prompt, crate::shared_location::chat_context());
-    let history_snapshot = history.clone();
     let user = user_text.to_string();
     let turn_started = Instant::now();
     let log_session = session.id.clone();
     let turn_number = session.status.lock().map(|s|s.turns).unwrap_or(0);
     let desktop_context=crate::desktop_agent::Context::new(&session.id,&session.board_device_id,
         turn_number,user_text)
-        .with_conversation(desktop_conversation).with_followed_agent();
+        .with_followed_agent();
+    if desktop_conversation.select_agent(desktop_context.default_agent()) {
+        history.clear();
+    }
+    let history_snapshot = history.clone();
+    let desktop_context = desktop_context.with_conversation(desktop_conversation);
     // Retain the user turn even if the reply future is interrupted or fails.
     desktop_conversation.push("user", user_text);
     diagnostics::record(&session.id, "llm_started", json!({"turn":turn_number}));

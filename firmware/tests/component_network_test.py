@@ -36,3 +36,5 @@ def test_component_network_device_backend(tmp_path, real_vault):
         str(root / "main/pet_component_network.c"),
         str(root / "tests/vendor/cjson/cJSON.c"), "-pthread", "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=15)
+    for operation in ("pair", "reboot"):
+        subprocess.run([str(exe), operation, str(tmp_path / "nvs.img")], check=True, timeout=15)

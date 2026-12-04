@@ -552,6 +552,12 @@ static char *prepare_status(
     cJSON_AddNumberToObject(prefetch,"cancelled",render.prefetch.cancelled);
     cJSON_AddNumberToObject(prefetch,"decodedFrames",render.prefetch.decoded_frames);
     cJSON_AddNumberToObject(prefetch,"presentedFrames",render.prefetch.presented_frames);
+    cJSON_AddNumberToObject(prefetch,"completedClips",render.prefetch.completed_clips);
+    cJSON_AddNumberToObject(prefetch,"lastClipDurationMs",render.prefetch.last_clip_duration_ms);
+    cJSON_AddNumberToObject(prefetch,"lastLoopGapMs",render.prefetch.last_loop_gap_ms);
+    cJSON_AddNumberToObject(prefetch,"lastClipExpectedMs",render.prefetch.last_clip_expected_ms);
+    cJSON_AddNumberToObject(prefetch,"lastClipSourceFrames",render.prefetch.last_clip_source_frames);
+    cJSON_AddNumberToObject(prefetch,"lastClipPresentedFrames",render.prefetch.last_clip_presented_frames);
     cJSON_AddNumberToObject(prefetch,"lastWorkerUs",render.prefetch.last_worker_us);
     cJSON_AddNumberToObject(prefetch,"maxWorkerUs",render.prefetch.max_worker_us);
     cJSON_AddNumberToObject(prefetch,"lastDecodeUs",render.prefetch.last_decode_us);
@@ -772,6 +778,8 @@ static char *prepare_status(
     cJSON_AddStringToObject(touch, "probe0x38", esp_err_to_name(touch_health.probe_38));
     cJSON_AddStringToObject(touch, "probe0x10", esp_err_to_name(touch_health.probe_10));
     cJSON_AddStringToObject(touch, "probe0x18", esp_err_to_name(touch_health.probe_18));
+    cJSON_AddStringToObject(touch, "probe0x58", esp_err_to_name(touch_health.probe_58));
+    cJSON_AddStringToObject(touch, "probe0x1a", esp_err_to_name(touch_health.probe_1a));
     cJSON_AddNumberToObject(touch, "samples", touch_health.samples);
     cJSON_AddNumberToObject(touch, "contacts", touch_health.contacts);
     cJSON_AddNumberToObject(touch, "panelX", touch_health.panel_x);

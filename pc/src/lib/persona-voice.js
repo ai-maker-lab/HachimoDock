@@ -121,7 +121,7 @@ export function createDefaultPersonaVoice({ name = "", description = "", isBuilt
     };
   }
   const displayName = text(name) || "它";
-  const intro = text(description) || `${displayName}，一个住在你桌上的小伙伴。`;
+  const intro = text(description) || defaultIntro(displayName);
   const template = PERSONA_TEMPLATES[0];
   return {
     persona: {
@@ -148,7 +148,13 @@ export function createDefaultPersonaVoice({ name = "", description = "", isBuilt
 export function renamePersona(persona, name) {
   const greeting = persona.greeting === defaultGreeting(persona.display_name)
     ? defaultGreeting(name) : persona.greeting;
-  return { ...persona, display_name: name, greeting };
+  const intro = persona.intro === defaultIntro(persona.display_name)
+    ? defaultIntro(name) : persona.intro;
+  return { ...persona, display_name: name, intro, greeting };
+}
+
+function defaultIntro(name) {
+  return `${name}，一个住在你桌上的小伙伴。`;
 }
 
 function defaultGreeting(name) {
@@ -158,9 +164,14 @@ function defaultGreeting(name) {
 // Keep the published artwork identity in its manifest. A saved local profile
 // supplies the presentation in the library, home and editor.
 export function withAppearancePersona(record, personaVoice, locallySaved) {
-  if (!record.communityId) return { ...record, personaVoice };
+  if (record.type === "builtin") return { ...record, personaVoice };
   const sourceName = record.sourceName ?? record.name;
   const sourceDescription = record.sourceDescription ?? record.description ?? "";
+  if (locallySaved && personaVoice.persona.display_name !== sourceName) {
+    // Older profiles can still contain default sentences based on the manifest name.
+    const persona = renamePersona({ ...personaVoice.persona, display_name: sourceName }, personaVoice.persona.display_name);
+    personaVoice = { ...personaVoice, persona };
+  }
   return { ...record, personaVoice, sourceName, sourceDescription,
     name: locallySaved ? personaVoice.persona.display_name : sourceName,
     description: locallySaved ? personaVoice.persona.intro : sourceDescription };

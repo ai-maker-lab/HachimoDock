@@ -23,6 +23,7 @@ def arity(op,n):
     if op in ('if','slice','clamp'): return n==3
     if op in ('sub','div','mod','eq','ne','lt','lte','gt','gte','get'): return n==2
     if op in ('not','len','str','sum','filter','map','sort'): return n==1
+    if op=='truncate': return n in (2,3)
     return op in ('add','mul','min','max','and','or','concat','coalesce','array') and 1<=n<=16
 def validate(expression,sources):
     count=[0]; deps=set()
@@ -144,6 +145,13 @@ def evaluate(expression,context,sources):
             start,count=map(integer,a[1:])
             if not isinstance(a[0],list) or start<0 or not 0<=count<=128: raise ValueError('slice')
             result=a[0][start:start+count]
+        elif op=='truncate':
+            s=a[0]; limit=integer(a[1]); suffix=a[2] if len(a)==3 else ''
+            if not isinstance(s,str) or not isinstance(suffix,str) or not 1<=limit<=512 or len(suffix.encode())>limit: raise ValueError('truncate')
+            if len(s.encode())<=limit: result=s
+            else:
+                # Byte budget includes the suffix; cut only between whole characters.
+                result=s.encode()[:limit-len(suffix.encode())].decode(errors='ignore')+suffix
         elif op=='sum':
             if not isinstance(a[0],list): raise ValueError('sum type')
             result=0

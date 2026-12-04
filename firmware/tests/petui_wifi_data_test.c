@@ -73,6 +73,16 @@ static void fallback_and_settings(void) {
   pet_p4_data_view_t view;
   pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 31000, &view);
   assert(view.count == 3); /* A fresh device cache takes priority. */
+  assert(pet_component_route(false, false) == PET_COMPONENT_OFFLINE);
+  assert(pet_component_route(true, false) == PET_COMPONENT_DIRECT_WIFI);
+  assert(pet_component_route(false, true) == PET_COMPONENT_USB_HOST);
+  pet_p4_widget_data_set_route(pet_component_route(false, true));
+  pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 31000, &view);
+  assert(view.count == 0 && !strcmp(view.message, "pc"));
+  assert(pet_component_route(true, true) == PET_COMPONENT_DIRECT_WIFI);
+  pet_p4_widget_data_set_route(pet_component_route(true, true));
+  pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 31000, &view);
+  assert(view.count == 3);
   pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 31001, &view);
   assert(view.count == 0 && !strcmp(view.message, "pc"));
   cJSON_AddItemToObject(pc, "deviceWatchlist", cJSON_Parse("[\"usA?\"]"));

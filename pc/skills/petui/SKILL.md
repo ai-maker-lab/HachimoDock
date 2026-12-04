@@ -27,6 +27,8 @@ description: Generate, validate, and publish ESP32-P4 desktop-pet games, tools, 
 
 需要由 WASM 直接发起异步 HTTPS 请求或 MQTT TLS 操作时，按[组件联网 ABI](references/component-network.md)声明目标和权限。安装前核对设备握手；用户的长期凭据由受信宿主配置，组件只能查询是否存在、按绑定目标引用或删除。
 
+组件需要读写自己的凭据字节时，使用[组件凭据接口](references/hachiapp.md#组件自己的凭据)，单独声明 `hachiCredentials` 并核对 `widgetCredentialStore`。联网操作另按联网契约声明。
+
 ## 统一组件包
 
 - 先读 [hachiapp.md](references/hachiapp.md)。根据需求在包内使用声明式运行时或有界 WASM，向用户交付同一种文件格式。
@@ -34,7 +36,7 @@ description: Generate, validate, and publish ESP32-P4 desktop-pet games, tools, 
 - 新交付必须包含 `pc/cover.png`。截取实际组件可辨认的运行画面，按 [封面验收](references/hachiapp.md#封面) 同时检查 PC 卡片和 64×48 设备缩图。社区首图由包内封面生成。
 - 先判断能否用有界 WASM 表达，再以声明式限制否决需求。需要维护棋盘数组、记录撤销历史或自定义移动规则的小游戏（例如 5×5 滑块拼图），走 WASM 路径。设备能力尚未读取时可以先离线编译和自测，等握手确认后再同步。
 - 需要 WASM 时按 [hachiapp.md](references/hachiapp.md) 的 SDK 流程走。实际设备须宣告 `widgetWasm=hachi-wasm-v1` 才能同步 WASM；该能力与 `widgetProgram` 无关。
-- 新 WASM 组件使用 640×480 原生画布，设备须宣告 `widgetWasmCanvas=640x480-v1`。交付前用实际组件检查首屏和主操作。按需要覆盖交互、结束等关键状态，若已有确认稿则对照检查。在素材、字号或画布需要调整时，先向用户说明；不能静默缩小素材再放大。
+- 所有组件使用 640×480 原生画布，按屏幕像素设计布局、绘图和触摸区域。旧组件更新时从绘图源迁移，禁止将低分辨率整帧放大交付。WASM 设备须宣告 `widgetWasmCanvas=640x480-v1`。交付前用实际组件检查首屏和主操作。按需要覆盖交互、结束等关键状态，若已有确认稿则对照检查。在素材、字号或画布需要调整时，先向用户说明；不能静默缩小素材再放大。
 - WASM 使用 PNG 精灵时，用 `petui sprite source.png sprite.h` 生成 WASM 精灵。该命令接受 RGB、RGBA 和索引色 PNG，用固件同源解码器检查实际产物。在 app.c 中包含生成的头文件，使用其中的宽高和字节数组调用 `hachi_sprite`。
 - 打包时必须执行最终 WASM 的启动和连续帧检查。带交互的组件在项目根目录提供 `game.trace`，让 `构建并试玩` 自动回放；使用命令行时传 `--trace game.trace`。
 - 实体键的 `buttons.json.action` 必须使用固件的 `lab.*` 动作，用户可见文字写在 `label`。在回放中按设备事件验收全部绑定。承诺可点按的 WASM 游戏声明 `"wasmTouch": true`，验收真实首屏、触点和画面响应。见 [实体键和触屏](references/hachiapp.md#验收实体键和触屏)。

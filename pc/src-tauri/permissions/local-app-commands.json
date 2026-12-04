@@ -8,6 +8,7 @@
         "allow": [
           "local_bridge_request",
           "usb_reconcile_appearance_unknown",
+          "usb_query_active_appearance",
           "usb_recover_appearance_serial",
           "usb_appearance_serial_reset_required",
           "reference_image_mount",
@@ -186,6 +187,7 @@
           "lan_follow_agent",
           "lan_sync_appearance",
           "lan_read_appearance_slot",
+          "lan_query_active_appearance",
           "lan_sync_global_audio_cues",
           "lan_agent_sessions",
           "lan_agent_discover",

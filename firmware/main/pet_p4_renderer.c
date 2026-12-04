@@ -15,6 +15,7 @@
  */
 
 #include "pet_p4_renderer.h"
+#include "pet_p4_ota.h"
 #include "pet_p4_compact_underlay.h"
 #include "pet_p4_fs_activity.h"
 #include "pet_p4_frame_gate.h"
@@ -72,6 +73,12 @@
 #include "pet_p4_rgb565_blend.h"
 #include "pet_p4_rgb565_rotate.h"
 #include "pet_p4_h264_pack_word.h"
+#if PET_P4_H264_PACK_WORD_IO && PET_P4_SYSTEM_WIFI \
+    && defined(CONFIG_IDF_TARGET_ESP32P4) && CONFIG_ESP32P4_REV_MIN_FULL >= 300
+#define PET_P4_H264_PACK_PIE 1
+#include "esp_memory_utils.h"
+#endif
+#include "pet_p4_fade.h"
 #include "pet_p4_miniapp.h"
 #if PET_SERVICE_BRIDGE_ENABLED
 #include "pet_p4_app_host.h"
@@ -164,7 +171,7 @@ pet_p4_render_metrics_t pet_p4_renderer_metrics(void) {
   return result;
 }
 #define PET_P4_ASSET_HEIGHT 480
-#define PET_P4_MAX_MJPEG_FRAMES PET_P4_ASSET_CATALOG_MAX_FRAMES
+#define PET_P4_MAX_MJPEG_FRAMES PET_P4_ASSET_MAX_MJPEG_FRAMES
 #define PET_P4_MAX_JPEG_BYTES (512 * 1024)
 #define PET_P4_TJPGD_WORK_BUFFER_BYTES 4096
 #define PET_P4_HARDWARE_JPEG_TIMEOUT_MS 40
@@ -304,6 +311,13 @@ static bool g_logged_ppa_fallback;
 static char g_decoder_fs_path[80];
 static char g_rendered_family[PET_P4_ASSET_FAMILY_MAX];
 static pet_p4_behavior_t g_behavior;
+/* Cross-fade state: snapshot buffer holds the last good pet frame (640×480×2 B
+ * in PSRAM). g_fade tracks the state machine; g_fade_prev_valid gates capture. */
+#if PET_P4_PET_CROSSFADE
+static pet_fade_t g_fade;
+static uint16_t *g_fade_buf;
+static bool g_fade_prev_valid;
+#endif
 static EXT_RAM_BSS_ATTR pet_p4_miniapp_sprite_pack_t g_miniapp_sprites;
 // Only the main render task uses these snapshots. Keep large views off its
 // bounded stack; package/legacy media rendering shares one snapshot per frame.
@@ -336,6 +350,7 @@ _Static_assert(PET_P4_UI_WIDTH == PET_COMPACT_FRAME_WIDTH, "compact underlay str
 _Static_assert(PET_P4_UI_HEIGHT == PET_COMPACT_ROI_Y + PET_COMPACT_ROI_HEIGHT + 16,
   "compact underlay geometry");
 static bool g_last_approval_visible;
+static bool g_last_component_card_visible;
 static bool g_session_overlay_cache_allocation_failed;
 static uint8_t g_session_overlay_row_run_count[PET_P4_UI_HEIGHT];
 static uint16_t g_session_overlay_row_run_start[PET_P4_UI_HEIGHT][PET_P4_SESSION_CACHE_MAX_RUNS];
@@ -358,6 +373,9 @@ static size_t g_h264_ppa_input_capacity;
 static TaskHandle_t g_h264_pack_task;
 static SemaphoreHandle_t g_h264_pack_done;
 static bool g_h264_pack_task_init_attempted;
+#if PET_P4_H264_PACK_PIE
+static bool g_h264_pack_pie_ready;
+#endif
 static char g_h264_fs_path[80];
 
 typedef struct {
@@ -1596,27 +1614,17 @@ static uint8_t glyph_alpha_at(const uint8_t *bitmap, const lv_font_glyph_dsc_t *
     int stride = glyph->stride ? glyph->stride : glyph->box_w;
     return bitmap[y * stride + x];
   }
-  if (glyph->format == LV_FONT_GLYPH_FORMAT_A4) {
-    int pixel_index = y * glyph->box_w + x;
-    int byte_index = glyph->stride ? y * glyph->stride + x / 2 : pixel_index / 2;
-    uint8_t byte = bitmap[byte_index];
-    uint8_t nibble = (pixel_index & 1) ? (byte & 0x0F) : (byte >> 4);
-    return (uint8_t) (nibble * 17);
+  unsigned bpp, opacity;
+  switch (glyph->format) {
+    case LV_FONT_GLYPH_FORMAT_A1: bpp = 1; opacity = 255; break;
+    case LV_FONT_GLYPH_FORMAT_A2: bpp = 2; opacity = 85; break;
+    case LV_FONT_GLYPH_FORMAT_A4: bpp = 4; opacity = 17; break;
+    default: return 0;
   }
-  if (glyph->format == LV_FONT_GLYPH_FORMAT_A2) {
-    int pixel_index = y * glyph->box_w + x;
-    int byte_index = glyph->stride ? y * glyph->stride + x / 4 : pixel_index / 4;
-    uint8_t byte = bitmap[byte_index];
-    uint8_t shift = (uint8_t) ((3 - (pixel_index & 3)) * 2);
-    return (uint8_t) (((byte >> shift) & 0x03) * 85);
-  }
-  if (glyph->format == LV_FONT_GLYPH_FORMAT_A1) {
-    int pixel_index = y * glyph->box_w + x;
-    int byte_index = glyph->stride ? y * glyph->stride + x / 8 : pixel_index / 8;
-    uint8_t byte = bitmap[byte_index];
-    return (byte & (0x80 >> (pixel_index & 7))) ? 255 : 0;
-  }
-  return 0;
+  const uint8_t *row = bitmap + y * glyph->stride;
+  unsigned bit = (glyph->stride ? x : y * glyph->box_w + x) * bpp;
+  unsigned mask = (1u << bpp) - 1;
+  return ((row[bit / 8] >> (8 - bpp - (bit & 7))) & mask) * opacity;
 }
 
 static int glyph_width(uint32_t codepoint, uint32_t next_codepoint) {
@@ -1767,9 +1775,16 @@ static bool draw_shared_bubble_glyph(uint32_t cp, int x, int y, uint16_t color, 
   return true;
 }
 
+static bool g_component_font_active;
+static void draw_component_fixed(uint32_t cp, uint32_t next, int x, int y, int px, uint16_t color);
+
 static void draw_lvgl_glyph(uint32_t codepoint, uint32_t next_codepoint, int x, int y, uint16_t color, int scale) {
   lv_font_glyph_dsc_t glyph = {0};
   if (codepoint == 0xFE0F || codepoint == 0x200D) return;
+  if (g_component_font_active) {
+    draw_component_fixed(codepoint, next_codepoint, x, y, 16 * scale, color);
+    return;
+  }
   if (scale == 2 && draw_shared_bubble_glyph(codepoint,x,y,color,false)) return;
   if (!scaled_glyph_dsc(codepoint, next_codepoint, &glyph, &scale) || glyph.is_placeholder) {
     if (scale == 2 && draw_bubble_cell(codepoint, x, y, color, false)) return;
@@ -1961,6 +1976,10 @@ static void draw_lvgl_glyph_medium(
 ) {
   lv_font_glyph_dsc_t glyph = {0};
   if (codepoint == 0xFE0F || codepoint == 0x200D) return;
+  if (g_component_font_active) {
+    draw_component_fixed(codepoint, next_codepoint, x, y, 24, color);
+    return;
+  }
   if (draw_shared_bubble_glyph(codepoint,x,y,color,true)) return;
   if (!lv_font_get_glyph_dsc(&pet_p4_font_cn_16, &glyph, codepoint, next_codepoint) || glyph.is_placeholder) {
     if (draw_bubble_cell(codepoint, x, y, color, true)) return;
@@ -2489,53 +2508,19 @@ static bool select_asset(
   out->height = entry->height;
   out->play_once = g_behavior.play_video_once;
   out->selection_ms = g_behavior.selected_since_ms;
-  for (int i = 0; i < entry->frames && i < PET_P4_MAX_MJPEG_FRAMES; i += 1) {
-    out->frame_sizes[i] = entry->frame_sizes[i];
+  if (entry->codec == PET_P4_ASSET_CODEC_MJPEG) {
+    if (entry->frames > PET_P4_MAX_MJPEG_FRAMES) return false;
+    memcpy(out->frame_sizes, entry->frame_sizes, entry->frames * sizeof(out->frame_sizes[0]));
   }
   return out->path[0] && out->frames > 0;
 }
 
-static bool asset_fit_layout(
-  int src_w,
-  int src_h,
-  int *dst_x,
-  int *dst_y,
-  int *dst_w,
-  int *dst_h,
-  float *out_scale
-) {
-  if (src_w <= 0 || src_h <= 0 || !dst_x || !dst_y || !dst_w || !dst_h) {
-    return false;
-  }
-  uint32_t scale_x_sixteenths =
-    (((uint32_t) PET_P4_UI_WIDTH + 1U) * 16U - 1U) / (uint32_t) src_w;
-  uint32_t scale_y_sixteenths =
-    (((uint32_t) PET_P4_UI_HEIGHT + 1U) * 16U - 1U) / (uint32_t) src_h;
-  uint32_t scale_sixteenths =
-    scale_x_sixteenths < scale_y_sixteenths ? scale_x_sixteenths : scale_y_sixteenths;
-  if (scale_sixteenths == 0) return false;
-  if (scale_sixteenths > 255U) scale_sixteenths = 255U;
-
-  *dst_w = (int) (((uint32_t) src_w * scale_sixteenths) / 16U);
-  *dst_h = (int) (((uint32_t) src_h * scale_sixteenths) / 16U);
-  if (*dst_w <= 0 || *dst_h <= 0
-      || *dst_w > PET_P4_UI_WIDTH || *dst_h > PET_P4_UI_HEIGHT) {
-    return false;
-  }
-  *dst_x = (PET_P4_UI_WIDTH - *dst_w) / 2;
-  *dst_y = (PET_P4_UI_HEIGHT - *dst_h) / 2;
-  if (out_scale) *out_scale = (float) scale_sixteenths / 16.0f;
-  return true;
-}
+#include "pet_p4_asset_layout.h"
 
 static bool scale_asset_frame_ppa(int src_w, int src_h, int src_stride) {
-  int dst_x;
-  int dst_y;
-  int dst_w;
-  int dst_h;
-  float scale;
+  pet_asset_layout_t area;
   if (!g_ppa_srm_client || !g_framebuffer_ppa_compatible || src_stride < src_w
-      || !asset_fit_layout(src_w, src_h, &dst_x, &dst_y, &dst_w, &dst_h, &scale)) {
+      || !pet_asset_layout(src_w, src_h, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, &area)) {
     return false;
   }
 
@@ -2544,10 +2529,10 @@ static bool scale_asset_frame_ppa(int src_w, int src_h, int src_stride) {
       .buffer = g_jpeg_output,
       .pic_w = (uint32_t) src_stride,
       .pic_h = (uint32_t) src_h,
-      .block_w = (uint32_t) src_w,
-      .block_h = (uint32_t) src_h,
-      .block_offset_x = 0,
-      .block_offset_y = 0,
+      .block_w = (uint32_t) area.width,
+      .block_h = (uint32_t) area.height,
+      .block_offset_x = area.x,
+      .block_offset_y = area.y,
       .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
     },
     .out = {
@@ -2555,13 +2540,13 @@ static bool scale_asset_frame_ppa(int src_w, int src_h, int src_stride) {
       .buffer_size = PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t),
       .pic_w = PET_P4_UI_WIDTH,
       .pic_h = PET_P4_UI_HEIGHT,
-      .block_offset_x = (uint32_t) dst_x,
-      .block_offset_y = (uint32_t) dst_y,
+      .block_offset_x = (uint32_t) area.dst_x,
+      .block_offset_y = (uint32_t) area.dst_y,
       .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
     },
     .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
-    .scale_x = scale,
-    .scale_y = scale,
+    .scale_x = area.scale,
+    .scale_y = area.scale,
     .rgb_swap = false,
     .byte_swap = false,
     .mode = PPA_TRANS_MODE_BLOCKING,
@@ -2575,11 +2560,11 @@ static bool scale_asset_frame_ppa(int src_w, int src_h, int src_stride) {
         src_w,
         src_h,
         src_stride,
-        dst_w,
-        dst_h,
-        dst_x,
-        dst_y,
-        (double) scale
+        area.dst_w,
+        area.dst_h,
+        area.dst_x,
+        area.dst_y,
+        (double) area.scale
       );
       g_logged_ppa_scaling = true;
     }
@@ -2593,20 +2578,17 @@ static bool scale_asset_frame_ppa(int src_w, int src_h, int src_stride) {
 }
 
 static void scale_asset_frame_cpu(int src_w, int src_h, int src_stride) {
-  int dst_x;
-  int dst_y;
-  int dst_w;
-  int dst_h;
+  pet_asset_layout_t area;
   if (src_stride < src_w
-      || !asset_fit_layout(src_w, src_h, &dst_x, &dst_y, &dst_w, &dst_h, NULL)) {
+      || !pet_asset_layout(src_w, src_h, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, &area)) {
     return;
   }
-  for (int y = 0; y < dst_h; y += 1) {
-    int sy = (y * src_h) / dst_h;
+  for (int y = 0; y < area.dst_h; y += 1) {
+    int sy = area.y + y * area.height / area.dst_h;
     const uint16_t *source = g_jpeg_output + sy * src_stride;
-    uint16_t *target = g_framebuffer + (dst_y + y) * PET_P4_UI_WIDTH + dst_x;
-    for (int x = 0; x < dst_w; x += 1) {
-      target[x] = source[(x * src_w) / dst_w];
+    uint16_t *target = g_framebuffer + (area.dst_y + y) * PET_P4_UI_WIDTH + area.dst_x;
+    for (int x = 0; x < area.dst_w; x += 1) {
+      target[x] = source[area.x + x * area.width / area.dst_w];
     }
   }
 }
@@ -2620,7 +2602,12 @@ static void scale_asset_frame_to_display(int src_w, int src_h, int src_stride) {
     );
     return;
   }
-  memset(g_framebuffer, 0, PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t));
+  /* Dim background instead of pure black to mask LCD panel COF edge artefacts. */
+  {
+    uint16_t *p = g_framebuffer;
+    size_t n = (size_t) PET_P4_UI_WIDTH * (size_t) PET_P4_UI_HEIGHT;
+    for (size_t i = 0; i < n; i += 1) p[i] = 0x0821U;
+  }
   if (!scale_asset_frame_ppa(src_w, src_h, src_stride)) {
     g_render_trace.fallback |= PET_RENDER_FALLBACK_JPEG_SCALE_CPU;
     scale_asset_frame_cpu(src_w, src_h, src_stride);
@@ -2681,6 +2668,10 @@ void pet_p4_renderer_reset_playback(void) {
   cancel_pending_asset_prepares();
   g_last_native_valid = false;
   pet_p4_behavior_init(&g_behavior);
+#if PET_P4_PET_CROSSFADE
+  pet_fade_reset(&g_fade);
+  g_fade_prev_valid = false;
+#endif
 #if PET_P4_H264_PREFETCH
   (void)h264_prefetch_reset();
 #else
@@ -2919,7 +2910,56 @@ static bool resolve_h264_i420_layout(
   return true;
 }
 
+#if PET_P4_H264_PACK_PIE
+// All buffers are 16-byte aligned. Each iteration packs 32 luma samples
+// and 16 chroma samples into 48 bytes in the PPA's CYY order.
+static void h264_pack_pie(uint8_t *target, const uint8_t *y,
+                          const uint8_t *chroma, size_t blocks) {
+  __asm__ volatile(
+    "1:\n\t"
+    "esp.vld.128.ip q0, %[y], 16\n\t"
+    "esp.vld.128.ip q1, %[y], 16\n\t"
+    "esp.vld.128.ip q2, %[chroma], 16\n\t"
+    "esp.vunzip.8 q0, q1\n\t"
+    "esp.vzipt.8 q2, q0, q1\n\t"
+    "esp.vst.128.ip q2, %[target], 16\n\t"
+    "esp.vst.128.ip q0, %[target], 16\n\t"
+    "esp.vst.128.ip q1, %[target], 16\n\t"
+    "addi %[blocks], %[blocks], -1\n\t"
+    "bnez %[blocks], 1b\n\t"
+    : [target] "+&r" (target), [y] "+&r" (y),
+      [chroma] "+&r" (chroma), [blocks] "+&r" (blocks)
+    : : "memory");
+}
+
+static bool h264_pack_pie_matches_reference(void) {
+  _Alignas(16) uint8_t y[64];
+  _Alignas(16) uint8_t chroma[32];
+  _Alignas(16) uint8_t actual[96];
+  _Alignas(16) uint8_t expected[96];
+  for (size_t i = 0; i < sizeof(y); ++i) y[i] = 64 + i;
+  for (size_t i = 0; i < sizeof(chroma); ++i) chroma[i] = i;
+  h264_pack_pie(actual, y, chroma, 2);
+  for (size_t i = 0; i < sizeof(y); i += 8) {
+    pet_h264_pack8_aligned(expected + i / 8 * 12, y + i, chroma + i / 2);
+  }
+  if (memcmp(actual, expected, sizeof(actual)) == 0) return true;
+  ESP_LOGW(TAG, "P4 H264 vector pack differs from scalar output");
+  ESP_LOG_BUFFER_HEX_LEVEL(TAG, actual, 48, ESP_LOG_WARN);
+  return false;
+}
+
+static bool h264_pack_pie_accessible(const void *buffer) {
+  return esp_ptr_in_dram(buffer) || esp_ptr_external_ram(buffer);
+}
+#endif
+
 static void pack_h264_i420_rows(const pet_p4_h264_pack_job_t *job) {
+#if PET_P4_H264_PACK_PIE
+  const bool use_pie = g_h264_pack_pie_ready && job->src_w >= 32
+    && h264_pack_pie_accessible(job->packed) && h264_pack_pie_accessible(job->plane_y)
+    && h264_pack_pie_accessible(job->plane_u) && h264_pack_pie_accessible(job->plane_v);
+#endif
   for (int y = job->row_begin; y < job->row_end; y += 1) {
     const int src_w = job->src_w;
     const uint8_t *source_y = job->plane_y
@@ -2928,15 +2968,24 @@ static void pack_h264_i420_rows(const pet_p4_h264_pack_job_t *job) {
       + (size_t) (y / 2) * (size_t) (job->src_stride / 2);
     uint8_t *target = job->packed + (size_t) y * job->packed_stride;
     int x = 0;
-    for (; x + 7 < src_w; x += 8) {
-#if PET_P4_H264_PACK_WORD_IO
-      /* Pointer alignment is checked BEFORE any compiler assumption. Keep
-       * the original byte-safe block for unaligned planes/rows and tails. */
-      if (pet_h264_pack8_word_io(target, source_y + x, source_chroma + x / 2)) {
-        target += 12;
-        continue;
-      }
+#if PET_P4_H264_PACK_PIE
+    if (use_pie && !(((uintptr_t)target | (uintptr_t)source_y | (uintptr_t)source_chroma) & 15U)) {
+      const size_t blocks = src_w / 32;
+      h264_pack_pie(target, source_y, source_chroma, blocks);
+      x = blocks * 32;
+      target += blocks * 48;
+    }
 #endif
+#if PET_P4_H264_PACK_WORD_IO
+    // Every 8-pixel step advances each plane and output by a multiple of four.
+    if (pet_h264_pack_row_is_aligned(target, source_y, source_chroma)) {
+      for (; x + 7 < src_w; x += 8) {
+        pet_h264_pack8_aligned(target, source_y + x, source_chroma + x / 2);
+        target += 12;
+      }
+    }
+#endif
+    for (; x + 7 < src_w; x += 8) {
       uint32_t y_lo;
       uint32_t y_hi;
       uint32_t chroma;
@@ -3117,31 +3166,27 @@ static bool scale_h264_frame_ppa(
   int src_h,
   int storage_h
 ) {
-  int dst_x;
-  int dst_y;
-  int dst_w;
-  int dst_h;
-  float scale;
+  pet_asset_layout_t area;
   if (!packed_yuv420 || !g_ppa_srm_client) {
     return false;
   }
   if (!g_framebuffer_ppa_compatible
-      || !asset_fit_layout(src_w, src_h, &dst_x, &dst_y, &dst_w, &dst_h, &scale)) {
+      || !pet_asset_layout(src_w, src_h, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, &area)) {
     return false;
   }
-  if (dst_x != 0 || dst_y != 0
-      || dst_w != PET_P4_UI_WIDTH || dst_h != PET_P4_UI_HEIGHT) {
-    clear_framebuffer_outside_rect(dst_x, dst_y, dst_w, dst_h);
+  if (area.dst_x != 0 || area.dst_y != 0
+      || area.dst_w != PET_P4_UI_WIDTH || area.dst_h != PET_P4_UI_HEIGHT) {
+    clear_framebuffer_outside_rect(area.dst_x, area.dst_y, area.dst_w, area.dst_h);
   }
   ppa_srm_oper_config_t scaling = {
     .in = {
       .buffer = (void *) packed_yuv420,
       .pic_w = (uint32_t) src_w,
       .pic_h = (uint32_t) storage_h,
-      .block_w = (uint32_t) src_w,
-      .block_h = (uint32_t) src_h,
-      .block_offset_x = 0,
-      .block_offset_y = 0,
+      .block_w = (uint32_t) area.width,
+      .block_h = (uint32_t) area.height,
+      .block_offset_x = area.x,
+      .block_offset_y = area.y,
       .srm_cm = PPA_SRM_COLOR_MODE_YUV420,
       .yuv_range = PPA_COLOR_RANGE_LIMIT,
       .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT709,
@@ -3151,13 +3196,13 @@ static bool scale_h264_frame_ppa(
       .buffer_size = PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t),
       .pic_w = PET_P4_UI_WIDTH,
       .pic_h = PET_P4_UI_HEIGHT,
-      .block_offset_x = (uint32_t) dst_x,
-      .block_offset_y = (uint32_t) dst_y,
+      .block_offset_x = (uint32_t) area.dst_x,
+      .block_offset_y = (uint32_t) area.dst_y,
       .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
     },
     .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
-    .scale_x = scale,
-    .scale_y = scale,
+    .scale_x = area.scale,
+    .scale_y = area.scale,
     .rgb_swap = false,
     .byte_swap = false,
     .mode = PPA_TRANS_MODE_BLOCKING,
@@ -3172,11 +3217,11 @@ static bool scale_h264_frame_ppa(
         "P4 H264 convert=PPA source=%dx%d output=%dx%d offset=%d,%d factor=%.3f",
         src_w,
         src_h,
-        dst_w,
-        dst_h,
-        dst_x,
-        dst_y,
-        (double) scale
+        area.dst_w,
+        area.dst_h,
+        area.dst_x,
+        area.dst_y,
+        (double) area.scale
       );
       g_logged_h264_ppa = true;
     }
@@ -3208,12 +3253,9 @@ static void scale_h264_frame_cpu(
   int src_stride,
   int storage_h
 ) {
-  int dst_x;
-  int dst_y;
-  int dst_w;
-  int dst_h;
+  pet_asset_layout_t area;
   if (!i420 || src_stride < src_w || storage_h < src_h
-      || !asset_fit_layout(src_w, src_h, &dst_x, &dst_y, &dst_w, &dst_h, NULL)) {
+      || !pet_asset_layout(src_w, src_h, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, &area)) {
     return;
   }
   const uint8_t *plane_y = i420;
@@ -3221,11 +3263,11 @@ static void scale_h264_frame_cpu(
   const uint8_t *plane_u = plane_y + storage_luma_bytes;
   const uint8_t *plane_v = plane_u + storage_luma_bytes / 4U;
   memset(g_framebuffer, 0, PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t));
-  for (int y = 0; y < dst_h; y += 1) {
-    int sy = y * src_h / dst_h;
-    uint16_t *target = g_framebuffer + (dst_y + y) * PET_P4_UI_WIDTH + dst_x;
-    for (int x = 0; x < dst_w; x += 1) {
-      int sx = x * src_w / dst_w;
+  for (int y = 0; y < area.dst_h; y += 1) {
+    int sy = area.y + y * area.height / area.dst_h;
+    uint16_t *target = g_framebuffer + (area.dst_y + y) * PET_P4_UI_WIDTH + area.dst_x;
+    for (int x = 0; x < area.dst_w; x += 1) {
+      int sx = area.x + x * area.width / area.dst_w;
       int luma = (int) plane_y[sy * src_stride + sx] - 16;
       int u = (int) plane_u[(sy / 2) * (src_stride / 2) + sx / 2] - 128;
       int v = (int) plane_v[(sy / 2) * (src_stride / 2) + sx / 2] - 128;
@@ -3238,6 +3280,9 @@ static void scale_h264_frame_cpu(
   }
 }
 
+#if PET_P4_APP_PPA_COPY
+static void app_frame_copy_ppa(void *to, const void *from, size_t bytes);
+#endif
 #include "pet_p4_h264_prefetch.inc"
 
 #if !PET_P4_H264_PREFETCH
@@ -3472,6 +3517,14 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
     }
   }
 #endif
+#if PET_P4_PET_CROSSFADE
+  if (track_selected_asset && !(view && view->realtime_conversation)) {
+    pet_fade_observe(&g_fade, fs_path, asset.selection_ms, asset.play_once, g_fade_prev_valid);
+  } else {
+    pet_fade_reset(&g_fade);
+    g_fade_prev_valid = false;
+  }
+#endif
   if (!stream) {
     if (g_asset_cache_pending) return false;
     if (!g_logged_asset_failure) {
@@ -3498,7 +3551,8 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
   g_last_decode_us = 0;
   if (asset.codec == PET_P4_ASSET_CODEC_H264) {
 #if PET_P4_H264_PREFETCH
-    bool rendered=render_h264_asset_frame_async(&asset,fs_path,stream,playback_duration_ms);
+    const bool overlap = track_selected_asset && view && !view->realtime_conversation;
+    bool rendered=render_h264_asset_frame_async(&asset,fs_path,stream,playback_duration_ms,overlap);
     int frame = g_h264_presented_frame;
 #else
     (void)prefetched_tail;
@@ -3532,6 +3586,7 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
       g_logged_asset = true;
     }
     note_asset_decode_success();
+
     if (track_selected_asset) *presented_frame = frame;
 #if PET_P4_H264_PREFETCH
     *prefetched_tail = frame == asset.frames - 1;
@@ -3643,6 +3698,7 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
   scale_asset_frame_to_display(src_w, src_h, decoded_stride);
   pet_p4_render_trace_add(&g_render_trace.scale_us,
     elapsed_us_clamped(scale_started_us, esp_timer_get_time()));
+
   if (!g_logged_asset || strcmp(g_rendered_family, asset.family) != 0) {
     ESP_LOGD(TAG, "rendering P4 family=%s asset=%s", asset.family, asset.path);
     snprintf(g_rendered_family, sizeof(g_rendered_family), "%s", asset.family);
@@ -6055,6 +6111,29 @@ static inline void glyph_pixel_store(uint16_t *px,uint8_t r,uint8_t g,uint8_t b,
   *px=blend_rgb565(*px,r,g,b,alpha);
 }
 #endif
+/* Only the ink changes. Wrapping, kerning and cursor advance use the layout face. */
+static const uint8_t *component_glyph_bitmap(uint32_t cp, uint32_t next, int px,
+    lv_font_glyph_dsc_t *glyph, int *em, int *baseline) {
+  pet_shared_glyph_t shared;
+  if (pet_shared_font_lookup(cp, &shared)) {
+    *glyph = (lv_font_glyph_dsc_t){.box_w = shared.width, .box_h = shared.height,
+        .ofs_x = shared.left, .ofs_y = shared.bottom, .format = LV_FONT_GLYPH_FORMAT_A2};
+    *em = 32;
+    *baseline = 30;
+    return shared.bits;
+  }
+  int hint = px >= 24 ? 2 : 1;
+  int source = hint;
+  if (!scaled_glyph_dsc(cp, next, glyph, &source) || glyph->is_placeholder) {
+    source = 1;
+    if (!scaled_glyph_dsc('?', 0, glyph, &source)) return NULL;
+    hint = 1;
+  }
+  *em = hint == 2 && source == 1 ? 32 : 16;
+  *baseline = scaled_glyph_baseline(glyph, 1);
+  glyph->req_raw_bitmap = 1;
+  return glyph->resolved_font->get_glyph_bitmap(glyph, NULL);
+}
 static void draw_app_glyph(uint32_t cp,uint32_t next,float x,float y,int px,uint16_t color,const pet_surface_node_t *clip){
   if(cp==0xFE0F||cp==0x200D)return;
   int index;const pet_surface_font_t *font=app_font_glyph(cp,&index);
@@ -6138,10 +6217,13 @@ static void draw_app_glyph(uint32_t cp,uint32_t next,float x,float y,int px,uint
     x+=8*scale;cp='C';
   }
   lv_font_glyph_dsc_t g={0};
-  if(!lv_font_get_glyph_dsc(&pet_p4_font_cn_16,&g,cp,next)&&!lv_font_get_glyph_dsc(&pet_p4_font_cn_16,&g,'?',0))return;
-  g.req_raw_bitmap=1;const uint8_t *bitmap=g.resolved_font->get_glyph_bitmap(&g,NULL);
-  if(!bitmap){lv_font_glyph_release_draw_data(&g);return;}
-  float scale=px/16.0f,gx=x+g.ofs_x*scale,gy=y+(pet_p4_font_cn_16.line_height-pet_p4_font_cn_16.base_line-g.box_h-g.ofs_y)*scale;
+  int em, baseline;
+  const uint8_t *bitmap = component_glyph_bitmap(cp, next, px, &g, &em, &baseline);
+  if (!bitmap) {
+    if (g.resolved_font) lv_font_glyph_release_draw_data(&g);
+    return;
+  }
+  float scale=(float)px/em,gx=x+g.ofs_x*scale,gy=y+(baseline-g.box_h-g.ofs_y)*scale;
   int left=(int)floorf(gx)-1,top=(int)floorf(gy)-1,right=(int)ceilf(gx+g.box_w*scale)+1,bottom=(int)ceilf(gy+g.box_h*scale)+1;
 #if PET_P4_GLYPH_PIXEL_FAST
   const uint8_t cr=((color>>11)&31)*255/31,cg=((color>>5)&63)*255/63,cb=(color&31)*255/31;
@@ -6205,8 +6287,18 @@ static void draw_app_glyph(uint32_t cp,uint32_t next,float x,float y,int px,uint
     if(a>0)blend_px(xx,yy,((color>>11)&31)*255/31,((color>>5)&63)*255/63,(color&31)*255/31,(int)a);
   }
 #endif
-  lv_font_glyph_release_draw_data(&g);
+  if (g.resolved_font) lv_font_glyph_release_draw_data(&g);
 }
+/* Dashboard and legacy text use the same renderer, without borrowing the
+ * last surface's author-defined atlas. All three globals are render-lane owned. */
+static void draw_component_fixed(uint32_t cp, uint32_t next, int x, int y, int px, uint16_t color) {
+  static const pet_surface_node_t screen = {.w=PET_P4_UI_WIDTH, .h=PET_P4_UI_HEIGHT};
+  const pet_surface_t *saved = g_app_text_surface;
+  g_app_text_surface = NULL;
+  draw_app_glyph(cp, next, x, y, px, color, &screen);
+  g_app_text_surface = saved;
+}
+
 static void draw_app_label(const pet_surface_node_t *n,const char *text,uint16_t color){
 #if PET_P4_GLYPH_ROWS
   char (*rows)[192]=g_app_label_rows;memset(rows,0,sizeof(g_app_label_rows));
@@ -7247,6 +7339,21 @@ static __attribute__((noinline)) bool render_wasm_trial(
   return true;
 }
 
+static void component_font_begin(void) {
+  static bool had_font;
+  g_component_font_active = pet_shared_font_ready();
+  if (g_component_font_active == had_font) return;
+  had_font = g_component_font_active;
+  g_surface_background_valid = false;
+  g_app_frame_key.valid = false;
+#if PET_P4_APP_CACHE_PROGRESSIVE
+  pet_app_cache_progressive_cancel(&g_app_cache_progressive);
+#endif
+#if PET_P4_APP_RETAIN_LOGICAL
+  g_app_may_retain = false;
+#endif
+}
+
 static void render_miniapp_page(
   const pet_p4_runtime_state_t *state,
   unsigned long long now_ms,
@@ -7598,6 +7705,16 @@ esp_err_t pet_p4_renderer_init(void) {
     }
     if (!g_framebuffer) g_framebuffer = (uint16_t *) heap_caps_malloc(PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t), MALLOC_CAP_8BIT);
   }
+#if PET_P4_PET_CROSSFADE
+  if (!g_fade_buf) {
+    /* Cross-fade snapshot buffer: one full logical frame in PSRAM. Best-effort;
+     * the fade feature degrades gracefully when memory is tight. */
+    g_fade_buf = (uint16_t *) heap_caps_malloc(
+      PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t),
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+  }
+#endif
   renderer_init_native_buffers();
   if (!g_jpeg_input) {
     jpeg_decode_memory_alloc_cfg_t input_mem_cfg = {
@@ -7641,6 +7758,9 @@ esp_err_t pet_p4_renderer_init(void) {
 #endif
   if (!g_h264_pack_task_init_attempted) {
     g_h264_pack_task_init_attempted = true;
+#if PET_P4_H264_PACK_PIE
+    g_h264_pack_pie_ready = h264_pack_pie_matches_reference();
+#endif
     g_h264_pack_done = xSemaphoreCreateBinary();
     BaseType_t task_result = g_h264_pack_done
       ? xTaskCreatePinnedToCore(
@@ -7743,6 +7863,34 @@ static void draw_approval_button(
 /* R5 DSH approval: a modal dark card over the current page. It never mutates
  * normal page rendering; it is the last paint before rotation so it covers the
  * home page, component center and mini-app frames identically. */
+bool pet_p4_envelope_allowed(const pet_p4_runtime_state_t *s, uint64_t now) {
+  if (!s || s->approval_active || s->session_voice_active || pet_p4_conversation_active(s) ||
+      s->asset_transfer_active || pet_p4_ota_transfer_active()) return false;
+#if PET_P4_HAS_BLE
+  if (voice_usb_notice_active(now)) return false;
+#else
+  (void)now;
+#endif
+  return !strcmp(s->screen_page,"main") || !strcmp(s->screen_page,"app") ||
+         !strcmp(s->screen_page,"components");
+}
+static void draw_component_card(const pet_component_card_t *card) {
+  const uint16_t paper = rgb565(255, 249, 234), ink = rgb565(45, 46, 44);
+  const uint16_t accent = rgb565(137, 65, 39);
+  const int height = card->text[0] ? 154 : 94;
+  fill_round_rect_outline(44, 28, 552, height, 12, paper, accent);
+  fill_round_rect_outline(66, 47, 30, 21, 3, paper, accent);
+  draw_line(66, 48, 81, 59, accent);
+  draw_line(81, 59, 95, 48, accent);
+  if (card->reply_ticket) draw_text_line_vcenter("SW1 快速回复", 380, 40, 34, 196, accent, 1, true);
+  draw_text_line_vcenter(card->reply_ticket ? "组件来信" : "组件提醒", 108, 40, 34, 448, accent, 1, false);
+  draw_text_line_vcenter(card->title, 66, 77, 36, 503, ink, 2, true);
+  if (card->text[0]) {
+    const char *rest = draw_text_line_medium(card->text, 66, 119, 503, ink, false);
+    if (rest && *rest) draw_text_line_medium(rest, 66, 146, 503, ink, true);
+  }
+}
+
 static void draw_approval_overlay(
   const pet_p4_runtime_state_t *state,
   unsigned long long now_ms
@@ -7931,6 +8079,9 @@ esp_err_t pet_p4_renderer_render(
   if(strcmp(page,"main")) {
     g_main_appearance_ready=false;
     pet_compact_underlay_forget(&g_main_compact_underlay);
+#if PET_P4_PET_CROSSFADE
+    pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
+#endif
   }
   pet_p4_render_trace_begin(&g_render_trace, ++g_render_trace_frame, page);
 #if PET_P4_HAS_BLE
@@ -7984,9 +8135,21 @@ esp_err_t pet_p4_renderer_render(
     g_main_appearance_ready = false;
     pet_compact_underlay_forget(&g_main_compact_underlay);
     g_last_realtime_conversation = realtime_mode;
+#if PET_P4_PET_CROSSFADE
+    pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
+#endif
   }
   const bool approval_visible = state && pet_p4_state_approval_pending(state, now_ms);
   const bool approval_changed = approval_visible != g_last_approval_visible;
+  const bool card_visible = state && !approval_visible && !realtime_mode &&
+    (!strcmp(page,"main") || !strcmp(page,"app") || !strcmp(page,"components")) &&
+    (!state->component_card.reply_ticket || pet_p4_envelope_allowed(state,now_ms)) &&
+    pet_component_card_visible(&state->component_card, now_ms);
+  static uint32_t last_ticket;
+  const bool card_changed = card_visible != g_last_component_card_visible ||
+      (card_visible && last_ticket != state->component_card.reply_ticket);
+  last_ticket = card_visible ? state->component_card.reply_ticket : 0;
+  g_last_component_card_visible = card_visible;
 #if PET_P4_HAS_BLE
   const bool voice_notice_visible = voice_usb_notice_active(now_ms);
   const bool voice_notice_changed = voice_notice_visible != g_last_voice_notice_visible;
@@ -7997,9 +8160,9 @@ esp_err_t pet_p4_renderer_render(
 #if PET_P4_APP_RETAIN_LOGICAL
   /* A final retained APP frame includes common overlays. Never reuse or publish
    * that final frame across an approval modal/countdown or transient notice; keep the clean texture. */
-  if (approval_visible || approval_changed || voice_notice_visible || voice_notice_changed) g_app_may_retain = false;
+  if (card_visible || card_changed || approval_visible || approval_changed || voice_notice_visible || voice_notice_changed) g_app_may_retain = false;
 #endif
-  if (approval_changed || voice_notice_changed) {
+  if (card_changed || approval_changed || voice_notice_changed) {
     // The modal dims arbitrary pixels; repaint the page beneath from black so
     // entering/leaving it cannot leave a ghost card on pages (for example a
     // missing appearance frame) that only repaint their own controls.
@@ -8010,6 +8173,9 @@ esp_err_t pet_p4_renderer_render(
     g_last_approval_visible = approval_visible;
 #if PET_P4_HAS_BLE
     g_last_voice_notice_visible = voice_notice_visible;
+#endif
+#if PET_P4_PET_CROSSFADE
+    pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
 #endif
   }
 #if PET_P4_EVENTS
@@ -8027,7 +8193,9 @@ esp_err_t pet_p4_renderer_render(
   } else if (strcmp(page, "touch_test") == 0 && state) {
     render_touch_test_page(state);
   } else if (strcmp(page, "app") == 0) {
+    component_font_begin();
     render_miniapp_page(state, now_ms, view && view->component_loading);
+    g_component_font_active = false;
 #if PET_P4_EVENTS
     if (view && !view->component_loading && pet_local_alarm_view(NULL)) {
       fill_round_rect_outline(252,8,176,56,12,rgb565(28,57,76),rgb565(99,165,192));
@@ -8051,7 +8219,31 @@ esp_err_t pet_p4_renderer_render(
     int64_t asset_started_us = esp_timer_get_time();
     bool drew_asset = component_media_idle
       && render_asset_pet_frame(state, view, now_ms, &presented_video_frame, &prefetched_tail);
+#if PET_H264_OVERLAP_APPEARANCE
+    /* RGB conversion is complete. Decode the next frame into the independent
+     * back buffer while this main-page frame is composited and submitted. */
+    if (drew_asset && !realtime && g_h264_rgb_cached && presented_video_frame >= 0 &&
+        g_h264_frame_offer.pending && !strcmp(pet_p4_lcd_panel_name(), "ST7701S")) {
+      g_h264_appearance_queued_early = true;
+      h264_frame_offer_end(true);
+    }
+#endif
     if(drew_asset)g_main_appearance_ready=true;
+#if PET_P4_PET_CROSSFADE
+    if (drew_asset && !realtime && g_fade_buf) {
+      const size_t pixels = (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT;
+      uint8_t weight;
+      pet_fade_presented(&g_fade, (uint64_t)now_ms);
+      if (pet_fade_weight(&g_fade, (uint64_t)now_ms, &weight)) {
+        pet_fade_blend_rows(g_framebuffer, g_fade_buf, pixels, pet_fade_alpha5(weight));
+      } else {
+        // Keep only pet pixels. Session bubbles, approvals and inbox notifications
+        // are drawn below and must never reappear in a subsequent transition.
+        memcpy(g_fade_buf, g_framebuffer, pixels * sizeof(*g_fade_buf));
+        g_fade_prev_valid = true;
+      }
+    }
+#endif
     if(!component_media_idle)g_asset_cache_pending=true;
     /* A queued prepare is not a missing/bad asset. Keep the last logical pixels
      * while continuing all live overlays and the normal unchanged-frame gate. */
@@ -8113,6 +8305,7 @@ esp_err_t pet_p4_renderer_render(
 #else
   if (!dedicated_page) draw_boot_diagnostic(now_ms);
 #endif
+  if (card_visible && !voice_notice_visible) draw_component_card(&state->component_card);
   draw_approval_overlay(state, now_ms);
 #if PET_P4_HAS_BLE
   if (voice_notice_visible) draw_voice_usb_notice();
@@ -8158,12 +8351,22 @@ esp_err_t pet_p4_renderer_render(
 #if PET_P4_RENDER_LCD_SPLIT_PROBE
   g_last_compare_us=0;memset(&g_last_lcd_observation,0,sizeof(g_last_lcd_observation));
 #endif
-  bool unchanged =
+  bool new_appearance_frame = false;
+#if PET_H264_OVERLAP_APPEARANCE
+  // Every new decoded frame gets its own submission on the paced playback
+  // path. Skip the PSRAM comparison for that frame, including the clip tail.
+  new_appearance_frame = presented_video_frame >= 0 &&
+    presented_video_frame != g_h264_playback_last_frame &&
+    (g_h264_packed_current.data == g_h264_worker_packed[0] ||
+     g_h264_packed_current.data == g_h264_worker_packed[1]) &&
+    !realtime_mode && !strcmp(pet_p4_lcd_panel_name(), "ST7701S");
+#endif
+  bool unchanged = !new_appearance_frame && (
 #if PET_P4_LOGICAL_COMPARE
     logical_unchanged||
 #endif
     pet_p4_frame_unchanged(g_native_framebuffer, previous_native,
-    (size_t) BSP_LCD_H_RES * BSP_LCD_V_RES * sizeof(uint16_t), previous_valid);
+    (size_t) BSP_LCD_H_RES * BSP_LCD_V_RES * sizeof(uint16_t), previous_valid));
 #if PET_P4_SYSTEM_WIFI
   if (retry_scanout) g_lcd_next_retry_ms = now_ms + 500;
   if (!unchanged) pet_p4_lcd_render_phase(PET_LCD_SUBMIT);
@@ -8187,7 +8390,7 @@ esp_err_t pet_p4_renderer_render(
 #endif
 #if PET_P4_APP_RETAIN_LOGICAL
   pet_logical_retention_finish(&g_app_final_retention,g_app_common_plan,
-    lcd_err==ESP_OK&&g_app_final_eligible&&!approval_visible&&!voice_notice_visible&&!strcmp(page,"app"));
+    lcd_err==ESP_OK&&g_app_final_eligible&&!card_visible&&!approval_visible&&!voice_notice_visible&&!strcmp(page,"app"));
 #endif
   if (unchanged) g_lcd_skipped++;
   else if (lcd_err == ESP_OK) g_lcd_submitted++;
@@ -8196,7 +8399,32 @@ esp_err_t pet_p4_renderer_render(
     pet_p4_behavior_presented_video_frame(&g_behavior, presented_video_frame, (uint64_t)render_ended_us / 1000);
   }
 #if PET_P4_H264_PREFETCH
-  if (lcd_err == ESP_OK && prefetched_tail) g_h264_tail_confirmed = true;
+  if (lcd_err == ESP_OK && g_h264_first_presented_ms && presented_video_frame >= 0 &&
+      presented_video_frame == g_h264_presented_frame && presented_video_frame != g_h264_playback_last_frame) {
+    g_h264_playback_last_frame = presented_video_frame;
+    ++g_h264_playback_presented;
+    if (presented_video_frame == 0 && g_h264_tail_lcd_ms) {
+      const uint64_t gap_ms = (uint64_t)render_ended_us / 1000 - g_h264_tail_lcd_ms;
+      portENTER_CRITICAL(&g_metrics_lock);
+      g_metrics.prefetch.last_loop_gap_ms = gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)gap_ms;
+      portEXIT_CRITICAL(&g_metrics_lock);
+      g_h264_tail_lcd_ms = 0;
+    }
+  }
+  if (lcd_err == ESP_OK && prefetched_tail && !g_h264_tail_confirmed) {
+    g_h264_tail_confirmed = true;
+    const uint64_t tail_ms = (uint64_t)render_ended_us / 1000;
+    g_h264_tail_lcd_ms = tail_ms;
+    if (g_h264_first_presented_ms && tail_ms >= g_h264_first_presented_ms) {
+      portENTER_CRITICAL(&g_metrics_lock);
+      pet_render_counter_increment(&g_metrics.prefetch.completed_clips);
+      g_metrics.prefetch.last_clip_duration_ms = (uint32_t)(tail_ms - g_h264_first_presented_ms);
+      g_metrics.prefetch.last_clip_expected_ms = g_h264_playback_duration_ms;
+      g_metrics.prefetch.last_clip_source_frames = g_h264_playback_frames;
+      g_metrics.prefetch.last_clip_presented_frames = g_h264_playback_presented;
+      portEXIT_CRITICAL(&g_metrics_lock);
+    }
+  }
 #endif
   g_render_trace.end_us = (uint64_t)render_ended_us;
   g_previous_render_ended_us=render_ended_us;

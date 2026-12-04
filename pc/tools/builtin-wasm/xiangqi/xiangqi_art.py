@@ -94,10 +94,10 @@ def make_art():
         ("perpetual","单方长将",8,GOLD),("quiet","无吃子和局",8,GOLD),
         ("resigned","认输",9,GOLD),("empty","暂无可悔步数",8,MUTED),("continued","已恢复棋局",8,GOLD),
     ]:
-        im=canvas(65,16)
+        im=canvas(65,16, native_labels=True)
         text(im,(32,8),label,size,color,center=True)
         art[key]=im
-    im=canvas(198,157)
+    im=canvas(198,157, native_labels=True)
     gradient(im,(0,0,198,157),14,"#435c4d","#233a32","#c8a574")
     text(im,(16,12),"对局设置",17,CREAM)
     text(im,(17,36),"选模式开新局，或返回当前对局",9,MUTED)
@@ -107,7 +107,7 @@ def make_art():
     button(im,14,127,80,21,"返回棋局")
     button(im,104,127,80,21,"认输")
     art["menu"]=im
-    im=canvas(198,104)
+    im=canvas(198,104, native_labels=True)
     gradient(im,(0,0,198,104),13,"#435b4d","#283f36","#c8a574")
     button(im,13,67,79,25,"取消")
     button(im,106,67,79,25,"确认",True)
@@ -116,7 +116,7 @@ def make_art():
         ("new_confirm","开始新局？","确认后将替换当前棋局"),
         ("lose_confirm","确认认输？","当前行棋方将判负"),
     ]:
-        im=canvas(160,49)
+        im=canvas(160,49, native_labels=True)
         text(im,(80,14),title,17,CREAM,center=True)
         text(im,(80,39),note,9,MUTED,center=True)
         art[key]=im

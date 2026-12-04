@@ -132,7 +132,14 @@ pub fn refresh(p:&Profile,location:&Location,cache:&mut Cache,now:i64)->Result<(
             let value=r.pointer(&p.forecast.value)?.as_f64().filter(|v|v.is_finite()&&(-100.0..=70.0).contains(v))?;
             let code=p.forecast.conditions.iter().find_map(|path|r.pointer(path).and_then(Value::as_str)).unwrap_or("");
             if code.len()>128||code.chars().any(char::is_control){return None;}
-            Some(serde_json::json!({"time":time,"value":value,"condition":code}))
+            let mut row = serde_json::json!({"time":time,"value":value,"condition":code});
+            if p.forecast.request.endpoint == crate::location_profile::legacy().forecast.request.endpoint {
+                if let Some(wind) = r.pointer("/data/instant/details/wind_speed").and_then(Value::as_f64)
+                    .filter(|wind| (0.0..=150.0).contains(wind)) {
+                    row["windDmps"] = ((wind * 10.0).round() as u32).into();
+                }
+            }
+            Some(row)
         }).collect();
         if normalized.is_empty(){return Err(p.text("failedNote"));}
         cache.data=normalized.into();cache.fetched=now;cache.modified=modified;
@@ -140,17 +147,44 @@ pub fn refresh(p:&Profile,location:&Location,cache:&mut Cache,now:i64)->Result<(
     })();
     cache.error=result.as_ref().err().cloned().unwrap_or_default();result
 }
-pub fn current(p:&Profile,cache:&Cache,now:i64)->Option<(f64,String,String)>{
+fn forecast_row<'a>(p:&Profile,cache:&'a Cache,now:i64)->Option<(&'a Value,i64)>{
     if !cache.key.starts_with(&format!("{}:",p.key()))||now<cache.fetched.saturating_sub(300)||cache.fetched==0||now.saturating_sub(cache.fetched)>p.forecast.max_age_sec{return None;}
     let rows=cache.data.as_array()?;
     let row=rows.iter().filter_map(|row|{
         let time=chrono::DateTime::parse_from_rfc3339(row["time"].as_str()?).ok()?.timestamp();
         (time>=now-3600&&time<=now+10800).then_some(((time-now).unsigned_abs(),row,time))
     }).min_by_key(|(delta,_,_)|*delta)?;
-    let temp=row.1["value"].as_f64().filter(|v|v.is_finite()&&(-100.0..=70.0).contains(v))?;
-    let code=row.1["condition"].as_str().unwrap_or("");
+    Some((row.1,row.2))
+}
+
+pub fn current(p:&Profile,cache:&Cache,now:i64)->Option<(f64,String,String)>{
+    let (row, time) = forecast_row(p, cache, now)?;
+    let temp=row["value"].as_f64().filter(|v|v.is_finite()&&(-100.0..=70.0).contains(v))?;
+    let code=row["condition"].as_str().unwrap_or("");
     let label=p.forecast.labels.iter().find(|l|code.contains(&l.contains)).map(|l|l.label.clone()).unwrap_or_else(||p.forecast.fallback_label.clone());
-    Some((temp,label,chrono::DateTime::from_timestamp(row.2,0)?.with_timezone(&chrono::Local).format("%H:%M").to_string()))
+    Some((temp,label,chrono::DateTime::from_timestamp(time,0)?.with_timezone(&chrono::Local).format("%H:%M").to_string()))
+}
+/// A forecast shared with the installed weather service. Only a requesting
+/// component receives the sample, which contains no location identifiers.
+pub(crate) fn scene_sample(now: i64) -> Option<Value> {
+    let (location, _, _) = crate::shared_location::weather()?;
+    if !location.valid() { return None; }
+    let profile = crate::location_profile::legacy();
+    let mut cache = Cache::default();
+    refresh_background(profile, &location, &mut cache, now);
+    scene_from_cache(profile, &cache, now)
+}
+
+fn scene_from_cache(profile: &Profile, cache: &Cache, now: i64) -> Option<Value> {
+    let (row, time) = forecast_row(profile, cache, now)?;
+    let symbol = row["condition"].as_str().unwrap_or("");
+    let condition = if symbol.contains("thunder") { 6 } else if symbol.contains("sleet") { 7 }
+        else if symbol.contains("snow") { 4 } else if symbol.contains("rain") { 3 }
+        else if symbol.contains("fog") { 5 } else if symbol.contains("cloud") { 2 }
+        else if symbol.starts_with("clearsky") || symbol.starts_with("fair") { 1 } else { 0 };
+    let temperature = row["value"].as_f64().filter(|v| (-100.0..=70.0).contains(v))?;
+    Some(serde_json::json!({"at":time,"temp":(temperature*100.0).round() as i32,
+        "condition":condition,"wind":row["windDmps"].as_u64().unwrap_or(65535)}))
 }
 #[cfg(test)]pub(crate) fn seed_forecast_test(l:&Location){
     let p=crate::location_profile::legacy();let key=cache_key(p,l);
@@ -176,4 +210,25 @@ pub fn current(p:&Profile,cache:&Cache,now:i64)->Option<(f64,String,String)>{
     fn live_public_forecast(){let p=legacy();let now=chrono::Utc::now().timestamp();let mut c=Cache::default();refresh(p,&p.cities[0],&mut c,now).unwrap();assert!(current(p,&c,now).is_some());eprintln!("PASS public forecast; no user settings changed");}
     #[test]#[ignore="Explicit IP city lookup; sends source IP to declared service, saves no address"]
     fn live_ip_city(){assert!(lookup_geo(legacy()).unwrap().valid());eprintln!("PASS valid IP city; address and city not logged");}
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_forecast_preserves_units_and_expires() {
+    let profile = crate::location_profile::legacy();
+    let now = 1_700_000_000;
+    let mut cache = Cache {
+        key: format!("{}:fixture", profile.key()), fetched: now,
+        data: serde_json::json!([{"time":"2023-11-14T22:13:20Z","value":-2.75,"condition":"snowshowers_day"}]),
+        ..Default::default()
+    };
+    assert_eq!(scene_from_cache(profile, &cache, now), Some(serde_json::json!({
+        "at":now, "temp":-275, "condition":4, "wind":65535
+    })));
+    cache.data[0]["windDmps"] = 0.into();
+    cache.data[0]["condition"] = "heavyrainandthunder".into();
+    let sample = scene_from_cache(profile, &cache, now).unwrap();
+    assert_eq!(sample["wind"], 0);
+    assert_eq!(sample["condition"], 6);
+    assert!(scene_from_cache(profile, &cache, now + profile.forecast.max_age_sec + 1).is_none());
 }

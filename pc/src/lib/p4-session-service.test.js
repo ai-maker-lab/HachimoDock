@@ -16,7 +16,6 @@ import {
   mergeP4SessionEvent,
   mergeP4SessionSnapshot,
   p4SessionHasMeaningfulTitle,
-  p4SessionActivitySignature,
 } from "./p4-session-service.js";
 
 test("routing sessions deduplicate by id, sort by activity, and exclude internal review tasks", () => {
@@ -142,23 +141,25 @@ test("conversation queue admits active cards and exports only the remaining term
   assert.equal("terminalUntilMs" in payload[0], false);
 });
 
-test("dismissed sessions return only after their activity signature changes", () => {
+test("session clear uses activity time through late events and snapshot metadata refreshes", () => {
   const initial = {
     id: "task",
     state: "working",
     statusUpdatedAt: 10,
     displayContent: "step one",
   };
-  const dismissed = { task: p4SessionActivitySignature(initial) };
+  const clearedAt = 20;
+  const delayed = { ...initial, statusUpdatedAt: 19, lastModified: 30, displayContent: "step two" };
+  const lateUnseen = { ...delayed, id: "previously-hidden" };
+  const fresh = { ...delayed, statusUpdatedAt: 21, displayContent: "step three" };
 
-  assert.deepEqual(filterDismissedP4Sessions([initial], dismissed), []);
-  assert.deepEqual(
-    filterDismissedP4Sessions([{ ...initial, displayContent: "step two" }], dismissed)
-      .map((session) => session.id),
-    ["task"],
-  );
+  assert.deepEqual(filterDismissedP4Sessions([initial, delayed, lateUnseen], clearedAt), []);
+  assert.deepEqual(filterDismissedP4Sessions([{ ...fresh, statusUpdatedAt: clearedAt }], clearedAt), []);
+  assert.deepEqual(filterDismissedP4Sessions([fresh, lateUnseen], clearedAt), [fresh]);
+  assert.deepEqual(filterDismissedP4Sessions([{ id: "untimed" }], clearedAt), []);
+  const metadataOnly = { id: "new", lastModified: 22 };
+  assert.deepEqual(filterDismissedP4Sessions([metadataOnly], clearedAt), [metadataOnly]);
 });
-
 
 test("a retired queued Agent binding never reaches native and is never replayed", async () => {
   let unblock;

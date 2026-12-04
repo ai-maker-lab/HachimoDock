@@ -24,12 +24,28 @@ def artwork(component, header):
         sprites = artwork_piano()
     with header.open("w") as out:
         for name, image in sprites.items():
-            w, h, data = encode(image, colors=32 if component == "xiangqi" else 80)
+            labels = image.info.get("labels", [])
+            if labels and image.getbbox():
+                print(f"static inline void draw_pixels_{name}(int x, int y);", file=out)
+            if labels:
+                print(f"static inline void draw_{name}(int x, int y) {{", file=out)
+            if image.getbbox() and labels:
+                print(f"    draw_pixels_{name}(x, y);", file=out)
+            for x, y, px, color, label in labels:
+                literal = json.dumps(label, ensure_ascii=False)
+                print(f"    hachi_text(x+({x}), y+({y}), {px}, 0x{color[1:]}, {literal}, sizeof({literal})-1);", file=out)
+            if labels:
+                print("}", file=out)
+            if not image.getbbox():
+                continue
+            w, h, data = encode(image, colors=16)
             print(f"#define {name}_w {w}\n#define {name}_h {h}", file=out)
             print(f"static const uint8_t art_{name}[] = {{", file=out)
             for i in range(0, len(data), 24):
                 print(",".join(map(str, data[i:i+24])) + ",", file=out)
             print("};", file=out)
+            function = ("draw_pixels_" if labels else "draw_") + name
+            print(f"static inline void {function}(int x, int y) {{ hachi_sprite(x,y,{w},{h},art_{name},sizeof(art_{name})); }}", file=out)
 
 
 def rebuild(component):
@@ -46,10 +62,11 @@ def rebuild(component):
         compile_wasm(code, PC / "skills/petui/sdk", os.environ.get("CLANG", "clang"),
                      os.environ.get("WASM_LD", "wasm-ld"), module)
         data = module.read_bytes()
-        if len(data) > 65536:
-            raise ValueError("WASM exceeds the 64 KiB profile")
+        if len(data) > 192 * 1024:
+            raise ValueError("WASM exceeds the 192 KiB profile")
         meta = runtime / "widget.json"
         widget = json.loads(meta.read_bytes())
+        widget["hachiCanvas"] = "640x480-v1"
         widget["hachiWasm"] = hashlib.sha256(data).hexdigest()
         (runtime / "app.wasm").write_bytes(data)
         meta.write_text(json.dumps(widget, ensure_ascii=False, separators=(",", ":")) + "\n")

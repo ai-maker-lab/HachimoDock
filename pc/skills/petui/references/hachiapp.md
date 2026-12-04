@@ -11,7 +11,7 @@ PetUI 打包及客户端下发会为省略的 `vars`、`transitions`、`tick` �
 
 ## 封面
 
-新组件和更新版本使用同一张包内图片 `pc/cover.png`。截取实际功能的代表画面，例如工具的主操作或游戏的一局；使用演示数据，移除个人信息及截图文本、定位元数据。推荐 640×480，也接受 320×240 PNG，上限 256 KiB。保持 4:3 比例，避免拉伸或裁掉主要内容。
+新组件和更新版本使用同一张包内图片 `pc/cover.png`。截取实际功能的代表画面，例如工具的主操作或游戏的一局；使用演示数据，移除个人信息及截图文本、定位元数据。从 640×480 原生画面导出 PNG 封面，上限 256 KiB。保持 4:3 比例，避免拉伸或裁掉主要内容。
 
 在「我的组件」检查卡片上的构图，再将图片缩到 64×48，确认能凭主体形状和颜色认出用途。原生打包会检查设备用的 16 色 RGB565 缩图，透明、纯色或缩小后只剩一种颜色会阻止新交付。自动检查无法判定一张图是否代表这个组件，最终验收时应与实际运行画面对照。支持 `widgetCenterThumb=p4t-64x48-v1` 的设备由同步端从这张 PNG 派生缩图，作者无需制作或打包 `.p4t`。
 
@@ -52,12 +52,11 @@ petui="$HOME/.claw-pet/authoring/petui"
 
 ### 原生画布与文字层
 
-新 WASM 组件使用 640×480。源文件在引入 `hachi.h` 前声明 `HACHI_NATIVE_CANVAS`，
+全部组件使用 640×480 原生画布。WASM 组件引入 `hachi.h`，
 在 `hachi_init` 调用 `hachi_canvas640()`。坐标、尺寸与触摸事件都使用 640×480
 屏幕像素。原生画布每帧从黑色开始，`hachi_frame` 应绘制完整一帧。
 
 ```c
-#define HACHI_NATIVE_CANVAS 1
 #include "hachi.h"
 
 void hachi_init(void) { hachi_canvas640(); }
@@ -73,13 +72,13 @@ void hachi_frame(int elapsed_ms) {
 `hachi_text(x, y, px, rgb, utf8, bytes)` 在 `hachi_frame` 内调用，左上角定位，颜色为
 `0xRRGGBB`。每帧至多 40 行，单行 1–127 UTF-8 字节，字号 12–48，字符数乘字号平方
 的总和最多 240000。宿主在图形上方按提交顺序合成文字，超过屏幕的部分裁切。
-设备使用内置字形和气泡共用的透明度混色，字库缺字时显示问号。Pet Manager 的 WASM
+设备优先使用共享的 32 像素灰度字库。如果尚未同步字库或其中缺字，设备使用内置字形。两套字形沿用相同的字距。Pet Manager 的 WASM
 试玩使用相同字模、布局指标、RGB565 混色，以及本次同步的实体按键映射。固定标签
 和动态数字都可用同一个接口。
 
 打包器从模块导入自动写入 `runtime/widget.json` 的 `hachiCanvas: "640x480-v1"`。
 同步前分别核验 `widgetWasm=hachi-wasm-v1` 和 `widgetWasmCanvas=640x480-v1`。
-不声明原生画布的旧模块仍使用 320×240 像素和旧触摸坐标。
+旧组件升级时在 640×480 原生画布上重新绘制素材和布局，同步调整触点、文字及回放坐标。保留组件 ID 和存档格式。
 
 支持 `widgetWasmFrameContinuation=hachi-frame-continuation-v1` 的固件允许原生画布模块分批完成一张画面。模块声明同名的 WASM 自定义节，节名后不附加数据。固件在 `hachi_frame` 的毫秒参数中额外置位 `HACHI_FRAME_CONTINUATION_FLAG`。模块读取耗时前应清除此位。
 
@@ -125,6 +124,47 @@ cmake --build /tmp/petui-wasm-check --config Release
 `text <应出现的完整文案>`。事件应
 由当前包的实体映射转换，并记录关键页面和反馈。缺少同源检查器时，PetUI 会停止 WASM 构建和打包。
 
+## 组件自己的凭据
+
+在 `runtime/widget.json` 顶层声明 `"hachiCredentials": "component-vault-v1"`。
+安装时设备须上报 `widgetCredentialStore=component-vault-v1`。声明式组件和 WASM
+组件均可使用此能力。它与 `hachiNetwork` 独立，可以单独声明或同时使用。
+WASM 包必须导入下表中至少一个接口，使用任一接口也必须声明此能力。
+
+| SDK 接口 | 成功返回值 |
+|---|---|
+| `hachi_credential_write(slot, src, len)` | 复制并替换该槽内容，返回 0 |
+| `hachi_credential_read(slot, dst, cap)` | 返回实际复制的字节数 |
+| `hachi_credential_erase(slot)` | 清空槽后返回 0，空槽也返回 0 |
+
+槽号为 0–7，读缓冲区容量和写入长度均为 1–512 字节。数据可以包含零字节。
+读空槽返回 -1，参数无效或缓冲区太小返回 -2，失败、宿主不可用或当次入口调用超过
+8 次返回 -3。失败的读取保留原缓冲区内容。设备按组件隔离保存，组件可以读回自己的原始字节。
+预览只读写当前实例的临时内存，关闭预览即清空。包内只声明能力，凭据值由运行时写入。
+
+### 声明式读写
+
+在普通本地动作的主 transition 中添加一个 `credential`。例如把“保存”按钮绑定到 `save`，使用编辑中的文本草稿：
+
+```json
+{"on":"save","from":"*","credential":{"op":"write","slot":0,"var":"draft","result":"status"}}
+```
+
+读取用 `{"op":"read","slot":0,"var":"token","result":"status"}`，清除用
+`{"op":"erase","slot":0,"result":"status"}`。对象只接受相应示例里的字段。
+`slot` 取 0–7 的整数。`var` 引用本地字符串，`result` 引用普通本地整数。
+表单可用文本字段或草稿。键盘、表单控制变量、程序输出和长文本派生计数各有专用写入方。
+请选择单独的本地动作；表单、页签、程序和宿主接管的动作，以及内置 local、横版场景、切果、乐器、媒体处理器，均无法执行此操作。
+`tick`、`then`、`else` 和 WASM 包的 transition 也不能放置此操作。
+
+写入在主分支被选中时取值，随后才取消表单草稿并执行页面和变量变更。读取结果和操作状态在这些变更后写回。
+文本使用无 NUL 的 UTF-8，长度为 1–63 字节，quota-v3 放宽到 127 字节。表单还受字段的 `max_bytes` 和编辑器字符限制。
+写入和清除成功返回 0，读取成功返回字节数。错误码同上，声明式读取失败会清空目标字符串。
+`result` 的范围须覆盖 −3 至 0，读取时上限还须覆盖目标的最大字节数。
+
+凭据字符串及配对的表单字段和草稿都须以空串开始。任何分支的 `set` 只能给它们赋空串，`persist.vars` 不能包含这些变量。
+设备状态、Dashboard、文本和表单表面绑定会隐藏这些值；可绑定状态整数向用户说明读写结果。
+
 ## WASM 宿主能力
 
 组件导入以下任一接口时，打包器自动写入 `hachiHost: "hachi-host-v1"`。
@@ -135,7 +175,10 @@ cmake --build /tmp/petui-wasm-check --config Release
 | `hachi_clock_read(HACHI_CLOCK_LOCAL, &s)` | 等待校时 / 可用 | `time_ms` 为 UTC Unix 毫秒，`value` 为校时传入的 UTC 偏移分钟，`age_ms` 为距最后校时的毫秒 |
 | `hachi_clock_read(HACHI_CLOCK_MONOTONIC, &s)` | 可用 | `time_ms` 为设备启动后的单调毫秒，其余为零 |
 | `hachi_uv_read(&s)` | 不可用 / 可用 / 已过期 | `time_ms` 为样本 UTC Unix 毫秒，`value` 为 UV 指数 ×100，`age_ms` 为样本年龄 |
+| `hachi_weather_read(&w)` | 不可用 / 可用 | `forecast_ms` 为预报时间（UTC 毫秒），`temperature_centi` 为摄氏度 ×100，`wind_dmps` 为米/秒 ×10，65535 表示缺少风速 |
 | `hachi_random_u32()` | 无状态 | 宿主生成的无符号 32 位随机数，可在 `hachi_init` 给游戏随机算法设种子 |
+
+天气由连接的客户端按需提供，使用已启用的共享位置和天气缓存。组件只读到预报，不接收位置。天气类型 `condition` 的 0 至 7 依次为未知、晴、多云、雨、雪、雾、雷暴、雨夹雪。旧固件、未配置位置或客户端断开且样本过期时，组件应继续提供离线玩法。可在测试回放中用 `weather 1700000000000 -275 4 0` 模拟 −2.75 °C、雪、无风，用 `weather 0 0 0 65535` 测试离线。
 
 读快照仅能在 `hachi_frame` 内调用。状态值为 `HACHI_UNAVAILABLE=0`、
 `HACHI_READY=1`、`HACHI_STALE=2`。不可用时输出清零，UV 0.00 是有效数据。

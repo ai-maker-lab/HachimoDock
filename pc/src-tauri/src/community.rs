@@ -1178,6 +1178,11 @@ mod tests {
         let prepared = crate::usb_serial::prepare_p4_appearance(&directory,local.path()).unwrap();
         let (wireless, files) = crate::usb_serial::prepared_p4_lan_files(&directory).unwrap();
         assert_eq!(wireless.pack_id, prepared.pack_id);
+        let (_, manifest_path) = files.iter().find(|(name, _)| name == "p4/manifest.json").unwrap();
+        let device_manifest: Value = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+        assert_eq!(device_manifest["fps"], 24);
+        assert_eq!(device_manifest["families"][0]["fps"], 24);
+        assert_eq!(device_manifest["families"][0]["frames"], 242);
         assert!(files.iter().any(|(name,path)| name.ends_with(".h264") && path.is_file()));
         assert_eq!(crate::usb_serial::inspect_prepared_p4_appearance(&directory).unwrap().byte_count, prepared.byte_count);
     }

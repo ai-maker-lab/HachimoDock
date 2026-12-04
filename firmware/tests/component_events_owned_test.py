@@ -119,7 +119,8 @@ def test_main_loop_defers_consumption_during_conversation_then_delivers_once(tmp
 #define PET_CEV_ALARM_TEXT_MAX 41
 static bool g_ext_notice_pending=true,conversation;static char g_ext_notice_id[48]="fixture";
 static char g_ext_notice_title[64]="Reminder",g_ext_notice_text[41]="Due";
-static struct {char current_title[64],current_speech[41],current_status_text[32];unsigned long long last_update_ms;} g_state;
+#include "pet_p4_component_card.h"
+static struct {pet_component_card_t component_card;char current_title[64],current_speech[41],current_status_text[32];unsigned long long last_update_ms;} g_state;
 static void ext_lock(void){}static void ext_unlock(void){}
 static void copy_utf8(char*d,size_t n,const char*s){snprintf(d,n,"%s",s);}
 static bool pet_p4_conversation_active(const void*s){(void)s;return conversation;}
@@ -127,10 +128,10 @@ static bool pet_p4_conversation_active(const void*s){(void)s;return conversation
 }
 int main(void){
  conversation=true;turn(10);turn(11);assert(g_ext_notice_pending&&!g_state.last_update_ms&&!g_state.current_speech[0]);
- conversation=false;turn(12);assert(!g_ext_notice_pending&&g_state.last_update_ms==12&&!strcmp(g_state.current_speech,"Due"));
- turn(13);assert(g_state.last_update_ms==12);return 0;
+ conversation=false;turn(12);assert(!g_ext_notice_pending&&!g_state.last_update_ms&&!g_state.current_speech[0]&&!strcmp(g_state.component_card.text,"Due"));
+ turn(13);assert(g_state.component_card.until_ms==5012);return 0;
 }
 '''
     src=tmp_path/'main-alarm.c';src.write_text(code);binary=tmp_path/'main-alarm'
-    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(src),'-o',str(binary)],check=True)
+    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(fw/'main'),str(src),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True,timeout=10)

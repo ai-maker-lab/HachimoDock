@@ -1,4 +1,5 @@
 import {validateDataRows} from '../component-center/data-rows-schema.js';
+import {validateCredentialActions} from '../component-center/credential-vault.js';
 import {validateFormWriters,validateDerivedWriters} from '../component-center/app-writers.js';
 import {validateRuntimeTexts} from '../component-center/texts-schema.js';
 /**
@@ -587,7 +588,7 @@ function validateWidgetEffectBounds(widget, errors) {
 export function validateClawpkgManifest(manifest) {
   const errors = [];
   const runtime=manifest?.['runtime/widget.json'];
-  if(runtime)for(const validate of [validateFormWriters,validateDerivedWriters,validateRuntimeTexts])try{validate(runtime);}catch(error){errors.push(error.message);}
+  if(runtime)for(const validate of [validateCredentialActions,validateFormWriters,validateDerivedWriters,validateRuntimeTexts])try{validate(runtime);}catch(error){errors.push(error.message);}
   for (const file of CLAWPKG_FILES) {
     if (!(file.name in (manifest || {}))) errors.push(`缺少 ${file.name}`);
   }

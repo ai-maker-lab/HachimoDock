@@ -146,7 +146,7 @@ static bool number(const cJSON *o, const char *key, unsigned low, unsigned high,
 bool pet_net_policy_parse(const cJSON *root, pet_net_policy_t *out) {
   pet_net_policy_t *p = out;
   memset(p, 0, sizeof *p);
-  if (!keys(root, "profile|https|mqtts|credentials") || !str(root, "profile") ||
+  if (!keys(root, "profile|https|mqtts|wss|credentials|sessionCredentials|localCredentials|sealedMessages|backgroundInbox") || !str(root, "profile") ||
       strcmp(str(root, "profile"), PET_NETWORK_PROFILE))
     return false;
   const cJSON *list = cJSON_GetObjectItemCaseSensitive(root, "https"), *v, *item;
@@ -176,6 +176,14 @@ bool pet_net_policy_parse(const cJSON *root, pet_net_policy_t *out) {
       if (!strcmp(p->https[j].host, dst->host))
         return false;
   }
+  list = cJSON_GetObjectItemCaseSensitive(root, "wss");
+  if (list && (!cJSON_IsArray(list) || !list->child)) return false;
+  cJSON_ArrayForEach(v, list) {
+    const char *url = cJSON_GetStringValue(v);
+    if (p->sockets == 2 || !url || strncmp(url, "wss://", 6) || !domain(url + 6)) return false;
+    if (p->sockets && !strcmp(p->wss[0], url + 6)) return false;
+    snprintf(p->wss[p->sockets++], sizeof p->wss[0], "%s", url + 6);
+  }
   list = cJSON_GetObjectItemCaseSensitive(root, "mqtts");
   if (list && !cJSON_IsArray(list))
     return false;
@@ -204,18 +212,37 @@ bool pet_net_policy_parse(const cJSON *root, pet_net_policy_t *out) {
         return false;
   }
   const cJSON *cred = cJSON_GetObjectItemCaseSensitive(root, "credentials");
+  const cJSON *session = cJSON_GetObjectItemCaseSensitive(root, "sessionCredentials");
+  const cJSON *local = cJSON_GetObjectItemCaseSensitive(root, "localCredentials");
+  if (session || local) {
+    if (cred || (session && local)) return false;
+    p->session_credentials = session != NULL;
+    p->local_credentials = local != NULL;
+    cred = session ? session : local;
+  }
   if (cred && (!keys(cred, "records|totalBytes") || !number(cred, "records", 1, 8, &p->records) ||
                !number(cred, "totalBytes", 1, 8192, &p->credential_bytes)))
     return false;
-  if (!p->origins && !p->brokers && !p->records)
+  const cJSON *background = cJSON_GetObjectItemCaseSensitive(root, "backgroundInbox");
+  if (background) {
+    if (!cJSON_IsTrue(background) || !(p->origins || p->sockets || p->brokers)) return false;
+    p->background_inbox = true;
+  }
+  const cJSON *box = cJSON_GetObjectItemCaseSensitive(root, "sealedMessages");
+  if (box) {
+    if (!cJSON_IsTrue(box) || !p->origins || !p->records || p->credential_bytes < 88) return false;
+    p->sealed_messages = true;
+  }
+  if (!p->origins && !p->brokers && !p->sockets && !p->records)
     return false;
   return true;
 }
 bool pet_net_credential_target(const pet_net_policy_t *p, const char *target, char out[104]) {
-  if (!target && p->origins + p->brokers != 1) return false;
-  for (unsigned i = 0; i < p->origins + p->brokers; ++i) {
+  if (!target && p->origins + p->brokers + p->sockets != 1) return false;
+  for (unsigned i = 0; i < p->origins + p->brokers + p->sockets; ++i) {
     if (i < p->origins) snprintf(out, 104, "https://%s", p->https[i].host);
-    else snprintf(out, 104, "mqtts://%s", p->mqtt[i - p->origins].host);
+    else if (i < p->origins + p->brokers) snprintf(out, 104, "mqtts://%s", p->mqtt[i - p->origins].host);
+    else snprintf(out, 104, "wss://%s", p->wss[i - p->origins - p->brokers]);
     if (!target || !strcmp(out, target)) return true;
   }
   return false;
@@ -247,6 +274,40 @@ static bool request_valid(const pet_net_policy_t *p, const cJSON *r) {
   const char *op = str(r, "op");
   if (!op)
     return false;
+  if (!strncmp(op, "box.", 4)) {
+    char bound[104];
+    const char *origin = str(r, "origin");
+    if (!p->sealed_messages || !origin || strncmp(origin, "https://", 8) ||
+        !pet_net_credential_target(p, origin, bound)) return false;
+    if (!strcmp(op, "box.public") || !strcmp(op, "box.erase")) return keys(r, "op|origin");
+    bool seal = !strcmp(op, "box.seal");
+    return (seal || !strcmp(op, "box.open")) &&
+           keys(r, seal ? "op|origin|peerKey|pair|id|text" : "op|origin|peerKey|pair|id|envelope") &&
+           text(str(r, "peerKey"), 44, false) && text(str(r, "pair"), 32, false) &&
+           text(str(r, "id"), 32, false) && (seal ? text(str(r, "text"), 256, false) :
+                                                     text(str(r, "envelope"), 380, false));
+  }
+  if (!strncmp(op, "wss.", 4)) {
+    const char *origin = str(r, "origin");
+    if (!origin || strncmp(origin, "wss://", 6)) return false;
+    unsigned i = 0;
+    while (i < p->sockets && strcmp(origin + 6, p->wss[i])) ++i;
+    if (i == p->sockets) return false;
+    if (!strcmp(op, "wss.close")) return keys(r, "op|origin");
+    if (!strcmp(op, "wss.send")) {
+      const char *payload = str(r, "payload");
+      return keys(r, "op|origin|payload") && payload && strlen(payload) <= 4096;
+    }
+    const char *path = str(r, "path");
+    if (strcmp(op, "wss.open") || !keys(r, "op|origin|path|bearerCredential") ||
+        !text(path, 512, false) || path[0] != '/' || path[1] == '/' ||
+        strchr(path, '#') || strchr(path, 92)) return false;
+    for (const unsigned char *c = (const unsigned char *)path; *c; ++c)
+      if (*c <= 32 || *c >= 127) return false;
+    return !cJSON_GetObjectItemCaseSensitive(r, "bearerCredential") ||
+           (p->records && (token(str(r, "bearerCredential")) ||
+             (p->sealed_messages && str(r, "bearerCredential") && !strcmp(str(r, "bearerCredential"), "!box"))));
+  }
   if (!strcmp(op, "http")) {
     if (!keys(r, "op|origin|path|method|body|headers|authorization"))
       return false;
@@ -267,7 +328,8 @@ static bool request_valid(const pet_net_policy_t *p, const cJSON *r) {
       return false;
     const cJSON *auth = cJSON_GetObjectItemCaseSensitive(r, "authorization");
     return !auth || (p->records && keys(auth, "credential|prefix") &&
-                     token(str(auth, "credential")) && text(str(auth, "prefix"), 32, true));
+                     (token(str(auth, "credential")) || (p->sealed_messages && str(auth, "credential") &&
+                       !strcmp(str(auth, "credential"), "!box"))) && text(str(auth, "prefix"), 32, true));
   }
   if (!strcmp(op, "credential.set") || !strcmp(op, "credential.get") ||
       !strcmp(op, "credential.erase")) {
@@ -347,10 +409,14 @@ void pet_net_init(pet_net_host_t *h) {
   h->next_id = 1;
 }
 uint32_t pet_net_activate(pet_net_host_t *h, const char *owner, const cJSON *policy) {
-  pet_net_policy_t *p = pet_net_alloc(sizeof *p);
+  pet_net_policy_t *p = owner && policy ? pet_net_alloc(sizeof *p) : NULL;
   bool ok = owner && text(owner, 47, false) && p && pet_net_policy_parse(policy, p);
   pthread_mutex_lock(&h->mutex);
   h->active = false;
+  h->envelope_unread = false;
+  h->envelope_ticket = h->reply_ticket = 0;
+  memset(h->envelope_title, 0, sizeof h->envelope_title);
+  memset(h->envelope_text, 0, sizeof h->envelope_text);
   if (h->generation != UINT32_MAX)
     h->generation++;
   else
@@ -489,6 +555,21 @@ int pet_net_call(void *context, unsigned op, const void *input, unsigned bytes, 
     goto done;
   if (op == PET_SERVICE_SUBMIT) {
     result = PET_NET_DENIED;
+    const char *operation = str(request, "op");
+    if (operation && !strcmp(operation, "inbox.notice")) {
+      const char *title = str(request, "title"), *body = str(request, "text");
+      if (!h->policy.background_inbox || !keys(request, "op|title|text") ||
+          !text(title, sizeof h->envelope_title - 1, false) ||
+          !text(body, sizeof h->envelope_text - 1, false)) goto done;
+      result = PET_NET_BUSY;
+      if (h->next_id >= INT_MAX || h->reply_ticket) goto done;
+      snprintf(h->envelope_title, sizeof h->envelope_title, "%s", title);
+      snprintf(h->envelope_text, sizeof h->envelope_text, "%s", body);
+      h->envelope_unread = true;
+      h->envelope_ticket = h->next_id++;
+      result = (int)h->envelope_ticket;
+      goto done;
+    }
     if (!request_valid(&h->policy, request))
       goto done;
     result = PET_NET_BUSY;

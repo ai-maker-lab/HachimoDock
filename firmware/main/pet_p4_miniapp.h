@@ -7,6 +7,7 @@
 
 #pragma once
 #include "pet_p4_component_metadata.h"
+#include "pet_p4_clock_snapshot.h"
 #include "pet_p4_ble_accessory.h"
 
 #include <stdbool.h>
@@ -273,9 +274,9 @@ bool pet_p4_miniapp_render_snapshot(pet_p4_miniapp_render_snapshot_t *out,
   pet_p4_miniapp_sprite_pack_t *images,uint32_t *cached_image_revision);
 bool pet_p4_miniapp_side_snapshot(pet_side_scene_t *scene,pet_side_art_t *art);
 bool pet_p4_miniapp_side_axis(int horizontal);
-void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected);
+void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected,bool usb_client_online);
 bool pet_p4_miniapp_host_source(const char *source);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include "pet_p4_private_feed.h"
 bool pet_p4_miniapp_private_feed(pet_private_feed_t *feed, pet_wifi_endpoint_t *endpoint);
 #if PET_P4_SCOPED_WRITE
@@ -393,8 +394,6 @@ bool pet_p4_miniapp_install_begin(const cJSON *payload, char *error, size_t erro
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
 bool pet_p4_miniapp_install_unchanged(void);
 #endif
-bool pet_p4_miniapp_clock_snapshot(uint64_t now_ms, uint64_t *utc_ms,
-                                  int32_t *offset, uint32_t *age_ms);
 bool pet_p4_miniapp_clock_sync(const cJSON *payload, uint64_t now_ms);
 bool pet_p4_miniapp_install_chunk(const cJSON *payload, char *error, size_t error_size);
 bool pet_p4_miniapp_install_commit(const cJSON *payload, char *error, size_t error_size);

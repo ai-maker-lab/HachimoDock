@@ -27,7 +27,7 @@ test("realtime delegation targets the current editor independently of display-fo
   assert.match(source, /CodexComposerBridge::start_current_task_for\(owned.agent.id\(\)\)/);
   assert.doesNotMatch(source, /ctx\.target|target_current\(/);
   assert.match(source, /无需绑定设备跟随会话/);
-  assert.match(source, /reserve\(&mut store, ctx, ""\)/);
+  assert.match(source, /reserve\(&mut store, &owned, ""\)/);
   assert.match(source, /let agent = crate::resolve_usb_inject_agent_id\(\)/);
   assert.match(source, /if !ctx.supports_default_agent\(\)/);
   assert.match(rust("realtime_chat.rs"), /with_followed_agent\(\)/);
@@ -109,7 +109,9 @@ test("both platforms append live drafts without waiting for old receipts", () =>
   const coordinator = rust("desktop_agent.rs");
   assert.doesNotMatch(coordinator, /cfg!?\(windows\)/);
   const append = coordinator.split("fn prepare_draft_append")[1].split("async fn run_dispatch")[0];
-  assert.match(append, /handoff_payload\(&ctx.history, &ctx.request, Some\(text\)\)/);
+  assert.match(append, /let text = snapshot\["text"\]\.as_str\(\)/);
+  assert.match(append, /if text\.is_empty\(\) \{\s*ctx\.handoff\.clone\(\)/);
+  assert.match(append, /format!\("\{text\}.*ctx\.handoff\)/);
   assert.match(append, /\.hash = request_hash\(&payload\)/);
   assert.doesNotMatch(coordinator, /resume_from|State::Continued/);
   assert.doesNotMatch(append, /previous\.hash|previous\.request_hash/);
@@ -136,7 +138,7 @@ test("both platforms append live drafts without waiting for old receipts", () =>
 test("WorkBuddy snapshots share the safe task protocol but keep native adapters isolated", () => {
   const windows = rust("codex_composer.rs");
   const snapshot = windows.split("function Get-TaskDraftSnapshot")[1].split("function Test-CodexSubmitPoint")[0];
-  assert.match(snapshot, /@\('codex','workbuddy','devin','deepseek-harness'\) -notcontains \$state.Agent/);
+  assert.match(snapshot, /\$state.Agent -ne 'codex' -and -not \(Test-CurrentElectronAgent \$state.Agent\)/);
   assert.match(snapshot, /agent = \$state.Agent/);
   assert.match(snapshot, /@\('agent','processId'/);
   const dispatch = windows.split("'dispatch' {")[1].split("'release' {")[0];
@@ -148,7 +150,7 @@ test("WorkBuddy snapshots share the safe task protocol but keep native adapters 
   assert.match(windows, /\$nativeTaskClick = \$strictButton -and \$state.CurrentTask -and \$state.Agent -eq 'codex'/);
   const mac = rust("codex_composer_macos.rs");
   const macSnapshot = mac.split("fn task_draft_snapshot(")[1].split("pub(super) fn inspect_task_draft")[0];
-  assert.match(macSnapshot, /MacosAgent::Codex \| MacosAgent::WorkBuddy/);
+  assert.match(macSnapshot, /!state.current_task \|\| state.task_identity.is_none\(\)/);
   assert.match(macSnapshot, /"agent":state.agent.label\(\)/);
   const writer = mac.split("fn replace_composer_text(")[1].split("pub(super) fn begin_voice")[0];
   assert.match(writer, /matches!\(target.agent, MacosAgent::WorkBuddy \| MacosAgent::DoubaoWork \| MacosAgent::Trae\)/);
@@ -163,7 +165,7 @@ test("macOS validates the live draft then uses one native submission without tri
   assert.match(dispatch, /expected.get\("target"\) != current.get\("target"\)/);
   assert.match(dispatch, /expected.get\("text"\) != current.get\("text"\)/);
   assert.match(dispatch, /task_composer_stage\("draft_write", \|\| \{/);
-  assert.match(dispatch, /target.agent == MacosAgent::Codex.*replace_codex_task_text\(&target, text\)/);
+  assert.match(dispatch, /matches!\(target.agent, MacosAgent::Codex \| MacosAgent::Antigravity \| MacosAgent::MimoDesktop\).*replace_codex_task_text\(&target, text, state.task_identity/);
   assert.match(dispatch, /else \{ replace_composer_text\(&target, text\) \}/);
   assert.match(dispatch, /DESKTOP_TASK_WRITE_NOT_CONFIRMED/);
   assert.match(dispatch, /confirm_voice_inner\(state, Some\(text\)\)/);

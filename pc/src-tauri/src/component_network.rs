@@ -1,7 +1,10 @@
 //! Declaration validation shared by package import and local authoring.
 use serde_json::Value;
 pub(crate) const PROFILE: &str = "component-network-v1";
+pub(crate) const WSS_PROFILE: &str = "component-wss-v1";
 pub(crate) const CREDENTIAL_PROFILE: &str = "component-credentials-secure-v1";
+
+pub(crate) const LOCAL_CREDENTIAL_PROFILE: &str = "component-credentials-local-v1";
 
 fn object<'a>(
     v: &'a Value,
@@ -46,13 +49,23 @@ fn array<'a>(v: Option<&'a Value>, max: usize) -> Result<&'a [Value], String> {
     }
 }
 pub(crate) fn validate(v: &Value) -> Result<(), String> {
-    let o = object(v, &["profile", "https", "mqtts", "credentials"])?;
+    let o = object(v, &["profile", "https", "mqtts", "wss", "sessionCredentials", "localCredentials", "credentials", "sealedMessages", "backgroundInbox"])?;
     if v["profile"] != PROFILE || serde_json::to_vec(v).map_err(|e| e.to_string())?.len() >= 2048 {
         return Err("Network policy profile or size invalid".into());
     }
     let https = array(o.get("https"), 4)?;
     let mqtt = array(o.get("mqtts"), 2)?;
     let mut seen = std::collections::HashSet::new();
+    let sockets = array(o.get("wss"), 2)?;
+    if o.contains_key("wss") && sockets.is_empty() {
+        return Err("Empty WebSocket declaration".into());
+    }
+    for socket in sockets {
+        let origin = socket.as_str().ok_or("Expected secure WebSocket origin")?;
+        if !origin.strip_prefix("wss://").is_some_and(domain) || !seen.insert(origin) {
+            return Err("Expected unique secure WebSocket origin".into());
+        }
+    }
     for endpoint in https {
         object(endpoint, &["origin", "methods"])?;
         let origin = endpoint["origin"].as_str().ok_or("Expected HTTPS origin")?;
@@ -95,7 +108,13 @@ pub(crate) fn validate(v: &Value) -> Result<(), String> {
             }
         }
     }
-    if let Some(c) = o.get("credentials") {
+    let mut credential_policies = ["credentials", "sessionCredentials", "localCredentials"]
+        .into_iter().filter_map(|key| o.get(key));
+    let quota = credential_policies.next();
+    if credential_policies.next().is_some() {
+        return Err("只能选择一种凭据保存方式".into());
+    }
+    if let Some(c) = quota {
         object(c, &["records", "totalBytes"])?;
         for (k, max) in [("records", 8), ("totalBytes", 8192)] {
             if !c[k].as_u64().is_some_and(|n| n >= 1 && n <= max) {
@@ -103,7 +122,18 @@ pub(crate) fn validate(v: &Value) -> Result<(), String> {
             }
         }
     }
-    if https.is_empty() && mqtt.is_empty() && !o.contains_key("credentials") {
+    if let Some(declared) = o.get("backgroundInbox") {
+        if declared.as_bool() != Some(true) || (https.is_empty() && sockets.is_empty() && mqtt.is_empty()) {
+            return Err("Background inbox requires a declared network destination".into());
+        }
+    }
+    if let Some(declared) = o.get("sealedMessages") {
+        if declared.as_bool() != Some(true) || https.is_empty() ||
+            quota.and_then(|q| q["totalBytes"].as_u64()).unwrap_or(0) < 88 {
+            return Err("Sealed messages require an HTTPS origin and identity storage".into());
+        }
+    }
+    if https.is_empty() && mqtt.is_empty() && sockets.is_empty() && quota.is_none() {
         return Err("Empty network policy".into());
     }
     Ok(())
@@ -133,8 +163,53 @@ mod tests {
         caps["widgetComponentCredentials"] = json!(super::CREDENTIAL_PROFILE);
         private.check_usb(&caps).unwrap();
         assert!(private.check_unnegotiated_transport().is_err());
-        assert!(crate::clawpkg::validate_network_declaration(&widget, None).is_err());
+        assert!(crate::clawpkg::validate_component_services(&widget, None).is_err());
         ComponentSyncRequirements::from_runtime(&json!({})).check_usb(&json!({})).unwrap();
+    }
+
+    #[test]
+    fn credential_modes_require_their_own_capability_and_share_quota_limits() {
+        use crate::clawpkg::ComponentSyncRequirements;
+        use serde_json::json;
+        let modes = [
+            ("credentials", "widgetComponentCredentials", super::CREDENTIAL_PROFILE),
+            ("sessionCredentials", "widgetSessionCredentials", "component-credentials-boot-v1"),
+            ("localCredentials", "widgetLocalCredentials", super::LOCAL_CREDENTIAL_PROFILE),
+        ];
+        for (field, key, version) in modes {
+            let quota = json!({"records": 8, "totalBytes": 8192});
+            let mut policy = json!({"profile": super::PROFILE, field: quota});
+            super::validate(&policy).unwrap();
+            let required = ComponentSyncRequirements::from_runtime(&json!({"hachiNetwork":policy}));
+            let mut caps = json!({"widgetWasmNetwork": super::PROFILE});
+            for (other_field, other_key, other_version) in modes {
+                if other_field != field {
+                    let mut mixed = policy.clone();
+                    mixed[other_field] = quota.clone();
+                    assert!(super::validate(&mixed).is_err());
+                    caps[other_key] = json!(other_version);
+                }
+            }
+            for wrong in [json!(null), json!(true), json!("unknown")] {
+                caps[key] = wrong;
+                assert!(required.check_usb(&caps).unwrap_err().contains("升级"));
+            }
+            caps[key] = json!(version);
+            required.check_usb(&caps).unwrap();
+            assert!(required.check_unnegotiated_transport().is_err());
+            for invalid in [json!(null), json!({"records":0,"totalBytes":1}), json!({"records":9,"totalBytes":1}),
+                json!({"records":1,"totalBytes":8193}), json!({"records":true,"totalBytes":1}),
+                json!({"records":1,"totalBytes":1,"value":"example"})] {
+                policy[field] = invalid;
+                assert!(super::validate(&policy).is_err());
+            }
+            policy["sealedMessages"] = true.into();
+            policy["https"] = json!([{"origin":"https://example.org","methods":["POST"]}]);
+            policy[field] = json!({"records":1,"totalBytes":88});
+            super::validate(&policy).unwrap();
+            policy[field]["totalBytes"] = 87.into();
+            assert!(super::validate(&policy).is_err());
+        }
     }
 
     #[test]

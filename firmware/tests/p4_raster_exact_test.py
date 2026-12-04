@@ -113,7 +113,7 @@ typedef struct{int x,y,w,h,weight;}pet_surface_node_t;
 typedef struct{int cell_h,cell_w;}pet_surface_font_t;
 typedef struct lv_font_glyph_dsc lv_font_glyph_dsc_t;
 typedef struct{int line_height,base_line;const uint8_t*(*get_glyph_bitmap)(lv_font_glyph_dsc_t*,void*);}font_t;
-struct lv_font_glyph_dsc{int box_w,box_h,ofs_x,ofs_y,req_raw_bitmap;font_t *resolved_font;};
+struct lv_font_glyph_dsc{int box_w,box_h,ofs_x,ofs_y,req_raw_bitmap,format,is_placeholder;font_t *resolved_font;};
 static unsigned releases;
 static uint8_t bitmap[100];
 static const uint8_t *get_bitmap(lv_font_glyph_dsc_t*g,void*v){(void)v;return g->box_w==19?NULL:bitmap;}
@@ -121,6 +121,19 @@ static font_t pet_p4_font_cn_16={24,5,get_bitmap};
 static bool lv_font_get_glyph_dsc(font_t*f,lv_font_glyph_dsc_t*g,uint32_t cp,uint32_t next){
  (void)next;if(!cp)return false;
  *g=(lv_font_glyph_dsc_t){.box_w=7+cp%17,.box_h=9+cp%15,.ofs_x=(int)(cp%5)-2,.ofs_y=(int)(cp%7)-3,.resolved_font=f};return true;
+}
+#include "pet_p4_shared_font.h"
+#define LV_FONT_GLYPH_FORMAT_A2 2
+static bool pet_test_shared_lookup(uint32_t cp,pet_shared_glyph_t*g) {
+ if(cp!=0x4e2d)return false;
+ *g=(pet_shared_glyph_t){.bits=bitmap,.width=30,.height=28,.bottom=-2};return true;
+}
+#define pet_shared_font_lookup pet_test_shared_lookup
+static bool scaled_glyph_dsc(uint32_t cp,uint32_t next,lv_font_glyph_dsc_t*g,int*scale){
+ (void)scale;return lv_font_get_glyph_dsc(&pet_p4_font_cn_16,g,cp,next);
+}
+static int scaled_glyph_baseline(const lv_font_glyph_dsc_t*g,int scale){
+ return (g->resolved_font->line_height-g->resolved_font->base_line)*scale;
 }
 static void lv_font_glyph_release_draw_data(lv_font_glyph_dsc_t*g){(void)g;releases++;}
 static float glyph_alpha_at(const uint8_t*p,const lv_font_glyph_dsc_t*g,int x,int y){(void)p;(void)g;return (x*53+y*29)%256;}
@@ -132,7 +145,7 @@ static int pet_app_symbol_advance(uint32_t cp){return cp==2?13:cp==0x2103?16:0;}
 static float pet_app_symbol_coverage(uint32_t cp,float x,float y,float scale){(void)cp;(void)scale;return x>=1&&y>=2&&x<10&&y<13?.67f:0;}
 static uint16_t rgb565(uint8_t r,uint8_t g,uint8_t b){return (uint16_t)(((r>>3)<<11)|((g>>2)<<5)|(b>>3));}
 '''
-    for name in ('blend_rgb565','app_clip_contains','blend_px','app_glyph_sample'):
+    for name in ('component_glyph_bitmap','blend_rgb565','app_clip_contains','blend_px','app_glyph_sample'):
         code+=function(text,name)
     for enabled in (0,1):
         code+=f'\n#undef PET_P4_RASTER_EXACT\n#define PET_P4_RASTER_EXACT {enabled}\n'

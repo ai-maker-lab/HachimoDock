@@ -7,13 +7,8 @@
 extern "C" {
 #endif
 
-#if defined(HACHI_NATIVE_CANVAS)
 #define HACHI_WIDTH 640
 #define HACHI_HEIGHT 480
-#else
-#define HACHI_WIDTH 320
-#define HACHI_HEIGHT 240
-#endif
 
 #define HACHI_IMPORT(name) __attribute__((import_module("hachi"), import_name(#name)))
 #define HACHI_EXPORT(name) __attribute__((export_name(#name)))
@@ -30,6 +25,8 @@ enum {
     HACHI_KEY_DOWN = 4,
     HACHI_KEY_UP = 5,
     HACHI_TOUCH_CANCEL = 6,
+    HACHI_BACKGROUND_TICK = 7,
+    HACHI_QUICK_REPLY = 8,
 };
 
 enum {
@@ -58,7 +55,7 @@ typedef struct {
 
 typedef struct {
     int32_t x, y;                         /* Destination on the 640×480 canvas */
-    uint32_t width, height, pixel_scale;   /* Logical viewport, followed by integer upscale */
+    uint32_t width, height, pixel_scale;   /* Native viewport in pixels; set pixel_scale to 1 */
     int32_t scale_q8, perspective_q16, slope_q8, center_x_q8, center_y_q8;
     uint32_t instances, count;
 } hachi_stack_scene_t;
@@ -67,7 +64,7 @@ typedef struct {
 HACHI_IMPORT(stack_draw) int hachi_stack_draw(const hachi_stack_scene_t *scene);
 
 /* mirui-height-field-v1. Plane bytes are height[4096], material[4096], clouds[1024].
- * The palette is 17 RGB888 entries. Camera center and scale use the 320×240 viewport. */
+ * The palette is 17 RGB888 entries. Camera center and scale retain v1 half-screen units. */
 typedef struct {
     uint32_t planes, palette;
     int32_t camera_x_q8, camera_y_q8, altitude_q8;
@@ -111,11 +108,11 @@ typedef struct {
 
 /* Textures are 16×16 indices into 16 RGBA8888 colors. Map cells are 0 (empty)
  * or a one-based opaque texture. Billboard index zero is transparent.
- * Scene geometry and camera parameters use Q8. The requested 3D raster may
- * be 160×120, 240×180 or 320×240. The canvas and input remain 640×480.
+ * Scene geometry and camera parameters use Q8. Pass HACHI_WIDTH and HACHI_HEIGHT for native rendering.
  * Submit HUD and text afterward. */
 HACHI_IMPORT(scene_draw) int hachi_scene_draw(const hachi_scene_t *scene,
                                               unsigned render_width, unsigned render_height);
+/* Text, graphics, and input all use native 640x480 screen pixels. */
 HACHI_IMPORT(text) void hachi_text(int x, int y, int px, int rgb,
                                    const char *utf8, unsigned bytes);
 
@@ -157,9 +154,31 @@ static inline int hachi_agent_usage_read(hachi_agent_usage_t *out) {
     __builtin_memcpy(out, &sample, sizeof(sample));
     return status;
 }
+/* Forecast time is UTC. Wind is in tenths of m/s (65535 = unavailable).
+ * Condition: 0 unknown, 1 clear, 2 cloudy, 3 rain, 4 snow, 5 fog, 6 thunder, 7 sleet. */
+typedef struct {
+    uint64_t forecast_ms;
+    int32_t temperature_centi;
+    uint16_t wind_dmps;
+    uint8_t condition, reserved;
+} hachi_weather_t;
+static inline int hachi_weather_read(hachi_weather_t *out) {
+    hachi_snapshot_t sample = {0};
+    int status = hachi_clock_read(4, &sample);
+    __builtin_memcpy(out, &sample, sizeof(sample));
+    return status;
+}
 HACHI_IMPORT(uv_read) int hachi_uv_read(hachi_snapshot_t *out);
 /* A fresh unsigned value from the host, for games and visual effects. */
 HACHI_IMPORT(random_u32) uint32_t hachi_random_u32(void);
+
+/* Component-private binary slots. Successful reads return the number of bytes copied.
+ * Write and erase return zero on success. Errors: -1 absent, -2 invalid, -3 unavailable. */
+#define HACHI_CREDENTIAL_SLOTS 8
+#define HACHI_CREDENTIAL_MAX_BYTES 512
+HACHI_IMPORT(credential_write) int hachi_credential_write(unsigned slot, const void *src, unsigned len);
+HACHI_IMPORT(credential_read) int hachi_credential_read(unsigned slot, void *dst, unsigned cap);
+HACHI_IMPORT(credential_erase) int hachi_credential_erase(unsigned slot);
 
 /* component-network-v1: bounded asynchronous services. See component-network.md.
  * Submit up to 8192 JSON bytes. Poll <=512 bytes, read <=4096 bytes per call.

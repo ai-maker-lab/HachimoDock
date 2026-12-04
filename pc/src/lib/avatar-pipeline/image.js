@@ -56,18 +56,18 @@ export function bytesToDataUrl(bytes, mime) {
  * Build a single image payload object the pipeline can hand to thinking + each provider,
  * doing the heavy base64 encode only once.
  *
- * @param {File} file
+ * @param {Blob} file
  * @returns {Promise<{ bytes: Uint8Array, mime: string, base64: string, dataUrl: string, filename: string }>}
  */
 export async function buildImagePayload(file) {
   const bytes = await fileToBytes(file);
-  const mime = file.type || mimeFromExtension(file.name) || "image/png";
+  const mime = file.type || mimeFromExtension(file.name || "") || "image/png";
   const base64 = uint8ToBase64(bytes);
   return {
     bytes,
     mime,
     base64,
     dataUrl: `data:${mime};base64,${base64}`,
-    filename: file.name,
+    filename: file.name || `reference${extensionFromMime(mime)}`,
   };
 }

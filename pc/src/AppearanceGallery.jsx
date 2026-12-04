@@ -190,7 +190,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
       setPersonaTarget(null);
       push({
         tone: "success",
-        title: `人设与声音已保存 · ${(target?.appearance?.communityId ? saved?.persona?.display_name : target?.appearance?.name) || ""}`,
+        title: `人设与声音已保存 · ${(target?.appearance?.type === "builtin" ? target.appearance.name : saved?.persona?.display_name) || ""}`,
         message: "正在对话时，将从下一轮回复开始使用新设置。",
       });
       await reload({ force: true });
@@ -363,6 +363,9 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
             text: "正在把设备恢复为内置默认形象…",
             percent: 0,
           },
+          // A retried reset must not mutate a different device session than the one
+          // the failed delete started on.
+          requireRetryIntent: true,
         });
       }
 

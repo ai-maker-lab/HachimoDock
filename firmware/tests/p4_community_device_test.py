@@ -4,6 +4,7 @@ Only the radio/TLS, scheduler, flash, and unrelated runtime facilities use the
 existing host adapters. Optional HIL service probing uses a real HTTPS client.
 """
 import base64
+import copy
 import ctypes as C
 import hashlib
 import json
@@ -416,7 +417,9 @@ def test_public_default_and_offline_management(tmp_path,host_crypto):
     assert callback and not errors
 
 
-def test_two_local_packages_execute_real_runtime_actions(tmp_path,host_crypto):
+@pytest.fixture(scope="module")
+def declarative_runtime(tmp_path_factory,host_crypto):
+    tmp_path=tmp_path_factory.mktemp("declarative-runtime")
     inc,libs=host_crypto
     default_wamr=next((WORK/"vendor/wamr").glob("*/core/iwasm/include/wasm_export.h"),None)
     wamr=os.environ.get("WAMR_ROOT")
@@ -431,17 +434,23 @@ typedef unsigned char mz_uint8;
 """)
     (tmp_path/"esp_random.h").write_text("#include <stdint.h>\nuint32_t esp_random(void);\n")
     src=TESTS/"p4_community_runtime_host.c"
-    args=["cc","-std=gnu11","-O1","-fvisibility=hidden","-ffunction-sections","-fdata-sections",
+    args=["cc","-std=gnu11","-O1","-DPET_FORM_V2_ENABLED=1","-DPET_FORM_V3_ENABLED=1",
+          "-DPET_P4_QUOTA_V3=1","-DPET_P4_TEXT_TABLE=1","-DPET_P4_APP_DIRTY_CACHE=1","-fvisibility=hidden","-ffunction-sections","-fdata-sections",
           "-Wno-implicit-function-declaration","-Wno-int-conversion","-Wno-unknown-attributes",
           "-I",tmp_path,"-I",TESTS/"audio_volume_stubs","-I",MAIN,"-I",CJSON,
           "-I",FW/"components/hachi_wamr","-I",headers,*inc]
     runtime=tmp_path/"runtime.o"
     subprocess.run([*args,"-c",src,"-o",runtime],check=True)
     exe=tmp_path/"dispatch"
-    modules=("fruit_core","game","local_tools","side_scene","side_scene_json","sfx_core","surface")
+    modules=("fruit_core","game","local_tools","side_scene","side_scene_json","sfx_core","surface","form_v2","form_v3")
     linker="-Wl,-dead_strip" if sys.platform=="darwin" else "-Wl,--gc-sections"
     subprocess.run([*args,linker,runtime,"-DCOMMUNITY_RUNTIME_ADAPTERS=1",src,
                     CJSON/"cJSON.c",*(MAIN/f"pet_p4_{m}.c" for m in modules),*libs,"-lm","-o",exe],check=True)
+    return exe
+
+
+def test_two_local_packages_execute_real_runtime_actions(tmp_path,declarative_runtime):
+    exe=declarative_runtime
     for counter,persist in ((False,False),(True,False),(True,True)):
         w,b=fixture(counter,persist)
         if counter:
@@ -461,3 +470,79 @@ typedef unsigned char mz_uint8;
             assert json.loads(saved.read_bytes())=={"version":1,"state":"ready","vars":{"value":2}}
             restored=subprocess.check_output([*args,"restore"],cwd=tmp_path,text=True)
             assert [line.split("|")[1] for line in restored.splitlines()]==["2","3","4"]
+
+def test_declarative_vault_dispatch_and_privacy(tmp_path,declarative_runtime):
+    w,b=fixture(True,True)
+    w.update(hachiCredentials="component-vault-v1",logic="p4-logic-v1")
+    w["vars"].update(token={"type":"string"},rc={"type":"int"})
+    w["dashboard"]["headline"]={"var":"token"}
+    def operation(op):
+        fields=dict(op=op,slot=7,result="rc")
+        if op!="erase":
+            fields["var"]="token"
+        return dict(on=op,credential=fields,**{"from":"*"})
+    w["transitions"].extend(operation(op) for op in ("read","write","erase"))
+    w["transitions"][-1].update(when={"var":"value","lte":0},
+                                **{"else":{"set":{"value":0}}})
+    def run(widget):
+        return subprocess.run([declarative_runtime,"vault-demo",compact(widget),compact(b),"vault"],
+                              cwd=tmp_path,capture_output=True,text=True)
+    actual=run(w)
+    assert actual.returncode==0,actual.stderr
+    assert json.loads((tmp_path/"vault-demo").read_text())["vars"]=={"value":0}
+    for op in ({"slot":True},{"slot":0.5},{"slot":8},{"slot":-1},{"var":"rc"},{"var":123},
+               {"result":"token"},{"result":"absent"},{"value":"literal"},{"op":"copy"}):
+        invalid=copy.deepcopy(w)
+        invalid["transitions"][1]["credential"].update(op)
+        assert run(invalid).returncode==1,op
+    for path,value in [
+        (("hachiCredentials",),None),(("hachiCredentials",),"other"),
+        (("vars","token","init"),"literal"),(("persist","vars"),["value","token"]),
+        (("transitions",1,"set"),{"token":"literal"}),
+        (("transitions",3,"credential","var"),"token"),
+        (("limits",),{"rc":[-3,62]}),
+    ]:
+        invalid=copy.deepcopy(w)
+        target=invalid
+        for key in path[:-1]:
+            target=target[key]
+        target[path[-1]]=value
+        assert run(invalid).returncode==1,path
+    for key in ("result","var"):
+        invalid=copy.deepcopy(w)
+        del invalid["transitions"][1]["credential"][key]
+        assert run(invalid).returncode==1
+    invalid=copy.deepcopy(w)
+    invalid["tick"]=[{"every_ms":1000,"credential":w["transitions"][1]["credential"]}]
+    assert run(invalid).returncode==1
+    invalid=copy.deepcopy(w)
+    invalid["transitions"][3]["else"]["credential"]=w["transitions"][1]["credential"]
+    assert run(invalid).returncode==1
+    w["quota"]="p4-quota-v3"
+    actual=run(w)
+    assert actual.returncode==0,actual.stderr
+    w["persist"]["vars"].append("token")
+    assert run(w).returncode==1
+    w["persist"]["vars"].pop()
+    del w["hachiCredentials"]
+    assert run(w).returncode==1
+
+def test_credential_form_field_and_draft_are_private(tmp_path,declarative_runtime):
+    profile=json.loads((FW.parent/"pc/skills/petui/contracts/app-form-v3.json").read_text())
+    w,b=profile["runtime"],profile["buttons"]
+    w["hachiCredentials"]="component-vault-v1"
+    w["vars"]["rc"]={"type":"int"}
+    w["form"]["fields"][0]["keyboard"]="latin"
+    for name in ("name","nameDraft"):
+        w["vars"][name]["init"]=""
+    w["transitions"].append({"from":"*","on":"store","credential":
+                             {"op":"write","slot":7,"var":"nameDraft","result":"rc"}})
+    w["dashboard"]["headline"]={"var":"nameDraft"}
+    def run():
+        return subprocess.run([declarative_runtime,"vault-demo",compact(w),compact(b),"formvault"],
+                              cwd=tmp_path,text=True,capture_output=True)
+    assert run().returncode==1  # Persisting the committed peer of a private draft.
+    w["persist"]["vars"].remove("name")
+    actual=run()
+    assert actual.returncode==0,actual.stderr
+    assert json.loads((tmp_path/"vault-demo").read_text())["vars"]=={"nick":"","code":"42"}

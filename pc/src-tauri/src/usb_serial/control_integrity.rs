@@ -81,6 +81,7 @@ pub(super) fn ack_payload(desktop_id: &str,nonce: Option<&str>) -> Option<serde_
     if nonce.is_some_and(|v|!valid_nonce(v)) { return None; } // Never turn a malformed proposal into a legacy reset.
     let mut payload=serde_json::json!({"desktopDeviceId":desktop_id});
     if let Some(nonce)=nonce {
+        payload["componentUsbRelay"]=serde_json::json!(1);
         payload["serialControl"]=serde_json::json!({"engine":ENGINE,"nonce":nonce});
     }
     Some(payload)

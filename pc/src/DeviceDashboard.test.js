@@ -537,7 +537,7 @@ test("voice session events start before adapter discovery finishes", () => {
   assert.match(sessionFeed, /fetchAgentSessions\(agentId, ctl\.signal\)/);
   assert.match(sessionFeed, /scheduleEventPoll/);
   assert.match(sessionFeed, /scheduleSnapshotRefresh/);
-  assert.match(sessionFeed, /\[agentId, dismissedSessions, displayEnabled\]/);
+  assert.match(sessionFeed, /\[agentId, clearedAt, displayEnabled\]/);
 });
 
 test("P4 reconnect automatically rearms device microphone relay without PC capture", () => {
@@ -581,7 +581,7 @@ test("Button-selected conversations are temporary and bound to status and input 
   assert.match(sessionSync, /const confirmedEmptyQueue = sessionsLoaded/);
   assert.match(
     sessionSync,
-    /const autoRoutingSession = explicitDshSessionRequired \? null : selectableSessions\[0\] \|\| routingSessions\?\.\[0\] \|\| sessions\?\.\[0\]/,
+    /const autoRoutingSession = explicitDshSessionRequired\s*\? null\s*:\s*selectableSessions\[0\] \|\| eligibleRoutingSessions\[0\] \|\| visibleSessions\[0\]/,
   );
   assert.match(sessionSync, /const explicitDshSessionRequired = agentId === "deepseek-harness"/);
   assert.match(sessionSync, /const autoFollow = sessionId === "auto" && Boolean\(selectedRoutingSession\)/);
@@ -601,7 +601,7 @@ test("Button-selected conversations are temporary and bound to status and input 
   assert.match(sessionSync, /listen\("voice-transcript"/);
   assert.match(sessionSync, /payload\.sessionId[\s\S]*?"current"/);
   assert.match(sessionSync, /onSessionChange\("auto"\)/);
-  assert.match(sessionSync, /p4SessionActivitySignature/);
+  assert.match(sessionSync, /onDismissSessions\?\.\(Date\.now\(\)\)/);
   assert.match(sessionSync, /sessions: buildP4DeviceSessionTransportPayload\(deviceSessions\)/);
   assert.match(sessionService, /isInternalCodexSession\(session\)/);
   assert.match(sessionFeed, /eventsInFlight/);
@@ -828,10 +828,9 @@ test("voice action injection avoids stale legacy bridge runtimes", () => {
   assert.doesNotMatch(source, /ports\.push\(BRIDGE_HTTP_PRIMARY_PORT,\s*BRIDGE_HTTP_LEGACY_PORT\)/);
 
   assert.match(rust, /fn stop_legacy_bridge_runtime\(\)/);
-  assert.match(rust, /fn stop_bridge_launch_agent\(/);
-  assert.match(rust, /stop_bridge_launch_agent\(&runtime_paths\);/);
+  assert.match(rust, /legacy_bridge_agent::retire/);
+  assert.doesNotMatch(rust, /stop_bridge_launch_agent|<key>KeepAlive<\/key>/);
   assert.match(rust, /stop_legacy_bridge_runtime\(\);/);
-  assert.match(rust, /launchctl/);
   assert.match(rust, /bridge_capability::load\("control"\)/);
   assert.match(rust, /client\.post\(&url\)\.bearer_auth\(&cap\.token\)/);
   assert.match(rust, /error\.is_connect\(\) && attempt < 8/);

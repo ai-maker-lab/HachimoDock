@@ -1,5 +1,11 @@
 //! Host fixture: the ACTUAL manager transfer method is extracted by the runner.
 //! Only status/wire/ACK delivery are fake; no Tauri/serial/SDK is linked.
+mod ble_transport {
+    pub fn is_ble_generation(generation: u64) -> bool {
+        assert_eq!(generation, 1, "this fixture exercises the USB connection");
+        false
+    }
+}
 mod transport {
     #[path = "production_bubble.rs"]
     mod bubble_pixels;
@@ -20,6 +26,7 @@ mod transport {
         sender: mpsc::Sender<Value>,
     }
     struct Status {
+        transport: &'static str,
         capabilities: Value,
         baud_rate: u32,
     }
@@ -33,8 +40,9 @@ mod transport {
         baud: u32,
     }
     impl UsbSerialManager {
-        fn status(&self) -> Status {
+        fn link_status(&self) -> Status {
             Status {
+                transport: "usb",
                 capabilities: json!({"bubblePixels":bubble_pixels::SCHEMA}),
                 baud_rate: self.baud,
             }

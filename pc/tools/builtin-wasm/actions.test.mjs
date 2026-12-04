@@ -44,10 +44,10 @@ const right = "knob.rotate_cw", down = "joystick.down";
 
 test("piano repeats separate strikes, deduplicates drags and restores the saved octave", () => {
   const g = open("wasm-piano");
-  g.key(play);g.key(play);g.tap(24,130);g.tap(24,130);
+  g.key(play);g.key(play);g.tap(48,260);g.tap(48,260);
   assert.deepEqual(g.tones.map(t=>t[0]),[262,262,262,262]);
-  g.event(1,26,140);g.event(2,27,140);g.event(2,59,140);g.event(2,60,141);
-  g.event(2,4,80);g.event(2,60,141);g.event(6,0);g.event(2,25,140);
+  g.event(1,52,280);g.event(2,54,280);g.event(2,118,280);g.event(2,120,282);
+  g.event(2,8,160);g.event(2,120,282);g.event(6,0);g.event(2,50,280);
   assert.deepEqual(g.tones.slice(4).map(t=>t[0]),[262,294,294]);
   g.key(right);g.key(play);g.key(secondary);assert.equal(g.tones.at(-1)[0],660);
   const restored=open("wasm-piano",g.saves);restored.key(play);assert.equal(restored.tones[0][0],524);
@@ -69,12 +69,12 @@ test("2048 merges once, undo restores board/steps/RNG, keeps record and cancels 
 test("xiangqi sidebar can undo and request a hint by key; local turn survives restart",()=>{
   const g=open("xiangqi"); g.key(down);g.key(down);g.key(play);g.frame(8);
   const start={...g.saves};
-  g.tap(19,154);g.tap(43,154);assert.deepEqual(g.saves,start); // soldier cannot move sideways
-  g.tap(19,131);g.frame(8);assert.equal((g.saves[7]>>>16)&1,1);
+  g.tap(38,308);g.tap(86,308);assert.deepEqual(g.saves,start); // soldier cannot move sideways
+  g.tap(38,262);g.frame(8);assert.equal((g.saves[7]>>>16)&1,1);
   const moved={...g.saves};const restored=open("xiangqi",{...moved});restored.frame(8);
   assert.deepEqual(restored.writes,[]);
   for(let n=0;n<9;n++)g.key(right);
-  assert.ok(g.frame().rects.some(r=>r[0]===238&&r[1]===137));
+  assert.ok(g.frame().rects.some(r=>r[0]===476&&r[1]===274));
   g.key(play);g.frame(8);assert.deepEqual(g.saves,start);
   g.key(right);g.key(down);g.key(play);const hint=g.frame(240);
   assert.ok(hint.rects.some(r=>r[4]===0x397456));assert.deepEqual(g.saves,start);
@@ -108,9 +108,9 @@ test("both computer levels reply and undo the player's full turn",()=>{
   for (let level=0;level<2;level++) {
     const g=open("xiangqi");if(level)g.key(down);
     g.key(play);g.frame(8);const initial={...g.saves};
-    g.tap(19,154);g.tap(19,131);assert.equal((g.saves[7]>>>16)&1,1);
+    g.tap(38,308);g.tap(38,262);assert.equal((g.saves[7]>>>16)&1,1);
     g.frame(240);assert.equal((g.saves[7]>>>16)&1,0);
-    g.tap(270,150);assert.deepEqual(g.saves,initial);
+    g.tap(540,300);assert.deepEqual(g.saves,initial);
   }
 });
 

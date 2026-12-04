@@ -22,7 +22,7 @@ subprocess.run([str(a.output/'lan-bubble-tests'),'--test-threads=1'],check=True,
 # synthetic keys. Retain the existing shared exchange for other control callers.
 s=(root/'src-tauri/src/lan_agent.rs').read_text()
 functions=[]
-for name in ('session_digest','key_from_digest','nonce','read_before','exchange_link_bounded'):
+for name in ('session_digest','key_from_digest','nonce','read_before','exchange_link_observed','exchange_link_bounded'):
     start=s.index('fn '+name+'(');end=s.index('\n}',start)+2
     functions.append(s[start:end])
 (a.output/'production_auth.inc').write_text('\n\n'.join(functions)+'\n')

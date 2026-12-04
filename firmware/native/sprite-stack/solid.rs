@@ -112,6 +112,51 @@ impl Face {
     }
 }
 
+// Bound the closed-face pass before drawing anything. If a model would exceed
+// the scene budget, the caller can still render its original sparse stack.
+pub(super) fn reserve_perspective_faces(
+    model: &Model<'_>, camera: &Projection, transform: &mirui_sprite_stack::raster::sprites::StackTransform,
+    clip: [i32; 4], remaining: &mut usize,
+) -> bool {
+    let [right, forward, up] = transform.axes.map(|axis| axis.map(|v| v * transform.scale));
+    let steps = [right, forward.map(|v| -v), up.map(|v| v * transform.layer_spacing)];
+    let pivot = model.pivot.map(|p| -q8(p) - Fixed::HALF);
+    let origin: [Fixed; 3] = array::from_fn(|i| transform.origin[i]
+        + steps[0][i] * pivot[0] + steps[1][i] * pivot[1] + steps[2][i] * pivot[2]);
+    let corners: [[Fixed; 3]; 8] = array::from_fn(|mask| array::from_fn(|i| {
+        (0..3).filter(|axis| mask & (1 << axis) != 0)
+            .fold(Fixed::ZERO, |sum, axis| sum + steps[axis][i])
+    }));
+    let mut budget = *remaining;
+    for (z, bounds) in model.offsets[..=usize::from(model.extent[2])].windows(2).enumerate() {
+        for &[x, y, _] in &model.samples[bounds[0]..bounds[1]] {
+            let base: [Fixed; 3] = array::from_fn(|i| origin[i] + steps[0][i] * i32::from(x)
+                + steps[1][i] * i32::from(y) + steps[2][i] * z as i32);
+            let mut rect = [clip[2], clip[3], clip[0], clip[1]];
+            let mut visible = 0;
+            for offset in &corners {
+                let Some([sx, sy, _, _]) = camera.project_camera(
+                    base[0] + offset[0], base[2] + offset[2], base[1] + offset[1],
+                ) else { continue };
+                rect[0] = rect[0].min(sx.to_int() - 1);
+                rect[1] = rect[1].min(sy.to_int() - 1);
+                rect[2] = rect[2].max(sx.ceil().to_int() + 1);
+                rect[3] = rect[3].max(sy.ceil().to_int() + 1);
+                visible += 1;
+            }
+            if visible == 0 { continue; }
+            // Six faces of two triangles, or up to three per clipped face.
+            let triangles = if visible == 8 { 12 } else { rect = clip; 18 };
+            let width = (clip[2].min(rect[2]) - clip[0].max(rect[0])).max(0) as usize;
+            let height = (clip[3].min(rect[3]) - clip[1].max(rect[1])).max(0) as usize;
+            let Some(left) = budget.checked_sub(width * height * triangles) else { return false };
+            budget = left;
+        }
+    }
+    *remaining = budget;
+    true
+}
+
 pub(super) fn draw(
     tile: &mut SceneCanvas<'_, '_>, rows: &mut Vec<u64>, model: &Model<'_>,
     object: &Object, camera: &Projection, fog: Option<scene::Fog>, budget: &mut usize,
@@ -203,6 +248,34 @@ mod tests {
             let expected = array::from_fn(|i| anchor[i] + (0..3).map(|axis| steps[axis][i] * offsets[axis]).sum::<i32>());
             assert_eq!(at, expected, "{offsets:?}");
         }
+    }
+
+    #[test]
+    fn perspective_solid_writes_front_depth_and_respects_budget() {
+        let mut frame = Frame::new(32, 32).unwrap();
+        let mut workspace = Workspace::new(32, 32).unwrap();
+        let mut offsets = [0; super::super::MAX_LAYERS + 1];
+        offsets[1] = 1;
+        let model = Model { extent: [1; 3], pivot: [0; 3], spacing: 256, offsets,
+            palette: &[[255, 0, 0, 255], PALETTE_TAG], samples: &[[0, 0, 0]] };
+        let object = Object { model: core::ptr::null(), model_bytes: 0, origin_q8: [0; 3],
+            axes_q8: [[256,0,0],[0,256,0],[0,0,256]], scale_q8: 256 };
+        let camera = Projection { perspective: Fixed64::from_ratio(1, 8), slope: Fixed::ZERO,
+            scale: Fixed::from_int(6), center: [Fixed::from_int(16); 2] };
+        workspace.with_canvas(&mut frame, |tile| {
+            tile.clear_depth();
+            let mut budget = MAX_FACE_PIXELS;
+            super::super::draw_stack(tile, &mut Vec::new(), &model, &object, &camera, None, &mut budget).unwrap();
+            assert!(budget < MAX_FACE_PIXELS);
+            assert_eq!(tile.get(tile.color.index(16, 16)), 0xff0000ff);
+            assert_eq!(tile.sample_depth(16, 16), Some(-Fixed::HALF));
+            assert!(!tile.write_visible(16, 16, Fixed::ZERO, 0xff00ff00));
+            tile.clear_depth();
+            let mut exhausted = 1;
+            super::super::draw_stack(tile, &mut Vec::new(), &model, &object, &camera, None, &mut exhausted).unwrap();
+            assert_eq!(exhausted, 1);
+            assert_ne!(tile.sample_depth(16, 16), Some(-Fixed::HALF));
+        });
     }
 
     #[test]

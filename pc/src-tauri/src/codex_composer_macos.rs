@@ -127,11 +127,12 @@ pub(super) enum MacosAgent {
     DeepSeekHarness,
     Antigravity,
     DoubaoWork,
+    MimoDesktop,
     Trae,
 }
 
 impl MacosAgent {
-    fn current_electron(self) -> bool { matches!(self, Self::WorkBuddy | Self::DeepSeekHarness | Self::Antigravity | Self::DoubaoWork | Self::Trae) }
+    fn current_electron(self) -> bool { matches!(self, Self::WorkBuddy | Self::DeepSeekHarness | Self::Antigravity | Self::DoubaoWork | Self::Trae | Self::MimoDesktop) }
     fn label(self) -> &'static str {
         match self {
             Self::Codex => "ChatGPT（Codex）",
@@ -139,6 +140,7 @@ impl MacosAgent {
             Self::WorkBuddy => "WorkBuddy",
             Self::DeepSeekHarness => "DeepSeek Harness",
             Self::DoubaoWork => "豆包工作",
+            Self::MimoDesktop => "MiMo Desktop",
             Self::Trae => "TRAE",
             Self::Antigravity => "Antigravity",
         }
@@ -238,6 +240,7 @@ fn agent_bundle_identifiers(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::WorkBuddy => &["com.tencent.workbuddy.mac"],
         MacosAgent::DeepSeekHarness => &["com.deepseek.dsh"],
         MacosAgent::DoubaoWork => &["com.work.pc.doubao"],
+        MacosAgent::MimoDesktop => &[mimo_voice_target::DESKTOP_BUNDLE_ID],
         MacosAgent::Trae => &["cn.trae.app", "com.trae.app"],
         MacosAgent::Antigravity => &["com.google.antigravity"],
     }
@@ -250,6 +253,7 @@ fn agent_application_names(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::WorkBuddy => &["WorkBuddy"],
         MacosAgent::DeepSeekHarness => &["DeepSeek Harness"],
         MacosAgent::DoubaoWork => &["DoubaoWork", "豆包工作"],
+        MacosAgent::MimoDesktop => &["Xiaomi MiMo"],
         MacosAgent::Trae => &["Trae CN", "Trae"],
         MacosAgent::Antigravity => &["Antigravity"],
     }
@@ -276,6 +280,7 @@ pub(super) fn agent_pid_count(agent: MacosAgent) -> usize {
 }
 
 pub(super) struct MacosComposerState {
+    current_task: bool,
     /// Text this writer last confirmed in the client's composer.
     pub(super) last_written_value: Option<String>,
     agent: MacosAgent,
@@ -1610,6 +1615,7 @@ fn is_agent_primary_window_title(agent: MacosAgent, title: &str) -> bool {
         MacosAgent::DoubaoWork => matches!(title.as_str(), "豆包工作" | "doubaowork"),
         MacosAgent::Trae => matches!(title.as_str(), "trae" | "trae cn"),
         MacosAgent::Antigravity => title == "antigravity",
+        MacosAgent::MimoDesktop => title == "xiaomi mimo",
     }
 }
 
@@ -2270,7 +2276,7 @@ fn antigravity_editor_label(role: &str, labels: &[String]) -> bool {
         label.trim().eq_ignore_ascii_case("Message input") || label.trim() == "消息输入")
 }
 
-fn read_antigravity_draft(editor: &AXUIElement) -> Result<String, String> {
+fn read_desktop_editor_draft(editor: &AXUIElement) -> Result<String, String> {
     match current_electron_raw_value(editor) {
         Ok(text) => Ok(text),
         Err(error) => {
@@ -2293,7 +2299,7 @@ fn find_antigravity_composer(window: &CodexWindow) -> Result<(AXUIElement, Strin
         return Err("需要一个可见的 Antigravity 消息输入框，请关闭搜索或弹窗后重新长按。".into());
     }
     let editor = editors.remove(0);
-    let draft = read_antigravity_draft(&editor)?;
+    let draft = read_desktop_editor_draft(&editor)?;
     Ok((editor, draft))
 }
 
@@ -2350,6 +2356,20 @@ fn assert_antigravity_target(target: &ComposerTarget, conversation: &str) -> Res
 }
 
 fn find_composer(agent: MacosAgent, window: &CodexWindow) -> Result<(AXUIElement, String), String> {
+    if matches!(agent, MacosAgent::MimoDesktop | MacosAgent::DoubaoWork) {
+        let mut editors = walk_elements(&window.window, |editor| {
+            element_role(editor) == "AXTextArea" && element_is_enabled(editor)
+                && composer_is_visible(editor, window)
+                && ax_element_attribute(editor, "AXWindow").as_ref() == Some(&window.window)
+                && desktop_editor_container(agent, editor).is_some()
+        });
+        if editors.len() != 1 {
+            return Err(format!("需要唯一的 {} macOS 输入框，实际找到 {} 个", agent.label(), editors.len()));
+        }
+        let editor = editors.remove(0);
+        let value = normalize_element_composer_value(&editor, &read_desktop_editor_draft(&editor)?);
+        return Ok((editor, value));
+    }
     if agent == MacosAgent::Antigravity { return find_antigravity_composer(window); }
     if let Some(focused) = focused_codex_composer(agent, window) { return Ok(focused); }
     select_window_composer(agent, window, composer_candidates(window))
@@ -2721,8 +2741,8 @@ fn find_stable_current_target(agent: MacosAgent, current_task: bool) -> Result<C
             // chat composer. Task window/modal and pinned-target checks remain
             // independent of editor selection and must not be bypassed.
             let focused = focused_codex_composer(agent, &target);
-            let (composer, value) = if agent == MacosAgent::Antigravity {
-                find_antigravity_composer(&target)?
+            let (composer, value) = if matches!(agent, MacosAgent::Antigravity | MacosAgent::MimoDesktop | MacosAgent::DoubaoWork) {
+                find_composer(agent, &target)?
             } else if let Some(focused) = focused {
                 focused
             } else {
@@ -2881,7 +2901,7 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
         assert_antigravity_target(pinned, conversation)?;
         return Ok(ComposerTarget {
             agent: pinned.agent, app: pinned.app.clone(), window: pinned.window.clone(),
-            composer: pinned.composer.clone(), value: read_antigravity_draft(&pinned.composer)?,
+            composer: pinned.composer.clone(), value: read_desktop_editor_draft(&pinned.composer)?,
         });
     }
     let pinned_window = pinned.window.clone();
@@ -2921,7 +2941,9 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
         /* After our own successful write the composer holds exactly that text,
          * so reuse it instead of paying another ~700 ms AX read. A manual edit
          * makes the append guard reject the write instead of corrupting it. */
-        let value = if state.agent == MacosAgent::DeepSeekHarness {
+        let value = if state.current_task && state.agent != MacosAgent::WorkBuddy {
+            Some(normalize_element_composer_value(&pinned_composer, &read_desktop_editor_draft(&pinned_composer)?))
+        } else if state.agent == MacosAgent::DeepSeekHarness {
             LAST_DSH_WRITTEN.lock().ok().and_then(|v| v.clone())
         } else if matches!(state.agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
             Some(current_electron_value(&pinned_composer)?)
@@ -3577,14 +3599,23 @@ pub(super) fn begin_voice(
     session_id: &str,
     session_title: &str,
     workspace_label: &str,
+    require_session_match: bool,
 ) -> Result<MacosComposerState, String> {
     if agent == MacosAgent::DeepSeekHarness { return Err("DeepSeek Harness 仅支持当前可见输入框".into()); }
     prepare_existing_workbuddy_for_voice_begin(agent)?;
     focus_session(agent, deep_link, session_id, session_title, workspace_label)?;
     let session_title = normalize_text(session_title);
-    let (target, pin_visible_target) = match find_target(agent, session_id, &session_title) {
+    let deadline = Instant::now() + SESSION_CONFIRM_TIMEOUT;
+    let matched = loop {
+        let result = find_target(agent, session_id, &session_title);
+        if result.is_ok() || !require_session_match || Instant::now() >= deadline {
+            break result;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let (target, pin_visible_target) = match matched {
         Ok(target) => (target, false),
-        Err(session_match_error) if agent == MacosAgent::Codex && !session_id.trim().is_empty() => {
+        Err(session_match_error) if !require_session_match && agent == MacosAgent::Codex && !session_id.trim().is_empty() => {
             // A successful exact ID deep link has already selected the requested
             // Codex task. Some Codex builds expose neither the active title nor
             // the matching sidebar row through AX; in that case bind the one
@@ -3598,6 +3629,7 @@ pub(super) fn begin_voice(
     };
     focus_composer(&target)?;
     Ok(MacosComposerState {
+        current_task: false,
         last_written_value: None,
         agent,
         session_id: session_id.to_string(),
@@ -3664,6 +3696,7 @@ pub(super) fn begin_current_voice(agent: MacosAgent) -> Result<MacosComposerStat
         (agent == MacosAgent::DeepSeekHarness).then(|| task_window_identity(&target.window))
     };
     Ok(MacosComposerState {
+        current_task: false,
         last_written_value: None,
         agent,
         session_id: String::new(),
@@ -3727,8 +3760,14 @@ pub(super) fn begin_current_task() -> Result<MacosComposerState, String> {
 }
 pub(super) fn begin_current_task_for(agent: MacosAgent) -> Result<MacosComposerState, String> {
     let target = find_stable_current_target(agent, true)?;
-    let identity = task_window_identity(&target.window);
-    Ok(MacosComposerState { last_written_value: None, agent, session_id: String::new(),
+    let identity = if agent == MacosAgent::Antigravity {
+        let conversation = antigravity_conversation(&target.composer).ok_or("DESKTOP_TASK_TARGET_CHANGED")?;
+        assert_antigravity_target(&target, &conversation)?;
+        vec![conversation]
+    } else {
+        task_window_identity(&target.window)
+    };
+    Ok(MacosComposerState { current_task: true, last_written_value: None, agent, session_id: String::new(),
         session_title: String::new(), draft: crate::voice_draft::VoiceDraft::new(target.value.clone()),
         current_visible_target: Some(target), task_identity: Some(identity), confirmation_identity: None, native_voice_text: String::new() })
 }
@@ -3767,7 +3806,7 @@ fn append_antigravity_voice(state: &mut MacosComposerState, transcript: &str) ->
         loop {
             assert_antigravity_target(&target, conversation)?;
             assert_submission_focus(&target)?;
-            if read_antigravity_draft(&target.composer)? != target.value {
+            if read_desktop_editor_draft(&target.composer)? != target.value {
                 return Err("Antigravity 输入框已变化，语音草稿未追加。".into());
             }
             if current_composer_selection(&target.composer) == Some((end, 0)) { break; }
@@ -3782,7 +3821,7 @@ fn append_antigravity_voice(state: &mut MacosComposerState, transcript: &str) ->
         snapshot.set_text(suffix)?;
         assert_antigravity_target(&target, conversation)?;
         assert_submission_focus(&target)?;
-        if read_antigravity_draft(&target.composer)? != target.value
+        if read_desktop_editor_draft(&target.composer)? != target.value
             || (!target.value.is_empty() && !current_electron_append_guard(
                 &target.value, &target.value, current_composer_selection(&target.composer),
                 target.value.encode_utf16().count(),
@@ -3795,7 +3834,7 @@ fn append_antigravity_voice(state: &mut MacosComposerState, transcript: &str) ->
         let deadline = Instant::now() + COMPOSER_READBACK_TIMEOUT;
         loop {
             assert_antigravity_target(&target, conversation)?;
-            let current = read_antigravity_draft(&target.composer)?;
+            let current = read_desktop_editor_draft(&target.composer)?;
             if current == draft { return Ok(()); }
             if current != target.value || Instant::now() >= deadline {
                 return Err("Antigravity 草稿写入未确认，未重复粘贴。".into());
@@ -3957,6 +3996,7 @@ fn send_button_label_score(agent: MacosAgent, labels: &[String]) -> Option<u8> {
 fn desktop_editor_container(agent: MacosAgent, editor: &AXUIElement) -> Option<AXUIElement> {
     let marker = match agent {
         MacosAgent::DoubaoWork => "guidance-input-content",
+        MacosAgent::MimoDesktop => "composer",
         MacosAgent::Trae => "chat-input-v2-editor-part",
         _ => return None,
     };
@@ -3969,6 +4009,8 @@ fn desktop_send_control(agent: MacosAgent, node: &AXUIElement) -> bool {
     if labels.iter().any(|label| matches!(label.to_lowercase().as_str(),
         "停止" | "停止生成" | "stop" | "stop generating" | "cancel" | "取消")) { return false; }
     match agent {
+        MacosAgent::MimoDesktop => composer_dom_metadata(node).iter().any(|class| class == "send-btn")
+            && (labels.iter().all(|label| label.trim().is_empty()) || send_button_label_score(agent, &labels).is_some()),
         MacosAgent::DoubaoWork => send_button_label_score(agent, &labels) == Some(0)
             && node.parent().ok().is_some_and(|parent| composer_dom_metadata(&parent).iter().any(|class| class == "send-btn-wrapper")),
         MacosAgent::Trae => composer_dom_metadata(node).iter().any(|class| class == "chat-input-v2-send-button")
@@ -4097,7 +4139,7 @@ fn press_unique_submission(target: &ComposerTarget, allow_queue: bool) -> Result
 
 fn press_native_submission(target: &ComposerTarget, allow_queue: bool, check_value: bool) -> Result<Option<&'static str>, String> {
     focus_composer(target)?;
-    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
+    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::Trae | MacosAgent::MimoDesktop) {
         let container = desktop_editor_container(target.agent, &target.composer)
             .ok_or("发送前无法确认当前对话输入区")?;
         let candidates = walk_elements(&container, |node|
@@ -4317,7 +4359,7 @@ fn wait_for_submit_readback(
 }
 
 fn task_draft_snapshot(state: &MacosComposerState, target: &ComposerTarget) -> Result<serde_json::Value, String> {
-    if !matches!(state.agent, MacosAgent::Codex | MacosAgent::WorkBuddy | MacosAgent::DeepSeekHarness) || state.task_identity.is_none() {
+    if !state.current_task || state.task_identity.is_none() {
         return Err("DESKTOP_TASK_TARGET_CHANGED".into());
     }
     let mut pid = 0;
@@ -4365,12 +4407,16 @@ fn task_composer_error_kind(error: &str) -> &'static str {
 // is not an acknowledgement: rich editors expose placeholders/structural text
 // inconsistently. Do not gate a new request on selected-text or length equality.
 // The original draft remains inside the handoff; paste and submit happen once.
-fn replace_codex_task_text(target: &ComposerTarget, text: &str) -> Result<(), String> {
+fn replace_codex_task_text(target: &ComposerTarget, text: &str, conversation: Option<&str>) -> Result<(), String> {
     focus_composer(target)?;
     let assert_unchanged = || -> Result<(), String> {
-        if !agent_is_frontmost(MacosAgent::Codex)
+        if target.agent == MacosAgent::Antigravity {
+            assert_antigravity_target(target, conversation.ok_or("DESKTOP_TASK_TARGET_CHANGED")?)?;
+        }
+        if !agent_is_frontmost(target.agent)
             || ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer)
-            || composer_value(&target.composer) != target.value {
+            || ax_element_attribute(&target.app, "AXFocusedWindow").as_ref() != Some(&target.window)
+            || (if target.agent == MacosAgent::Antigravity { read_desktop_editor_draft(&target.composer)? } else { composer_value(&target.composer) }) != target.value {
             return Err("DESKTOP_TASK_READBACK_CHANGED".into());
         }
         Ok(())
@@ -4434,7 +4480,7 @@ pub(super) fn dispatch_task_from_draft(
     // Do not run VoiceDraft::desired: it trims the complete text and adds the
     // old prefix again. Native replacement rechecks focus and current value.
     task_composer_stage("draft_write", || {
-        if target.agent == MacosAgent::Codex { replace_codex_task_text(&target, text) }
+        if matches!(target.agent, MacosAgent::Codex | MacosAgent::Antigravity | MacosAgent::MimoDesktop) { replace_codex_task_text(&target, text, state.task_identity.as_ref().and_then(|ids| ids.first()).map(String::as_str)) }
         else { replace_composer_text(&target, text) }
     }).map_err(|error| format!("DESKTOP_TASK_WRITE_NOT_CONFIRMED: {error}"))?;
     state.draft.last = text.to_string();
@@ -4482,7 +4528,7 @@ fn confirm_antigravity_voice(state: &mut MacosComposerState) -> Result<String, S
     };
     assert_antigravity_target(&target, conversation)?;
     assert_submission_focus(&target)?;
-    if read_antigravity_draft(&target.composer)? != target.value {
+    if read_desktop_editor_draft(&target.composer)? != target.value {
         return Err("Antigravity 草稿已变化，未执行发送。".into());
     }
     // Retire this draft before the one native attempt, even if its ACK is lost.
@@ -4491,7 +4537,7 @@ fn confirm_antigravity_voice(state: &mut MacosComposerState) -> Result<String, S
     let deadline = Instant::now() + SUBMIT_CONFIRM_TIMEOUT;
     while Instant::now() < deadline {
         if assert_antigravity_target(&target, conversation).is_err() { break; }
-        if read_antigravity_draft(&target.composer).is_ok_and(|value| value.is_empty()) {
+        if read_desktop_editor_draft(&target.composer).is_ok_and(|value| value.is_empty()) {
             return Ok(String::new());
         }
         thread::sleep(Duration::from_millis(50));
@@ -4501,8 +4547,8 @@ fn confirm_antigravity_voice(state: &mut MacosComposerState) -> Result<String, S
 
 fn confirm_voice_inner(state: &mut MacosComposerState, expected: Option<&str>) -> Result<String, String> {
     if state.agent == MacosAgent::Antigravity {
-        if expected.is_some() { return Err("Antigravity 语音确认仅适用于当前草稿。".into()); }
-        return confirm_antigravity_voice(state);
+        if expected.is_some_and(|text| text != state.draft.last) { return Err("DESKTOP_TASK_READBACK_CHANGED".into()); }
+        return confirm_antigravity_voice(state).map(|result| if expected.is_some() { "send".into() } else { result });
     }
     // Only explicit Confirm may return from this client's result UI. Shared
     // lookup, append, cancellation and submit-readback never gain this permit.
@@ -4709,6 +4755,18 @@ pub(super) fn debug_dump_codex_tree() -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[ignore = "Read-only check against an open, accessible desktop conversation"]
+    fn current_task_inspects_live_agent_without_sending() {
+        let id = std::env::var("HACHIMI_LIVE_VOICE_AGENT").unwrap();
+        let bridge = super::super::CodexComposerBridge::start_current_task_for(&id)
+            .expect("pin selected app and conversation");
+        let snapshot = bridge.inspect_task_draft().expect("inspect live draft");
+        assert!(snapshot["text"].is_string());
+        assert_eq!(snapshot["target"]["agent"], crate::desktop_agent::Agent::from_id(&id).unwrap().label());
+        bridge.preserve_draft().expect("release without writing");
+    }
 
     #[test]
     #[ignore = "Requires an empty, dedicated conversation in the signed-in official desktop app"]
@@ -5157,7 +5215,7 @@ mod tests {
         let source = include_str!("codex_composer_macos.rs");
         let finder = source.split("fn find_composer(").nth(1).unwrap()
             .split("fn focused_composer_index(").next().unwrap();
-        assert!(finder.find("focused_codex_composer").unwrap() < finder.find("composer_candidates").unwrap());
+        assert!(finder.find("focused_codex_composer").unwrap() < finder.find("select_window_composer(agent, window, composer_candidates(window))").unwrap());
         let startup = source.split("fn find_stable_current_target(").nth(1).unwrap()
             .split("fn find_voice_target(").next().unwrap();
         assert!(startup.contains("let focused = focused_codex_composer(agent, &target);"));

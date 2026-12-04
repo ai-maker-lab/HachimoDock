@@ -21,6 +21,7 @@
  */
 
 #include "pet_p4_input.h"
+#include "pet_component_network_device.h"
 #include "pet_p4_wdt_deadlock.h"
 #include "pet_p4_audio.h"
 #include "pet_p4_ota.h"
@@ -1979,6 +1980,7 @@ void pet_p4_input_process(
 #if PET_P4_SYSTEM_WIFI
   const bool keyboard_connected = pet_ble_keyboard_connected();
 #endif
+  static unsigned envelope_press;
   while (xQueueReceive(g_event_queue, &event, 0) == pdTRUE) {
     pet_p4_miniapp_hardware_guard(state && !strcmp(state->screen_page, "app")
       && !state->approval_active && !pet_p4_conversation_active(state)
@@ -2003,12 +2005,34 @@ void pet_p4_input_process(
       state->session_voice_active = false;
       continue;
     }
-    if (keyboard_owns) continue;
+    if (keyboard_owns) { envelope_press=0; continue; }
 #endif
     /* The pending DSH approval owns every physical event while it is visible. */
     if (handle_approval_input(state, send_line, ctx, &event)) {
+      envelope_press=0;
       memset(g_pending_clicks, 0, sizeof(g_pending_clicks));
       continue;
+    }
+    if (event.control == PET_P4_INPUT_CONTROL_SW1) {
+      const unsigned visible = pet_p4_envelope_allowed(state,event.ts_ms) &&
+          pet_component_card_visible(&state->component_card,event.ts_ms) ? state->component_card.reply_ticket : 0;
+      if (event.gesture == PET_P4_INPUT_GESTURE_DOWN) {
+        envelope_press=visible;
+        if (envelope_press) {
+          memset(&g_pending_clicks[event.control],0,sizeof g_pending_clicks[event.control]);
+          continue;
+        }
+      } else if (event.gesture == PET_P4_INPUT_GESTURE_SHORT_PRESS && envelope_press) {
+        if (visible == envelope_press && pet_net_device_quick_reply(visible)) {
+          state->component_card.until_ms=0;
+          state->last_update_ms=event.ts_ms;
+        }
+        envelope_press=0;
+        continue;
+      } else if (event.gesture == PET_P4_INPUT_GESTURE_HOLD_START ||
+                 event.gesture == PET_P4_INPUT_GESTURE_LONG_PRESS || event.gesture == PET_P4_INPUT_GESTURE_UP) {
+        envelope_press=0;
+      }
     }
     if (event.control == PET_P4_INPUT_CONTROL_SW1 &&
         !active_global_priority_binding(state, "button.sw1.short_press") &&

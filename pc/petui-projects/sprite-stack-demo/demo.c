@@ -14,9 +14,9 @@ static hachi_stack_instance_t jets[] = {
      {{181, 181, 0}, {-157, 157, 128}, {90, -90, 222}}, 326},
 };
 static const hachi_stack_scene_t scene = {
-    .width = 160, .height = 120, .pixel_scale = 4,
-    .scale_q8 = 256, .perspective_q16 = 512, .slope_q8 = 24,
-    .center_x_q8 = 80 * 256, .center_y_q8 = 60 * 256,
+    .width = 640, .height = 480, .pixel_scale = 1,
+    .scale_q8 = 1024, .perspective_q16 = 512, .slope_q8 = 24,
+    .center_x_q8 = 320 * 256, .center_y_q8 = 240 * 256,
     .instances = HACHI_STACK_OFFSET(jets), .count = 2,
 };
 

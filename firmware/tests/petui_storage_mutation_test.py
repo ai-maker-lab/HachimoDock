@@ -24,7 +24,7 @@ def _mutation_source(unchanged):
     )
     install = '\n' + commit_errors + '\ntypedef bool (*widget_commit_live_fn)(void *);\n' + '\n'.join(
         function(code, name) for name in (
-            'catalog_id_visible', 'catalog_item_visible', 'catalog_visible_count', 'catalog_has_room_for',
+            'catalog_id_visible', 'catalog_item_visible', 'catalog_removal_replacement', 'catalog_visible_count', 'catalog_has_room_for',
             'widget_commit_audio_busy', 'install_commit_fenced', 'pet_p4_miniapp_install_commit',
         )
     )
@@ -38,6 +38,7 @@ def _mutation_source(unchanged):
 #include <string.h>
 #include "cJSON.h"
 #include "pet_p4_component_metadata.h"
+static void pet_net_device_retire(const char *id){assert(id && *id);}
 
 #include "pet_p4_storage_lane.h"
 #include "pet_p4_resources.h"
@@ -120,7 +121,6 @@ static bool safe_widget_id(const char *id){return id&&id[0]&&strlen(id)<48;}
 static bool transfer_matches(const cJSON *p){return g_staging.active&&!strcmp(json_string(p,"transferId"),g_staging.transfer_id);}
 static int catalog_find(const miniapp_catalog_item_t *items,size_t count,const char *id){for(size_t i=0;i<count;i++)if(!strcmp(items[i].widget_id,id))return (int)i;return -1;}
 static int catalog_first_free_slot(const miniapp_catalog_item_t *items,size_t count){(void)items;return (int)count;}
-static int catalog_visible_preferred_in(const miniapp_catalog_item_t *items,size_t count,int selected){(void)items;return count?(selected>=0&&(size_t)selected<count?selected:0):-1;}
 static bool hot_update_save_compatible(miniapp_runtime_t *next){(void)next;assert(!held);return !fail_schema;}
 static bool pet_p4_builtin_is_bootstrap(const char *id,uint32_t sum){(void)id;(void)sum;return false;}
 static uint32_t miniapp_checksum(const char *s,size_t n){(void)s;return (uint32_t)n;}
@@ -181,19 +181,21 @@ static bool pet_app_store_preserve_with_lease(const char *id,int lease){
  assert(id&&lease==1&&!held&&!critical);if(++syncs==fail_sync)return false;
  durable_counter=saved_counter;return true;
 }
-static bool wasm_fail;
+static bool wasm_fail,vault_fail;
+static unsigned vault_forgets;
+static bool pet_component_vault_forget(const char *id){assert(id&&*id&&!held);vault_forgets++;return !vault_fail;}
 static bool pet_p4_wasm_forget_save(const char *id){assert(id&&!held);return !wasm_fail;}
 static bool pet_app_store_forget_with_lease(const char *id,int lease){(void)id;assert(lease==1&&!held&&commits);forgets++;return !forget_fail;}
 ''' + function((ROOT/'main/pet_p4_wasm_trial.c').read_text(),'pet_p4_wasm_action_key') + function(code,'widget_install_stage_reset') + install + function(code,'commit_thumb_repair') + remove + r'''
 static void reset(void){
  assert(held&&!g_storage_lane.occupied);memset(g_catalog,0,sizeof(g_catalog));memset(&g_runtime,0,sizeof(g_runtime));memset(&g_staging,0,sizeof(g_staging));
  g_catalog_count=2;g_catalog_selected=0;g_catalog_sequence=20;g_catalog_file_generation=0;
- g_catalog[0]=(miniapp_catalog_item_t){.widget_id="garden",.title="Garden",.slot=3,.package_generation=0};
- g_catalog[1]=(miniapp_catalog_item_t){.widget_id="book",.title="Book",.slot=7,.package_generation=1};
+ g_catalog[0]=(miniapp_catalog_item_t){.widget_id="garden",.title="Garden",.resource_state=1,.slot=3,.package_generation=0};
+ g_catalog[1]=(miniapp_catalog_item_t){.widget_id="book",.title="Book",.resource_state=1,.slot=7,.package_generation=1};
  g_runtime.active=true;strcpy(g_runtime.widget_id,"garden");g_runtime.counter=10;
  g_staging.active=true;strcpy(g_staging.transfer_id,"transfer");strcpy(g_staging.widget_id,"garden");
  strcpy(g_staging.widget_json,"{}");g_staging.widget_len=2;strcpy(g_staging.buttons_json,"{}");g_staging.buttons_len=2;
- syncs=fail_sync=0;fail_final_capture=false;durable_counter=-1;io_calls=commits=cleanups=forgets=0;audio=fail_load=fail_save=fail_schema=forget_fail=false;g_catalog_seed_pending=false;fail_io=0;g_catalog_recovery_blocked=false;
+ syncs=fail_sync=0;wasm_fail=vault_fail=fail_final_capture=false;durable_counter=-1;io_calls=commits=cleanups=forgets=vault_forgets=0;audio=fail_load=fail_save=fail_schema=forget_fail=false;g_catalog_seed_pending=false;fail_io=0;g_catalog_recovery_blocked=false;
  work_current=true;revoke_restore=revoke_commit=false;requires_touch=false;realtime_audio=false;
 }
 int main(void){
@@ -296,12 +298,12 @@ int main(void){
  reset();assert(pet_storage_lane_enter(&g_storage_lane));
  assert(remove_component("garden",error,sizeof(error),true));
  assert(held&&!g_storage_lane.occupied&&commits==1&&cleanups==18&&!forgets);
- assert(syncs==2&&durable_counter==saved_counter&&durable_counter>10);
+ assert(!vault_forgets&&syncs==2&&durable_counter==saved_counter&&durable_counter>10);
  assert(g_catalog_count==1&&!strcmp(g_runtime.widget_id,"book")&&g_catalog_sequence==21);
  assert(pet_storage_lane_leave(&g_storage_lane));
  reset();assert(pet_storage_lane_enter(&g_storage_lane));
  assert(remove_component("book",error,sizeof(error),false));
- assert(g_catalog_count==1&&forgets==1&&cleanups==18&&!strcmp(g_runtime.widget_id,"garden"));
+ assert(g_catalog_count==1&&forgets==1&&vault_forgets==1&&cleanups==18&&!strcmp(g_runtime.widget_id,"garden"));
  assert(pet_storage_lane_leave(&g_storage_lane));
  reset();fail_final_capture=true;assert(pet_storage_lane_enter(&g_storage_lane));
  assert(!remove_component("garden",error,sizeof(error),true)&&commits==1&&syncs==1);
@@ -315,9 +317,11 @@ int main(void){
    assert(held&&!g_storage_lane.occupied&&pet_storage_lane_leave(&g_storage_lane));
  }
  reset();wasm_fail=true;assert(pet_storage_lane_enter(&g_storage_lane));
- assert(!remove_component("book",error,sizeof(error),false)&&strstr(error,"WASM save"));
+ assert(!remove_component("book",error,sizeof(error),false)&&strstr(error,"private data cleanup"));
  assert(!remove_component("book",error,sizeof(error),false)&&commits==1);
- wasm_fail=false;assert(remove_component("book",error,sizeof(error),false)&&commits==1);
+ wasm_fail=false;vault_fail=true;
+ assert(!remove_component("book",error,sizeof(error),false)&&commits==1&&vault_forgets==1);
+ vault_fail=false;assert(remove_component("book",error,sizeof(error),false)&&commits==1&&vault_forgets==2);
  assert(pet_storage_lane_leave(&g_storage_lane));
  // A durable catalog deletion with a failed save-clear intent is partial,
  // never reported as successful clear-save. The retained lease still closes.

@@ -125,7 +125,7 @@ impl CodexComposerBridge {
                     if let Some(tx) = command.response {
                         let _ = tx.send(result);
                     }
-                    if !ok || matches!(kind.as_str(), "release" | "confirm" | "dispatch") {
+                    if (!ok && kind != "dispatch") || matches!(kind.as_str(), "release" | "confirm") {
                         break;
                     }
                 }

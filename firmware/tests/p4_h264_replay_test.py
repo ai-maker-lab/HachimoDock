@@ -66,6 +66,7 @@ def test_wifi6_targets_use_same_scalar_deblocking_and_serial_decode(tmp_path):
     source = tmp_path / 'luma.c'
     source.write_text(r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #define IRAM_ATTR

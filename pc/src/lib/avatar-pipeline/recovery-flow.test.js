@@ -126,6 +126,7 @@ test('bad trial JSON retains clip; explicit recovery generates only remaining 10
     const result=await runAvatarPipeline({...args,retryReview:true});
     assert.equal(session.originalUnavailable,true);assert.equal(result.originalImagePayload,null);
     assert.equal(result.families.filter(f=>f.ok).length,11);assert.equal(videoCalls,11);assert.equal(new Set(ids).size,11);assert.equal(reviewCalls,2);
+    delete args.imageFile;
     await runAvatarPipeline({...args,retryReview:true});assert.equal(videoCalls,11);assert.equal(reviewCalls,2);
   } finally {Object.assign(globalThis,old);}
 });

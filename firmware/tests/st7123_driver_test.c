@@ -10,7 +10,7 @@
 static uint8_t registers[0x5a];
 static int g_address, devices, probe_result, fail_reg = -1;
 static pet_st7123_t g_st7123;
-static bool g_ready, scanning, revision_changes;
+static bool g_ready, scanning, revision_changes, g_cst3530;
 static unsigned waits;
 static esp_err_t bsp_i2c_init(void) { return ESP_OK; }
 static void *bsp_i2c_get_handle(void) { return registers; }
@@ -60,7 +60,8 @@ static void reject(void) {
 // Exercise the production task for down, idle, release, down, two fingers,
 // down, and an I2C fault. Stop it after the last scheduled poll.
 #define BSP_LCD_PANEL_AUTO 1
-enum { PET_LCD_PANEL_ST7701, PET_LCD_PANEL_ST7102 };
+enum { PET_LCD_PANEL_ST7701, PET_LCD_PANEL_ST7102, PET_LCD_PANEL_NV3049 };
+static bool pet_p4_touch_try_cst3530(void) { abort(); }
 static int model, legacy_attempts;
 static const char *g_init_stage;
 static esp_err_t g_init_error;
@@ -95,6 +96,7 @@ esp_err_t pet_cst328_read(pet_cst328_sample_t *sample) {
   (void)sample;
   abort();
 }
+esp_err_t pet_cst3530_read(pet_cst328_sample_t *sample) { return pet_cst328_read(sample); }
 static unsigned poll;
 static jmp_buf end_polls;
 static uint64_t monotonic_ms(void) { return poll * 15; }

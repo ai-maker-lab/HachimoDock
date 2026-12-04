@@ -1,6 +1,6 @@
 #include "pet_p4_mqtt_feed.h"
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include <stdio.h>
 #include <stdatomic.h>
 #if PET_P4_SCOPED_WRITE
@@ -126,7 +126,7 @@ bool pet_mqtt_feed_run(const pet_wifi_endpoint_t *endpoint, const pet_private_fe
     .crt_bundle_attach = esp_crt_bundle_attach,
   };
   mqtt_feed_t feed = {
-    .tls = (binding->kind == PET_PUBLIC_MQTT ? pet_live_tls_connect_public_port : pet_live_tls_connect_port)(endpoint->host, binding->port, &config,
+    .tls = ((binding->kind == PET_PUBLIC_MQTT || !pet_device_wifi_online()) ? pet_live_tls_connect_public_port : pet_live_tls_connect_port)(endpoint->host, binding->port, &config,
       clock_ms() + IO_MS, current, ctx),
     .current = current,
     .context = ctx,

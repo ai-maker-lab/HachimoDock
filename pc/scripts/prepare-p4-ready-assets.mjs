@@ -308,14 +308,6 @@ function probeVideoDurationMs(ffmpegPath, sourcePath, label) {
   return Math.ceil(durationUs / 1000);
 }
 
-function samplingFps(durationMs) {
-  if (!durationMs) return appearance.fps;
-  return Math.max(
-    0.01,
-    Math.min(appearance.fps, (appearance.maxFrames * 1000) / durationMs),
-  );
-}
-
 function exportedTiming(durationMs, frameCount) {
   if (!Number.isInteger(frameCount) || frameCount <= 0) {
     throw new Error("P4 H.264 stream contains no frames");
@@ -446,14 +438,12 @@ export function prepareBuiltInP4Ready({ ffmpegPath = "", allowTranscode = true }
             "-i",
             videoSource,
             "-vf",
-            `fps=${samplingFps(durationMs).toFixed(6)},scale=${appearance.width}:${appearance.height}:force_original_aspect_ratio=decrease,pad=${appearance.width}:${appearance.height}:(ow-iw)/2:(oh-ih)/2:black`,
-            "-frames:v",
-            String(appearance.maxFrames),
+            `scale=${appearance.width}:${appearance.codedHeight}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${appearance.width}:${appearance.codedHeight}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`,
             "-an",
             "-c:v",
             "libx264",
             "-preset",
-            "medium",
+            "slow",
             "-tune",
             "zerolatency",
             "-profile:v",
@@ -475,10 +465,14 @@ export function prepareBuiltInP4Ready({ ffmpegPath = "", allowTranscode = true }
         const compatible = rewriteH264Sps(
           readFileSync(videoOutput),
           appearance.width,
-          appearance.height,
+          appearance.codedHeight,
         );
         writeFileSync(videoOutput, compatible);
         stream = parseH264Stream(compatible);
+      }
+      if (stream.frames > appearance.maxFrames
+          || stream.frames !== Math.round(durationMs * appearance.fps / 1000)) {
+        throw new Error(`Built-in clip must preserve its native ${appearance.fps} FPS frames: ${videoName}`);
       }
       const timing = exportedTiming(durationMs, stream.frames);
       const familyEntry = {
@@ -554,7 +548,7 @@ export function prepareBuiltInP4Ready({ ffmpegPath = "", allowTranscode = true }
       codec: "h264",
       container: "annex-b",
       width: appearance.width,
-      height: appearance.height,
+      height: appearance.codedHeight,
       fps: appearance.fps,
       families,
     };

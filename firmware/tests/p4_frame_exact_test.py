@@ -25,7 +25,7 @@ typedef struct{int x,y,w,h,weight;}pet_surface_node_t;
 typedef struct{int cell_h,cell_w;}pet_surface_font_t;
 typedef struct lv_font_glyph_dsc lv_font_glyph_dsc_t;
 typedef struct{int line_height,base_line;const uint8_t*(*get_glyph_bitmap)(lv_font_glyph_dsc_t*,void*);}font_t;
-struct lv_font_glyph_dsc{int box_w,box_h,ofs_x,ofs_y,req_raw_bitmap;font_t *resolved_font;};
+struct lv_font_glyph_dsc{int box_w,box_h,ofs_x,ofs_y,req_raw_bitmap,format,is_placeholder;font_t *resolved_font;};
 static unsigned releases;
 static uint8_t bitmap[100];
 static const uint8_t *get_bitmap(lv_font_glyph_dsc_t*g,void*v){(void)v;return g->box_w==19?NULL:bitmap;}
@@ -33,6 +33,19 @@ static font_t pet_p4_font_cn_16={24,5,get_bitmap};
 static bool lv_font_get_glyph_dsc(font_t*f,lv_font_glyph_dsc_t*g,uint32_t cp,uint32_t next){
  (void)next;if(!cp)return false;
  *g=(lv_font_glyph_dsc_t){.box_w=7+cp%17,.box_h=9+cp%15,.ofs_x=(int)(cp%5)-2,.ofs_y=(int)(cp%7)-3,.resolved_font=f};return true;
+}
+#include "pet_p4_shared_font.h"
+#define LV_FONT_GLYPH_FORMAT_A2 2
+static bool pet_test_shared_lookup(uint32_t cp,pet_shared_glyph_t*g) {
+ if(cp!=0x4e2d)return false;
+ *g=(pet_shared_glyph_t){.bits=bitmap,.width=30,.height=28,.bottom=-2};return true;
+}
+#define pet_shared_font_lookup pet_test_shared_lookup
+static bool scaled_glyph_dsc(uint32_t cp,uint32_t next,lv_font_glyph_dsc_t*g,int*scale){
+ (void)scale;return lv_font_get_glyph_dsc(&pet_p4_font_cn_16,g,cp,next);
+}
+static int scaled_glyph_baseline(const lv_font_glyph_dsc_t*g,int scale){
+ return (g->resolved_font->line_height-g->resolved_font->base_line)*scale;
 }
 static void lv_font_glyph_release_draw_data(lv_font_glyph_dsc_t*g){(void)g;releases++;}
 static float glyph_alpha_at(const uint8_t*p,const lv_font_glyph_dsc_t*g,int x,int y){(void)p;(void)g;return (x+y)%7<5?0:(x*53+y*29)%256;}
@@ -78,7 +91,7 @@ def _glyph_code(wide):
     code=GLYPH_HARNESS
     if wide:
         code=code.replace('.box_w=7+cp%17','.box_w=7+cp%97').replace('f={32,24}','f={32,96}')
-    for name in ('blend_rgb565','app_clip_contains','blend_px','app_glyph_sample','app_prepare_glyph_rows',
+    for name in ('component_glyph_bitmap','blend_rgb565','app_clip_contains','blend_px','app_glyph_sample','app_prepare_glyph_rows',
                  'app_glyph_row_alpha','glyph_pixel_bounds','glyph_pixel_store'):
         code+=function(text,name)+'\n'
     for fast in (0,1):

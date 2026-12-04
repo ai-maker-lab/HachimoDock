@@ -24,7 +24,6 @@ static uint32_t pet_device_wifi_association(void){return association;}
 const char *pet_p4_boot_identity(void){return "0123456789abcdef";}
 bool pet_p4_miniapp_runtime_event_current(uint64_t v){return v==view;}
 bool pet_p4_state_usb_client_connected(const pet_p4_runtime_state_t *s,unsigned long long t){(void)s;(void)t;return usb_client_active;}
-static void copy_text(char *out,size_t n,const char *text){snprintf(out,n,"%s",text);}
 #include "pet_p4_runtime_notice.inc"
 static unsigned speech_count;
 void pet_p4_lan_apply(pet_p4_runtime_state_t *s,const char *src,const cJSON *status,const cJSON *speech,const cJSON *sessions){
@@ -65,9 +64,15 @@ int main(void){
     }
     assert(runtime_event_exchange(&s,prefix,NULL,reply,now)==1 && reply[0]==1);
   }
+  strcpy(s.current_title,"Agent task");
+  strcpy(s.current_speech,"Agent reply");
+  s.last_update_ms=17;
   prefix[35]=1;
   assert(runtime_event_exchange(&s,prefix,notice,reply,now)==1 && reply[0]==1);
-  assert(!strcmp(s.current_title,"Ready · 4"));
+  assert(!strcmp(s.current_title,"Agent task") && !strcmp(s.current_speech,"Agent reply"));
+  assert(s.last_update_ms==17 && !strcmp(s.component_card.title,"Ready · 4"));
+  assert(pet_component_card_visible(&s.component_card,now+4999));
+  assert(!pet_component_card_visible(&s.component_card,now+5000));
   assert(!runtime_event_exchange(&s,prefix,notice,reply,now)); /* shared cooldown */
   assert(!runtime_event_exchange(&s,prefix,refresh,reply,now));
   prefix[35]=2;

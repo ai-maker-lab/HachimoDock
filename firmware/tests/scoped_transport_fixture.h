@@ -24,9 +24,9 @@ static void vTaskDelay(unsigned ms) {
 }
 static unsigned esp_random(void) { return 1; }
 static void esp_crt_bundle_attach(void) {}
-static bool pet_device_wifi_online(void) { return online; }
-static bool pet_wifi_clock_read(uint64_t now, uint64_t *utc, int32_t *offset, uint64_t *age) {
-  (void)now; *utc = 1704067200000ULL; *offset = 0; *age = 0; return clock_valid;
+static bool pet_live_feed_online(void) { return online; }
+static bool pet_live_feed_clock(uint64_t now, uint64_t *utc) {
+  (void)now; *utc = 1704067200000ULL; return clock_valid;
 }
 static bool pet_p4_miniapp_private_feed(pet_private_feed_t *binding, pet_wifi_endpoint_t *ep) {
   *binding = active; *ep = address; return true;

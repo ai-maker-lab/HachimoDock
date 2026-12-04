@@ -1,5 +1,10 @@
 #include "art.h"
 
+/* The layout grid uses two screen pixels per unit; assets are rasterized at native size. */
+static void layout_rect(int x, int y, int w, int h, int color) {
+    hachi_rect(x * 2, y * 2, w * 2, h * 2, color);
+}
+
 enum { KEY_X = 16, KEY_Y = 100, KEY_W = 36, KEY_BOTTOM = 216 };
 static const int notes[] = {262, 294, 330, 349, 392, 440, 494, 523};
 static int active = -1;
@@ -23,6 +28,7 @@ static void change_octave(void) {
 }
 
 void hachi_init(void) {
+    hachi_canvas640();
     octave = hachi_load(0, 0) == 1;
 }
 
@@ -33,6 +39,8 @@ void hachi_event(int type, int a, int b) {
         return;
     }
     if (type == HACHI_TOUCH_DOWN || type == HACHI_TOUCH_MOVE) {
+        a /= 2;
+        b /= 2;
         int on_keys = a >= KEY_X && a < KEY_X + 8 * KEY_W && b >= KEY_Y && b < KEY_BOTTOM;
         if (type == HACHI_TOUCH_DOWN) {
             touch_started = on_keys;
@@ -66,10 +74,10 @@ void hachi_frame(int elapsed_ms) {
     else { ART(low, 226, 38); }
     for (int i = 0; i < 8; ++i) {
         int h = active >= 0 ? 5 + (clock_ms / 18 + i * 7) % 22 : 3 + i % 3;
-        hachi_rect(152 + i * 7, 66 - h, 4, h, i == active ? 0xf4c188 : 0x9e7462);
+        layout_rect(152 + i * 7, 66 - h, 4, h, i == active ? 0xf4c188 : 0x9e7462);
         art_draw(keys[i][i == active], KEY_X + i * KEY_W, KEY_Y, key_0_0_w, key_0_0_h);
     }
     for (int i = 1; i < 8; ++i)
         if (i != 3 && i != 7) { ART(divider, KEY_X + i * KEY_W - 7, KEY_Y); }
-    hachi_rect(KEY_X + selection * KEY_W + 9, 219, 15, 2, 0xdfab78);
+    layout_rect(KEY_X + selection * KEY_W + 9, 219, 15, 2, 0xdfab78);
 }

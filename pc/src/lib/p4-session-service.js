@@ -191,20 +191,13 @@ export function buildP4DeviceSessionTransportPayload(sessions, nowMs = Date.now(
   });
 }
 
-export function p4SessionActivitySignature(session) {
-  return JSON.stringify([
-    Number(session?.lastModified || 0),
-    Number(session?.statusUpdatedAt || 0),
-    normalizeSessionText(session?.state),
-    session?.active, session?.status, session?.stateDetailUnknown,
-    normalizeSessionText(session?.displayContent),
-    normalizeSessionText(session?.summary),
-  ]);
-}
-
-export function filterDismissedP4Sessions(sessions, dismissedSessions = {}) {
-  return (Array.isArray(sessions) ? sessions : []).filter((session) => {
-    const id = normalizeSessionText(session?.id);
-    return !id || dismissedSessions[id] !== p4SessionActivitySignature(session);
+export function filterDismissedP4Sessions(sessions, clearedAt = 0) {
+  const rows = Array.isArray(sessions) ? sessions : [];
+  if (!clearedAt) return rows;
+  return rows.filter((session) => {
+    // A later scan can refresh file metadata for an old lifecycle event.
+    // Use the event's time whenever the source provides one.
+    const activityAt = Number(session?.statusUpdatedAt) || Number(session?.lastModified);
+    return activityAt > clearedAt;
   });
 }

@@ -49,11 +49,11 @@ typedef enum {
   PET_WIFI_CONNECT_SAVED, PET_WIFI_AUTO_ON, PET_WIFI_AUTO_OFF,
 } pet_wifi_operation_t;
 
-#if PET_P4_SYSTEM_WIFI
 typedef enum {
   PET_WIFI_HTTPS_READY = 1, PET_WIFI_HTTPS_DNS, PET_WIFI_HTTPS_TCP,
   PET_WIFI_HTTPS_TLS, PET_WIFI_HTTPS_CERTIFICATE, PET_WIFI_HTTPS_IO,
 } pet_wifi_https_stage_t;
+#if PET_P4_SYSTEM_WIFI
 typedef enum {
   PET_WIFI_JOIN_NONE, PET_WIFI_JOIN_CONFIG, PET_WIFI_JOIN_START,
   PET_WIFI_JOIN_DISCONNECTED, PET_WIFI_JOIN_ADDRESS_TIMEOUT,
@@ -102,4 +102,10 @@ pet_wifi_link_status_t pet_device_wifi_link_status(void);
 bool pet_device_wifi_request(pet_wifi_operation_t operation, const pet_wifi_ap_t *ap, const char *password);
 void pet_device_wifi_cancel(void);
 void pet_device_wifi_snapshot(pet_wifi_snapshot_t *snapshot);
+#elif PET_P4_COMPONENT_NETWORK
+static inline bool pet_device_wifi_online(void) { return false; }
+static inline void pet_device_wifi_note_https(pet_wifi_https_stage_t stage, int error) {
+  (void)stage; (void)error;
+}
+static inline uint32_t pet_device_wifi_association(void) { return 0; }
 #endif

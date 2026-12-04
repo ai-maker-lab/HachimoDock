@@ -1,22 +1,26 @@
 /* Included by miniapp after runtime-action admission helpers. Runtime lock held. */
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
+static pet_component_route_t component_network_route; /* Protected by miniapp_runtime_lock. */
+#endif
 #if PET_P4_SYSTEM_WIFI
 static EXT_RAM_BSS_ATTR pet_p4_data_view_t wifi_news;
 static uint8_t wifi_news_index;
 static uint32_t wifi_news_revision;
 
-static bool wifi_news_available(uint64_t now, bool fresh_only) {
+static bool wifi_news_available(uint64_t now) {
   if (!g_runtime.active || !g_runtime.wifi_news) return false;
   pet_p4_widget_data_view(PET_WIFI_DATA_NEWS, 0, now, &wifi_news);
   if (!wifi_news.count || (!wifi_news.restored && wifi_news.age_ms > PET_WIFI_NEWS_AGE_LIMIT_MS)) return false;
   if (!wifi_news.stale) return true;
-  return !fresh_only && pet_app_host_mode(g_runtime.widget_id, now) == 7;
+  return pet_app_host_mode(g_runtime.widget_id, now) == 7;
 }
 
 static bool wifi_news_owns_view(uint64_t now) {
   if (!g_runtime.active || !g_runtime.wifi_news) return false;
-  if (wifi_news_available(now, false)) return true;
+  if (component_network_route == PET_COMPONENT_USB_HOST) return false;
+  if (wifi_news_available(now)) return true;
   wifi_news.count = 0;
-  return pet_device_wifi_online();
+  return component_network_route == PET_COMPONENT_DIRECT_WIFI;
 }
 
 static bool wifi_news_action_enabled(const char *action) {

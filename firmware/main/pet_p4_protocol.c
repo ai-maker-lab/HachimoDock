@@ -1,4 +1,5 @@
 #include "pet_component_network_device.h"
+#include "pet_component_usb_tunnel.h"
 /*
  * [Input] JSON-line control/state envelopes from USB-UART and native USB.
  * [Output] validated runtime updates, ACK/NACK responses, persisted input
@@ -78,6 +79,7 @@
 #include "pet_p4_bubble_pixels.h"
 #include "pet_p4_touch.h"
 #include "pet_p4_notify.h"
+#include <sys/time.h>
 #include "pet_p4_device_wifi.h"
 #include "pet_p4_wifi_clock.h"
 #include "pet_p4_lan.h"
@@ -3225,13 +3227,21 @@ __attribute__((optimize("Oz"))) void pet_p4_add_bundle_capabilities(cJSON *capab
   cJSON_AddStringToObject(capabilities, "widgetWasmSpriteStack", HACHI_STACK_PROFILE);
   cJSON_AddStringToObject(capabilities, "widgetWasmStackTerrain", HACHI_TERRAIN_PROFILE);
   cJSON_AddStringToObject(capabilities, "widgetWasmStackWorld", HACHI_WORLD_PROFILE);
-  cJSON_AddStringToObject(capabilities, "widgetWasmStackWorld160", HACHI_WORLD_160_PROFILE);
+  cJSON_AddStringToObject(capabilities, "widgetWasmRaster", "640x480-v1");
   cJSON_AddStringToObject(capabilities, "widgetWasmScene", HACHI_SCENE_PROFILE);
 #endif
   cJSON_AddStringToObject(capabilities, "widgetWasmHost", HACHI_HOST_PROFILE);
   cJSON_AddStringToObject(capabilities, "widgetAgentUsage", "agent-usage-v1");
 #if PET_COMPONENT_NETWORK_ENABLED
+  cJSON_AddStringToObject(capabilities, "widgetBackgroundInbox", "component-inbox-v1");
   cJSON_AddStringToObject(capabilities, "widgetWasmNetwork", PET_NETWORK_PROFILE);
+#if CONFIG_MBEDTLS_ECP_DP_CURVE25519_ENABLED
+  cJSON_AddStringToObject(capabilities, "widgetSealedMessages", "component-box-v1");
+#endif
+  cJSON_AddStringToObject(capabilities, "widgetSessionCredentials", "component-credentials-boot-v1");
+#if CONFIG_WS_TRANSPORT
+  cJSON_AddStringToObject(capabilities, "widgetWasmWss", PET_WSS_PROFILE);
+#endif
   if (pet_net_device_storage_ready()) {
     cJSON_AddStringToObject(capabilities, "widgetComponentCredentials", "component-credentials-secure-v1");
   }
@@ -3256,6 +3266,10 @@ __attribute__((optimize("Oz"))) void pet_p4_add_component_capabilities(cJSON *ca
   cJSON_AddBoolToObject(capabilities, "widgetDeletePreserveSave", true);
   cJSON_AddBoolToObject(capabilities, "widgetInventory", true);
   pet_p4_add_bundle_capabilities(capabilities);
+  cJSON_AddStringToObject(capabilities, "widgetCredentialStore", HACHI_CREDENTIALS_PROFILE);
+#if PET_COMPONENT_NETWORK_ENABLED
+  cJSON_AddStringToObject(capabilities, "widgetLocalCredentials", "component-credentials-local-v1");
+#endif
   cJSON_AddBoolToObject(capabilities, "componentCatalogGeneration", true);
   cJSON_AddStringToObject(capabilities, "widgetRuntime", "p4-bounded-runtime-v4");
   cJSON_AddStringToObject(capabilities, "widgetResourceIntegrity", "p4-resource-integrity-v1");
@@ -3572,17 +3586,19 @@ __attribute__((optimize("Oz"))) void pet_p4_add_component_capabilities(cJSON *ca
     cJSON_AddBoolToObject(capabilities, "systemSettings", true);
     cJSON_AddBoolToObject(capabilities, "wifiStatus", true);
     cJSON_AddStringToObject(capabilities, "widgetWifiData", PET_WIFI_DATA_CAPABILITY);
-    cJSON_AddStringToObject(capabilities, "widgetWifiFeed", PET_WIFI_DATA_FEED_CAPABILITY);
-    cJSON_AddStringToObject(capabilities, "widgetWifiFeedMap", PET_WIFI_DATA_FEED_MAP_CAPABILITY);
-    cJSON_AddStringToObject(capabilities, "widgetWifiFeedHttp", PET_WIFI_FEED_HTTP_CAPABILITY);
-#if PET_P4_SCOPED_WRITE
-    cJSON_AddStringToObject(capabilities, "widgetScopedWrite", "p4-scoped-write-v1");
-#endif
-    cJSON_AddStringToObject(capabilities, "widgetPrivateFeed", PET_PRIVATE_FEED_CAPABILITY);
-    cJSON_AddStringToObject(capabilities, "widgetPublicMqtt", "p4-public-mqtt-v1");
-    cJSON_AddBoolToObject(capabilities, "widgetCredentialStorageReady", pet_private_storage_ready());
     cJSON_AddStringToObject(capabilities, "widgetWifiAudio", "p4-wifi-audio-v1");
   }
+#endif
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
+  cJSON_AddStringToObject(capabilities, "widgetWifiFeed", PET_WIFI_DATA_FEED_CAPABILITY);
+  cJSON_AddStringToObject(capabilities, "widgetWifiFeedMap", PET_WIFI_DATA_FEED_MAP_CAPABILITY);
+  cJSON_AddStringToObject(capabilities, "widgetWifiFeedHttp", PET_WIFI_FEED_HTTP_CAPABILITY);
+#if PET_P4_SCOPED_WRITE
+  cJSON_AddStringToObject(capabilities, "widgetScopedWrite", "p4-scoped-write-v1");
+#endif
+  cJSON_AddStringToObject(capabilities, "widgetPrivateFeed", PET_PRIVATE_FEED_CAPABILITY);
+  cJSON_AddStringToObject(capabilities, "widgetPublicMqtt", "p4-public-mqtt-v1");
+  cJSON_AddBoolToObject(capabilities, "widgetCredentialStorageReady", pet_private_storage_ready());
 #endif
 }
 
@@ -3899,6 +3915,12 @@ static void handle_state_topic(pet_p4_runtime_state_t *state, const char *topic,
   const char *agent = "";
   const char *slash = strchr(topic, '/');
   if (slash && slash[1]) agent = slash + 1;
+  if (!strcmp(agent, "active")) {
+    agent = json_string(payload, "source");
+    if (!agent[0] || !strcmp(agent, "active") || strlen(agent) >= sizeof(state->active_agent)) return;
+    // A late mirror cannot override a newer named frame after an Agent switch.
+    if (state->active_agent[0] && strcmp(agent, state->active_agent)) return;
+  }
   copy_text(state->active_agent, sizeof(state->active_agent), agent);
   pet_p4_test_message_check_view(state);
   copy_text(state->current_state, sizeof(state->current_state), json_string(payload, "state"));
@@ -3918,6 +3940,12 @@ static void handle_state_topic(pet_p4_runtime_state_t *state, const char *topic,
     if (dsh_title[0]) {
       copy_text(state->current_title, sizeof(state->current_title), dsh_title);
     }
+  } else if (!state->current_session_id[0] && !strcmp(state->current_speech, "休息中")
+             && !lifecycle_is(runtime_lifecycle(state), "idle")) {
+    state->current_speech[0] = '\0';
+    const char *title = json_string(payload, "title");
+    if (!title[0]) title = json_string(payload, "sessionTitle");
+    if (title[0]) copy_text(state->current_title, sizeof(state->current_title), title);
   }
   pet_p4_stats_update(&state->stats, payload, agent);
   if (state->stats.session_title[0]) {
@@ -4549,8 +4577,19 @@ bool pet_p4_handle_line_with_reply(
 #if PET_P4_SYSTEM_WIFI
     if (!ble_request && state->desktop_device_id[0]) pet_p4_lan_usb_active();
 #endif
+#if PET_COMPONENT_NETWORK_ENABLED && PET_P4_SERIAL_CONTROL_NEGOTIATED
+    if (!ble_request && pet_p4_lan_trust_wired(send_line,ctx)) {
+      const cJSON *control=cJSON_GetObjectItemCaseSensitive(payload,"serialControl");
+      pet_tunnel_bind(send_line,ctx,desktop[0] && cJSON_GetNumberValue(
+        cJSON_GetObjectItemCaseSensitive(payload,"componentUsbRelay"))==1 ? json_string(control,"nonce"):NULL);
+    }
+#endif
     if (!ble_request) pet_p4_audio_set_transport(send_line, ctx);
     pet_p4_send_hello(state, send_line, ctx);
+#if PET_COMPONENT_NETWORK_ENABLED
+  } else if (!strcmp(topic,"component/net-reply")) {
+    if (!ble_request && pet_p4_lan_trust_wired(send_line,ctx)) pet_tunnel_reply(send_line,ctx,payload);
+#endif
   } else if (strcmp(topic,"debug/identity")==0){
     const char *request=pet_evidence_source_valid(line)?pet_evidence_request(payload):NULL;const esp_app_desc_t *app=esp_app_get_description();
     char elf[65]={0};if(app)for(unsigned i=0;i<32;i++)snprintf(elf+2*i,3,"%02x",app->app_elf_sha256[i]);
@@ -4879,7 +4918,17 @@ bool pet_p4_handle_line_with_reply(
       4102444800000ULL,
       0
     );
-    if(clock)pet_p4_miniapp_clock_sync(clock,heartbeat_now_ms);
+    if (clock && pet_p4_miniapp_clock_sync(clock,heartbeat_now_ms)) {
+#if PET_COMPONENT_NETWORK_ENABLED
+      if (!ble_request && pet_tunnel_available() && pet_p4_lan_trust_wired(send_line,ctx) &&
+          time(NULL) < 1704067200) {
+        /* Bootstrap certificate validation on USB-only boots using the validated
+         * wall-clock heartbeat from the negotiated physical desktop session. */
+        struct timeval tv = {.tv_sec=(time_t)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(clock,"unixSeconds"))};
+        if (tv.tv_sec >= 1704067200) settimeofday(&tv, NULL);
+      }
+#endif
+    }
     const cJSON *uv = cJSON_GetObjectItemCaseSensitive(payload, "wasmUv");
     if (uv) {
       pet_p4_wasm_uv_update(uv);
@@ -4891,22 +4940,6 @@ bool pet_p4_handle_line_with_reply(
       g_host_wall_clock_at_ms = heartbeat_now_ms;
     }
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
-#if PET_P4_SYSTEM_WIFI
-  } else if (strcmp(topic, "keyboard/config") == 0) {
-    cJSON *reply;
-    if (cJSON_GetObjectItemCaseSensitive(payload, "pairAction") &&
-        !pet_p4_lan_trust_wired(send_line,ctx)) {
-      reply = cJSON_CreateObject();
-      cJSON_AddStringToObject(reply, "requestId", json_string(payload,"requestId"));
-      cJSON_AddStringToObject(reply, "boardDeviceId", state->board_device_id);
-      cJSON_AddBoolToObject(reply, "ok", false);
-      cJSON_AddStringToObject(reply, "message", "请通过 USB 或已授权的 Wi-Fi 管理配对。");
-    } else {
-      reply = pet_p4_keyboard_config(payload, state->board_device_id);
-    }
-    send_topic_payload(send_line,ctx,"keyboard/config-state",reply);
-  } else if (strcmp(topic, "wifi/query") == 0) {
-    send_wifi_status(payload, send_line, ctx);
 #if PET_COMPONENT_NETWORK_ENABLED
   } else if ((!strcmp(topic, "component/credential-set") ||
               !strcmp(topic, "component/network-status-query")) &&
@@ -4927,6 +4960,23 @@ bool pet_p4_handle_line_with_reply(
       send_topic_payload(send_line, ctx, setting ? "component/credential-result" : "component/network-status", result);
     }
 #endif
+#if PET_P4_SYSTEM_WIFI
+  } else if (strcmp(topic, "keyboard/config") == 0) {
+    cJSON *reply;
+    if (cJSON_GetObjectItemCaseSensitive(payload, "pairAction") &&
+        !pet_p4_lan_trust_wired(send_line,ctx)) {
+      reply = cJSON_CreateObject();
+      cJSON_AddStringToObject(reply, "requestId", json_string(payload,"requestId"));
+      cJSON_AddStringToObject(reply, "boardDeviceId", state->board_device_id);
+      cJSON_AddBoolToObject(reply, "ok", false);
+      cJSON_AddStringToObject(reply, "message", "请通过 USB 或已授权的 Wi-Fi 管理配对。");
+    } else {
+      reply = pet_p4_keyboard_config(payload, state->board_device_id);
+    }
+    send_topic_payload(send_line,ctx,"keyboard/config-state",reply);
+  } else if (strcmp(topic, "wifi/query") == 0) {
+    send_wifi_status(payload, send_line, ctx);
+
 
   } else if (strcmp(topic, "lan/trust") == 0) {
     send_topic_payload(send_line, ctx, "lan/trust-status", pet_p4_lan_trust_usb(payload, send_line, ctx));
@@ -4941,6 +4991,13 @@ bool pet_p4_handle_line_with_reply(
     if (!pet_p4_widget_data_apply(payload, esp_timer_get_time() / 1000ULL)) {
       send_protocol_ack(send_line, ctx, topic, payload, false, "invalid_widget_data", "data snapshot rejected");
       cJSON_Delete(root); return false;
+    }
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "weatherProbe")) &&
+        !strcmp(json_string(payload, "source"), "computer.status")) {
+      uint64_t now = esp_timer_get_time() / 1000ULL;
+      pet_p4_weather_update(cJSON_GetObjectItemCaseSensitive(payload, "sceneWeather"), now);
+      if (send_line && pet_p4_weather_requested(now))
+        send_line("{\"topic\":\"wasm/weather_request\",\"payload\":{}}", ctx);
     }
     state->last_update_ms += 1;
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);

@@ -7,6 +7,7 @@ static void check(int ok) {
     __builtin_trap();
 }
 HACHI_EXPORT(hachi_init) void hachi_init(void) {
+  hachi_canvas640();
   check(hachi_service_submit(request, sizeof(request) - 1) == -1);
   check(hachi_service_poll(output, sizeof output) == -1);
   check(hachi_service_read(1, 0, output, sizeof output) == -1);

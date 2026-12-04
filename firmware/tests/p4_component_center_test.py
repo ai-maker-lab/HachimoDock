@@ -222,17 +222,24 @@ def run_renderer(preview=False):
         checks = (ROOT / "tests/p4_center_thumbnails_test.inc").read_text()
         # Exercise the actual time gate with a static view and no input events.
         main = (ROOT / "main/pet_p4_main.c").read_text()
-        gate_start = main.index("lcd_err == ESP_OK && !transfer_active\n")
-        gate = main[gate_start:main.index(") {", gate_start)]
+        timing = main[main.index("const uint64_t since_render ="):main.index("if (lcd_err == ESP_OK && transfer_active")]
+        gate_start = main.index("else if (lcd_err == ESP_OK && !transfer_active && render_due)")
+        gate = main[gate_start:].split("else if (", 1)[1].split(") {", 1)[0]
         scheduler = """
 #define PET_P4_MAIN_RENDER_INTERVAL_MS 50
-static bool pet_p4_miniapp_slicing_active(void){return false;}
-static bool pet_p4_miniapp_media_surface_animated(void){return false;}
+#define pet_p4_miniapp_slicing_active() false
+#define pet_p4_miniapp_media_surface_animated() false
+#define pet_p4_conversation_active(state) false
+#define pet_p4_renderer_appearance_animating() false
+#define pet_p4_renderer_appearance_frame_pending() false
+#define pet_p4_renderer_appearance_frame_due(now) false
+#define pet_p4_state_touch_feedback_active(state, now) false
 static bool static_center_frame_due(uint64_t now_ms,uint64_t last_render_ms){
- struct { const char *screen_page; } g_state={"components"};
+ struct { const char *screen_page; uint64_t last_update_ms; } g_state={"components",0};
+ const uint64_t last_rendered_update_ms=0;
  const bool transfer_active=false;
  const int lcd_err=0, ESP_OK=0;
- return """ + gate + ";\n}\n"
+ """ + timing + "return " + gate + ";\n}\n"
         code.write_text(headers + HARNESS + renderer + scheduler + checks + MAIN)
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "main"), str(code), "-lz", "-o", str(binary)], check=True)
         return subprocess.check_output([str(binary)] + ([preview] if preview else []), text=True, cwd=tmp)

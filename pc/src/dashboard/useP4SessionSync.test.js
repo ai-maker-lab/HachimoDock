@@ -1,12 +1,14 @@
 /**
  * [Input] P4 Session-selection and presentation helpers.
- * [Output] Behavioral coverage for encoder cycling, unique targeting, and bounded card copy.
+ * [Output] Behavioral coverage for dismissal, routing, encoder cycling, unique targeting, and bounded card copy.
  * [Pos] Test node for dashboard-to-device Session synchronization.
  * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
  */
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToString } from "react-dom/server";
 import {
   P4_SESSION_LEASE_REFRESH_MS,
   cycleVoiceSessionId,
@@ -14,7 +16,58 @@ import {
   formatDeviceSessionContent,
   formatDeviceSessionTitle,
   isDeviceSessionTargetUnique,
+  useP4SessionSync,
 } from "./useP4SessionSync.js";
+
+function renderSelection(options) {
+  let selection;
+  function Probe() {
+    selection = useP4SessionSync({
+      agentId: "workbuddy",
+      boardDeviceId: "board",
+      displayEnabled: true,
+      sessionsLoaded: true,
+      ...options,
+    });
+    return null;
+  }
+  renderToString(createElement(Probe));
+  return selection;
+}
+
+test("auto routing skips dismissed cards in both fallback lists", () => {
+  const closed = { id: "closed", name: "Old task", state: "done", statusUpdatedAt: 100 };
+  const clearedAt = 150;
+  const late = { ...closed, state: "working", statusUpdatedAt: 140, displayContent: "late" };
+  const hidden = { ...late, id: "hidden" };
+  for (const routingSessions of [[late, hidden], []]) {
+    const selection = renderSelection({ sessions: [closed], routingSessions, clearedAt });
+    assert.deepEqual(selection.selectableSessions, []);
+    assert.equal(selection.selectedRoutingSession, null);
+  }
+});
+
+test("new activity restores a dismissed card and its exact voice route", () => {
+  const closed = { id: "task", name: "Build", state: "done", statusUpdatedAt: 100 };
+  const active = { ...closed, state: "working", statusUpdatedAt: 200 };
+  const clearedAt = 150;
+  const selection = renderSelection({ sessions: [active], routingSessions: [active], clearedAt });
+  assert.deepEqual(selection.selectableSessions, [active]);
+  assert.equal(selection.selectedRoutingSession, active);
+});
+
+test("auto routing still targets a live approval and can route without visible cards", () => {
+  const closed = { id: "closed", state: "done", statusUpdatedAt: 100 };
+  const approval = { id: "approval", name: "Review", state: "waiting_user", statusUpdatedAt: 200 };
+  const clearedAt = 150;
+  for (const displayEnabled of [true, false]) {
+    const selection = renderSelection({
+      displayEnabled, sessions: [closed, approval], routingSessions: [closed, approval], clearedAt,
+    });
+    assert.deepEqual(selection.selectableSessions, displayEnabled ? [approval] : []);
+    assert.equal(selection.selectedRoutingSession, approval);
+  }
+});
 
 test("empty-session notices suppress a continuous input burst until five quiet seconds", () => {
   const gate = createMissingSessionNoticeGate();

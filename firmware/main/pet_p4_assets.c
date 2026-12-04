@@ -194,7 +194,7 @@ static bool json_skip_value(pet_p4_json_cursor_t *json, unsigned int depth) {
 
 static bool json_parse_frame_sizes(
   pet_p4_json_cursor_t *json,
-  uint32_t frame_sizes[PET_P4_ASSET_CATALOG_MAX_FRAMES],
+  uint32_t frame_sizes[PET_P4_ASSET_MAX_MJPEG_FRAMES],
   uint16_t *frame_count
 ) {
   uint16_t count = 0;
@@ -208,7 +208,7 @@ static bool json_parse_frame_sizes(
   while (true) {
     uint32_t size = 0;
     if (!json_parse_u32(json, &size) || size == 0 || size > PET_P4_ASSET_MAX_JPEG_BYTES
-        || count >= PET_P4_ASSET_CATALOG_MAX_FRAMES) return false;
+        || count >= PET_P4_ASSET_MAX_MJPEG_FRAMES) return false;
     frame_sizes[count++] = size;
     json_skip_space(json);
     if (*json->cursor == ']') {
@@ -394,7 +394,7 @@ bool pet_p4_asset_catalog_parse(pet_p4_asset_catalog_t *catalog, const char *man
       if (entry->stream_bytes == 0) goto parse_failed;
     } else {
       uint64_t stream_bytes = 0;
-      if (entry->frame_sizes[0] == 0) goto parse_failed;
+      if (entry->frames > PET_P4_ASSET_MAX_MJPEG_FRAMES || entry->frame_sizes[0] == 0) goto parse_failed;
       for (uint16_t frame = 0; frame < entry->frames; frame += 1) {
         stream_bytes += entry->frame_sizes[frame];
       }

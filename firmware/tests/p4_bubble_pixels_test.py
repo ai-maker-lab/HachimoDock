@@ -261,3 +261,14 @@ def test_device_requests_and_matches_the_same_utf8_prefix(receiver):
     receiver([desire(assets=[(4, prefix)]), select(body=text),
         {'need': {'now': 1, 'ok': True, 'style': 4, 'page': 0}}]
         + send(transfer(prefix)) + [select(body=text, pixels=True)])
+
+
+def test_legacy_update_only_retires_its_own_route(receiver):
+    packets = send(transfer('body'))
+    for lan in (True, False):
+        owner = {'lanRoute': lan}
+        other = {'lanRoute': not lan}
+        receiver([{**desire(), **owner}]
+                 + [{**p, **owner} for p in packets]
+                 + [{'desire': {}, **other}, select(body='body', pixels=True),
+                    {'desire': {}, **owner}, select(body='body', pixels=False)])

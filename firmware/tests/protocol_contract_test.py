@@ -1549,8 +1549,11 @@ def test_p4_runtime_renders_pet_frames_to_lcd():
         read("main/Kconfig.projbuild"),
     )
     assert "PET_P4_MAIN_LOOP_DELAY_MS 1" in main
-    assert 'now_ms - last_render_ms >= ((!strcmp(g_state.screen_page,"app") && (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated()))' in main
-    assert '? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS)' in main
+    assert 'const bool animated_component = !strcmp(g_state.screen_page, "app")' in main
+    assert 'pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated()' in main
+    assert '? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS;' in main
+    assert 'const bool render_due = since_render >= render_interval' in main
+    assert '(!defer_repeat || pet_p4_renderer_appearance_frame_due(now_ms))' in main
     assert "now_ms - last_render_ms >= 250ULL" not in main
     assert "PET_P4_ASSET_DECODE_BACKOFF_MS 500ULL" in renderer
     assert "g_framebuffer_initialized" in renderer
@@ -1576,7 +1579,7 @@ def test_p4_behavior_rotates_native_families_without_per_frame_manifest_parsing(
     assert "frame_duration_ms" in read_required("main/pet_p4_assets.h")
     assert "duration_ms" in read_required("main/pet_p4_assets.h")
     assert "PET_P4_ASSET_CATALOG_MAX_FAMILIES 24" in read_required("main/pet_p4_assets.h")
-    assert "PET_P4_ASSET_CATALOG_MAX_FRAMES 320" in read_required("main/pet_p4_assets.h")
+    assert "PET_P4_ASSET_CATALOG_MAX_FRAMES 384" in read_required("main/pet_p4_assets.h")
     assert "heap_caps_calloc(" in assets
     assert "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in assets
     assert "pet_p4_asset_catalog_t parsed;" not in assets
@@ -1726,18 +1729,18 @@ def test_p4_15fps_h264_assets_use_rgb565_and_ppa_render_scheduler():
     assert "ppa_do_scale_rotate_mirror" in renderer
     assert "PPA_SRM_ROTATION_ANGLE_270" in renderer
     assert "PPA_SRM_ROTATION_ANGLE_0" in renderer
-    assert "asset_fit_layout" in renderer
-    assert "scale_x_sixteenths" in renderer
+    assert renderer.count("pet_asset_layout(src_w, src_h,") == 4
+    assert "pet_p4_asset_layout.h" in renderer
     assert "JPEG_DOWN_SAMPLING_YUV420" in renderer
     assert "decoded_stride" in renderer
     assert ".pic_w = (uint32_t) src_w" in renderer
     assert ".pic_h = (uint32_t) storage_h" in renderer
-    assert ".block_h = (uint32_t) src_h" in renderer
+    assert ".block_h = (uint32_t) area.height" in renderer
     assert "pack_h264_i420_for_ppa" in renderer
     assert "sy * src_stride" in renderer
-    assert ".block_offset_y = (uint32_t) dst_y" in renderer
-    assert ".scale_x = scale" in renderer
-    assert ".scale_y = scale" in renderer
+    assert ".block_offset_y = (uint32_t) area.dst_y" in renderer
+    assert ".scale_x = area.scale" in renderer
+    assert ".scale_y = area.scale" in renderer
     assert "memset(g_framebuffer, 0" in renderer
     assert "ppa_scale_factor_exact" not in renderer
     assert "P4 asset scale=PPA" in renderer

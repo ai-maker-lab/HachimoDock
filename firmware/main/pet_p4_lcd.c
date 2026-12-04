@@ -319,6 +319,16 @@ esp_err_t pet_p4_lcd_init(void) {
 #endif
   ESP_RETURN_ON_ERROR(bsp_display_new(&config, &g_panel_handle, &g_lcd_io), TAG, "initialize display");
 #if BSP_LCD_PANEL_AUTO
+  // A missing CST328 is not proof that a panel has no touch. Some modules
+  // use the separate CST3530 protocol, available only after display wake.
+  if (config.nv3049 && !has_cst328) {
+    bool has_cst3530 = false;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      if (attempt) vTaskDelay(pdMS_TO_TICKS(50));
+      if (pet_p4_touch_try_cst3530()) { has_cst3530 = true; break; }
+    }
+    atomic_store_explicit(&g_no_touch_profile, !has_cst3530, memory_order_relaxed);
+  }
   // Remember a positive identification after the display driver starts. A
   // later boot can use the same display when its optional FPC is detached.
   if (profile_err == ESP_OK && profile == PET_LCD_PROFILE_AUTO &&

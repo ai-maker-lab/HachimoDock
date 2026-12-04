@@ -46,7 +46,8 @@ try {
     const {FixtureContext}=await import("/src/shell/DeviceContext.jsx");
     const {ToastProvider}=await import("/src/shell/ToastStack.jsx");
     const {default:Center}=await import("/src/ComponentCenter.jsx");
-    const value={usb:{connected:false},wifi:{boardDeviceId:"test-board",bootId:"0000000000000001",componentDelivery:true,controlTrusted:true,panelControl:true}};
+    const target={boardDeviceId:"test-board",bootId:"0000000000000001",association:1,capabilities:{}};
+    const value={usb:{connected:false},wifi:{...target,wifiConnected:true,componentDelivery:true,componentBundle:true,componentTarget:target,controlTrusted:true,panelControl:true}};
     createRoot(document.getElementById("root")).render(React.createElement(FixtureContext.Provider,{value},React.createElement(ToastProvider,null,React.createElement(Center,{active:true}))));
   });
   try {

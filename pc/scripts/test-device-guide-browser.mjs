@@ -31,7 +31,7 @@ try {
     ? route.fulfill({ contentType: "text/html", body: "<main></main>" }) : route.abort());
   await page.goto("https://guide.test/");
   const board = "p4-111111111111", boot = "1111111111111111";
-  const usb = { connected: true, boardDeviceId: board, bootId: boot, connectionId: "1" };
+  const usb = { connected: true, runtime:"esp-p4", boardDeviceId: board, bootId: boot, connectionId: "1", capabilities:{testMessageReceipt:true} };
   const wifi = { wifiConnected: true, panelControl: true, controlTrusted: true, boardDeviceId: board, bootId: boot };
   await page.evaluate(({usb, board, boot}) => {
     window.initial = { runtime: "esp-p4", usb };
@@ -42,8 +42,8 @@ try {
         f.defer = false;
         await new Promise(resolve => { f.resume = resolve; });
       }
-      if (f.fail) throw Error("fixture");
-      if (command === "usb_send_speech") return null;
+      if (f.fail) throw Error("设备没有响应");
+      if (command === "send_device_test_message") return null;
       const base = {ok:true, boardDeviceId:f.board, bootId:f.boot};
       if (command === "usb_get_diagnostics" || args.operation === "readDiagnostics")
         return {...base, runtime:{screenPage:f.page, miniappActive:f.running ?? true}};
@@ -62,7 +62,7 @@ try {
 
   await progress(1);
   await button("发送测试消息").click();
-  await seen("测试消息已发送，等待确认屏幕反馈。");
+  await seen("设备已确认接收测试消息，请查看桌宠主屏。");
   await progress(1);
   await read();
   await seen("设备当前页面：桌宠主屏");
@@ -93,7 +93,7 @@ try {
   await page.evaluate(()=>target({runtime:"esp-p4",usb:{connected:false}}));
   await progress(0);
   await page.evaluate(()=>f.resume());
-  assert.equal(await button("发送测试消息").isDisabled(),true);
+  assert.equal(await button("发送测试消息").count(),0);
   await progress(0);
   await button("完成").click();
 
@@ -104,7 +104,8 @@ try {
     target({runtime:"esp-p4",wifi,wifiEntry:true});
   },wifi);
   await progress(1);
-  assert.equal(await button("发送测试消息").count(),0);
+  await button("发送测试消息").click();
+  await seen("设备已确认接收测试消息，请查看桌宠主屏。");
   await set({boot:"2222222222222222",page:"app"});
   await read();
   await seen("这次未能核对设备状态。可以重试，也可以按屏幕实际情况手动确认。");
@@ -117,8 +118,10 @@ try {
   await seen("设备回读：静心木鱼已打开");
   await progress(3);
   const calls = await page.evaluate(()=>f.calls);
-  assert.deepEqual(calls.map(c=>c.args.operation),["readDiagnostics","readDiagnostics","readDiagnostics","readComponents"]);
-  assert(calls.every(c=>c.command==="lan_panel_control" && c.args.boardDeviceId===board && c.args.expectedBootId===boot));
+  assert.equal(calls[0].command,"send_device_test_message");
+  assert.deepEqual(calls[0].args,{boardDeviceId:board,bootId:boot,connectionId:null});
+  assert.deepEqual(calls.slice(1).map(c=>c.args.operation),["readDiagnostics","readDiagnostics","readDiagnostics","readComponents"]);
+  assert(calls.slice(1).every(c=>c.command==="lan_panel_control" && c.args.boardDeviceId===board && c.args.expectedBootId===boot));
   await button("完成").click();
   await button("首次设备体验").click();
   await progress(1);
@@ -129,11 +132,11 @@ try {
   await button("完成").click();
 
   // Legacy USB guide is still available with all three tutorial tabs.
-  await page.evaluate(usb=>{target({runtime:"linux",usb});openGuide();},usb);
+  await page.evaluate(usb=>{target({runtime:"linux",usb:{...usb,runtime:"linux",capabilities:{}}});openGuide();},usb);
   await progress(1);
   await set({fail:true});
   await button("发送测试消息").click();
-  await seen("测试消息发送失败，可以重试或直接在设备上切屏。");
+  await seen("设备没有响应");
   await progress(1);
   await button("我看到了").click();
   await progress(2);

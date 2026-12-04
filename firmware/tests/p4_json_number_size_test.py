@@ -16,9 +16,12 @@ def test_unreviewed_json_source_is_rejected():
         patch(b"unreviewed")
 
 
-def test_number_print_and_parse_match_pinned_sdk(tmp_path):
+@pytest.mark.parametrize("provider", ["sdk", "managed"])
+def test_number_print_and_parse_match_pinned_provider(tmp_path, provider):
     core = Path(os.environ.get("PLATFORMIO_CORE_DIR", FW.parents[1] / "toolchains/platformio/v1"))
     source = core / "packages/framework-espidf/components/json/cJSON/cJSON.c"
+    if provider == "managed":
+        source = FW / "tests/vendor/cjson/cJSON.c"
     if not source.is_file():
         pytest.skip("requires the pinned local ESP-IDF cJSON source")
     optimized = tmp_path / "optimized.c"

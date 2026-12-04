@@ -1,6 +1,6 @@
 #include "pet_p4_wifi_data_cache.h"
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include <string.h>
 
 #include "esp_heap_caps.h"

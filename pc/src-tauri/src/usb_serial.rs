@@ -66,6 +66,7 @@ mod appearance_reset;
 mod connection_handle;
 mod live_audio_pacing;
 mod media_arbitration;
+mod component_relay;
 mod master_volume;
 use live_audio_pacing::write_serial_live_frame;
 #[cfg(windows)]
@@ -295,11 +296,71 @@ const P4_RAW_ASSET_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const APPEARANCE_SYNC_CANCELLED_ERROR: &str = "形象素材传输已中断";
 const P4_APPEARANCE_WIDTH: u32 = 640;
 const P4_APPEARANCE_HEIGHT: u32 = 480;
+// A 360-line widescreen image in whole 16-line H.264 macroblocks. The
+// renderer centers this strip on the same 640x480 canvas as full-height packs.
+const P4_WIDE_CODED_HEIGHT: u32 = 368;
+// Built-in appearance profile. The factory pack (16 clips of 10-15 s) already fills
+// 97% of an appearance slot at 15 fps, so it stays pinned to firmware/factory-config.json.
 const P4_APPEARANCE_FPS: u32 = 15;
 const P4_APPEARANCE_MAX_FRAMES: u32 = 225;
 const P4_APPEARANCE_H264_CRF: u32 = 27;
 const P4_READY_DIR_NAME: &str = "p4-ready";
 const P4_READY_PROFILE_VERSION: u32 = 9;
+// Generated/imported appearances: provider clips are 24 fps. The frame cap matches the
+// previous firmware catalog limit of 320, so firmware that predates
+// the 33 ms render interval still accepts these packs.
+const P4_CUSTOM_APPEARANCE_FPS: u32 = 24;
+const P4_CUSTOM_APPEARANCE_MAX_FRAMES: u32 = 320;
+const P4_CUSTOM_READY_PROFILE_VERSION: u32 = 10;
+// Appearance slot is 0x880000 bytes with a 4 KiB header; keep 0.5 MiB spare.
+const P4_RAW_PACK_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
+// Firmware PET_P4_ASSET_CACHE_MAX_FILE_BYTES: one clip must fit one PSRAM cache slot.
+const P4_CLIP_STREAM_MAX_BYTES: u32 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct P4ReadyProfile {
+    version: u32,
+    fps: u32,
+    max_frames: u32,
+}
+
+const P4_BUILTIN_H264_CRF: u32 = 28;
+const P4_BUILTIN_READY_PROFILE: P4ReadyProfile = P4ReadyProfile {
+    version: 11,
+    fps: 24,
+    max_frames: 384,
+};
+const P4_LEGACY_READY_PROFILE: P4ReadyProfile = P4ReadyProfile {
+    version: P4_READY_PROFILE_VERSION,
+    fps: P4_APPEARANCE_FPS,
+    max_frames: P4_APPEARANCE_MAX_FRAMES,
+};
+const P4_CUSTOM_READY_PROFILE: P4ReadyProfile = P4ReadyProfile {
+    version: P4_CUSTOM_READY_PROFILE_VERSION,
+    fps: P4_CUSTOM_APPEARANCE_FPS,
+    max_frames: P4_CUSTOM_APPEARANCE_MAX_FRAMES,
+};
+
+impl P4ReadyProfile {
+    fn for_appearance_dir(appearance_dir: &Path) -> Self {
+        match appearance_dir.file_name().and_then(|name| name.to_str()) {
+            Some("builtin-terrier" | "terrier-clips") => P4_BUILTIN_READY_PROFILE,
+            _ => P4_CUSTOM_READY_PROFILE,
+        }
+    }
+
+    fn id(self) -> String {
+        format!(
+            "v{}-{}x{}-{}fps-{}f-h264-crf{}",
+            self.version,
+            P4_APPEARANCE_WIDTH,
+            P4_APPEARANCE_HEIGHT,
+            self.fps,
+            self.max_frames,
+            if self == P4_BUILTIN_READY_PROFILE { P4_BUILTIN_H264_CRF } else { P4_APPEARANCE_H264_CRF }
+        )
+    }
+}
 const P4_APPEARANCE_AUDIO_MAX_BYTES: usize = 1024 * 1024;
 // Keep the logical raw chunk bounded so each checksum/ACK retry stays cheap.
 // The physical CH343 write must still be paced below because this link has no
@@ -2879,6 +2940,7 @@ impl UsbSerialManager {
         let device_response_waiters=&self.device_response_waiters;
         let serial_body_write_active=&self.serial_body_write_active;
         let bubble_ref=&self.bubble_renderer;
+            let mut relay = component_relay::Relay::default();
             let mut rejections = receive_diagnostics::Rejections::default();
             let mut integrity_rejections=[0u64;6];
             // Sticky for this exact connection generation; later unframed
@@ -2986,6 +3048,7 @@ impl UsbSerialManager {
                     if let Ok(mut old) = self.pending_hello.lock() { *old = None; }
                     if let Ok(mut bridge) = self.bubble_renderer.lock() { bridge.clear_peer(); }
                     c.connection_id = new_generation;
+                    relay = component_relay::Relay::default();
                     capture_active = Arc::new(AtomicBool::new(false));
                     c.capture_active = capture_active.clone();
                     apply_hello_payload_to_connection(c, &msg.payload);
@@ -3050,6 +3113,16 @@ impl UsbSerialManager {
                 self.last_rx_activity_ms.store(crate::current_timestamp_ms(), Ordering::Release);
                 self.clear_board_wedged();
 
+                if msg.topic == "component/net" {
+                    if let Some(nonce) = negotiated_control_nonce.as_deref().filter(|_| frame.integrity.framed) {
+                        let board = status_snapshot.lock().ok().filter(|s| s.connected &&
+                            s.connection_id == connection_id.to_string()).map(|s| s.board_device_id.clone());
+                        if let Some(board) = board {
+                            relay.receive(self, board, connection_id, cancel_reader.clone(), nonce, &msg.payload);
+                        }
+                    }
+                    continue;
+                }
                 resolve_asset_ack(&asset_ack_waiters, &msg.topic, &msg.payload);
                 observe_serial_capture(&capture_active, &msg.topic, &msg.payload);
                 if msg.topic=="audio/begin" || (msg.topic=="media/event"&&matches!(msg.payload["operation"].as_str(),Some("play"|"resume"|"select"|"stop"))){
@@ -3123,6 +3196,16 @@ impl UsbSerialManager {
                         Some((bridge.sink(),bridge.need(&msg.payload,connection_id,&c.board_device_id)))
                     }));
                     if let Some((Some(sink),events))=delivery{for event in events{sink(event);}}
+                }
+                if msg.topic == "wasm/weather_request" {
+                    if let Ok(status) = status_snapshot.lock() {
+                        if status.connected && status.connection_id == connection_id.to_string()
+                            && status.capabilities["widgetWasmHost"] == crate::clawpkg::HACHI_HOST_PROFILE {
+                            crate::local_widget_data::weather_requested(crate::lan_agent::widget_data::Route::Usb {
+                                board: status.board_device_id.clone(), connection: connection_id });
+                        }
+                    }
+                    continue;
                 }
                 if msg.topic == "wasm/uv_request" {
                     if status_snapshot.lock().is_ok_and(|status| {
@@ -3389,6 +3472,13 @@ impl UsbSerialManager {
         resolve_asset_ack(&self.asset_ack_waiters, topic, payload);
         resolve_widget_ack(&self.widget_ack_waiters, topic, payload);
         resolve_device_response(&self.device_response_waiters, topic, payload);
+        if topic == "wasm/weather_request" {
+            if ble.capabilities["widgetWasmHost"] == crate::clawpkg::HACHI_HOST_PROFILE {
+                crate::local_widget_data::weather_requested(crate::lan_agent::widget_data::Route::Usb {
+                    board: ble.board_device_id.clone(), connection: generation });
+            }
+            return true;
+        }
         if topic == "wasm/uv_request" {
             if ble.capabilities["widgetWasmHost"] == crate::clawpkg::HACHI_HOST_PROFILE {
                 crate::wasm_uv::requested(generation);
@@ -5910,6 +6000,8 @@ impl UsbSerialManager {
                     return Err(format!("device rejected raw P4 asset chunk header: {}",appearance_safety::raw_ready_error_code(ready)));
                 }
             }
+            #[cfg(test)]
+            if ready_ack.is_some() { lifecycle_safety_tests::after_raw_ready(); }
             // The body may have been prepared before reboot/cancellation. Its
             // own physical submission must linearize AFTER a fresh admission.
             let raw_started=Instant::now();
@@ -6768,10 +6860,13 @@ impl UsbSerialManager {
             .ok_or_else(|| "component package is missing runtime/widget.json".to_string())?;
         let widget_definition: serde_json::Value = serde_json::from_slice(widget_source).map_err(|e| e.to_string())?;
         let wasm = entries.iter().find(|(path, _)| path == "runtime/app.wasm").map(|(_, bytes)| bytes.as_slice());
-        crate::clawpkg::validate_network_declaration(&widget_definition, wasm)?;
+        crate::clawpkg::validate_component_services(&widget_definition, wasm)?;
         crate::clawpkg::validate_wasm_render_declarations(&widget_definition, wasm)?;
         if capabilities.is_none() && widget_definition.as_object().is_some_and(crate::clawpkg::has_wasm_render_declaration) {
             return Err("设备尚未报告 Mirui 渲染能力，请刷新 USB 或已配对 Wi-Fi 设备状态".into());
+        }
+        if widget_definition.get("hachiCredentials").is_some() && capabilities.is_none() {
+            return Err("设备未报告组件凭据存储能力，请升级设备固件。".into());
         }
         if widget_definition.get("hachiNetwork").is_some() && capabilities.is_none() {
             return Err("设备尚未报告联网组件能力，请刷新 USB 或已配对 Wi-Fi 设备状态".into());
@@ -8249,32 +8344,27 @@ pub struct PreparedP4Appearance {
     pub byte_count: u64,
 }
 
-fn p4_ready_profile_id() -> &'static str {
-    static PROFILE: OnceLock<String> = OnceLock::new();
-    PROFILE
-        .get_or_init(|| {
-            format!(
-                "v{}-{}x{}-{}fps-{}f-h264-crf{}",
-                P4_READY_PROFILE_VERSION,
-                P4_APPEARANCE_WIDTH,
-                P4_APPEARANCE_HEIGHT,
-                P4_APPEARANCE_FPS,
-                P4_APPEARANCE_MAX_FRAMES,
-                P4_APPEARANCE_H264_CRF
-            )
-        })
-        .as_str()
-}
 
 fn p4_ready_prepare_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn p4_ready_profile_root(appearance_dir: &Path) -> PathBuf {
-    appearance_dir
-        .join(P4_READY_DIR_NAME)
-        .join(p4_ready_profile_id())
+fn p4_ready_profile_root(appearance_dir: &Path, profile: P4ReadyProfile) -> PathBuf {
+    appearance_dir.join(P4_READY_DIR_NAME).join(profile.id())
+}
+
+fn p4_existing_ready_profile(appearance_dir: &Path) -> (PathBuf, P4ReadyProfile) {
+    let profile = P4ReadyProfile::for_appearance_dir(appearance_dir);
+    let root = p4_ready_profile_root(appearance_dir, profile);
+    // Keep existing 15 fps packs usable, with the same device identity, until re-prepared.
+    if !root.exists() {
+        let legacy_root = p4_ready_profile_root(appearance_dir, P4_LEGACY_READY_PROFILE);
+        if legacy_root.exists() {
+            return (legacy_root, P4_LEGACY_READY_PROFILE);
+        }
+    }
+    (root, profile)
 }
 
 fn p4_ready_asset_path(profile_root: &Path, device_path: &str) -> Result<PathBuf, String> {
@@ -8292,6 +8382,7 @@ fn p4_ready_asset_path(profile_root: &Path, device_path: &str) -> Result<PathBuf
 }
 
 fn prepared_p4_summary(
+    profile: P4ReadyProfile,
     assets: &[AppearanceAssetEntry],
     pack_id: String,
 ) -> Result<PreparedP4Appearance, String> {
@@ -8308,7 +8399,7 @@ fn prepared_p4_summary(
         Ok::<u64, String>(total.saturating_add(size))
     })?;
     Ok(PreparedP4Appearance {
-        profile: p4_ready_profile_id().to_string(),
+        profile: profile.id(),
         pack_id,
         file_count: u32::try_from(assets.len())
             .map_err(|_| "P4 ready pack contains too many files".to_string())?,
@@ -8318,31 +8409,34 @@ fn prepared_p4_summary(
 
 fn p4_ready_manifest(
     profile_root: &Path,
+    profile: P4ReadyProfile,
 ) -> Result<serde_json::Value, String> {
     let manifest_path = profile_root.join("p4").join("manifest.json");
     let manifest_bytes = std::fs::read(&manifest_path).map_err(|error| {
         format!(
             "P4 ready pack is missing for profile {}: {} ({})",
-            p4_ready_profile_id(),
+            profile.id(),
             manifest_path.display(),
             error
         )
     })?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("parse P4 ready manifest failed: {error}"))?;
+    let manifest_fps = manifest.get("fps").and_then(|value| value.as_u64());
+    let fps_matches = manifest_fps == Some(u64::from(profile.fps))
+        || (profile == P4_CUSTOM_READY_PROFILE && manifest_fps == Some(u64::from(P4_APPEARANCE_FPS)));
     if manifest.get("format").and_then(|value| value.as_str()) != Some("p4-h264-v1")
         || manifest.get("codec").and_then(|value| value.as_str()) != Some("h264")
         || manifest.get("container").and_then(|value| value.as_str()) != Some("annex-b")
         || manifest.get("width").and_then(|value| value.as_u64())
             != Some(u64::from(P4_APPEARANCE_WIDTH))
-        || manifest.get("height").and_then(|value| value.as_u64())
-            != Some(u64::from(P4_APPEARANCE_HEIGHT))
-        || manifest.get("fps").and_then(|value| value.as_u64())
-            != Some(u64::from(P4_APPEARANCE_FPS))
+        || !matches!(manifest["height"].as_u64().and_then(|h| u32::try_from(h).ok()),
+            Some(P4_APPEARANCE_HEIGHT | P4_WIDE_CODED_HEIGHT))
+        || !fps_matches
     {
         return Err(format!(
             "P4 ready manifest does not match profile {}",
-            p4_ready_profile_id()
+            profile.id()
         ));
     }
 
@@ -8350,16 +8444,25 @@ fn p4_ready_manifest(
 }
 
 pub(crate) fn prepared_p4_pack_identity(appearance_dir: &Path) -> Result<String, String> {
-    let manifest = p4_ready_manifest(&p4_ready_profile_root(appearance_dir))?;
+    let (root, profile) = p4_existing_ready_profile(appearance_dir);
+    let manifest = p4_ready_manifest(&root, profile)?;
     manifest["packId"].as_str().filter(|id| id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()))
         .map(str::to_owned).ok_or_else(|| "形象素材缺少有效的设备版本标识，请重新保存或导入。".to_owned())
 }
 
 fn load_p4_pack_from_profile_root(
     profile_root: &Path,
+    profile: P4ReadyProfile,
 ) -> Result<(Vec<AppearanceAssetEntry>, PreparedP4Appearance), String> {
     let manifest_path = profile_root.join("p4").join("manifest.json");
-    let manifest = p4_ready_manifest(profile_root)?;
+    let manifest = p4_ready_manifest(profile_root, profile)?;
+    let coded_height = manifest["height"].as_u64().ok_or("invalid P4 asset height")? as u32;
+    let pack_fps = manifest["fps"].as_u64().unwrap_or(u64::from(profile.fps));
+    let max_frames = if pack_fps == u64::from(P4_APPEARANCE_FPS) {
+        P4_APPEARANCE_MAX_FRAMES
+    } else {
+        profile.max_frames
+    };
     let families = manifest
         .get("families")
         .and_then(|value| value.as_array())
@@ -8390,7 +8493,7 @@ fn load_p4_pack_from_profile_root(
         let frame_count = family
             .get("frames")
             .and_then(|value| value.as_u64())
-            .filter(|value| *value > 0 && *value <= u64::from(P4_APPEARANCE_MAX_FRAMES))
+            .filter(|value| *value > 0 && *value <= u64::from(max_frames))
             .ok_or_else(|| format!("P4 ready family {family_name} has an invalid frame count"))?;
         let expected_stream_bytes = family
             .get("streamBytes")
@@ -8400,7 +8503,7 @@ fn load_p4_pack_from_profile_root(
         let family_fps = family
             .get("fps")
             .and_then(|value| value.as_u64())
-            .filter(|value| *value > 0 && *value <= u64::from(P4_APPEARANCE_FPS))
+            .filter(|value| *value > 0 && *value <= pack_fps)
             .ok_or_else(|| format!("P4 ready family {family_name} has an invalid fps"))?;
         let frame_duration_ms = family
             .get("frameDurationMs")
@@ -8436,7 +8539,7 @@ fn load_p4_pack_from_profile_root(
             )
         })?;
         let actual =
-            parse_p4_h264_stream(&stream_bytes, P4_APPEARANCE_WIDTH, P4_APPEARANCE_HEIGHT)?;
+            parse_p4_h264_stream(&stream_bytes, P4_APPEARANCE_WIDTH, coded_height)?;
         if u64::from(actual.frames) != frame_count
             || u64::from(actual.stream_bytes) != expected_stream_bytes
         {
@@ -8489,15 +8592,16 @@ fn load_p4_pack_from_profile_root(
             "P4 ready pack checksum mismatch: manifest={pack_id} computed={computed_pack_id}"
         ));
     }
-    let summary = prepared_p4_summary(&assets, pack_id)?;
+    let summary = prepared_p4_summary(profile, &assets, pack_id)?;
     Ok((assets, summary))
 }
 
 fn load_prepared_p4_appearance_pack(
     appearance_dir: &Path,
 ) -> Result<Vec<AppearanceAssetEntry>, String> {
-    load_p4_pack_from_profile_root(&p4_ready_profile_root(appearance_dir))
-        .map(|(assets, _)| assets)
+    let (root, profile) = p4_existing_ready_profile(appearance_dir);
+    load_p4_pack_from_profile_root(&root, profile)
+    .map(|(assets, _)| assets)
         .map_err(|error| {
             format!(
                 "{error}. Re-save or re-import this appearance so Pet Manager can prepare it before device transfer"
@@ -8508,7 +8612,8 @@ fn load_prepared_p4_appearance_pack(
 pub(crate) fn prepared_p4_lan_files(
     appearance_dir: &Path,
 ) -> Result<(PreparedP4Appearance, Vec<(String, PathBuf)>), String> {
-    let (assets, prepared) = load_p4_pack_from_profile_root(&p4_ready_profile_root(appearance_dir))
+    let (root, profile) = p4_existing_ready_profile(appearance_dir);
+    let (assets, prepared) = load_p4_pack_from_profile_root(&root, profile)
         .map_err(|_| "设备素材未准备好，请在形象画廊重新保存或导入形象。")?;
     Ok((prepared, assets.into_iter().map(|asset| (asset.device_path, asset.source_path)).collect()))
 }
@@ -8516,20 +8621,58 @@ pub(crate) fn prepared_p4_lan_files(
 pub fn inspect_prepared_p4_appearance(
     appearance_dir: &Path,
 ) -> Result<PreparedP4Appearance, String> {
-    load_p4_pack_from_profile_root(&p4_ready_profile_root(appearance_dir))
-        .map(|(_, prepared)| prepared)
+    let (root, profile) = p4_existing_ready_profile(appearance_dir);
+    load_p4_pack_from_profile_root(&root, profile).map(|(_, prepared)| prepared)
 }
 
 pub fn prepared_p4_requires_system_cues(appearance_dir: &Path) -> Result<bool, String> {
-    let bytes = std::fs::read(p4_ready_profile_root(appearance_dir).join("p4/manifest.json"))
-        .map_err(|e| e.to_string())?;
-    let manifest: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let (root, profile) = p4_existing_ready_profile(appearance_dir);
+    let manifest = p4_ready_manifest(&root, profile)?;
     Ok(manifest["systemCues"] == true)
+}
+
+// Keep the capacity decision local. A verified output pack alone cannot tell
+// whether the source or the encoder has since changed.
+fn p4_capacity_key(
+    ffmpeg: &str, families: &[serde_json::Value], appearance_dir: &Path, app_data_dir: &Path,
+) -> Option<String> {
+    let mut sources = Vec::new();
+    let mut hashes = HashMap::new();
+    let mut hash = |path: &Path| -> Option<String> {
+        if !hashes.contains_key(path) {
+            hashes.insert(path.to_owned(), p4_file_sha256_hex(path).ok()?);
+        }
+        hashes.get(path).cloned()
+    };
+    for family in families.iter().filter(|f| f["ok"] == true) {
+        let name = family["family"].as_str().unwrap_or("unknown");
+        let Some(video) = family_video_path(family, name, appearance_dir, app_data_dir)
+            .filter(|path| path.is_file()) else { continue };
+        let audio = match p4_custom_audio_path(family, name, &video, appearance_dir, app_data_dir)
+            .filter(|path| path.is_file()) {
+            Some(path) => Some(hash(&path)?),
+            None => None,
+        };
+        sources.push((name, hash(&video)?, audio));
+    }
+    let policy = (1, P4_CUSTOM_READY_PROFILE.id(), P4_LEGACY_READY_PROFILE.id(),
+        P4_CLIP_STREAM_MAX_BYTES, P4_RAW_PACK_BUDGET_BYTES, P4_WIDE_CODED_HEIGHT,
+        crate::codex_import::expected_platform_h264_encoder().ok()?.codec_name(),
+        hash(Path::new(ffmpeg))?, sources);
+    Some(format!("{:x}", Sha256::digest(serde_json::to_vec(&policy).ok()?)))
 }
 
 pub fn prepare_p4_appearance(
     appearance_dir: &Path,
     app_data_dir: &Path,
+) -> Result<PreparedP4Appearance, String> {
+    prepare_p4_appearance_from_source(appearance_dir, app_data_dir, None)
+}
+
+pub(crate) fn prepare_p4_appearance_from_source(
+    appearance_dir: &Path,
+    app_data_dir: &Path,
+    bundled_clips: Option<&Path>,
 ) -> Result<PreparedP4Appearance, String> {
     let _guard = p4_ready_prepare_lock()
         .lock()
@@ -8552,67 +8695,137 @@ pub fn prepare_p4_appearance(
     let ready_base = appearance_dir.join(P4_READY_DIR_NAME);
     std::fs::create_dir_all(&ready_base)
         .map_err(|error| format!("create P4 ready directory failed: {error}"))?;
-    let final_root = p4_ready_profile_root(appearance_dir);
-    let existing_is_valid = load_p4_pack_from_profile_root(&final_root).is_ok();
-    let staging = tempfile::Builder::new()
-        .prefix(".prepare-")
-        .tempdir_in(&ready_base)
-        .map_err(|error| format!("create P4 ready staging directory failed: {error}"))?;
+    let profile = P4ReadyProfile::for_appearance_dir(appearance_dir);
+    let final_root = p4_ready_profile_root(appearance_dir, profile);
+    let existing = load_p4_pack_from_profile_root(&final_root, profile)
+        .ok()
+        .map(|(_, prepared)| prepared);
+    // Reuse the exact factory streams when preparing local Westie audio overrides.
+    let cache_root = bundled_clips.map(|dir| p4_ready_profile_root(dir, profile))
+        .unwrap_or_else(|| final_root.clone());
+    let cached = if bundled_clips.is_some() {
+        load_p4_pack_from_profile_root(&cache_root, profile)?;
+        Some(p4_ready_manifest(&cache_root, profile)?)
+    } else {
+        existing.as_ref().and_then(|_| p4_ready_manifest(&cache_root, profile).ok())
+    };
+    let cached_fps = cached.as_ref().and_then(|m| m["fps"].as_u64());
+    let cached_height = cached.as_ref().and_then(|m| m["height"].as_u64());
+    // Only reuse streams named in the verified manifest. Paths are derived
+    // from source content, so a renamed copy can reuse the same timing.
+    let cached_durations: HashMap<PathBuf, u64> = cached.as_ref()
+        .and_then(|m| m["families"].as_array())
+        .into_iter().flatten()
+        .filter_map(|f| Some((PathBuf::from(f["path"].as_str()?), f["durationMs"].as_u64()?)))
+        .collect();
     let ffmpeg = crate::codex_import::resolve_ffmpeg()?;
-    stage_p4_appearance_pack_with_exporter(
-        families,
-        appearance_dir,
-        app_data_dir,
-        staging.path(),
-        |input, output| {
-            if existing_is_valid {
-                if let Ok(relative) = output.strip_prefix(staging.path()) {
-                    let cached = final_root.join(relative);
-                    if cached.is_file() {
-                        if let Some(parent) = output.parent() {
-                            std::fs::create_dir_all(parent).map_err(|error| {
-                                format!("create cached P4 output directory failed: {error}")
-                            })?;
-                        }
-                        if std::fs::copy(&cached, output).is_ok() {
-                            if let Ok(bytes) = std::fs::read(output) {
-                                if let (Ok(stream), Ok(duration_ms)) = (
-                                    parse_p4_h264_stream(
-                                        &bytes,
-                                        P4_APPEARANCE_WIDTH,
-                                        P4_APPEARANCE_HEIGHT,
-                                    ),
-                                    probe_video_duration_ms(&ffmpeg, input),
-                                ) {
-                                    return p4_exported_stream(
-                                        duration_ms,
-                                        stream.frames,
-                                        stream.stream_bytes,
-                                    );
-                                }
-                            }
-                            let _ = std::fs::remove_file(output);
+    let capacity_receipt = ready_base.join(".capacity-fallback");
+    let mut fallback_key = None;
+    if profile == P4_CUSTOM_READY_PROFILE && cached_fps == Some(u64::from(P4_LEGACY_READY_PROFILE.fps)) {
+        fallback_key = p4_capacity_key(&ffmpeg, families, appearance_dir, app_data_dir);
+        if let (Some(key), Some(pack)) = (&fallback_key, &existing) {
+            let expected = format!("{key} {}", pack.pack_id);
+            if std::fs::read_to_string(&capacity_receipt).ok().as_ref() == Some(&expected) {
+                return Ok(pack.clone());
+            }
+        }
+    }
+    let mut coded_height = if cached_height == Some(u64::from(P4_APPEARANCE_HEIGHT)) {
+        // Preserve existing device pack identities when re-saving an appearance.
+        P4_APPEARANCE_HEIGHT
+    } else {
+        p4_pack_coded_height(&ffmpeg, families, appearance_dir, app_data_dir, &cached_durations)
+    };
+    let mut encoding = profile;
+    let (staging, prepared) = loop {
+        let staging = tempfile::Builder::new()
+            .prefix(".prepare-")
+            .tempdir_in(&ready_base)
+            .map_err(|error| format!("create P4 ready staging directory failed: {error}"))?;
+        let reuse_cache = cached_fps == Some(u64::from(encoding.fps))
+            && cached_height == Some(u64::from(coded_height));
+        let mut retry_full_height = false;
+        let staged = stage_p4_appearance_pack_with_exporter(
+            encoding,
+            coded_height,
+            families,
+            appearance_dir,
+            app_data_dir,
+            staging.path(),
+            |input, output| {
+                if let Some((relative, &duration_ms)) = output.strip_prefix(staging.path()).ok()
+                    .filter(|_| reuse_cache)
+                    .and_then(|path| cached_durations.get(path).map(|duration| (path, duration)))
+                {
+                    let cached_file = cache_root.join(relative);
+                    // The staging exporter creates the output parent. A failed
+                    // cache read falls back to encoding from the original clip.
+                    if std::fs::copy(cached_file, output).is_ok() {
+                        if let Some(stream) = std::fs::read(output).ok().and_then(|bytes| {
+                            parse_p4_h264_stream(&bytes, P4_APPEARANCE_WIDTH, coded_height).ok()
+                        }) {
+                            return p4_exported_stream(encoding, duration_ms, stream.frames, stream.stream_bytes);
                         }
                     }
                 }
-            }
-            export_p4_h264_stream(&ffmpeg, input, output)
-        },
-    )?;
-    let (_, prepared) = load_p4_pack_from_profile_root(staging.path())?;
+                if bundled_clips.is_some() {
+                    return Err("西高地视频与内置素材版本不匹配，请重新安装客户端。".into());
+                }
+                let exported = export_p4_h264_stream(&ffmpeg, input, output, encoding, coded_height);
+                retry_full_height = exported.is_err() && coded_height < P4_APPEARANCE_HEIGHT;
+                exported
+            },
+        );
+        if retry_full_height {
+            // A clip may change shape mid-stream or an encoder may reject the
+            // smaller size. Retry the complete pack with the original canvas.
+            coded_height = P4_APPEARANCE_HEIGHT;
+            continue;
+        }
+        staged?;
+        let (assets, prepared) = load_p4_pack_from_profile_root(staging.path(), profile)?;
+        if bundled_clips.is_some() || p4_pack_fits_device_slot(&assets)? {
+            break (staging, prepared);
+        }
+        if coded_height < P4_APPEARANCE_HEIGHT {
+            // Encoder rate control can make a compact stream larger. Try the
+            // other geometry at the same cadence before reducing the frame rate.
+            coded_height = P4_APPEARANCE_HEIGHT;
+            continue;
+        }
+        if profile == P4_BUILTIN_READY_PROFILE {
+            return Err("西高地素材超出设备容量，请使用随客户端提供的内置素材。".to_string());
+        }
+        if encoding == P4_LEGACY_READY_PROFILE {
+            return Err("形象素材以 15 FPS 打包后仍超出设备容量，请缩短动作视频或减少动作数量。".to_string());
+        }
+        if fallback_key.is_none() {
+            fallback_key = p4_capacity_key(&ffmpeg, families, appearance_dir, app_data_dir);
+        }
+        encoding = P4_LEGACY_READY_PROFILE;
+    };
 
-    if let Ok((_, existing)) = load_p4_pack_from_profile_root(&final_root) {
-        if existing.pack_id == prepared.pack_id {
-            return Ok(existing);
+    // The receipt includes the validated pack ID. An interrupted replacement
+    // or a concurrent reader can at worst miss the cache.
+    if profile == P4_CUSTOM_READY_PROFILE && encoding == P4_LEGACY_READY_PROFILE {
+        if let Some(key) = fallback_key {
+            if let Ok(mut file) = tempfile::NamedTempFile::new_in(&ready_base) {
+                if write!(file, "{key} {}", prepared.pack_id).is_ok() {
+                    let _ = file.persist(&capacity_receipt);
+                }
+            }
         }
     }
+    if let Some(existing) = existing.filter(|existing| existing.pack_id == prepared.pack_id) {
+        return Ok(existing);
+    }
 
-    let staging_path = staging.keep();
     let backup = ready_base.join(format!(".replace-{}", uuid::Uuid::new_v4().simple()));
     if final_root.exists() {
         std::fs::rename(&final_root, &backup)
             .map_err(|error| format!("stage previous P4 ready pack failed: {error}"))?;
     }
+    let staging_path = staging.keep();
     if let Err(error) = std::fs::rename(&staging_path, &final_root) {
         if backup.exists() {
             let _ = std::fs::rename(&backup, &final_root);
@@ -8955,16 +9168,33 @@ fn probe_video_duration_ms(ffmpeg: &str, input: &Path) -> Result<u64, String> {
     Ok(duration_us.div_ceil(1000))
 }
 
-fn p4_sampling_fps(duration_ms: u64) -> f64 {
+fn p4_sampling_fps(profile: P4ReadyProfile, duration_ms: u64) -> f64 {
+    let ceiling = f64::from(profile.fps);
     if duration_ms == 0 {
-        return f64::from(P4_APPEARANCE_FPS);
+        return ceiling;
     }
-    (f64::from(P4_APPEARANCE_MAX_FRAMES) * 1000.0 / duration_ms as f64)
-        .min(f64::from(P4_APPEARANCE_FPS))
+    (f64::from(profile.max_frames) * 1000.0 / duration_ms as f64)
+        .min(ceiling)
         .max(0.01)
 }
 
+// Count each staged file once, including the manifest and any custom audio.
+fn p4_pack_fits_device_slot(assets: &[AppearanceAssetEntry]) -> Result<bool, String> {
+    let mut bytes = 0u64;
+    for asset in assets {
+        let len = std::fs::metadata(&asset.source_path)
+            .map_err(|error| format!("stat P4 ready asset failed {}: {error}", asset.source_path.display()))?
+            .len();
+        if asset.kind == "p4-h264" && len > u64::from(P4_CLIP_STREAM_MAX_BYTES) {
+            return Ok(false);
+        }
+        bytes = bytes.saturating_add(len);
+    }
+    Ok(bytes <= P4_RAW_PACK_BUDGET_BYTES)
+}
+
 fn p4_exported_stream(
+    profile: P4ReadyProfile,
     duration_ms: u64,
     frames: u32,
     stream_bytes: u32,
@@ -8975,7 +9205,7 @@ fn p4_exported_stream(
     let frame_count = u64::from(frames);
     let frame_duration_ms = duration_ms.max(1).div_ceil(frame_count);
     let fallback_fps =
-        ((1000 + frame_duration_ms / 2) / frame_duration_ms).clamp(1, u64::from(P4_APPEARANCE_FPS));
+        ((1000 + frame_duration_ms / 2) / frame_duration_ms).clamp(1, u64::from(profile.fps));
     Ok(P4ExportedStream {
         frames,
         stream_bytes,
@@ -8985,6 +9215,55 @@ fn p4_exported_stream(
         duration_ms: u32::try_from(duration_ms.max(1))
             .map_err(|_| "P4 video duration exceeds u32".to_string())?,
     })
+}
+
+fn p4_widescreen_probe_matches(output: &[u8]) -> bool {
+    String::from_utf8_lossy(output).lines().any(|line| {
+        let Some(dimensions) = line.strip_prefix("#dimensions 0:") else { return false };
+        let Some((width, height)) = dimensions.trim().split_once('x') else { return false };
+        width.parse() == Ok(P4_APPEARANCE_WIDTH)
+            && height.parse::<u32>().is_ok_and(|h| (1..=P4_WIDE_CODED_HEIGHT).contains(&h))
+    })
+}
+
+fn p4_pack_coded_height(
+    ffmpeg: &str,
+    families: &[serde_json::Value],
+    appearance_dir: &Path,
+    app_data_dir: &Path,
+    cached_wide_streams: &HashMap<PathBuf, u64>,
+) -> u32 {
+    let mut checked = HashSet::new();
+    let scale = format!(
+        "scale={P4_APPEARANCE_WIDTH}:{P4_APPEARANCE_HEIGHT}:force_original_aspect_ratio=decrease"
+    );
+    for family in families.iter().filter(|family| family["ok"] == true) {
+        let name = family["family"].as_str().unwrap_or("unknown");
+        let Some(path) = family_video_path(family, name, appearance_dir, app_data_dir) else {
+            continue;
+        };
+        if !path.is_file() || !checked.insert(path.clone()) {
+            continue;
+        }
+        if !cached_wide_streams.is_empty() {
+            let device_path = p4_file_sha256_hex(&path).and_then(|sha| p4_content_addressed_video_path(&sha));
+            if device_path.is_ok_and(|p| cached_wide_streams.contains_key(Path::new(&p))) {
+                continue;
+            }
+        }
+        // Ask the same scaler that exports the clip, so display rotation is
+        // applied before deciding how many lines the device needs to decode.
+        let probe = crate::command_for_host(ffmpeg)
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(path)
+            .args(["-map", "0:v:0", "-vf", &scale, "-an", "-frames:v", "1",
+                   "-c:v", "rawvideo", "-f", "framecrc", "pipe:1"])
+            .output();
+        if !probe.is_ok_and(|p| p.status.success() && p4_widescreen_probe_matches(&p.stdout)) {
+            return P4_APPEARANCE_HEIGHT;
+        }
+    }
+    if checked.is_empty() { P4_APPEARANCE_HEIGHT } else { P4_WIDE_CODED_HEIGHT }
 }
 
 fn build_p4_h264_ffmpeg_args(
@@ -9005,7 +9284,7 @@ fn build_p4_h264_ffmpeg_args(
         input.display().to_string(),
         "-vf".to_string(),
         format!(
-            "fps={sampling_fps:.6},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+            "fps={sampling_fps:.6},scale={width}:{P4_APPEARANCE_HEIGHT}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
         ),
         "-frames:v".to_string(),
         max_frames.to_string(),
@@ -9109,6 +9388,8 @@ fn p4_annex_b_nals(bytes: &[u8]) -> Vec<P4AnnexBNal> {
         .collect()
 }
 
+mod h264_geometry;
+
 fn parse_p4_h264_stream(bytes: &[u8], width: u32, height: u32) -> Result<P4H264Stream, String> {
     if width == 0 || height == 0 || width & 1 != 0 || height & 1 != 0 {
         return Err("P4 H.264 width and height must be positive even values".to_string());
@@ -9142,6 +9423,9 @@ fn parse_p4_h264_stream(bytes: &[u8], width: u32, height: u32) -> Result<P4H264S
                         "P4 H.264 stream must use Baseline profile at level 3.0 or lower"
                             .to_string(),
                     );
+                }
+                if h264_geometry::matches(sps, width, height) != Some(true) {
+                    return Err(format!("P4 H.264 SPS dimensions must match the {width}x{height} manifest"));
                 }
                 has_sps = true;
             }
@@ -9368,14 +9652,16 @@ fn collect_p4_asset_pack(
 }
 
 fn stage_p4_appearance_pack_with_exporter<F>(
+    profile: P4ReadyProfile,
+    coded_height: u32,
     families: &[serde_json::Value],
     appearance_dir: &Path,
     app_data_dir: &Path,
     staging_dir: &Path,
-    exporter: F,
+    mut exporter: F,
 ) -> Result<Vec<AppearanceAssetEntry>, String>
 where
-    F: Fn(&Path, &Path) -> Result<P4ExportedStream, String>,
+    F: FnMut(&Path, &Path) -> Result<P4ExportedStream, String>,
 {
     let frames_dir = staging_dir.join("p4").join("families");
     std::fs::create_dir_all(&frames_dir).map_err(|e| format!("创建 P4 帧目录失败: {}", e))?;
@@ -9456,8 +9742,8 @@ where
         staging_dir,
         &specs,
         P4_APPEARANCE_WIDTH,
-        P4_APPEARANCE_HEIGHT,
-        P4_APPEARANCE_FPS,
+        coded_height,
+        profile.fps,
     )
 }
 
@@ -9475,6 +9761,8 @@ fn export_p4_h264_stream(
     ffmpeg: &str,
     input: &Path,
     output: &Path,
+    profile: P4ReadyProfile,
+    coded_height: u32,
 ) -> Result<P4ExportedStream, String> {
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -9491,9 +9779,9 @@ fn export_p4_h264_stream(
         input,
         output,
         P4_APPEARANCE_WIDTH,
-        P4_APPEARANCE_HEIGHT,
-        p4_sampling_fps(duration_ms),
-        P4_APPEARANCE_MAX_FRAMES,
+        coded_height,
+        p4_sampling_fps(profile, duration_ms),
+        profile.max_frames,
         encoder,
     );
     let result = crate::command_for_host(ffmpeg)
@@ -9514,7 +9802,7 @@ fn export_p4_h264_stream(
     }
     let bytes = std::fs::read(output)
         .map_err(|e| format!("read P4 H.264 stream failed {}: {}", output.display(), e))?;
-    let stream = parse_p4_h264_stream(&bytes, P4_APPEARANCE_WIDTH, P4_APPEARANCE_HEIGHT)?;
+    let stream = parse_p4_h264_stream(&bytes, P4_APPEARANCE_WIDTH, coded_height)?;
     let decode = crate::command_for_host(ffmpeg)
         .args(["-v", "error", "-nostdin", "-f", "h264", "-i"])
         .arg(output)
@@ -9527,7 +9815,7 @@ fn export_p4_h264_stream(
             String::from_utf8_lossy(&decode.stderr).trim()
         ));
     }
-    p4_exported_stream(duration_ms, stream.frames, stream.stream_bytes)
+    p4_exported_stream(profile, duration_ms, stream.frames, stream.stream_bytes)
 }
 fn appearance_asset_chunk_delay(encoded_len: usize) -> Duration {
     let transfer_ms = ((encoded_len as u64) * 1000)
@@ -9803,7 +10091,7 @@ mod tests {
         let tmp=tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("done.mp4"),b"video").unwrap();
         let build=|family:serde_json::Value, name:&str| {
-            let assets=stage_p4_appearance_pack_with_exporter(&[family],tmp.path(),tmp.path(),&tmp.path().join(name),|_, output| {
+            let assets=stage_p4_appearance_pack_with_exporter(P4_LEGACY_READY_PROFILE, P4_APPEARANCE_HEIGHT,&[family],tmp.path(),tmp.path(),&tmp.path().join(name),|_, output| {
                 std::fs::write(output,b"stream").unwrap();
                 Ok(P4ExportedStream{frames:1,stream_bytes:6,fps:15,frame_duration_ms:67,duration_ms:67})
             }).unwrap();
@@ -11451,6 +11739,28 @@ manager.activate_memory_test_connection();
     }
 
     #[test]
+    fn p4_capacity_key_tracks_video_custom_audio_and_encoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tool = root.join("encoder");
+        std::fs::write(&tool, b"v1").unwrap();
+        std::fs::write(root.join("idle.mp4"), b"clip").unwrap();
+        let mut families = vec![serde_json::json!({"family":"idle","ok":true,"audioPath":"cue.wav"})];
+        let key = |items: &[serde_json::Value]| p4_capacity_key(tool.to_str().unwrap(), items, root, root).unwrap();
+        let silent = key(&families);
+        std::fs::write(root.join("cue.wav"), b"user audio").unwrap();
+        let with_audio = key(&families);
+        assert_ne!(silent, with_audio);
+        families[0]["audioSource"] = serde_json::json!("default");
+        assert_eq!(key(&families), silent);
+        std::fs::write(root.join("idle.mp4"), b"other clip").unwrap();
+        let changed = key(&families);
+        assert_ne!(changed, silent);
+        std::fs::write(&tool, b"v2").unwrap();
+        assert_ne!(key(&families), changed);
+    }
+
+    #[test]
     fn p4_family_file_stem_replaces_path_unsafe_chars() {
         assert_eq!(
             p4_safe_family_file_stem("working/../../bad name"),
@@ -11523,10 +11833,33 @@ manager.activate_memory_test_connection();
         );
         let temp = tempfile::tempdir().expect("create smoke output directory");
         let output = temp.path().join("platform.h264");
-        let exported = export_p4_h264_stream(&ffmpeg, &input, &output)
+        let exported = export_p4_h264_stream(
+            &ffmpeg,
+            &input,
+            &output,
+            P4_CUSTOM_READY_PROFILE,
+            P4_APPEARANCE_HEIGHT,
+        )
             .expect("platform H.264 output must survive P4 structural and decode validation");
         assert!(exported.frames > 0);
         assert!(exported.stream_bytes > 0);
+    }
+
+    #[test]
+    fn p4_compact_widescreen_keeps_original_scale_and_checks_content_height() {
+        for dimensions in ["640x360", "640x368"] {
+            assert!(p4_widescreen_probe_matches(format!("#dimensions 0: {dimensions}").as_bytes()));
+        }
+        for dimensions in ["640x369", "480x480", "270x480", "640x0", "640x", ""] {
+            assert!(!p4_widescreen_probe_matches(format!("#dimensions 0: {dimensions}").as_bytes()));
+        }
+        let args = build_p4_h264_ffmpeg_args(
+            Path::new("clip.mp4"), Path::new("clip.h264"), P4_APPEARANCE_WIDTH,
+            P4_WIDE_CODED_HEIGHT, 24.0, 320, crate::codex_import::PlatformH264Encoder::VideoToolbox,
+        );
+        assert!(args.iter().any(|arg| arg.contains(
+            "scale=640:480:force_original_aspect_ratio=decrease,pad=640:368:(ow-iw)/2:(oh-ih)/2:black"
+        )));
     }
 
     #[test]
@@ -11538,18 +11871,115 @@ manager.activate_memory_test_connection();
 
     #[test]
     fn p4_long_clips_sample_the_full_timeline_without_growing_the_pack() {
-        assert_eq!(p4_sampling_fps(1_000), f64::from(P4_APPEARANCE_FPS));
-        let full_speed_sampling_fps = p4_sampling_fps(15_000);
+        let builtin = P4_LEGACY_READY_PROFILE;
+        assert_eq!(p4_sampling_fps(builtin, 1_000), f64::from(P4_APPEARANCE_FPS));
+        let full_speed_sampling_fps = p4_sampling_fps(builtin, 15_000);
         assert_eq!(full_speed_sampling_fps, f64::from(P4_APPEARANCE_FPS));
-        let capped_sampling_fps = p4_sampling_fps(20_000);
+        let capped_sampling_fps = p4_sampling_fps(builtin, 20_000);
         assert!((capped_sampling_fps - 11.25).abs() < 0.000_001);
 
-        let exported = p4_exported_stream(15_000, 225, 750_000).unwrap();
+        let exported = p4_exported_stream(builtin, 15_000, 225, 750_000).unwrap();
         assert_eq!(exported.frames, P4_APPEARANCE_MAX_FRAMES);
         assert_eq!(exported.stream_bytes, 750_000);
         assert_eq!(exported.fps, 15);
         assert_eq!(exported.frame_duration_ms, 67);
         assert_eq!(exported.duration_ms, 15_000);
+    }
+
+    #[test]
+    fn custom_appearances_sample_at_24_fps_within_the_firmware_frame_catalog() {
+        let custom = P4_CUSTOM_READY_PROFILE;
+        assert_eq!(custom.id(), "v10-640x480-24fps-320f-h264-crf27");
+        // Provider clips are 24 fps and 5 s: sampled 1:1, 121 frames, no duplicate frames.
+        assert_eq!(p4_sampling_fps(custom, 5_040), 24.0);
+        // The 15 s ceiling still fits 320 frames at 21.3 fps; longer clips lower the rate.
+        assert!((p4_sampling_fps(custom, 15_000) - 320.0 / 15.0).abs() < 1e-9);
+        assert!((p4_sampling_fps(custom, 20_000) - 16.0).abs() < 1e-9);
+        // The 15 fps fallback rung never samples above its own ceiling.
+        assert_eq!(p4_sampling_fps(P4_LEGACY_READY_PROFILE, 5_040), 15.0);
+        // Custom packs remain compatible with the previous 320-frame catalog.
+        assert!(custom.max_frames <= 320);
+
+        let exported = p4_exported_stream(custom, 5_040, 121, 600_000).unwrap();
+        assert_eq!(exported.fps, 24);
+        assert_eq!(exported.frame_duration_ms, 42);
+        assert_eq!(exported.duration_ms, 5_040);
+    }
+
+    #[test]
+    fn profile_follows_the_appearance_directory_and_selects_the_factory_pack() {
+        for name in ["builtin-terrier", "terrier-clips"] {
+            let dir = Path::new("data").join("custom-appearances").join(name);
+            assert_eq!(P4ReadyProfile::for_appearance_dir(&dir), P4_BUILTIN_READY_PROFILE);
+            assert_eq!(
+                P4ReadyProfile::for_appearance_dir(&dir).id(),
+                "v11-640x480-24fps-384f-h264-crf28"
+            );
+        }
+        let custom = Path::new("data").join("custom-appearances").join("04d21795");
+        assert_eq!(P4ReadyProfile::for_appearance_dir(&custom), P4_CUSTOM_READY_PROFILE);
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = p4_ready_profile_root(temp.path(), P4_LEGACY_READY_PROFILE);
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(p4_existing_ready_profile(temp.path()), (legacy, P4_LEGACY_READY_PROFILE));
+        let current = p4_ready_profile_root(temp.path(), P4_CUSTOM_READY_PROFILE);
+        std::fs::create_dir(&current).unwrap();
+        assert_eq!(p4_existing_ready_profile(temp.path()), (current, P4_CUSTOM_READY_PROFILE));
+    }
+
+    #[test]
+    fn manifests_accept_the_encoding_rate_and_custom_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p4-ready").join("probe");
+        std::fs::create_dir_all(root.join("p4")).unwrap();
+        let manifest = |fps: u32| {
+            serde_json::json!({
+                "format": "p4-h264-v1", "codec": "h264", "container": "annex-b",
+                "width": 640, "height": 480, "fps": fps, "families": [],
+            })
+        };
+        for (profile, good, bad) in [
+            (P4_CUSTOM_READY_PROFILE, 24u32, 30u32),
+            (P4_LEGACY_READY_PROFILE, 15, 24),
+        ] {
+            std::fs::write(root.join("p4/manifest.json"), manifest(good).to_string()).unwrap();
+            assert!(p4_ready_manifest(&root, profile).is_ok());
+            std::fs::write(root.join("p4/manifest.json"), manifest(bad).to_string()).unwrap();
+            assert!(p4_ready_manifest(&root, profile).is_err());
+        }
+        std::fs::write(root.join("p4/manifest.json"), manifest(15).to_string()).unwrap();
+        assert!(p4_ready_manifest(&root, P4_CUSTOM_READY_PROFILE).is_ok());
+    }
+
+    #[test]
+    fn oversized_custom_packs_are_detected_before_device_transfer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = |name: &str, stream_len: usize, clips: usize| {
+            let root = tmp.path().join(name);
+            let families: Vec<_> = (0..clips)
+                .map(|i| serde_json::json!({"family": format!("f{i}"), "ok": true}))
+                .collect();
+            let appearance = tmp.path().join(format!("src-{name}"));
+            let data = tmp.path().join(format!("data-{name}"));
+            std::fs::create_dir_all(&appearance).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            for i in 0..clips {
+                std::fs::write(appearance.join(format!("f{i}.mp4")), format!("source-{i}")).unwrap();
+            }
+            let assets = stage_p4_appearance_pack_with_exporter(
+                P4_CUSTOM_READY_PROFILE, P4_APPEARANCE_HEIGHT, &families, &appearance, &data, &root,
+                |_, output| {
+                    std::fs::write(output, vec![7u8; stream_len]).unwrap();
+                    Ok(P4ExportedStream { frames: 120, stream_bytes: stream_len as u32, fps: 24, frame_duration_ms: 42, duration_ms: 5_040 })
+                },
+            ).unwrap();
+            assets
+        };
+        // 11 x 700 KB = 7.3 MiB: fits. 11 x 800 KB = 8.4 MiB: over the 8 MiB budget.
+        assert!(p4_pack_fits_device_slot(&build("small", 700_000, 11)).unwrap());
+        assert!(!p4_pack_fits_device_slot(&build("big", 800_000, 11)).unwrap());
+        // One clip above the firmware's 2 MiB cache slot is rejected on its own.
+        assert!(!p4_pack_fits_device_slot(&build("clip", 2 * 1024 * 1024 + 1, 1)).unwrap());
     }
 
     #[test]
@@ -11559,7 +11989,7 @@ manager.activate_memory_test_connection();
             .join("public")
             .join("terrier-clips");
         let prepared = inspect_prepared_p4_appearance(&appearance_dir).unwrap();
-        assert_eq!(prepared.profile, "v9-640x480-15fps-225f-h264-crf27");
+        assert_eq!(prepared.profile, "v11-640x480-24fps-384f-h264-crf28");
         assert_eq!(prepared.pack_id.len(), 64);
         assert_eq!(prepared.file_count, 17);
         assert!(prepared_p4_requires_system_cues(&appearance_dir).unwrap());
@@ -11574,16 +12004,18 @@ manager.activate_memory_test_connection();
             0, 0, 3, 0, 0x7a, 0x3c, 0x58, 0xba, 0x80, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0,
             1, 0x09, 0xf0, 0, 0, 0, 1, 0x65, 0x88, 0x84,
         ];
-        let parsed = parse_p4_h264_stream(&baseline, 640, 480).unwrap();
+        // 40 x 23 macroblocks, cropped by eight bottom rows.
+        let parsed = parse_p4_h264_stream(&baseline, 640, 360).unwrap();
         assert_eq!(parsed.frames, 1);
+        assert!(parse_p4_h264_stream(&baseline, 640, 368).is_err());
         let mut high_profile = baseline.clone();
         high_profile[5] = 100;
-        assert!(parse_p4_h264_stream(&high_profile, 640, 480)
+        assert!(parse_p4_h264_stream(&high_profile, 640, 360)
             .unwrap_err()
             .contains("Baseline profile"));
         let mut multi_slice = baseline;
         multi_slice.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
-        assert!(parse_p4_h264_stream(&multi_slice, 640, 480)
+        assert!(parse_p4_h264_stream(&multi_slice, 640, 360)
             .unwrap_err()
             .contains("exactly one slice"));
     }
@@ -11843,6 +12275,8 @@ manager.activate_memory_test_connection();
         ];
 
         let assets = stage_p4_appearance_pack_with_exporter(
+            P4_LEGACY_READY_PROFILE,
+            P4_APPEARANCE_HEIGHT,
             &families,
             &appearance_dir,
             &app_data_dir,
@@ -11898,6 +12332,8 @@ manager.activate_memory_test_connection();
         let export_count = std::cell::Cell::new(0u32);
 
         let assets = stage_p4_appearance_pack_with_exporter(
+            P4_LEGACY_READY_PROFILE,
+            P4_APPEARANCE_HEIGHT,
             &families,
             &appearance_dir,
             &app_data_dir,

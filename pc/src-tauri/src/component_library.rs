@@ -81,6 +81,8 @@ pub struct WasmPreview {
     canvas: Option<String>,
     host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    credentials: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio_sha256: Option<String>,
 }
 
@@ -657,6 +659,7 @@ fn entry_from_directory(path: &Path) -> Result<ComponentLibraryEntry, String> {
                 sha256: runtime["hachiWasm"].as_str()?.to_owned(),
                 canvas: runtime["hachiCanvas"].as_str().map(str::to_owned),
                 host: runtime["hachiHost"].as_str().map(str::to_owned),
+                credentials: runtime["hachiCredentials"].as_str().map(str::to_owned),
                 audio_sha256: runtime["hachiAudioSha256"].as_str().map(str::to_owned),
             })
         }),

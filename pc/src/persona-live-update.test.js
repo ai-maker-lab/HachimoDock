@@ -53,10 +53,11 @@ test("device context updates only the edited appearance and its immediate button
   let records = [{ id: "a", personaVoice: "old" }, { id: "b", personaVoice: "other" }];
   const target = { current: { appearance: records[0], boardDeviceId: "board" } };
   const handler = new Function("setAppearances", "realtimeTargetRef", "withAppearancePersona", `${body}; return onPersonaSaved;`)(fn => { records = fn(records); }, target, withAppearancePersona);
-  handler({ detail: { appearanceId: "a", personaVoice: "new" } });
-  assert.equal(records[0].personaVoice, "new"); assert.equal(records[1].personaVoice, "other");
-  assert.equal(target.current.appearance.personaVoice, "new");
-  handler({ detail: { appearanceId: "b", personaVoice: "other-new" } });
-  assert.equal(target.current.appearance.id, "a"); assert.equal(target.current.appearance.personaVoice, "new");
+  const saved = normalizePersonaVoice({ persona: { display_name: "花花" } });
+  handler({ detail: { appearanceId: "a", personaVoice: saved } });
+  assert.equal(records[0].name, "花花"); assert.equal(records[1].personaVoice, "other");
+  assert.equal(target.current.appearance.name, "花花");
+  handler({ detail: { appearanceId: "b", personaVoice: normalizePersonaVoice({ persona: { display_name: "小小" } }) } });
+  assert.equal(target.current.appearance.id, "a"); assert.equal(target.current.appearance.name, "花花");
   assert.equal(target.current.boardDeviceId, "board");
 });

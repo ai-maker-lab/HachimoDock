@@ -11,7 +11,7 @@ bool pet_p4_runtime_emit(const char *topic, const cJSON *payload, uint64_t view)
 bool pet_p4_miniapp_runtime_event_current(uint64_t view);
 #endif
 #if PET_P4_NOTIFY
-/* Both transports share the protocol's limiter and bubble writer. */
+/* Both transports share the protocol's limiter and component notice card. */
 const char *pet_p4_apply_component_notice(pet_p4_runtime_state_t *state,
                                           const cJSON *payload, uint64_t now);
 #endif

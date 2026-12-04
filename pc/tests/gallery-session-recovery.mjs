@@ -8,6 +8,8 @@ const project = fileURLToPath(new URL("../", import.meta.url));
 const bundle = await build({
   absWorkingDir: project, entryPoints:["tests/fixtures/gallery-session.jsx"],
   bundle:true, write:false, define:{"process.env.NODE_ENV":'"production"'},
+  // The fixture supplies fixed card geometry to measure lazy loading at a known viewport.
+  loader:{".css":"empty"},
   plugins:[{name:"isolated-gallery-data",setup(builder) {
     builder.onResolve({filter:/\.\/lib\/appearance-store\.js$/}, args => {
       if (args.importer.endsWith("/AppearanceGallery.jsx")) return {path:"rows", namespace:"fixture"};

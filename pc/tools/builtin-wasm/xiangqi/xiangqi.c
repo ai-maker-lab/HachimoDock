@@ -2,6 +2,11 @@
 #include "xiangqi_rules.h"
 #include "app_art.h"
 
+/* The layout grid uses two screen pixels per unit; assets are rasterized at native size. */
+static void layout_rect(int x, int y, int w, int h, int color) {
+    hachi_rect(x * 2, y * 2, w * 2, h * 2, color);
+}
+
 enum { EASY, HARD, LOCAL };
 enum { ACTIVE, MATE, BLOCKED, REPEAT, PERPETUAL, QUIET, RESIGNED };
 enum { IDLE, VALIDATE, ROOT, REPLIES };
@@ -27,7 +32,7 @@ static Choice choices[CHOICES];
 static int choice_count, reply_index, reply_value, best_value, searching_hint;
 static Move best_move;
 
-#define ART(name,x,y) hachi_sprite((x),(y),name##_w,name##_h,art_##name,sizeof(art_##name))
+#define ART(name,x,y) draw_##name((x)*2,(y)*2)
 #define HISTORY_INDEX(n) ((n)&(HISTORY-1))
 
 static int sx(int square) { return LEFT_EDGE+file_of(square)*DX; }
@@ -312,6 +317,7 @@ static void sidebar(int item) {
 }
 
 void hachi_init(void) {
+    hachi_canvas640();
     touch_x=-1000;
     if(restore_match()) {
         view=BOARD_VIEW;
@@ -325,6 +331,9 @@ void hachi_init(void) {
     }
 }
 void hachi_event(int event,int x,int y) {
+    if (event == HACHI_TOUCH_DOWN || event == HACHI_TOUCH_UP || event == HACHI_TOUCH_MOVE) {
+        x /= 2; y /= 2;
+    }
     if(event==HACHI_KEY_DOWN) {
         touch_x=-1000;
         if(view==MENU) {
@@ -394,12 +403,11 @@ static void draw_piece(int id,int x,int y) {
     }
 }
 static void border(int x,int y,int w,int h,int color) {
-    hachi_rect(x+3,y,w-6,1,color); hachi_rect(x+3,y+h-1,w-6,1,color);
-    hachi_rect(x,y+3,1,h-6,color); hachi_rect(x+w-1,y+3,1,h-6,color);
+    layout_rect(x+3,y,w-6,1,color); layout_rect(x+3,y+h-1,w-6,1,color);
+    layout_rect(x,y+3,1,h-6,color); layout_rect(x+w-1,y+3,1,h-6,color);
 }
 static void mark(int square,int color) { border(sx(square)-11,sy(square)-11,23,23,color); }
-static void draw(void) {
-    ART(board,0,0);
+static void draw_status(void) {
     if(mode==LOCAL) ART(local,240,57);
     else if(mode==HARD) ART(hard,240,57);
     else ART(easy,240,57);
@@ -424,6 +432,10 @@ static void draw(void) {
     else if(message_ms && message==MESSAGE_CONTINUE) ART(continued,240,116);
     else if(active_check) ART(check,240,116);
     else ART(move,240,116);
+}
+static void draw(void) {
+    ART(board,0,0);
+    if (view == BOARD_VIEW) draw_status();
     for(int id=1;id<=32;++id)
         if(board.pos[id]!=DEAD) draw_piece(id,sx(board.pos[id])-11,sy(board.pos[id])-10);
     if(last.from!=DEAD) {
@@ -438,8 +450,8 @@ static void draw(void) {
         if(!possible[i]) continue;
         if(board.board[i]) mark(i,0x4b8b70);
         else {
-            hachi_rect(sx(i)-3,sy(i)-2,7,5,0x71957c);
-            hachi_rect(sx(i)-2,sy(i)-3,5,7,0x4a7964);
+            layout_rect(sx(i)-3,sy(i)-2,7,5,0x71957c);
+            layout_rect(sx(i)-2,sy(i)-3,5,7,0x4a7964);
         }
     }
     if(has_hint) { mark(hint_move.from,0x397456); mark(hint_move.to,0x397456); }

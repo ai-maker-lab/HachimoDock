@@ -73,18 +73,20 @@ def test_factory_config_matches_desktop_export_contract_and_media():
     expected = {
         "width": "P4_APPEARANCE_WIDTH",
         "height": "P4_APPEARANCE_HEIGHT",
-        "fps": "P4_APPEARANCE_FPS",
-        "maxFrames": "P4_APPEARANCE_MAX_FRAMES",
-        "h264Crf": "P4_APPEARANCE_H264_CRF",
+        "codedHeight": "P4_WIDE_CODED_HEIGHT",
+        "h264Crf": "P4_BUILTIN_H264_CRF",
     }
     for key, constant in expected.items():
         match = re.search(rf"const {constant}: u32 = (\d+);", desktop)
         assert match, constant
         assert appearance[key] == int(match.group(1))
-    version = re.search(r"const P4_READY_PROFILE_VERSION: u32 = (\d+);", desktop)
-    assert version
+    profile = re.search(r"const P4_BUILTIN_READY_PROFILE: P4ReadyProfile = P4ReadyProfile \{([^}]+)", desktop)
+    assert profile
+    values = dict(re.findall(r"(version|fps|max_frames): (\d+)", profile.group(1)))
+    assert appearance["fps"] == int(values["fps"])
+    assert appearance["maxFrames"] == int(values["max_frames"])
     assert appearance["readyProfile"] == (
-        f"v{version.group(1)}-{appearance['width']}x{appearance['height']}-"
+        f"v{values['version']}-{appearance['width']}x{appearance['height']}-"
         f"{appearance['fps']}fps-{appearance['maxFrames']}f-h264-crf{appearance['h264Crf']}"
     )
     assert re.fullmatch(r"[0-9a-f]{64}", appearance["packId"])
@@ -121,7 +123,8 @@ def test_factory_reuses_the_desktop_bundled_p4_ready_pack(tmp_path):
     assert ready_metadata["packId"] == appearance["packId"]
     for family in ready_manifest["families"]:
         assert 0 < family["frames"] <= appearance["maxFrames"]
-        assert 0 < family["fps"] <= appearance["fps"]
+        assert family["fps"] == appearance["fps"] == 24
+        assert family["frames"] == round(source_durations[family["family"]] * 24 / 1000)
         assert family["frameDurationMs"] > 0
         playback_ms = family["frames"] * family["frameDurationMs"]
         source_ms = source_durations[family["family"]]
@@ -129,7 +132,7 @@ def test_factory_reuses_the_desktop_bundled_p4_ready_pack(tmp_path):
         assert playback_ms - source_ms < family["frames"]
         stream_path = ready_root / family["path"]
         frames, stream_bytes = factory.parse_p4_h264_stream(
-            stream_path.read_bytes(), appearance["width"], appearance["height"]
+            stream_path.read_bytes(), appearance["width"], appearance["codedHeight"]
         )
         assert frames == family["frames"]
         assert stream_bytes == family["streamBytes"]

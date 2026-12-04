@@ -1,4 +1,4 @@
-/* Private default-off aligned word IO. Native/physical acceptance separate.
+/* Aligned 8-pixel kernel for the PPA packed layout.
  * A complete 8Y/4chroma block and nonoverlapping writable12byte target are
  * native caller-owned. Failed pointer/alignment check performs NO write.
  * Ordinary memcpy preserves effective-type rules; no uint32 pointer punning. */
@@ -9,9 +9,11 @@
 #ifndef PET_P4_H264_PACK_WORD_IO
 #define PET_P4_H264_PACK_WORD_IO 0
 #endif
-static inline __attribute__((always_inline)) bool pet_h264_pack8_word_io(
-  uint8_t *target,const uint8_t *y,const uint8_t *chroma){
-  if(!target||!y||!chroma||(((uintptr_t)target|(uintptr_t)y|(uintptr_t)chroma)&3U))return false;
+static inline bool pet_h264_pack_row_is_aligned(
+  const uint8_t *target, const uint8_t *y, const uint8_t *chroma) {
+  return target && y && chroma && !(((uintptr_t)target | (uintptr_t)y | (uintptr_t)chroma) & 3U);
+}
+static inline void pet_h264_pack8_aligned(uint8_t *target, const uint8_t *y, const uint8_t *chroma) {
 #if defined(__GNUC__) || defined(__clang__)
   uint8_t *at=__builtin_assume_aligned(target,4);
   const uint8_t *ay=__builtin_assume_aligned(y,4),*ac=__builtin_assume_aligned(chroma,4);
@@ -24,5 +26,9 @@ static inline __attribute__((always_inline)) bool pet_h264_pack8_word_io(
   uint32_t second=(y_lo>>16)|(uv&UINT32_C(0xff0000))|((y_hi&UINT32_C(0xff))<<24);
   uint32_t third=((y_hi>>8)&UINT32_C(0xff))|((uv>>16)&UINT32_C(0xff00))|(y_hi&UINT32_C(0xffff0000));
   memcpy(at,&first,4);memcpy(at+4,&second,4);memcpy(at+8,&third,4);
+}
+static inline bool pet_h264_pack8_word_io(uint8_t *target, const uint8_t *y, const uint8_t *chroma) {
+  if (!pet_h264_pack_row_is_aligned(target, y, chroma)) return false;
+  pet_h264_pack8_aligned(target, y, chroma);
   return true;
 }

@@ -26,7 +26,7 @@ void hachi_event(int type, int x, int y) {
 
 void hachi_frame(int elapsed) {
     (void)elapsed;
-    static const unsigned widths[] = {160, 240, 320, 160, 320, 240};
+    static const unsigned widths[] = {640, 240, 320, 640, 320, 160};
     const unsigned width = widths[frame % 6];
     const bool roll = frame++ % 6 >= 3;
     scene.terrain.sin_roll_q12 = roll ? 2048 : 0;

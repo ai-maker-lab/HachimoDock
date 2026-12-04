@@ -101,6 +101,15 @@ def test_startup_precedes_input_audio_render_and_has_no_runtime_effects():
     for call in ('pet_p4_input_init()', 'pet_p4_audio_init(', 'pet_p4_renderer_render('):
         assert at<text.index(call)
     implementation=(ROOT/'main/pet_p4_font_bitmap.c').read_text()
+    # Only the predictive Pico decoder needs temporary PSRAM during boot.
+    start = implementation.index('static bool prepare_bitmap_after_columns(void) {')
+    end = implementation.index('\n}', start)
+    decoder = implementation[start:end]
+    assert 'MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT' in decoder
+    assert decoder.count('heap_caps_malloc(') == 1
+    assert decoder.index('if (!scratch) return false;') < decoder.index('pet_font_decode_predictive(')
+    assert decoder.index('pet_font_decode_predictive(') < decoder.index('heap_caps_free(scratch)') < decoder.index('if (!ok) return false;')
+    implementation = implementation[:start] + implementation[end:]
     for forbidden in ('malloc(', 'calloc(', 'fopen(', 'xTaskCreate', 'vTaskDelay', 'audio_', 'owner_open'):
         assert forbidden not in implementation
     assert 'static EXT_RAM_BSS_ATTR tinfl_decompressor inflater;' in implementation

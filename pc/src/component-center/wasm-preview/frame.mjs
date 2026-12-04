@@ -1,3 +1,4 @@
+import {deviceFaces, glyphLevel} from "./device-faces.mjs";
 // RGB565 and glyph placement match hachi_runtime.c and pet_p4_wasm_text.h.
 export function rgb565(rgb) {
   return ((rgb >>> 8) & 0xf800) | ((rgb >>> 5) & 0x7e0) | ((rgb >>> 3) & 31);
@@ -5,14 +6,7 @@ export function rgb565(rgb) {
 
 export function createWasmFrameRenderer(fonts) {
   const surfaces = new WeakMap();
-  const [font16, font32] = fonts.map(font => {
-    const lookup = new Uint16Array(65536);
-    for (const [start, length, first, sparse] of font.mappings) {
-      if (sparse) sparse.forEach((offset, i) => { lookup[start + offset] = first + i; });
-      else for (let i = 0; i < length; i++) lookup[start + i] = first + i;
-    }
-    return { ...font, lookup, bitmap: Uint8Array.from(atob(font.bitmap), c => c.charCodeAt(0)) };
-  });
+  const faces = deviceFaces(fonts);
 
   function blend(background, foreground, alpha) {
     const inverse = 15 - alpha;
@@ -31,30 +25,17 @@ export function createWasmFrameRenderer(fonts) {
     for (let i = 0; i < characters.length && pen < width; i++) {
       const cp = characters[i];
       if (cp === 0xfe0f || cp === 0x200d) continue;
-      const id = font16.lookup[cp];
-      const next = font16.lookup[characters[i + 1]];
-      const { kerning } = font16;
-      const l = kerning.left[id], r = kerning.right[next];
-      const kern = l && r ? kerning.values[(l - 1) * kerning.columns + r - 1] * kerning.scale >> 4 : 0;
-      const base = id ? font16.glyphs[id] : null;
-      const advance = base ? ((base[1] + kern + 8) >> 4) || base[2] : cp >= 0x2300 ? 16 : 10;
+      const advance = faces.advance(cp, characters[i+1]);
       if (!advance) continue;
-      const nativeId = text.px >= 24 ? font32.lookup[cp] : 0;
-      const font = nativeId ? font32 : font16;
-      const glyph = font.glyphs[nativeId || id || font16.lookup[63]];
-      const scale = text.px / (nativeId ? 32 : 16);
+      const {font, glyph, em} = faces.ink(cp, text.px);
+      const scale = text.px / em;
       const left = f(pen + glyph[4] * scale);
-      const [at, , w, h, , dy] = glyph;
+      const [, , w, h, , dy] = glyph;
       const top = f(text.y + (font.baseline - h - dy) * scale);
       pen = f(pen + advance * advanceScale);
       if (!w || !h) continue;
       const inverse = f(1 / scale);
-      const sample = (x, y) => {
-        if (x < 0 || y < 0 || x >= w || y >= h) return 0;
-        const bit = (y * w + x) * font.bpp;
-        const mask = (1 << font.bpp) - 1;
-        return ((font.bitmap[at + (bit >>> 3)] >>> (8 - font.bpp - (bit & 7))) & mask) * (255 / mask);
-      };
+      const sample = (x,y) => glyphLevel(font, glyph, x, y);
       const samplePosition = (pixel, edge) => f(f(f(pixel + 0.5 - edge) * inverse) - 0.5);
       const mix = (a, b, weight) => f(f(a * f(1 - weight)) + f(b * weight));
       const x0 = Math.max(0, Math.floor(left) - 1), x1 = Math.min(width, Math.ceil(left + w * scale) + 1);
@@ -76,17 +57,15 @@ export function createWasmFrameRenderer(fonts) {
   }
 
   return (canvas, { width, height, pixels, texts, frame, init, runs }) => {
-    if (canvas.width !== width) canvas.width = width;
-    if (canvas.height !== height) canvas.height = height;
+    if (width !== 640 || height !== 480) throw new Error("组件画布必须为 640×480");
     const ctx = canvas.getContext("2d", { alpha: false });
     let surface = surfaces.get(canvas);
     if (init || surface?.image.width !== width || surface.image.height !== height) {
-      surface = { image: ctx.createImageData(width, height), buffer: new Uint16Array(width * height),
-        alternate: width === 320 ? new Uint16Array(width * height) : null };
+      surface = { image: ctx.createImageData(width, height), buffer: new Uint16Array(width * height) };
       surfaces.set(canvas, surface);
     }
     const { buffer, image } = surface;
-    if (frame && width === 640) buffer.fill(0);
+    if (frame) buffer.fill(0);
     if (runs) {
       let at = 0;
       if (runs.length % 2) throw new Error("无效原生画面");
@@ -109,6 +88,8 @@ export function createWasmFrameRenderer(fonts) {
       }
     }
     if (!frame) return;
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     for (const text of texts) drawText(buffer, width, height, text);
     for (let i = 0; i < buffer.length; i++) {
       const word = buffer[i], r = word >>> 11, g = (word >>> 5) & 63, b = word & 31;
@@ -119,9 +100,5 @@ export function createWasmFrameRenderer(fonts) {
       image.data[at + 3] = 255;
     }
     ctx.putImageData(image, 0, 0);
-    if (surface.alternate) {
-      surface.buffer = surface.alternate;
-      surface.alternate = buffer;
-    }
   };
 }

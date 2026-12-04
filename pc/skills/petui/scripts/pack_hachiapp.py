@@ -40,11 +40,13 @@ def validate_cover(data):
     raise ValueError("封面 PNG 数据损坏")
 
 
-def publication_cover(data):
+def publication_cover(data, *, allow_legacy_size=False):
     """Decode the bounded PNG on a light backdrop, including palette transparency."""
     from io import BytesIO
     from PIL import Image
     validate_cover(data)
+    if not allow_legacy_size and struct.unpack_from(">II", data, 16) != (640, 480):
+        raise ValueError("请从组件原生画面导出 640×480 PNG 封面")
     try:
         with Image.open(BytesIO(data)) as image:
             rgba = image.convert("RGBA")
@@ -144,14 +146,16 @@ RENDER_PROFILES = {
     b"scene_draw": ("hachiScene", "widgetWasmScene", "mirui-scene-v1"),
 }
 AUDIO_ASSET = "assets/speech.hab"
+VAULT_PROFILE = "component-vault-v1"
+VAULT_IMPORTS = {b"credential_write", b"credential_read", b"credential_erase"}
 NETWORK_IMPORTS = {b"service_submit", b"service_poll", b"service_read", b"service_release"}
 HOST_IMPORTS = {b"clock_read", b"uv_read", b"random_u32"}
-WASM_IMPORTS = HOST_IMPORTS | NETWORK_IMPORTS | RENDER_PROFILES.keys() | {
+WASM_IMPORTS = HOST_IMPORTS | VAULT_IMPORTS | NETWORK_IMPORTS | RENDER_PROFILES.keys() | {
     b"canvas640", b"text", b"rect", b"blit", b"sprite", b"tone", b"sample", b"load", b"save", b"media_cmd",
 }
 
 
-def wasm_profile(module, include_network=False, *, include_render=False, component_id=None):
+def wasm_profile(module, include_network=False, *, include_render=False, include_vault=False, component_id=None):
     """Return the profiles selected by imports."""
     if not 8 <= len(module) <= MAX_WASM_BYTES or not module.startswith(b"\0asm\x01\0\0\0"):
         raise ValueError("WASM 模块格式不正确或超过 192 KiB")
@@ -181,6 +185,26 @@ def wasm_profile(module, include_network=False, *, include_render=False, compone
         at += length
         return module[start:at]
 
+    type_section = None
+
+    def check_vault_type(index, function):
+        nonlocal at
+        resume = at
+        if type_section is None:
+            raise ValueError("WASM 凭据接口缺少类型声明")
+        at, limit = type_section
+        if index >= u32(limit):
+            raise ValueError("WASM 凭据接口类型索引无效")
+        for _ in range(index + 1):
+            if at >= limit or module[at] != 0x60:
+                raise ValueError("WASM 凭据接口函数类型无效")
+            at += 1
+            params, results = name(limit), name(limit)
+        at = resume
+        count = 1 if function == b"credential_erase" else 3
+        if params != b"\x7f" * count or results != b"\x7f":
+            raise ValueError("WASM 凭据接口签名不匹配")
+
     imports = set()
     saw_imports = saw_memory = False
     while at < len(module):
@@ -190,6 +214,8 @@ def wasm_profile(module, include_network=False, *, include_render=False, compone
         end = at + length
         if kind == 8 or end > len(module):
             raise ValueError("WASM 区段无效或含有 start")
+        if kind == 1:
+            type_section = (at, end)
         if kind == 2:
             count = u32(end)
             if saw_imports or count > len(WASM_IMPORTS):
@@ -201,7 +227,9 @@ def wasm_profile(module, include_network=False, *, include_render=False, compone
                     raise ValueError("WASM 导入了未开放或重复的宿主接口")
                 imports.add(function)
                 at += 1
-                u32(end)
+                type_index = u32(end)
+                if function in VAULT_IMPORTS:
+                    check_vault_type(type_index, function)
             if at != end:
                 raise ValueError("WASM 导入区段长度无效")
         if kind == 5:
@@ -209,11 +237,13 @@ def wasm_profile(module, include_network=False, *, include_render=False, compone
                 raise ValueError("WASM 必须使用固定的两页或四页内存")
             saw_memory = True
         at = end
-    if not saw_memory or (imports & ({b"text"} | RENDER_PROFILES.keys()) and b"canvas640" not in imports):
+    if b"canvas640" not in imports:
+        raise ValueError("组件必须使用 640×480 原生画布，请调整布局与触点，在 hachi_init 中调用 hachi_canvas640() 后重新构建")
+    if not saw_memory:
         raise ValueError("WASM 缺少固定内存或原生画布声明")
     if component_id is not None and b"media_cmd" in imports and component_id != "city-radio":
         raise ValueError("media_cmd 仅用于旧电台兼容")
-    canvas = CANVAS_PROFILE if b"canvas640" in imports else None
+    canvas = CANVAS_PROFILE
     services = HOST_PROFILE if imports & HOST_IMPORTS else None
     audio = AUDIO_PROFILE if b"sample" in imports else None
     profiles = (canvas, services, audio)
@@ -221,7 +251,100 @@ def wasm_profile(module, include_network=False, *, include_render=False, compone
         profiles += (bool(imports & NETWORK_IMPORTS),)
     if include_render:
         profiles += ({key: version for name, (key, _, version) in RENDER_PROFILES.items() if name in imports},)
+    if include_vault:
+        profiles += (bool(imports & VAULT_IMPORTS),)
     return profiles
+
+
+def vault_form_fields(runtime):
+    return runtime.get("form", {}).get("fields", [])
+
+
+def vault_text_limit(runtime, name):
+    maximum = 127 if runtime.get("quota") == "p4-quota-v3" else 63
+    return min([maximum] + [f["max_bytes"] for f in vault_form_fields(runtime)
+                            if name in (f.get("var"), f.get("draft_var")) and "max_bytes" in f])
+
+
+def vault_private_vars(runtime):
+    names = {r["credential"]["var"] for r in runtime.get("transitions", [])
+             if isinstance(r.get("credential"), dict) and isinstance(r["credential"].get("var"), str)}
+    for field in vault_form_fields(runtime):
+        pair = {field.get("var"), field.get("draft_var")}
+        if names & pair:
+            names.update(pair - {None})
+    return names
+
+
+def validate_vault(runtime, uses_vault=None):
+    try:
+        _validate_vault(runtime, uses_vault)
+    except (AttributeError, TypeError, KeyError) as exc:
+        raise ValueError("凭据动作引用的组件声明无效") from exc
+
+
+def _validate_vault(runtime, uses_vault):
+    declared = "hachiCredentials" in runtime
+    if declared and runtime["hachiCredentials"] != VAULT_PROFILE:
+        raise ValueError("hachiCredentials 必须是 component-vault-v1")
+    if uses_vault is not None and uses_vault != declared:
+        raise ValueError("WASM 凭据接口与 hachiCredentials 声明不匹配")
+    rules = runtime.get("transitions", [])
+    ticks = runtime.get("tick", [])
+    if not isinstance(rules, list) or not isinstance(ticks, list):
+        raise ValueError("transitions 和 tick 必须是数组")
+    rules = [r for r in rules if isinstance(r, dict)]
+    ticks = [t for t in ticks if isinstance(t, dict)]
+    branches = [b for b in [*(r.get("else") for r in rules), *ticks, *(t.get("then") for t in ticks)] if isinstance(b, dict)]
+    if any("credential" in b for b in branches):
+        raise ValueError("credential 只能用于主 transition")
+    if not any("credential" in r for r in rules):
+        return
+    if not declared or uses_vault is not None or "hachiWasm" in runtime:
+        raise ValueError("credential 动作需要声明式组件声明 hachiCredentials")
+    owned = runtime.get("ownership")
+    host = runtime.get("host") is True
+
+    form = runtime.get("form", {})
+    reserved = {form.get("focus_var"), form.get("active_var"), *runtime.get("program", {}).get("outputs", [])}
+    reserved.update(v for k, v in form.get("keyboard", {}).items() if k.endswith("_var"))
+    reserved.update(n.get("count_var") for n in runtime.get("surface", {}).get("elements", []) if n.get("type") == "longtext")
+    for field in vault_form_fields(runtime):
+        if field.get("kind") != "text":
+            reserved.update((field.get("var"), field.get("draft_var")))
+
+    def variable(key, kind):
+        if (not isinstance(key, str) or key in reserved or runtime.get("vars", {}).get(key, {}).get("type") != kind
+                or host and (owned is None or key in owned.get("host", []))):
+            raise ValueError("credential 必须引用本地变量")
+
+    for rule in rules:
+        if "credential" not in rule:
+            continue
+        action = rule["credential"]
+        on = rule.get("on", "")
+        if (host and (owned is None or on.startswith("host."))
+                or any(k in runtime for k in ("local", "instrument", "media"))
+                or runtime.get("scene", {}).get("engine") in ("p4-side-scene-v1", "p4-touch-slice-v1")
+                or on in ("tab.next", "tab.prev") or on in form.get("actions", {}).values()
+                or on in runtime.get("program", {}).get("actions", {})):
+            raise ValueError("credential 需要设备本地动作")
+        op = action.get("op") if isinstance(action, dict) else None
+        if op not in ("write", "read", "erase") or set(action) != ({"op", "slot", "result"} if op == "erase" else {"op", "slot", "result", "var"}):
+            raise ValueError("credential 操作或字段无效")
+        if type(action["slot"]) is not int or not 0 <= action["slot"] < 8:
+            raise ValueError("credential.slot 必须是 0–7 的整数")
+        variable(action["result"], "int")
+        if op != "erase":
+            variable(action["var"], "string")
+        maximum = vault_text_limit(runtime, action["var"]) if op == "read" else 0
+        limits = runtime.get("limits", {}).get(action["result"], [-10**9, 10**9])
+        if not isinstance(limits, list) or len(limits) != 2 or not all(type(v) is int for v in limits) or limits[0] > -3 or limits[1] < maximum:
+            raise ValueError("credential.result 的 limits 无法容纳返回值")
+    for key in vault_private_vars(runtime):
+        if (runtime["vars"][key].get("init", "") != "" or key in runtime.get("persist", {}).get("vars", [])
+                or any(isinstance(r.get("set"), dict) and r["set"].get(key, "") != "" for r in rules + branches)):
+            raise ValueError("凭据字符串须为空初值，不可写入非空字面值或加入 persist.vars")
 
 
 def validate_audio_ownership(runtime):
@@ -336,8 +459,9 @@ def write_package(destination, files, module=None, *, require_cover=True, device
             f"runtime/widget.json.transitions[{index}].from 必须是已声明的状态或 '*'"
         )
     if module is not None:
-        canvas, services, audio, network, render = wasm_profile(
-            module, include_network=True, include_render=True, component_id=component_id)
+        canvas, services, audio, network, render, vault = wasm_profile(
+            module, include_network=True, include_render=True, include_vault=True, component_id=component_id)
+        validate_vault(widget, vault)
         if network:
             from component_network import validate as validate_network
             validate_network(widget.get("hachiNetwork"))
@@ -365,6 +489,8 @@ def write_package(destination, files, module=None, *, require_cover=True, device
     elif AUDIO_ASSET in files or any(key in widget for key in ("hachiWasm", "hachiCanvas", "hachiHost", "hachiAudio", "hachiAudioSha256", "hachiNetwork")) or any(
             key in widget for key, _, _ in RENDER_PROFILES.values()):
         raise ValueError("声明了 WASM 但包内缺少 runtime/app.wasm")
+    if module is None:
+        validate_vault(widget)
     dashboard = initial_host_dashboard(widget)
     if dashboard is not None:
         preview = json.loads(files.get("negative-screen.json", b"{}"))

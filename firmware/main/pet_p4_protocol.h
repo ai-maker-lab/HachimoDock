@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "pet_p4_stats.h"
+#include "pet_p4_component_card.h"
 #include "pet_p4_assets.h"
 #include "pet_p4_slice_core.h"
 #include "pet_p4_query_reply.h"
@@ -88,6 +89,7 @@ typedef struct {
   char active_agent[PET_P4_AGENT_MAX];
   char current_state[PET_P4_STATE_MAX];
   char current_event[PET_P4_STATE_MAX];
+  pet_component_card_t component_card;
   char current_title[PET_P4_TITLE_MAX];
   char current_speech[PET_P4_SPEECH_MAX];
   char current_status[PET_P4_STATE_MAX];

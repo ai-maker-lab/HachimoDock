@@ -251,7 +251,11 @@ def test_actual_render_entry_keeps_polling_and_blocks_main_decoder_on_errors(tmp
 #define ESP_LOGD(...) ((void)0)
 #define ESP_RETURN_ON_ERROR(e,tag,message) do{int err=(e);if(err)return err;}while(0)
 typedef int esp_err_t;
-typedef struct{unsigned session_queue_count;bool lan_client_connected;}pet_p4_runtime_state_t;
+#include "pet_p4_component_card.h"
+static bool g_last_component_card_visible;
+#define pet_p4_envelope_allowed(...) true
+#define draw_component_card(...) ((void)0)
+typedef struct{pet_component_card_t component_card;unsigned session_queue_count;bool lan_client_connected;}pet_p4_runtime_state_t;
 #include "pet_p4_logical_retention.h"
 #define pet_p4_state_usb_client_connected(...) false
 typedef struct{const char *page;bool realtime_conversation,component_loading,show_voice_overlay,show_bubble,compact_bubble;}pet_p4_view_model_t;
@@ -280,6 +284,8 @@ static unsigned elapsed_us_clamped(int64_t a,int64_t b){return b-a;}
 #define instrument_release(...) ((void)0)
 #define render_component_center_page(...) ((void)0)
 #define render_touch_test_page(...) ((void)0)
+#define component_font_begin() ((void)0)
+static bool g_component_font_active;
 #define render_miniapp_page(...) ((void)0)
 static bool render_asset_pet_frame(const pet_p4_runtime_state_t*s,const pet_p4_view_model_t*v,uint64_t n,int*frame,bool*tail){(void)s;(void)v;(void)n;(void)tail;assert(worker_idle);*frame=decoder_starts++;return true;}
 static void pet_p4_behavior_presented_video_frame(int*behavior,int frame,uint64_t ms){(void)ms;assert(behavior==&g_behavior&&frame>=0&&!lcd_fail);frames_presented++;}

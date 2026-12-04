@@ -28,8 +28,20 @@ fn p4_news_reading_audio_hardware(){
     eprintln!("Current appearance resource identity: {active:?}");
     let mut selected=None;
     for id in ["builtin-terrier","codex-apex-nessie"]{
-        let manifest=if id=="builtin-terrier"{let factory:Value=serde_json::from_str(include_str!("../../../../firmware/factory-config.json")).unwrap();json!({"packId":factory["appearance"]["packId"]})}else{let p=config.join("custom-appearances").join(id).join("p4-ready/v9-640x480-15fps-225f-h264-crf27/p4/manifest.json");match std::fs::read(p){Ok(raw)=>serde_json::from_slice(&raw).unwrap(),Err(_)=>continue}};
-        if manifest["packId"]==active.pack_id{selected=Some(id);break;}
+        let pack_id = if id == "builtin-terrier" {
+            let factory: Value = serde_json::from_str(include_str!("../../../../firmware/factory-config.json")).unwrap();
+            factory["appearance"]["packId"].as_str().unwrap().to_owned()
+        } else {
+            let directory = config.join("custom-appearances").join(id);
+            match prepared_p4_pack_identity(&directory) {
+                Ok(pack_id) => pack_id,
+                Err(_) => continue,
+            }
+        };
+        if pack_id == active.pack_id {
+            selected = Some(id);
+            break;
+        }
     }
     // A replacement board may retain an older version of the same pet. An
     // explicit human confirmation is accepted only for that exact observed

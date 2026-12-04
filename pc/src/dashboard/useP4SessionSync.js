@@ -18,8 +18,8 @@ import {
 import {
   buildP4DeviceSessionTransportPayload,
   enqueueP4SessionBinding,
+  filterDismissedP4Sessions,
   p4SessionDisplayTitle,
-  p4SessionActivitySignature,
 } from "../lib/p4-session-service.js";
 
 export const P4_MANUAL_SESSION_TIMEOUT_MS = 5 * 60_000;
@@ -118,7 +118,7 @@ export function useP4SessionSync({
   sessions,
   routingSessions,
   sessionsLoaded,
-  dismissedSessions,
+  clearedAt,
   onDismissSessions,
   formatSessionOption,
   push,
@@ -145,22 +145,26 @@ export function useP4SessionSync({
   }, [bindingScope]);
   const sessionId = selection.sessionId;
 
-  const visibleSessions = useMemo(() => (
-    (Array.isArray(sessions) ? sessions : []).filter((session) => {
-      const id = normalizeText(session?.id);
-      return !id || dismissedSessions?.[id] !== p4SessionActivitySignature(session);
-    })
-  ), [dismissedSessions, sessions]);
+  const visibleSessions = useMemo(
+    () => filterDismissedP4Sessions(sessions, clearedAt),
+    [clearedAt, sessions],
+  );
+  const eligibleRoutingSessions = useMemo(
+    () => filterDismissedP4Sessions(routingSessions, clearedAt),
+    [clearedAt, routingSessions],
+  );
   const selectableSessions = useMemo(
     () => displayEnabled ? visibleSessions : [],
     [displayEnabled, visibleSessions],
   );
   const switchCandidates = selectableSessions;
   const explicitDshSessionRequired = agentId === "deepseek-harness" && (!sessionId || sessionId === "auto");
-  const autoRoutingSession = explicitDshSessionRequired ? null : selectableSessions[0] || routingSessions?.[0] || sessions?.[0];
+  const autoRoutingSession = explicitDshSessionRequired
+    ? null
+    : selectableSessions[0] || eligibleRoutingSessions[0] || visibleSessions[0];
   const selectedRoutingSession = (sessionId === "auto"
     ? autoRoutingSession
-    : (routingSessions || []).find(
+    : eligibleRoutingSessions.find(
       (session) => normalizeText(session?.id) === normalizeText(sessionId),
     )) || null;
   const selectedVisibleSession = sessionId === "auto"
@@ -385,13 +389,9 @@ export function useP4SessionSync({
         if (payload.agentId && payload.agentId !== agentId) return;
         const action = normalizeText(payload.action);
         if (action === "session_clear") {
-          const dismissed = {};
-          for (const session of sessions || []) {
-            const id = normalizeText(session?.id);
-            if (id) dismissed[id] = p4SessionActivitySignature(session);
-          }
           pendingNoticeRef.current = null;
-          onDismissSessions?.(dismissed);
+          onDismissSessions?.(Date.now());
+          onSessionChange("auto");
           push?.({
             tone: "success",
             title: "主页会话已清空",
@@ -480,7 +480,6 @@ export function useP4SessionSync({
     onSessionChange,
     push,
     sessionId,
-    sessions,
     sessionsLoaded,
     switchCandidates,
   ]);

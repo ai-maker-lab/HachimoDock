@@ -12,6 +12,8 @@ extern "C" {
 #if BSP_LCD_PANEL_AUTO
 /* A positive ID selects NV3049. Every other result leaves legacy display available. */
 bool pet_p4_touch_try_nv3049(void);
+/* Independent touch probe after NV3049 display wake; not a panel identity. */
+bool pet_p4_touch_try_cst3530(void);
 /* Startup only, before touch_init. True is a positive BOE ST7102 module
  * clue. Both probes can return true; the first verified touch owns polling. */
 bool pet_p4_touch_try_st7123(void);
@@ -22,7 +24,7 @@ const char *pet_p4_touch_controller(void);
 typedef struct {
   const char *stage;
   int error, address, primary_error, backup_error;
-  int probe_15, probe_38, probe_10, probe_18;
+  int probe_15, probe_38, probe_10, probe_18, probe_58, probe_1a;
   int chip_id, vendor_id;
   unsigned int samples, contacts, poll_errors, consecutive_errors;
   int panel_x, panel_y, ui_x, ui_y;

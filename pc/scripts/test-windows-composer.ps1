@@ -90,6 +90,8 @@ public static class CodexVoiceNative {
 // Stands in for the native COM UIA entry point. The production WorkBuddy path
 // must never touch System.Windows.Automation.AutomationElement.
 public static class WorkBuddyUia {
+  public static bool SharedComposer;
+  public static bool ShareComposer(object editor, object button, string marker) { return SharedComposer; }
   public static object Focused;
   public static object Root;
   public static int RootReads;
@@ -98,7 +100,8 @@ public static class WorkBuddyUia {
   public static object[] FocusedAncestors(System.IntPtr window) { return new object[] { Focused }; }
   public static object[] FindEditable(System.IntPtr window, int budgetMs, int cap) { return new object[0]; }
   public static string DiagnosticSummary() { return "fixture"; }
-  public static object[] FindBounded(System.IntPtr window, bool rawView, int budgetMs, int maxNodes) { return new object[0]; }
+  public static object[] Buttons = new object[0];
+  public static object[] FindBounded(System.IntPtr window, bool rawView, int budgetMs, int maxNodes) { return Buttons; }
   public static object[] FindAtPoints(System.IntPtr window, double[] xRatios, double[] yRatios, int budgetMs) { return new object[0]; }
 }
 '@
@@ -380,6 +383,35 @@ $exact = "  user indentation`n    preserved`n`nnew request"
 Set-ComposerText $SubmitState $exact $true $true
 Assert ([CodexVoiceNative]::ReplacedText -ceq $exact -and $SubmitState.LastValue -ceq $exact) 'task dispatch preserves leading indentation and line breaks exactly'
 
+foreach ($id in @('deepseek-harness','doubao-work','antigravity','trae','mimocode')) {
+  Reset-SubmitFixture
+  $SubmitState.Agent = $id
+  [WorkBuddyUia]::Buttons = @($SubmitButton)
+  $snapshot = Get-TaskDraftSnapshot $SubmitState
+  Assert ($snapshot.target.agent -ceq $id) "$id pins its own target"
+  Assert-TaskDraftSnapshot $SubmitState ([pscustomobject]$snapshot)
+  Assert ((Invoke-SendButton $SubmitState $true $true) -ceq 'send' -and $Invokes -eq 1) "$id invokes Send exactly once"
+  $SubmitState.Agent = 'codex'
+  $failure = ''
+  try { Assert-TaskDraftSnapshot $SubmitState ([pscustomobject]$snapshot) } catch { $failure = $_.Exception.Message }
+  Assert ($failure.Contains('DESKTOP_TASK_TARGET_CHANGED')) "$id cannot reuse a snapshot after switching"
+}
+foreach ($id in @('trae','mimocode')) {
+  Reset-SubmitFixture
+  $SubmitState.Agent = $id
+  $SubmitButton.Current.Name = ''
+  $SubmitButton.Current.ClassName = if ($id -eq 'trae') { 'chat-input-v2-send-button' } else { 'send-btn' }
+  [WorkBuddyUia]::Buttons = @($SubmitButton)
+  [WorkBuddyUia]::SharedComposer = $false
+  Assert-SubmitRejected 'DESKTOP_TASK_SEND_UNAVAILABLE' "$id rejects an unlabeled button outside the pinned editor"
+  [WorkBuddyUia]::SharedComposer = $true
+  Assert ((Invoke-SendButton $SubmitState $true $true) -ceq 'send' -and $Invokes -eq 1) "$id recognizes the exact editor-owned Send button"
+  $SubmitButton.Current.Name = 'Stop'
+  $failure = ''
+  try { Invoke-SendButton $SubmitState $true $true } catch { $failure = $_.Exception.Message }
+  Assert ($failure.Contains('DESKTOP_TASK_SEND_UNAVAILABLE') -and $Invokes -eq 1) "$id rejects a Stop control even if its class is unchanged"
+}
+[WorkBuddyUia]::Buttons = @()
 Reset-SubmitFixture
 $SubmitState.Agent = 'workbuddy'
 $SubmitEditor.Value = "  manually edited WorkBuddy draft`n    keep indentation"

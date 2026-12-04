@@ -79,6 +79,25 @@ pub(crate) fn system_addresses(host:&str,port:u16)->Result<Vec<SocketAddr>,Strin
     system(host).map(|ips|ips.into_iter().map(|ip|SocketAddr::new(ip,port)).collect())
 }
 
+/// Only a synthetic proxy answer justifies a second lookup for a component.
+pub(crate) fn relay_addresses(host: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, String> {
+    if !public_name(host) { return Err("无效的公网域名".into()); }
+    let ips = system(host)?;
+    let ips = if ips.iter().any(|&ip| fake_ip(ip)) {
+        if ips.iter().any(|&ip| !fake_ip(ip) && !crate::pc_fetch::public_ip(ip)) {
+            return Err("已拒绝非公网地址".into());
+        }
+        let remaining = deadline.checked_duration_since(Instant::now()).ok_or("解析超时")?;
+        secure(host, remaining)?.0
+    } else {
+        ips
+    };
+    if ips.is_empty() || ips.iter().any(|&ip| !crate::pc_fetch::public_ip(ip)) {
+        return Err("缺少有效公网地址".into());
+    }
+    Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
+}
+
 fn decode(host: &str, body: &[u8]) -> Result<(Vec<IpAddr>, u64), String> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "安全域名解析响应无效")?;
@@ -119,20 +138,20 @@ fn decode(host: &str, body: &[u8]) -> Result<(Vec<IpAddr>, u64), String> {
     }
     Ok((ips, ttl))
 }
-fn secure(host: &str) -> Result<(Vec<IpAddr>, u64), String> {
+fn secure(host: &str, timeout: Duration) -> Result<(Vec<IpAddr>, u64), String> {
     // Public DNS only; no account ID/key, ECS subnet or device identifiers.
     // Regional first answer avoids distant CDN edges for domestic broadcasters.
     // A private answer is a hard rejection, never a reason to try another server.
     for (resolver, ip, path) in [
         ("dns.alidns.com", [223, 5, 5, 5], "/resolve"),
     ] {
-        if let Ok(body) = secure_body(host, resolver, ip, path) {
+        if let Ok(body) = secure_body(host, resolver, ip, path, timeout) {
             return decode(host, &body);
         }
     }
     Err("电台域名解析失败，请检查网络或代理的 DNS 设置".into())
 }
-fn secure_body(host: &str, resolver: &str, ip: [u8; 4], path: &str) -> Result<Vec<u8>, String> {
+fn secure_body(host: &str, resolver: &str, ip: [u8; 4], path: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     // Fixed public bootstrap prevents a fake OS answer from breaking the DNS
     // service itself; TLS verification still uses the resolver hostname.
     let client = reqwest::blocking::Client::builder()
@@ -140,7 +159,7 @@ fn secure_body(host: &str, resolver: &str, ip: [u8; 4], path: &str) -> Result<Ve
         .resolve(resolver, SocketAddr::from((ip, 443)))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(6))
+        .timeout(timeout)
         .build()
         .map_err(|_| "安全域名解析初始化失败")?;
     let response = client
@@ -198,7 +217,7 @@ pub(crate) fn resolve_checked(host: &str, port: u16, check: impl Fn() -> Result<
         }
         _ => {
             check()?;
-            secure(&host)?
+            secure(&host, Duration::from_secs(6))?
         }
     };
     let mut cache = cache.lock().unwrap();

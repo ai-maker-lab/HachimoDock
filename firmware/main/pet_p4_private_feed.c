@@ -1,6 +1,6 @@
 #include "pet_p4_private_feed.h"
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include <stdatomic.h>
 #include <stdio.h>
 #include "bootloader_random.h"

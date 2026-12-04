@@ -14,6 +14,7 @@
 #include "pet_p4_raw_assets.h"
 #include "pet_p4_miniapp.h"
 #include "pet_p4_widget_data.h"
+#include "pet_p4_wasm_trial.h"
 #include "pet_p4_app_host.h"
 #include "pet_p4_wifi_clock.h"
 #include "esp_app_desc.h"
@@ -732,11 +733,20 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
     const bool hint = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(request,"hostActivityHint"));
     const uint8_t result = cJSON_IsObject(request)
       ? control_deliver(fd, mode, plain, size, request_generation, request, NULL, NULL) : 0;
+    bool weather_needed = false;
+    if (result == 1 && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(request, "weatherProbe"))) {
+      const cJSON *source = cJSON_GetObjectItemCaseSensitive(request, "source");
+      if (cJSON_IsString(source) && !strcmp(source->valuestring, "computer.status")) {
+        uint64_t now = esp_timer_get_time() / 1000ULL;
+        pet_p4_weather_update(cJSON_GetObjectItemCaseSensitive(request, "sceneWeather"), now);
+        weather_needed = pet_p4_weather_requested(now);
+      }
+    }
     cJSON_Delete(request);
     mbedtls_platform_zeroize(plain, size);
     /* An opted-in desktop can wake mode 22 on an existing authenticated ACK.
      * The hint never claims a route, consumes a press or grants authority. */
-    plain[0] = app_widget_ack(result, hint);
+    plain[0] = app_widget_ack(result, hint) | (weather_needed ? 4 : 0);
     send_sealed_response(fd, &gcm, header, cipher, plain, 1, esp_timer_get_time() + LAN_IO_US);
   } else if (ok && mode == PET_LAN_CONTROL_APPEARANCE) {
     cJSON *request = NULL;

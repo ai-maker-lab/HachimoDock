@@ -40,7 +40,6 @@ import {
   clearPersonaSetupPending,
   markPersonaSetupPending,
   normalizePersonaVoice,
-  renamePersona,
   withAppearancePersona,
   buildRealtimeChatStartInput,
   emitPersonaVoiceUpdated,
@@ -140,12 +139,7 @@ function attachPersonaVoice(record, document) {
   const personaVoice = normalizePersonaVoice(document, {
     name: record.name, description: record.description, isBuiltin: record.type === "builtin",
   });
-  const locallySaved = Boolean(document?.updated_at);
-  if (record.communityId && locallySaved && record.name !== personaVoice.persona.display_name) {
-    // Older versions persisted the original generated greeting when renaming a pet.
-    personaVoice.persona = renamePersona({ ...personaVoice.persona, display_name: record.name }, personaVoice.persona.display_name);
-  }
-  return withAppearancePersona(record, personaVoice, locallySaved);
+  return withAppearancePersona(record, personaVoice, Boolean(document?.updated_at));
 }
 
 /** Read the normalized 人设与声音 of one appearance (defaults when nothing is saved yet). */
@@ -521,7 +515,7 @@ export async function replaceFamilyVideo({ appearanceId, family, videoBytes, tas
   });
   if(!deferPreparation)await prepareP4Appearance(appearanceId);
   invalidateAppearanceCache();
-  return toRecord(manifest, await absolutePathFor(dir), await getRoot());
+  return attachPersonaVoice(toRecord(manifest, await absolutePathFor(dir), await getRoot()), await readPersonaVoiceDocument(appearanceId));
 }
 
 // Compatibility callers also save global cues; these operations never prepare

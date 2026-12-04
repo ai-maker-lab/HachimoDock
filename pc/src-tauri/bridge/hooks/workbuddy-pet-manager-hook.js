@@ -14,6 +14,8 @@ function stateForHook(payload, options) {
   const event = payload.hook_event_name;
   const id = payload.session_id;
   if (typeof event !== "string" || !Object.hasOwn(STATES, event) || typeof id !== "string" || !id.trim() || id.length > 256) return null;
+  // WorkBuddy replays this app-wide notification with each open session's ID.
+  if (event === "Notification" && payload.notification_type === "auth_success") return null;
   // Explicitly allow bounded display text only; never forward the raw hook,
   // reasoning, tool arguments, auth, or transcript filesystem paths.
   const content = hookDisplay(payload, options);

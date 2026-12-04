@@ -9,7 +9,7 @@ mod usb_serial {
     pub(crate) struct UsbSerialManager;
     pub(crate) struct Status { pub connected: bool }
     impl UsbSerialManager {
-        pub fn status(&self) -> Status { Status {connected: super::fake().lock().unwrap().usb} }
+        pub fn link_status(&self) -> Status { Status {connected: super::fake().lock().unwrap().usb} }
     }
 }
 #[derive(Clone)]

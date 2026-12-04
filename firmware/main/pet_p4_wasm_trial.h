@@ -17,6 +17,7 @@ bool pet_p4_wasm_forget_save(const char *id);
 bool pet_p4_wasm_validate_install(const char *id, const uint8_t *module, size_t size,
                                   bool radio, char *error, size_t error_size);
 void pet_p4_wasm_trial_diagnostics(cJSON *parent);
+void pet_p4_wasm_reserve_worker(void);
 void pet_p4_wasm_trial_tick(bool visible);
 bool pet_p4_wasm_trial_pointer_active(void);
 bool pet_p4_wasm_trial_pointer(const pet_p4_pointer_event_t *event);
@@ -33,5 +34,7 @@ pet_wasm_draw_state_t pet_p4_wasm_trial_draw(
 void pet_p4_wasm_trial_tone(int hz, int ms, int volume);
 
 /* Queried and updated on the protocol thread. */
+bool pet_p4_weather_requested(uint64_t now_ms);
+void pet_p4_weather_update(const cJSON *value, uint64_t now_ms);
 bool pet_p4_wasm_uv_requested(uint64_t now_ms);
 void pet_p4_wasm_uv_update(const cJSON *value);

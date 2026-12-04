@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "cJSON.h"
+#include "pet_component_route.h"
 #define PET_P4_DATA_MAX_SOURCES 8
 #define PET_P4_DATA_MAX_ROWS 20
 #define PET_P4_DATA_PAGE_ROWS 5
@@ -12,7 +13,7 @@ typedef struct {
 } pet_p4_data_row_t;
 typedef struct {
   bool enabled, received, stale;
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   uint64_t age_ms;
   bool restored;
 #endif
@@ -28,7 +29,8 @@ bool pet_p4_widget_data_apply(const cJSON *payload, uint64_t now_ms);
 bool pet_p4_widget_data_apply_lan(const cJSON *payload, uint64_t now_ms);
 /* Desktop streams received this boot, with freshness and accepted frame counts only. */
 cJSON *pet_p4_widget_data_diagnostics(uint64_t now_ms);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
+void pet_p4_widget_data_set_route(pet_component_route_t route);
 bool pet_p4_widget_data_apply_local(const cJSON *payload, uint64_t now_ms, uint64_t watchlist_revision);
 /* Retires the volatile snapshot for this exact feed. */
 void pet_p4_widget_data_clear_feed(const char *source);

@@ -1,6 +1,6 @@
 #include "pet_p4_wifi_data_sources.h"
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

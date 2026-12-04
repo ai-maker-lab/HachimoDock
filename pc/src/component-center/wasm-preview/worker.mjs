@@ -4,7 +4,11 @@ let run;
 self.onmessage = async ({ data }) => {
   try {
     if (data.type === "load") {
-      run = await createRuntime(data.bytes, data.slots, data.clockUnsynced ? { now: () => null } : {});
+      run = undefined;
+      run = await createRuntime(data.bytes, data.slots, {
+        credentials: data.credentials,
+        ...(data.clockUnsynced && {now: () => null}),
+      });
       const result = run("init", []);
       if ((result.width === 640) !== (data.canvas === "640x480-v1")) {
         throw new Error("WASM 模块与组件包的画布声明不一致");

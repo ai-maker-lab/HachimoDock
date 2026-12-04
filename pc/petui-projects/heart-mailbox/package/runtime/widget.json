@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "engine": "p4-bounded-runtime-v4",
+  "vars": {},
+  "states": [
+    "ready"
+  ],
+  "initial_state": "ready",
+  "dashboard": {
+    "title": "心动信箱",
+    "headline": "寄一封信"
+  },
+  "transitions": [
+    {
+      "on": "lab.a",
+      "from": "ready",
+      "to": "ready"
+    },
+    {
+      "on": "lab.b",
+      "from": "ready",
+      "to": "ready"
+    },
+    {
+      "on": "lab.left",
+      "from": "ready",
+      "to": "ready"
+    },
+    {
+      "on": "lab.right",
+      "from": "ready",
+      "to": "ready"
+    },
+    {
+      "on": "lab.up",
+      "from": "ready",
+      "to": "ready"
+    },
+    {
+      "on": "lab.down",
+      "from": "ready",
+      "to": "ready"
+    }
+  ],
+  "tick": [],
+  "hachiNetwork": {
+    "profile": "component-network-v1",
+    "https": [
+      {
+        "origin": "https://community.hachimodock.invalid",
+        "methods": [
+          "POST"
+        ]
+      }
+    ],
+    "wss": [
+      "wss://community.hachimodock.invalid"
+    ],
+    "backgroundInbox": true,
+    "sealedMessages": true,
+    "localCredentials": {
+      "records": 1,
+      "totalBytes": 88
+    }
+  }
+}

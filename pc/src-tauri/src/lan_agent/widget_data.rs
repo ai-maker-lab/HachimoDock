@@ -68,6 +68,10 @@ pub(super) fn valid_identity(board: &str, boot: &str) -> bool {
 }
 
 impl Target {
+    pub(crate) fn wifi_address(&self) -> Option<std::net::SocketAddr> {
+        self.wifi.as_ref().map(|peer| peer.address)
+    }
+
     pub(crate) fn current(usb: &UsbSerialManager) -> Option<Self> {
         let status = usb.link_status();
         if status.connected {
@@ -177,7 +181,15 @@ pub(super) fn publish_scoped(
             require_no_usb(usb)?;
             let reply = exchange_response(peer, MODE, &body, Some(1))
                 .map_err(|_| "无线组件数据未获确认")?;
-            if reply == [3] && payload["hostActivityHint"] == true {
+            let ack = match reply.as_slice() {
+                [5 | 7] if payload["weatherProbe"] == true => {
+                    crate::local_widget_data::weather_requested(route.clone());
+                    reply[0] & !4
+                }
+                [code] => *code,
+                _ => return Err("无线组件数据回执无效".into()),
+            };
+            if ack == 3 && payload["hostActivityHint"] == true {
                 let mut cached = STATUS.lock().map_err(|_| "无线状态不可用")?;
                 let wake = cached.as_mut().is_some_and(|old| old.mark_active(route, peer));
                 drop(cached);
@@ -185,7 +197,7 @@ pub(super) fn publish_scoped(
                 if wake { super::component_events::foreground_observed(); }
                 return Ok(());
             }
-            (reply == [1]).then_some(()).ok_or_else(|| "设备未接收组件数据".into())
+            (ack == 1).then_some(()).ok_or_else(|| "设备未接收组件数据".into())
         }
     }
 }

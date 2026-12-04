@@ -24,6 +24,19 @@ export function deriveCurrentDisplay(appearanceId, enabledAgents, appearances, a
   };
 }
 
+// The device's active pack is the authority for "当前形象". Given a read-only
+// observation of the device, decide whether the locally remembered appearance
+// id must follow the device. Fails closed: anything malformed or already in
+// sync yields null and the display stays untouched.
+export function reconcileAppearanceFromDeviceObservation(observation, currentAppearanceId) {
+  const slot = observation?.activeSlot;
+  const appearanceId = String(observation?.appearanceId || "");
+  if (!Number.isInteger(slot) || slot < 0 || slot > 1) return null;
+  if (!appearanceId || !/^[A-Za-z0-9._-]+$/.test(appearanceId)) return null;
+  if (appearanceId === String(currentAppearanceId || "")) return null;
+  return { appearanceId };
+}
+
 export function resolveUsbRuntime(status) {
   const explicit = String(status?.runtime || "").trim().toLowerCase();
   if (["esp-p4", "esp32-p4", "esp32_p4", "p4"].includes(explicit)) return "esp-p4";

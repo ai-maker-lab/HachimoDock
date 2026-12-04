@@ -3,17 +3,14 @@ use alloc::boxed::Box;
 use core::{ptr, slice};
 use mirui::types::{Fixed, Fixed64};
 use mirui_sprite_stack::raster::{
-    Frame, Projection, RollMapping, Workspace, sheet_side,
+    Frame, Projection, RollMapping, Workspace,
     terrain::{TerrainColumn, TerrainRow, TerrainSurface, TerrainView},
 };
 
 use super::scene::{self, Assets, Decoration, Request};
 
-const WIDTH: usize = 320;
-const HEIGHT: usize = 240;
-const PANEL_WIDTH: usize = WIDTH * 2;
-const PANEL_HEIGHT: usize = HEIGHT * 2;
-const MID_WIDTH: usize = 240;
+const PANEL_WIDTH: usize = 640;
+const PANEL_HEIGHT: usize = 480;
 const PIVOT: Fixed = Fixed::from_int(82);
 const PALETTE_LEN: usize = 17;
 const PLANE_BYTES: usize = 4096;
@@ -38,7 +35,6 @@ pub(super) struct Terrain {
 }
 
 struct Scratch {
-    half_resolution: bool,
     frame: Frame,
     workspace: Workspace,
     geometry: super::GeometryScratch,
@@ -122,13 +118,11 @@ impl TerrainSurface for Landscape<'_> {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn pet_terrain_create(half_resolution: bool) -> *mut Scratch {
-    let divisor = if half_resolution { 2 } else { 1 };
-    let side = sheet_side(WIDTH / divisor, HEIGHT / divisor, PIVOT / divisor as i32);
-    let (Ok(frame), Ok(workspace)) = (Frame::new(side, side), Workspace::new(side, side))
+extern "C" fn pet_terrain_create_native() -> *mut Scratch {
+    let (Ok(frame), Ok(workspace)) = (Frame::new(PANEL_WIDTH, PANEL_HEIGHT), Workspace::new(PANEL_WIDTH, PANEL_HEIGHT))
     else { return ptr::null_mut() };
     let Some(geometry) = super::GeometryScratch::new() else { return ptr::null_mut() };
-    Box::into_raw(Box::new(Scratch { half_resolution, frame, workspace, geometry }))
+    Box::into_raw(Box::new(Scratch { frame, workspace, geometry }))
 }
 
 #[unsafe(no_mangle)]
@@ -192,55 +186,17 @@ impl Resolve {
         Some(resolve)
     }
 
-    fn write<const UPSCALE: usize>(&self, source: &[[u8; 4]], output: &mut [u16], pitch: usize) {
+    fn write(&self, source: &[[u8; 4]], output: &mut [u16], pitch: usize) {
         let [left, top, _, _] = self.bounds;
         let mut base_x = self.x - left * 256;
         let mut base_y = self.y - top * 256;
-        for rows in output.chunks_exact_mut(PANEL_WIDTH * UPSCALE) {
-            let (first, rest) = rows.split_at_mut(PANEL_WIDTH);
-            let mut x = base_x;
-            let mut y = base_y;
-            for block in first.chunks_exact_mut(UPSCALE) {
-                // The affine map's four rounded corners determine its extrema.
-                // The entire output therefore lands in the validated source bounds.
-                let index = (y >> 8) as usize * pitch + (x >> 8) as usize;
-                let pixel = unsafe { *source.get_unchecked(index) };
-                let rgb = (u16::from(pixel[0] & 248) << 8) | (u16::from(pixel[1] & 252) << 3) | u16::from(pixel[2] >> 3);
-                block.fill(rgb);
+        for row in output.chunks_exact_mut(PANEL_WIDTH) {
+            let (mut x, mut y) = (base_x, base_y);
+            for pixel in row {
+                *pixel = rgb565(source[(y >> 8) as usize * pitch + (x >> 8) as usize]);
                 x += self.cos;
                 y += self.sin;
             }
-            for row in rest.chunks_exact_mut(PANEL_WIDTH) {
-                row.copy_from_slice(first);
-            }
-            base_x -= self.sin;
-            base_y += self.cos;
-        }
-    }
-
-    /// Pixel-centred 8/3× scaling. Every three samples occupy 3, 2 and 3 pixels.
-    fn write_240(&self, source: &[[u8; 4]], mut output: &mut [u16], pitch: usize) {
-        let [left, top, _, _] = self.bounds;
-        let mut base_x = self.x - left * 256;
-        let mut base_y = self.y - top * 256;
-        for row in 0..180 {
-            let repeats = [3, 2, 3][row % 3];
-            let (block, rest) = output.split_at_mut(PANEL_WIDTH * repeats);
-            let (first, copies) = block.split_at_mut(PANEL_WIDTH);
-            let (mut x, mut y) = (base_x, base_y);
-            for block in first.chunks_exact_mut(8) {
-                let (left, rest) = block.split_at_mut(3);
-                let (middle, right) = rest.split_at_mut(2);
-                for span in [left, middle, right] {
-                    span.fill(rgb565(source[(y >> 8) as usize * pitch + (x >> 8) as usize]));
-                    x += self.cos;
-                    y += self.sin;
-                }
-            }
-            for copy in copies.chunks_exact_mut(PANEL_WIDTH) {
-                copy.copy_from_slice(first);
-            }
-            output = rest;
             base_x -= self.sin;
             base_y += self.cos;
         }
@@ -258,7 +214,7 @@ unsafe extern "C" fn pet_world_render(
     palette: *const u8, objects: *const super::Object, count: usize,
     screen: *mut u16, timing_us: *mut [u32; 3],
 ) -> i32 {
-    unsafe { render(context, terrain, planes, palette, objects, count, screen, timing_us, None, None) }
+    unsafe { render(context, terrain, planes, palette, objects, count, screen, timing_us, None) }
 }
 
 #[unsafe(no_mangle)]
@@ -270,16 +226,15 @@ unsafe extern "C" fn pet_scene_render(
     else { return -1 };
     let Some(decoration) = (unsafe { Decoration::new(request, assets) }) else { return -1 };
     let width = render_width as usize;
-    if !matches!(width, 160 | MID_WIDTH | WIDTH) { return -1; }
+    if width != PANEL_WIDTH { return -1; }
     unsafe { render(context, &request.terrain, assets.planes, assets.terrain_palette,
-                    objects, request.count as usize, screen, timing_us, Some(&decoration), Some(width)) }
+                    objects, request.count as usize, screen, timing_us, Some(&decoration)) }
 }
 
 unsafe fn render(
     context: *mut Scratch, terrain: *const Terrain, planes: *const u8,
     palette: *const u8, objects: *const super::Object, count: usize,
     screen: *mut u16, timing_us: *mut [u32; 3], decoration: Option<&Decoration<'_>>,
-    render_width: Option<usize>,
 ) -> i32 {
     let (Some(context), Some(terrain)) = (unsafe { context.as_mut() }, unsafe { terrain.as_ref() })
     else { return -1 };
@@ -303,10 +258,9 @@ unsafe fn render(
     let from_q12 = |n| Fixed::from_ratio(n, 4096);
     let [sine, cosine] = roll.map(from_q12);
     let rotation = (roll != [0, 4096]).then_some((-sine, cosine));
-    let divisor = if context.half_resolution { 2 } else { 1 };
-    let width = render_width.unwrap_or(WIDTH / divisor);
-    let size = [width, width * 3 / 4];
-    let projected = |value: Fixed| value * (width as i32 / 80) / 4;
+    let size = [PANEL_WIDTH, PANEL_HEIGHT];
+    // Camera values in the v1 wire format use half-screen units.
+    let projected = |value: Fixed| value * 2;
     let pivot = projected(PIVOT);
     let mapping = RollMapping::new(size, pivot, rotation);
     let Some(resolve) = Resolve::new(&mapping, roll, size, pivot) else { return -1 };
@@ -314,9 +268,7 @@ unsafe fn render(
     let extent = [(right - left) as usize, (bottom - top) as usize];
     if extent.contains(&0) { return -1; }
     if extent[0] > context.frame.width || extent[0] * extent[1] > context.frame.width * context.frame.height {
-        let [w, h] = mapping.size;
-        let w = w.max(context.frame.width);
-        let h = h.max(context.frame.height);
+        let [w, h] = extent;
         let (Ok(frame), Ok(workspace)) = (Frame::new(w, h), Workspace::new(w, h)) else { return -3 };
         context.frame = frame;
         context.workspace = workspace;
@@ -350,7 +302,7 @@ unsafe fn render(
         (projection.center[1] - projection.divide_perspective(projection.scale * projection.slope)).to_int()
     };
     let sky = |row: i32| {
-        let shade = ((row - horizon) * divisor as i32 + 84).clamp(0, 100) as u8;
+        let shade = ((row - horizon) / 2 + 84).clamp(0, 100) as u8;
         color([106 + shade, 151 + shade / 2 + shade / 6, 228 + shade / 4])
     };
     let objects = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(objects, count) } };
@@ -377,10 +329,8 @@ unsafe fn render(
                 }
                 ground_done = tick_us();
                 decoration.billboards(tile, &projection, resolve.bounds);
-                // Cover the larger projected faces while keeping bounded work at each tier.
-                let budget_multiplier = match width { 160 => 1, MID_WIDTH => 3, _ => 5 };
                 super::draw_objects_shaded(tile, &mut context.geometry, objects, &projection,
-                    Some(decoration.fog), super::solid::MAX_FACE_PIXELS * budget_multiplier)
+                    Some(decoration.fog), super::solid::MAX_FACE_PIXELS * 5)
             } else {
                 tile.paint_background(|_, _| (), |_, row| sky(row), |_, color, _, _| *color);
                 ground_done = tick_us();
@@ -393,11 +343,7 @@ unsafe fn render(
     let Ok(pixels) = context.frame.texture.read_pixels() else { return -1 };
     let source = &pixels.bytes().as_chunks::<4>().0[..extent[0] * extent[1]];
     let output = unsafe { slice::from_raw_parts_mut(screen, PANEL_WIDTH * PANEL_HEIGHT) };
-    match width {
-        160 => resolve.write::<4>(source, output, extent[0]),
-        MID_WIDTH => resolve.write_240(source, output, extent[0]),
-        _ => resolve.write::<2>(source, output, extent[0]),
-    }
+    resolve.write(source, output, extent[0]);
     if let Some(timing) = unsafe { timing_us.as_mut() } {
         *timing = [ground_done.wrapping_sub(start), models_done.wrapping_sub(ground_done), tick_us().wrapping_sub(models_done)];
     }

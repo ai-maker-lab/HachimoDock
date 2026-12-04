@@ -126,12 +126,20 @@ def test_metadata_parent_and_boot_only_boundary(tmp_path):
     # CMake and PlatformIO own separate embedding graphs. Both declarations
     # are required; a host incbin test cannot prove the SCons .S was generated.
     embedded=[section for section in config.sections() if 'board_build.embed_files' in config[section]]
-    assert len(embedded)==1
-    assert 'assets/fonts/pet_cn_metrics.deflate' in config[embedded[0]]['board_build.embed_files'].splitlines()
+    base = 'env:esp32_p4_evboard'
+    pico = {'env:esp32_p4_pico_v1', 'env:esp32_p4_pico_v3'}
+    assert set(embedded) == {base} | pico
+    assert 'assets/fonts/pet_cn_metrics.deflate' in config[base]['board_build.embed_files'].splitlines()
+    for section in pico:
+        assert config[section]['board_build.embed_files'].split() == [
+            '${env:esp32_p4_evboard.board_build.embed_files}', 'assets/fonts/pet_cn_16_predictive.bin']
     assert 'target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/fonts/pet_cn_metrics.deflate" BINARY)' in (ROOT/'main/CMakeLists.txt').read_text()
     implementation=(ROOT/'main/pet_p4_font_bitmap.c').read_text()
     assert 'ready=bitmap_ok&&prepare_metrics()&&prepare_kerning();' in implementation
-    for forbidden in ('malloc(', 'calloc(', 'fopen(', 'xTaskCreate', 'vTaskDelay', 'audio_', 'owner_open'):
+    # Pico bitmap scratch lifetime is checked by p4_font_bitmap_test.
+    metrics = implementation.split('static bool prepare_metrics(', 1)[1].split('\n}', 1)[0]
+    assert 'malloc(' not in metrics
+    for forbidden in ('calloc(', 'fopen(', 'xTaskCreate', 'vTaskDelay', 'audio_', 'owner_open'):
         assert forbidden not in implementation
     src=tmp_path/'parent.c';src.write_text('#include "pet_p4_font_bitmap.h"\nint main(void){return 0;}\n')
     result=subprocess.run(['cc','-std=c11','-fsyntax-only','-DPET_FONT_METRICS_PACKED=1','-I',str(ROOT/'main'),

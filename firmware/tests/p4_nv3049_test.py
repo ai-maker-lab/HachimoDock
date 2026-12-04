@@ -175,7 +175,8 @@ static atomic_int g_configured_profile;
 static _Atomic(const char *) g_selection;
 typedef enum { BSP_DISPLAY_ID_UNKNOWN, BSP_DISPLAY_ID_NV3049, BSP_DISPLAY_ID_ST7102, BSP_DISPLAY_ID_ST7701 } bsp_display_id_t;
 static bsp_display_id_t display_id;
-static bool sitronix_touch;
+static bool sitronix_touch, cst3530_touch;
+static bool pet_p4_touch_try_cst3530(void) { puts("CST3530 probe"); return cst3530_touch; }
 static bool pet_p4_touch_try_st7123(void) { return sitronix_touch; }
 static bool display_id_matches;
 static bsp_display_id_t bsp_probe_display_id(void) { return display_id_matches ? BSP_DISPLAY_ID_NV3049 : display_id; }
@@ -301,7 +302,7 @@ static void run_case(const char *name, pet_lcd_profile_t profile, bool touch, bo
     assert(profile_reads == 1 && touch_probes == 1);
     assert(profile_writes == (unsigned)(!fail_profile && profile == PET_LCD_PROFILE_AUTO && !display_id_matches && !display_id && !sitronix_touch && touch));
     assert(atomic_load(&g_configured_profile) == (int)(fail_profile ? PET_LCD_PROFILE_AUTO : profile));
-    assert(atomic_load(&g_no_touch_profile) == (model == PET_LCD_PANEL_NV3049 && !touch));
+    assert(atomic_load(&g_no_touch_profile) == (model == PET_LCD_PANEL_NV3049 && !touch && !cst3530_touch));
     assert(atomic_load(&g_panel_model) == model);
 }
 #endif
@@ -316,8 +317,10 @@ int main(void) {
     run_case("unreadable profile", PET_LCD_PROFILE_AUTO, true, true, PET_LCD_PANEL_NV3049);
     run_case("saved NV3049 with touch", PET_LCD_PROFILE_NV3049, true, false, PET_LCD_PANEL_NV3049);
     display_id_matches = true;
+    cst3530_touch = true; // No CST328: the alternate controller must enable touch.
     run_case("blank board without touch", PET_LCD_PROFILE_AUTO, false, false, PET_LCD_PANEL_NV3049);
     assert(!strcmp(atomic_load(&g_selection), "verified-panel-id"));
+    cst3530_touch = false;
     test_reset_reason = ESP_RST_POWERON;
     run_case("cold NV", PET_LCD_PROFILE_AUTO, false, false, PET_LCD_PANEL_NV3049);
     display_id_matches = false;
@@ -362,6 +365,12 @@ int main(void) {
             [str(binary)], check=True, capture_output=True, text=True,
         ).stdout.splitlines()
 
+    # Compare display-command traces independently of the new post-wake touch
+    # probe retries; their delays occur after the display has initialized.
+    raw = traces[1]
+    traces[1] = [line for i, line in enumerate(raw)
+                 if line != 'CST3530 probe' and not
+                 (line == 'wait 50' and i and raw[i-1] == 'CST3530 probe')]
     assert traces[0] == ['ST7701']
     events = traces[1]
     assert events[0] == 'saved NV3049 profile'

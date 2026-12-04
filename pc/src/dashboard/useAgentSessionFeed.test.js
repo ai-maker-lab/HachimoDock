@@ -20,7 +20,7 @@ function reduce(state, action) {
   return agentSessionFeedReducer(state, {
     agentId: "codex",
     displayEnabled: true,
-    dismissedSessions: {},
+    clearedAt: 0,
     ...action,
   });
 }
@@ -178,7 +178,7 @@ test("Session feed gates stale Agent state and replaces ownership on the next sn
       agentId: "claude-code",
       nowMs: 2000,
       displayEnabled: true,
-      dismissedSessions: {},
+      clearedAt: 0,
     }),
     codex,
   );
@@ -189,7 +189,7 @@ test("Session feed gates stale Agent state and replaces ownership on the next sn
     value: [{ id: "claude-a", name: "Claude task", state: "working", statusUpdatedAt: 3000 }],
     nowMs: 3000,
     displayEnabled: true,
-    dismissedSessions: {},
+    clearedAt: 0,
   });
   assert.equal(claude.agentId, "claude-code");
   assert.deepEqual(claude.sessions.map((session) => session.id), ["claude-a"]);

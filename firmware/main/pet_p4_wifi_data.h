@@ -1,6 +1,6 @@
 #pragma once
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include "pet_p4_wifi_endpoint.h"
 #include "pet_p4_wifi_feed_http.h"
 #include "pet_p4_wifi_data_sources.h"

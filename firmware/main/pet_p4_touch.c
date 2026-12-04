@@ -27,6 +27,7 @@
 #if BSP_LCD_PANEL_AUTO
 #include "pet_p4_lcd.h"
 #include "pet_p4_touch_st7123.h"
+#include "pet_p4_cst3530.h"
 #endif
 
 #define PET_P4_TOUCH_SAMPLE_MS 15
@@ -47,18 +48,20 @@ static bool g_ready;
 static const char *g_init_stage = "not_started";
 static esp_err_t g_init_error, g_primary_error, g_backup_error;
 static esp_err_t g_probe_15 = ESP_ERR_INVALID_STATE, g_probe_38 = ESP_ERR_INVALID_STATE, g_probe_10 = ESP_ERR_INVALID_STATE,
-                 g_probe_18 = ESP_ERR_INVALID_STATE;
+                 g_probe_18 = ESP_ERR_INVALID_STATE, g_probe_58 = ESP_ERR_INVALID_STATE, g_probe_1a = ESP_ERR_INVALID_STATE;
 static int g_address;
 static bool g_ft6336;
 static bool g_cst826;
 #if BSP_LCD_PANEL_AUTO
 static pet_st7123_t g_st7123;
 static pet_cst328_info_t g_cst328_info;
+static bool g_cst3530;
 #endif
 static uint8_t g_chip_id, g_vendor_id;
 const char *pet_p4_touch_controller(void) {
 #if BSP_LCD_PANEL_AUTO
   if (g_address == PET_ST7123_ADDRESS) return "ST7123";
+  if (g_cst3530) return "CST3530";
   if (g_address == PET_CST328_ADDRESS) return "CST328";
 #endif
   return g_cst826 ? "CST826" : g_ft6336 ? "FT6336U" : g_touch ? "GT911" : "unidentified";
@@ -85,10 +88,10 @@ void pet_p4_touch_health(pet_p4_touch_health_t *out) {
   *out = (pet_p4_touch_health_t){
     .stage = g_init_stage, .error = g_init_error, .address = g_address,
     .primary_error = g_primary_error, .backup_error = g_backup_error,
-    .probe_15 = g_probe_15, .probe_38 = g_probe_38, .probe_10 = g_probe_10, .probe_18 = g_probe_18,
+    .probe_15 = g_probe_15, .probe_38 = g_probe_38, .probe_10 = g_probe_10, .probe_18 = g_probe_18, .probe_58 = g_probe_58, .probe_1a = g_probe_1a,
 #if BSP_LCD_PANEL_AUTO
-    .chip_id = g_address == PET_CST328_ADDRESS ? g_cst328_info.chip_id : g_chip_id,
-    .vendor_id = g_address == PET_CST328_ADDRESS ? g_cst328_info.project_id : g_vendor_id,
+    .chip_id = (g_cst3530 || g_address == PET_CST328_ADDRESS) ? g_cst328_info.chip_id : g_chip_id,
+    .vendor_id = (g_cst3530 || g_address == PET_CST328_ADDRESS) ? g_cst328_info.project_id : g_vendor_id,
 #else
     .chip_id = g_chip_id, .vendor_id = g_vendor_id,
 #endif
@@ -128,8 +131,8 @@ static void touch_task(void *arg) {
   unsigned int consecutive_errors = 0;
   TickType_t sample_period = pdMS_TO_TICKS(PET_P4_TOUCH_SAMPLE_MS);
 #if BSP_LCD_PANEL_AUTO
-  const bool nv3049 = g_address == PET_CST328_ADDRESS;
-  if (nv3049) sample_period = pdMS_TO_TICKS(PET_P4_CST328_SAMPLE_MS);
+  const bool nv3049 = g_cst3530 || g_address == PET_CST328_ADDRESS;
+  if (nv3049 && !g_cst3530) sample_period = pdMS_TO_TICKS(PET_P4_CST328_SAMPLE_MS);
   const uint64_t release_timeout_ms = 100;
   uint64_t last_contact_ms = 0;
 #endif
@@ -147,7 +150,7 @@ static void touch_task(void *arg) {
       int slot = -1, x = 0, y = 0;
       if (nv3049) {
         pet_cst328_sample_t frame;
-        err = pet_cst328_read(&frame);
+        err = g_cst3530 ? pet_cst3530_read(&frame) : pet_cst328_read(&frame);
         if (err == ESP_OK) {
           fresh = frame.fresh;
           pressed = fresh && frame.count == 1 && frame.down;
@@ -375,6 +378,32 @@ static esp_err_t configure_legacy_touch(i2c_master_bus_handle_t i2c_bus) {
 }
 
 #if BSP_LCD_PANEL_AUTO
+bool pet_p4_touch_try_cst3530(void) {
+  if (g_cst3530) return true;
+  if (g_address || bsp_i2c_init() != ESP_OK) return false;
+  i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
+  if (!bus) return false;
+  const uint8_t addresses[] = {PET_CST3530_ADDRESS, PET_CST328_ADDRESS};
+  for (unsigned i = 0; i < sizeof(addresses); ++i) {
+    uint8_t address = addresses[i];
+    esp_err_t probe = i2c_master_probe(bus, address, 20);
+    if (address == PET_CST3530_ADDRESS) g_probe_58 = probe; else g_probe_1a = probe;
+    ESP_LOGI(TAG, "CST3530 probe addr=0x%02x: %s", address, esp_err_to_name(probe));
+    if (probe != ESP_OK) continue;
+    esp_err_t err = pet_cst3530_init(bus, address, &g_cst328_info);
+    if (err != ESP_OK) {
+      ESP_LOGW(TAG, "CST3530 identity addr=0x%02x rejected: %s", address, esp_err_to_name(err));
+      continue;
+    }
+    g_address = address; g_cst3530 = true;
+    ESP_LOGI(TAG, "CST3530 verified addr=0x%02x chip=0x%04x project=0x%04x raw=%ux%u",
+      address, g_cst328_info.chip_id, g_cst328_info.project_id,
+      g_cst328_info.x_resolution, g_cst328_info.y_resolution);
+    return true;
+  }
+  return false;
+}
+
 bool pet_p4_touch_try_st7123(void) {
   if (g_address == PET_ST7123_ADDRESS) return true;
   if (g_ready) return false;
@@ -433,7 +462,13 @@ esp_err_t pet_p4_touch_init(void) {
       if (pet_p4_touch_try_st7123()) break;
     }
   }
-  if (g_address != PET_CST328_ADDRESS && g_address != PET_ST7123_ADDRESS)
+  if (!g_address && pet_p4_lcd_panel_model() == PET_LCD_PANEL_NV3049) {
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      if (attempt) vTaskDelay(pdMS_TO_TICKS(50));
+      if (pet_p4_touch_try_cst3530()) break;
+    }
+  }
+  if (!g_cst3530 && g_address != PET_CST328_ADDRESS && g_address != PET_ST7123_ADDRESS)
 #endif
   {
     g_init_stage = "i2c_init";
@@ -463,7 +498,7 @@ esp_err_t pet_p4_touch_init(void) {
   g_ready = true;
   g_init_stage = "ready"; g_init_error = ESP_OK;
 #if BSP_LCD_PANEL_AUTO
-  if (g_address == PET_CST328_ADDRESS) {
+  if (g_address == PET_CST328_ADDRESS && !g_cst3530) {
     ESP_LOGI(TAG, "CST328 ready addr=0x%02x raw=%ux%u sample=%dms", g_address,
              g_cst328_info.x_resolution, g_cst328_info.y_resolution, PET_P4_CST328_SAMPLE_MS);
   } else
@@ -480,6 +515,7 @@ no_memory:
   // Keep the display-selected ST7123 handle for a queue/task allocation retry.
   if (g_address != PET_ST7123_ADDRESS) {
     pet_cst328_deinit();
+    pet_cst3530_deinit(); g_cst3530 = false;
     g_address = 0;
   }
 #endif

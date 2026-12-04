@@ -9,7 +9,7 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{HACHIMI_BLE_DESKTOP}" STREQ
 endif()
 
 if("$ENV{PET_P4_LCD_PANEL_AUTO}" STREQUAL "1")
-  set(panel_touch_source "pet_p4_cst328.c" "pet_p4_touch_st7123.c")
+  set(panel_touch_source "pet_p4_cst328.c" "pet_p4_cst3530.c" "pet_p4_touch_st7123.c")
 endif()
 
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
@@ -26,6 +26,7 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
     "pet_p4_live_tls.c"
     "pet_component_network.c"
     "pet_component_network_device.c"
+    "pet_component_usb_tunnel.c"
     "pet_p4_private_feed.c"
     "pet_p4_mqtt_feed.c"
     "pet_p4_wifi_data_cache.c"
@@ -36,11 +37,18 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
     list(APPEND settings_requires bt)
     list(APPEND settings_sources "ble_budget_probe.c" "pet_p4_ble_accessory.c")
   endif()
+elseif("$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
+  set(settings_requires esp_netif esp-tls efuse esp_hw_support bootloader_support mqtt esp_http_client)
+  set(settings_sources "pet_component_network.c" "pet_component_network_device.c"
+    "pet_component_usb_tunnel.c" "pet_p4_private_feed.c"
+    "pet_p4_wifi_data.c" "pet_p4_wifi_data_cache.c" "pet_p4_wifi_data_sources.c"
+    "pet_p4_live_tls.c" "pet_p4_mqtt_feed.c")
 endif()
 
 idf_component_register(
   SRCS
     "pet_p4_main.c"
+    "pet_component_vault.c"
     ${settings_sources}
     "pet_p4_wasm_trial.c"
     "pet_p4_lcd.c"
@@ -188,6 +196,8 @@ endif()
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
   set_property(SOURCE "pet_p4_community.c" "pet_p4_community_crypto.c" "pet_p4_community_profile.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore")
+endif()
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" OR "$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
   set(community_generator "${CMAKE_CURRENT_LIST_DIR}/../tools/community_build_config.py")
   set(community_public "${CMAKE_BINARY_DIR}/config/petui_community_public.generated.h")
   execute_process(COMMAND "${PYTHON}" "${community_generator}" "${community_public}"
@@ -198,6 +208,8 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
   add_custom_target(pet_community_public_config
     COMMAND "${PYTHON}" "${community_generator}" "${community_public}" VERBATIM)
   add_dependencies(${COMPONENT_LIB} pet_community_public_config)
+endif()
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
   idf_component_get_property(pet_h264_dir espressif__esp_h264 COMPONENT_DIR)
   target_include_directories(${COMPONENT_LIB} PRIVATE "${pet_h264_dir}/sw/libs/tinyh264_inc")
 endif()
@@ -258,9 +270,10 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
     "pet_p4_view.c" "pet_p4_conversation.c" "pet_p4_stats.c" "pet_p4_spiffs_hint.c" "pet_p4_board_probe.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Oz")
 endif()
-# Keep fault reporting and credential setup compact on the small pre-v3 OTA slot.
+# Keep diagnostics and component network request handling compact on the pre-v3 OTA slot.
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{PET_P4_CHIP_FAMILY}" STREQUAL "v1")
   set_property(SOURCE "pet_p4_diagnostics.c" "pet_p4_private_feed.c"
+    "pet_component_network.c" "pet_component_network_device.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Oz")
 endif()
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
@@ -610,10 +623,150 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{PET_P4_CHIP_FAMILY}" STREQU
     APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
 endif()
 
-# Keep the v1 OTA reserve with the BLE and Mirui feature set. Reuse the
-# register prologues already used by provisioned v1 network workers.
+# Keep the v1 OTA reserve by sharing prologues in network setup and feed workers.
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{PET_P4_CHIP_FAMILY}" STREQUAL "v1")
   set_property(SOURCE "pet_p4_device_wifi.c" "pet_p4_wifi_clock.c" "pet_p4_wifi_data.c"
     "pet_p4_wifi_data_cache.c" "pet_p4_wifi_data_sources.c" "pet_p4_live_tls.c" "pet_p4_mqtt_feed.c"
+    "pet_component_network.c" "pet_component_network_device.c"
     APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
+endif()
+
+# Share register-save code in Wi-Fi 6 install and pairing routines on both
+# silicon revisions. Controller, interrupt and media code keep their flags.
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
+  set_property(SOURCE "pet_p4_miniapp.c" "pet_p4_resources_device.c"
+    "pet_p4_ota.c" "pet_p4_program_store.c" "pet_p4_component_program_session.c"
+    "pet_p4_collection_host.c" "pet_p4_host_collection.c" "pet_p4_trusted_services_device.c"
+    "pet_p4_program_publication_probe.c" "pet_p4_program_group.c"
+    "pet_p4_ble_accessory.c" "pet_p4_collection.c" "pet_p4_program_activation.c"
+    APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
+  # Apply the shared prologues to hosted control RPCs, outside the SDIO data path.
+  idf_component_get_property(pet_hosted_lib espressif__esp_hosted COMPONENT_LIB)
+  get_target_property(hosted_sources ${pet_hosted_lib} SOURCES)
+  foreach(hosted_source IN LISTS hosted_sources)
+    get_filename_component(hosted_name "${hosted_source}" NAME)
+    if(hosted_name MATCHES "(^rpc_.*|.*[.]pb-c)[.]c$")
+      set_property(SOURCE "${hosted_source}" TARGET_DIRECTORY ${pet_hosted_lib}
+        APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
+    endif()
+  endforeach()
+  if(CONFIG_BT_NIMBLE_ENABLED)
+    idf_component_get_property(pet_bt_lib bt COMPONENT_LIB)
+    idf_component_get_property(pet_bt_dir bt COMPONENT_DIR)
+    set(nimble_host "${pet_bt_dir}/host/nimble/nimble/nimble/host/src")
+    foreach(module ble_gap ble_gattc ble_gatts ble_gatts_lcl ble_att_svr ble_att_clt
+        ble_sm ble_sm_sc ble_sm_lgcy ble_sm_cmd ble_hs_conn ble_hs_hci_cmd
+        ble_hs_startup ble_hs_pvcy ble_store ble_store_util)
+      set_property(SOURCE "${nimble_host}/${module}.c" TARGET_DIRECTORY ${pet_bt_lib}
+        APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
+    endforeach()
+  endif()
+endif()
+
+if(NOT "$ENV{PET_P4_MIRUI_STACK_ARCHIVE}" STREQUAL "" AND
+    (("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED) OR
+     ("$ENV{PET_P4_USB_NETWORK}" STREQUAL "1" AND "$ENV{PET_P4_CHIP_FAMILY}" STREQUAL "v3")))
+  # Module decoding and validation happen on install or first open. Keep
+  # instruction dispatch, guest execution and frame rendering at -O2.
+  get_target_property(wamr_sources ${wamr_lib} SOURCES)
+  foreach(wamr_source IN LISTS wamr_sources)
+    get_filename_component(wamr_file "${wamr_source}" NAME)
+    if(wamr_file MATCHES "^wasm_loader(_common)?[.]c$")
+      set_property(SOURCE "${wamr_source}" TARGET_DIRECTORY ${wamr_lib}
+        APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore")
+    endif()
+  endforeach()
+endif()
+
+# Full wireless images also include the desktop BLE service and 3D renderer.
+# Compact the client protocol layers; radio, socket, TLS cipher and media loops
+# retain their own performance settings.
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED
+    AND NOT "$ENV{PET_P4_MIRUI_STACK_ARCHIVE}" STREQUAL "")
+  # These bounded declarations and inventory routines run on installation or
+  # handshake. Keep their shared parsers out of line on space-constrained builds.
+  set_property(SOURCE "pet_component_network.c" "pet_component_network_device.c"
+    "pet_component_usb_tunnel.c" "pet_p4_protocol.c" "pet_p4_surface.c"
+    "pet_p4_program_probe.c" "pet_p4_trusted_services.c" "pet_p4_builtin_index.c"
+    APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-functions-called-once")
+  # SDK certificate, provisioning and host RPC parsers are control-plane code.
+  # Keep primitive ciphers, packet movement, BLE controller and media separately optimized.
+  if(TARGET mbedx509)
+    target_compile_options(mbedx509 PRIVATE -Oz -msave-restore)
+  endif()
+  set_property(SOURCE "pet_p4_program_store.c" "pet_p4_resources.c"
+    "pet_p4_resources_device.c" "pet_p4_app_host.c" "pet_p4_program_host.c"
+    "pet_p4_collection_host.c" "pet_p4_diagnostics.c" "pet_p4_miniapp.c"
+    APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-small-functions")
+  # Use shared prologues for status and configuration handlers. None run in
+  # the interrupt, codec, rendering or socket packet hot paths.
+  set_property(SOURCE "pet_p4_community_profile.c" "pet_p4_system_settings.c"
+    "pet_p4_form_v2.c" "pet_p4_form_v3.c" "pet_p4_private_feed.c"
+    "pet_p4_trusted_services_device.c" "pet_p4_diagnostics.c" "pet_p4_control_session.c"
+    "pet_p4_component_program_session.c" "pet_p4_component_program.c"
+    "pet_p4_local_tools.c" "pet_p4_program_activation.c" "pet_p4_program_group.c"
+    APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-functions-called-once")
+  get_target_property(ble_sources ${pet_bt_lib} SOURCES)
+  foreach(ble_source IN LISTS ble_sources)
+    if(ble_source MATCHES "/nimble/host/(services|store)/" OR
+       ble_source MATCHES "/(ble_hs_(id|shutdown|stop|startup|pvcy)|ble_store[^/]*|ble_svc_[^/]*)[.]c$")
+      set_property(SOURCE "${ble_source}" TARGET_DIRECTORY ${pet_bt_lib}
+        APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-small-functions")
+    endif()
+  endforeach()
+  foreach(client_component mqtt esp_http_client esp-tls nvs_flash app_update json protobuf-c
+      esp_netif tcp_transport http_parser esp_http_server spiffs esp_partition esp_https_ota
+      wifi_provisioning espressif__esp_wifi_remote console vfs esp_event)
+    idf_component_get_property(client_lib ${client_component} COMPONENT_LIB)
+    get_target_property(client_type ${client_lib} TYPE)
+    if(client_type STREQUAL "STATIC_LIBRARY" OR client_type STREQUAL "OBJECT_LIBRARY")
+      target_compile_options(${client_lib} PRIVATE -Oz -msave-restore)
+    endif()
+  endforeach()
+endif()
+
+if("$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
+  set_property(SOURCE "pet_p4_font_bitmap.c" APPEND PROPERTY COMPILE_DEFINITIONS PET_FONT_PICO_PREDICTIVE=1)
+  target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/fonts/pet_cn_16_predictive.bin" BINARY)
+  # These tasks run on demand. Keep ISR, audio, media and rendering objects on
+  # their original profiles, including the renderer's measured stack frames.
+  set_property(SOURCE "pet_p4_protocol.c" "pet_p4_component_ext.c" "pet_p4_miniapp.c"
+    "pet_p4_surface.c" "pet_p4_program_probe.c" "pet_p4_program_activation.c"
+    "pet_p4_local_tools.c" "pet_p4_diagnostics.c" "pet_p4_component_program.c"
+    "pet_component_network.c" "pet_component_network_device.c" "pet_component_usb_tunnel.c"
+    "pet_p4_live_tls.c" "pet_p4_private_feed.c" "pet_p4_mqtt_feed.c" "pet_p4_wifi_data.c"
+    APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore")
+  foreach(usb_client mqtt esp_http_client esp-tls tcp_transport http_parser
+      json nvs_flash app_update esp_netif vfs)
+    idf_component_get_property(usb_lib ${usb_client} COMPONENT_LIB)
+    get_target_property(usb_type ${usb_lib} TYPE)
+    if(usb_type STREQUAL "STATIC_LIBRARY")
+      target_compile_options(${usb_lib} PRIVATE -Oz -msave-restore)
+    endif()
+  endforeach()
+  # Keep hardware, stack-measured and latency-sensitive units separately compiled.
+  # Let GCC remove redundant parsing and serialization across cold control paths.
+  file(GLOB pico_control_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pet_p4_program_*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pet_p4_collection*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pet_p4_component_*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pet_p4_app_*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pet_p4_form_*.c")
+  list(REMOVE_ITEM pico_control_files pet_p4_form_v2.c pet_p4_app_host.c)
+  set_property(SOURCE ${pico_control_files} pet_component_network.c pet_p4_protocol.c
+    pet_p4_trusted_services.c pet_p4_resources.c pet_p4_local_tools.c
+    pet_p4_diagnostics.c pet_p4_control_session.c pet_p4_observation.c pet_p4_private_feed.c
+    APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-flto=4" "-ffat-lto-objects")
+  # Keep decoder and audio DSP throughput under the Pico size profile.
+  foreach(pico_hot espressif__esp_h264 tinyh264 espressif__esp_new_jpeg
+      espressif__esp_audio_codec esp_audio_processor espressif__esp-dsp)
+    if(TARGET __idf_${pico_hot})
+      get_target_property(pico_hot_type __idf_${pico_hot} TYPE)
+      if(pico_hot_type STREQUAL "STATIC_LIBRARY")
+        target_compile_options(__idf_${pico_hot} PRIVATE -O2)
+      endif()
+    endif()
+  endforeach()
+  set_property(SOURCE "pet_p4_canvas.c" "pet_p4_assets.c"
+    APPEND PROPERTY COMPILE_OPTIONS "-O2")
 endif()

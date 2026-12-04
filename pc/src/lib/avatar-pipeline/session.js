@@ -2,6 +2,7 @@
  * IDB transactions atomically commit source/reference images, prompts and cloud IDs.
  * A submission intent without an ID is deliberately not replayable. */
 import { CUSTOM_GENERATION_FAMILIES } from "./families.js";
+import { buildImagePayload } from "./image.js";
 import { QUALITY_REVIEW_VERSION } from "./quality.js";
 import { DEFAULT_VOLCANO_IMAGE_MODEL } from "./providers/volcano-image.js";
 
@@ -194,6 +195,26 @@ function compactFinishedSession(session) {
   return actions ? { ...session, actions } : session;
 }
 
+function withoutPickerFiles(session) {
+  const { imageFile, ...entry } = session;
+  if (entry.reference && Object.hasOwn(entry.reference, "source")) {
+    const { source, ...reference } = entry.reference;
+    entry.reference = reference;
+  }
+  return entry;
+}
+
+async function journalEntry(session) {
+  const entry = withoutPickerFiles(compactFinishedSession(session));
+  // Older checkpoints may only have a picker File whose backing file can disappear.
+  if (!entry.finished && !entry.original?.bytes?.byteLength && session.imageFile instanceof Blob) {
+    const original = await buildImagePayload(session.imageFile).catch(() => null);
+    if (original?.bytes.byteLength) entry.original = original;
+    else entry.originalUnavailable = true;
+  }
+  return entry;
+}
+
 function writeTransaction(db, update) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction("jobs", "readwrite");
@@ -201,7 +222,12 @@ function writeTransaction(db, update) {
     tx.onerror = event => { requestError ??= event.target.error; };
     tx.onabort = () => reject(requestError || tx.error || new Error("事务已中止"));
     tx.oncomplete = resolve;
-    update(tx.objectStore("jobs"));
+    const abort = error => {
+      requestError ??= error;
+      tx.abort();
+    };
+    try { update(tx.objectStore("jobs"), abort); }
+    catch (error) { abort(error); }
   });
 }
 
@@ -212,7 +238,7 @@ function compactOldArchives(store) {
     if (!cursor) return;
     const previous = cursor.value;
     const compact = compactFinishedSession(previous);
-    if (compact !== previous) cursor.update(compact);
+    if (compact !== previous) cursor.update(withoutPickerFiles(compact));
     cursor.continue();
   };
 }
@@ -228,27 +254,43 @@ async function writeJournal(update, message) {
       await writeTransaction(db, update);
     }
   } catch (error) {
-    const reason = error?.name === "QuotaExceededError"
-      ? "本地任务存储配额不足。" : "本地任务记录写入失败。";
+    const reasons = {
+      QuotaExceededError: "本地任务存储配额不足。",
+      JournalChangedError: "任务记录已变更，请重试。",
+      DataError: "本地任务中有无法保存的数据。请重新选择参考图，或从已有结果继续。",
+    };
+    const reason = reasons[error?.name] || "本地任务记录写入失败。";
     throw new Error(message + reason, { cause: error });
   } finally { db.close(); }
 }
 
-export function saveGenerationSession(session) {
-  return writeJournal(store => store.put(compactFinishedSession(session), "current"),
+export async function saveGenerationSession(session) {
+  const entry = await journalEntry(session);
+  entry.journalRevision = crypto.randomUUID();
+  return writeJournal(store => store.put(entry, "current"),
     "保存生成任务失败，后续付费请求已停止。");
 }
 
 // Archive the previous task and replace it in the same transaction.
-export function beginGenerationSession(session) {
-  return writeJournal(store => {
+export async function beginGenerationSession(session) {
+  const [previous, entry] = await Promise.all([loadGenerationSession(), journalEntry(session)]);
+  const archive = previous && previous.id !== session.id ? await journalEntry(previous) : null;
+  entry.journalRevision = crypto.randomUUID();
+  return writeJournal((store, abort) => {
     const request = store.get("current");
     request.onsuccess = () => {
-      const previous = request.result;
-      if (previous && previous.id !== session.id) {
-        store.put(compactFinishedSession(previous), `archive:${previous.id || crypto.randomUUID()}`);
+      const current = request.result || null;
+      if (Boolean(current) !== Boolean(previous) ||
+          current?.id !== previous?.id || current?.journalRevision !== previous?.journalRevision) {
+        const error = new Error("任务记录已变更，请重试。");
+        error.name = "JournalChangedError";
+        abort(error);
+        return;
       }
-      store.put(compactFinishedSession(session), "current");
+      try {
+        if (archive) store.put(archive, `archive:${archive.id || crypto.randomUUID()}`);
+        store.put(entry, "current");
+      } catch (error) { abort(error); }
     };
   }, "无法保留任务记录，新任务尚未提交。");
 }

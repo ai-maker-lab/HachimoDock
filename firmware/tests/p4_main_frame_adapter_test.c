@@ -128,7 +128,7 @@ static bool pack_h264_i420_for_ppa(const uint8_t *in,int w,int h,int stride,int 
  }
  g_h264_ppa_input=packed_pixels;g_h264_ppa_input_capacity=sizeof(packed_pixels);*out=packed_pixels;return true;
 }
-static bool asset_fit_layout(int w,int h,int *x,int *y,int *dw,int *dh,float *scale){(void)scale;assert(w==16&&h==16);*x=*y=0;*dw=*dh=16;return true;}
+#include "pet_p4_asset_layout.h"
 static void scale_h264_frame_cpu(const uint8_t *in,int w,int h,int stride,int sh){
  (void)in;(void)w;(void)h;(void)stride;(void)sh;assert(!"worker-packed frames never read I420 on the render thread");
 }
@@ -140,7 +140,7 @@ static bool scale_h264_frame_ppa(const uint8_t *in,int w,int h,int storage_h){
  else assert(in==packed_pixels);
  uint8_t before[16*24];memcpy(before,in,sizeof(before));
  pet_h264_packed_view_t view;assert(pet_h264_packed_view_init(&view,in,16*24,24,16,16,16));
- expected_pixel=pet_h264_packed_pixel(&view,0,0);
+ expected_pixel=pet_h264_packed_pixel(&view,8,8);
  /* The next job cannot be claimed during current-frame conversion. */
  assert(!h264_prefetch_worker());assert(!memcmp(before,in,sizeof(before)));return false;
 }
@@ -173,7 +173,7 @@ static bool harness_frame(const pet_p4_asset_selection_t *asset,const char *path
  pet_p4_asset_cache_entry_t *source,uint64_t duration){
  (void)h264_prefetch_worker();
  h264_frame_offer_begin();
- bool rendered=render_h264_asset_frame_async(asset,path,source,duration);
+ bool rendered=render_h264_asset_frame_async(asset,path,source,duration,false);
  assert(g_h264_prefetch_lifetime.phase!=PET_PREFETCH_QUEUED);
  if(rendered&&g_h264_presented_frame==asset->frames-1)g_h264_tail_confirmed=true;
  h264_frame_offer_end(true);
@@ -195,7 +195,7 @@ int main(void){
  assert(g_h264_prefetch_job.packed_ok&&g_h264_prefetch_job.packed_stride==16&&g_h264_prefetch_job.packed_storage_h==16&&worker_pack_rows==16&&split_packs==1);
  /* Take adopts buffer 0 without any render-thread pack; the next offer gets buffer 1. */
  assert(harness_frame(&asset,"a",&g_asset_cache[0],300));
- assert(g_h264_presented_frame==0&&framebuffer[0]==expected_pixel&&g_h264_prefetch_job.frame==1);
+ assert(g_h264_presented_frame==0&&framebuffer[(PET_P4_UI_HEIGHT/2)*PET_P4_UI_WIDTH + PET_P4_UI_WIDTH/2]==expected_pixel&&g_h264_prefetch_job.frame==1);
  assert(g_h264_packed_current.data==g_h264_worker_packed[0]&&g_h264_prefetch_job.packed==g_h264_worker_packed[1]);
  assert(!render_packs&&g_worker_packs==1&&!g_worker_pack_fallbacks&&!g_last_h264_pack_us);
  assert(harness_frame(&asset,"a",&g_asset_cache[0],300));assert(g_h264_presented_frame==0); /* no early next-frame display */
@@ -203,9 +203,10 @@ int main(void){
  now_us=(g_h264_first_presented_ms+100)*1000;assert(harness_frame(&asset,"a",&g_asset_cache[0],300));assert(g_h264_presented_frame==1);
  assert(g_h264_packed_current.data==g_h264_worker_packed[1]&&g_h264_prefetch_job.packed==g_h264_worker_packed[0]);
  now_us=(g_h264_first_presented_ms+300)*1000;assert(harness_frame(&asset,"a",&g_asset_cache[0],300));assert(g_h264_presented_frame==2);
- assert(g_h264_packed_current.data==g_h264_worker_packed[0]&&framebuffer[0]==expected_pixel);
+ assert(g_h264_packed_current.data==g_h264_worker_packed[0]&&framebuffer[(PET_P4_UI_HEIGHT/2)*PET_P4_UI_WIDTH + PET_P4_UI_WIDTH/2]==expected_pixel);
  assert(g_metrics.prefetch.presented_frames==3&&g_metrics.prefetch.decoded_frames==3&&g_worker_packs==3&&!render_packs);
- now_us=(g_h264_first_presented_ms+301)*1000;assert(!harness_frame(&asset,"a",&g_asset_cache[0],300)); /* tail first, loop cleanup next */
+ now_us=(g_h264_first_presented_ms+301)*1000;assert(harness_frame(&asset,"a",&g_asset_cache[0],300));
+ assert(g_h264_presented_frame==0 && !g_h264_tail_confirmed);
  (void)h264_prefetch_worker();fresh_source();
  for(unsigned scenario=0;scenario<6;scenario++){
    unsigned frees=codec_frees,calls=codec_calls,rows=worker_pack_rows;assert(h264_prefetch_offer(&g_asset_cache[0],"cancel",16,16,true,0));
@@ -230,18 +231,19 @@ int main(void){
  /* Worker-side layout failure: the job stays READY, the render thread keeps its
   * original pack as the counted fallback, and the next offer avoids the
   * fallback buffer's front. */
+ unsigned packs_before_fallback=g_worker_packs;
  assert(!harness_frame(&asset,"fallback",&g_asset_cache[0],300));
  fail_worker_layout=true;assert(h264_prefetch_worker());fail_worker_layout=false;
  assert(g_h264_prefetch_lifetime.phase==PET_PREFETCH_READY&&!g_h264_prefetch_job.packed_ok);
  assert(harness_frame(&asset,"fallback",&g_asset_cache[0],300));
- assert(g_h264_presented_frame==0&&render_packs==1&&g_worker_pack_fallbacks==1&&g_worker_packs==3);
+ assert(g_h264_presented_frame==0&&render_packs==1&&g_worker_pack_fallbacks==1&&g_worker_packs==packs_before_fallback);
  assert(g_h264_packed_current.data==packed_pixels&&g_h264_prefetch_job.packed==g_h264_worker_packed[0]);
  /* The tail queued frame 1 only after frame 0 conversion; run it between
   * calls into buffer 0, never into the displayed fallback front. */
  assert(h264_prefetch_worker()&&g_h264_prefetch_lifetime.phase==PET_PREFETCH_READY&&g_h264_prefetch_job.packed_ok);
  now_us=(g_h264_first_presented_ms+100)*1000;
  assert(harness_frame(&asset,"fallback",&g_asset_cache[0],300));
- assert(g_h264_presented_frame==1&&g_h264_packed_current.data==g_h264_worker_packed[0]&&g_worker_packs==4&&render_packs==1);
+ assert(g_h264_presented_frame==1&&g_h264_packed_current.data==g_h264_worker_packed[0]&&g_worker_packs==packs_before_fallback+1&&render_packs==1);
  assert(g_worker_pack_last_us==0&&g_worker_pack_max_us==0); /* deterministic clock: pack wall 0 */
  fresh_source();
  /* Without the pack task the worker packs every row itself. */

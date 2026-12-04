@@ -1,5 +1,5 @@
 /**
- * [Input] Followed Agent id, conversation visibility, dismissed-card signatures, and local Agent Bus responses.
+ * [Input] Followed Agent id, conversation visibility, the scoped clear time, and local Agent Bus responses.
  * [Output] Agent-isolated routing Sessions plus the device-visible active/terminal queue.
  * [Pos] Persistent dashboard Session polling and reducer boundary.
  * [Sync] If this file changes, update `pc/src/dashboard/.folder.md` and `pc/src/.folder.md`.
@@ -103,13 +103,13 @@ function nextSessionFeedState(state, action, routingSessions, authoritativeSnaps
   const agentId = action.agentId || "";
   const sameAgent = state.loaded && state.agentId === agentId;
   const displayEnabled = action.displayEnabled !== false;
-  const dismissedSessions = action.dismissedSessions || {};
+  const clearedAt = action.clearedAt || 0;
   const previousQueue = displayEnabled && sameAgent
-    ? filterDismissedP4Sessions(state.sessions, dismissedSessions)
+    ? filterDismissedP4Sessions(state.sessions, clearedAt)
     : [];
   const visibleRoutingSessions = filterDismissedP4Sessions(
     routingSessions,
-    dismissedSessions,
+    clearedAt,
   );
   const sessions = displayEnabled
     ? buildP4ConversationQueue(
@@ -154,8 +154,8 @@ export function agentSessionFeedReducer(state, action) {
       const sessions = action.displayEnabled === false
         ? []
         : buildP4ConversationQueue(
-          filterDismissedP4Sessions(state.routingSessions, action.dismissedSessions),
-          filterDismissedP4Sessions(state.sessions, action.dismissedSessions),
+          filterDismissedP4Sessions(state.routingSessions, action.clearedAt),
+          filterDismissedP4Sessions(state.sessions, action.clearedAt),
           action.nowMs,
         );
       const fingerprint = JSON.stringify([sessions, state.routingSessions]);
@@ -169,7 +169,7 @@ export function agentSessionFeedReducer(state, action) {
   }
 }
 
-export function useAgentSessionFeed({ agentId, displayEnabled, dismissedSessions }) {
+export function useAgentSessionFeed({ agentId, displayEnabled, clearedAt }) {
   const [state, dispatch] = useReducer(
     agentSessionFeedReducer,
     AGENT_SESSION_FEED_INITIAL_STATE,
@@ -214,7 +214,7 @@ export function useAgentSessionFeed({ agentId, displayEnabled, dismissedSessions
         value: event.session,
         nowMs: Number(event.updatedAt || event.session.statusUpdatedAt || Date.now()),
         displayEnabled,
-        dismissedSessions,
+        clearedAt,
       });
     };
     const drainEventQueue = () => {
@@ -274,7 +274,7 @@ export function useAgentSessionFeed({ agentId, displayEnabled, dismissedSessions
             agentId,
             nowMs: Date.now(),
             displayEnabled,
-            dismissedSessions,
+            clearedAt,
           });
         }
       }
@@ -296,7 +296,7 @@ export function useAgentSessionFeed({ agentId, displayEnabled, dismissedSessions
             concurrentIds,
             nowMs: Date.now(),
             displayEnabled,
-            dismissedSessions,
+            clearedAt,
           });
         }
       } catch {
@@ -337,7 +337,7 @@ export function useAgentSessionFeed({ agentId, displayEnabled, dismissedSessions
       if (snapshotTimer) clearTimeout(snapshotTimer);
       if (drainTimer) clearTimeout(drainTimer);
     };
-  }, [agentId, dismissedSessions, displayEnabled]);
+  }, [agentId, clearedAt, displayEnabled]);
 
   return { sessions, routingSessions, loaded };
 }

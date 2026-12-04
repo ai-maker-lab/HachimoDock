@@ -146,11 +146,41 @@ impl UsbSerialManager {
     // All callers own the same asset gate. This never acquires it recursively
     // or resets cancellation/busy state owned by the current follow IPC.
     fn observe_pending_appearance_owned(
-        &self, board: &str, intent: &str, expected: Option<(u64, &str)>, _exclusive: &std::sync::MutexGuard<'_, ()>,
+        &self, board: &str, intent: &str, expected: Option<(u64, &str)>, exclusive: &std::sync::MutexGuard<'_, ()>,
     ) -> Result<Observation, String> {
-        if self.active_appearance_attempt()?.is_some() { return Err("appearance_recovery_busy".into()); }
         #[cfg(test)] let journal = self.appearance_journal.clone();
         #[cfg(not(test))] let journal = appearance_safety::journal_for_recovery()?;
+        // The durable unknown gate runs BEFORE any probe/query, exactly where
+        // the per-connection-branch checks used to sit.
+        let pending = journal.pending_for_recovery(board, intent)?;
+        let observed = self.observe_quiescent_state_owned(board, expected, exclusive)?;
+        // Linearize the exact connection/boot and durable archive with retirement.
+        if crate::ble_transport::is_ble_generation(observed.generation) {
+            if self.appearance_sync_cancel_requested.load(Ordering::Acquire) {
+                return Err("appearance_recovery_connection_changed".into());
+            }
+            self.recovery_connection(board, observed.generation, &observed.boot)?;
+            journal.archive_observation(&pending, &observed, intent)?;
+            return Ok(observed);
+        }
+        let (_lease, connection) = self.inbound_owner.connection(&self.connection)?;
+        let c = connection.as_ref().ok_or("appearance_recovery_connection_changed")?;
+        if !c.connected || c.cancel_reader.load(Ordering::Acquire) || !self.inbound_owner.is_current(observed.generation)
+            || c.connection_id != observed.generation || c.board_device_id != board
+            || c.capabilities["debugBootId"].as_str() != Some(observed.boot.as_str())
+            || self.appearance_sync_cancel_requested.load(Ordering::Acquire)
+        { return Err("appearance_recovery_connection_changed".into()); }
+        self.ensure_wire_available(&c.port_name, Some(&board))?;
+        journal.archive_observation(&pending, &observed, &intent)?;
+        Ok(observed)
+    }
+    // Read-only quiescent observation shared by recovery archival and the
+    // display-reconciliation query. No journal gating and no archival here;
+    // every response is still bound to the exact nonce/board/boot.
+    fn observe_quiescent_state_owned(
+        &self, board: &str, expected: Option<(u64, &str)>, _exclusive: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<Observation, String> {
+        if self.active_appearance_attempt()?.is_some() { return Err("appearance_recovery_busy".into()); }
         let use_ble = expected.is_some_and(|(gen, _)| crate::ble_transport::is_ble_generation(gen))
             || !self.status().connected;
         let (generation, boot) = if use_ble {
@@ -162,7 +192,6 @@ impl UsbSerialManager {
             if !ble.connected || ble.board_device_id != board {
                 return Err("appearance_recovery_connection_changed".into());
             }
-            journal.pending_for_recovery(board, intent)?;
             if ble.capabilities["appearance"]["quiescentQuery"].as_str() != Some(SCHEMA) { return Err(UPDATE.into()); }
             let boot = ble.capabilities["debugBootId"].as_str().filter(|s| !s.is_empty() && s.len() <= 128).ok_or(UPDATE)?.to_owned();
             if expected.is_some_and(|(generation, id)| ble_gen != generation || boot != id) {
@@ -178,9 +207,8 @@ impl UsbSerialManager {
             if !c.connected || c.board_device_id != board || c.cancel_reader.load(Ordering::Acquire)
                 || !self.inbound_owner.is_current(c.connection_id)
             { return Err("appearance_recovery_connection_changed".into()); }
-            // No unresolved mutation needs no recovery query capability. Do not
-            // require a firmware upgrade just to start a fresh normal sync.
-            journal.pending_for_recovery(&board, &intent)?;
+            // A missing quiescent-query capability is an upgrade diagnosis only
+            // for this explicit read, never for starting a fresh normal sync.
             if c.capabilities["appearance"]["quiescentQuery"].as_str() != Some(SCHEMA) { return Err(UPDATE.into()); }
             let boot = c.capabilities["debugBootId"].as_str().filter(|s| !s.is_empty() && s.len() <= 128).ok_or(UPDATE)?.to_owned();
             if expected.is_some_and(|(generation, id)| c.connection_id != generation || boot != id) {
@@ -188,7 +216,6 @@ impl UsbSerialManager {
             }
             (c.connection_id, boot)
         };
-        let pending = journal.pending_for_recovery(&board, &intent)?;
         let nonce = format!("observe-{}", uuid::Uuid::new_v4());
         let receiver = self.register_asset_ack_waiter(&nonce, "slot-query", None, None)?;
         let payload = serde_json::json!({ "transferId": nonce, "queryNonce": nonce,
@@ -210,25 +237,25 @@ impl UsbSerialManager {
         })();
         self.remove_asset_ack_waiter(&nonce, "slot-query", None, None);
         let observed = read_result?;
-        // Linearize the exact connection/boot and durable archive with retirement.
-        if crate::ble_transport::is_ble_generation(generation) {
-            if self.appearance_sync_cancel_requested.load(Ordering::Acquire) {
-                return Err("appearance_recovery_connection_changed".into());
-            }
-            self.recovery_connection(board, generation, &boot)?;
-            journal.archive_observation(&pending, &observed, intent)?;
-            return Ok(observed);
-        }
-        let (_lease, connection) = self.inbound_owner.connection(&self.connection)?;
-        let c = connection.as_ref().ok_or("appearance_recovery_connection_changed")?;
-        if !c.connected || c.cancel_reader.load(Ordering::Acquire) || !self.inbound_owner.is_current(generation)
-            || c.connection_id != generation || c.board_device_id != board
-            || c.capabilities["debugBootId"].as_str() != Some(boot.as_str())
-            || self.appearance_sync_cancel_requested.load(Ordering::Acquire)
-        { return Err("appearance_recovery_connection_changed".into()); }
-        self.ensure_wire_available(&c.port_name, Some(&board))?;
-        journal.archive_observation(&pending, &observed, &intent)?;
         Ok(observed)
+    }
+    /// Read-only "what is active right now" observation for display
+    /// reconciliation. No pending requirement, no archival, and it never
+    /// acknowledges or replays any earlier mutation.
+    pub fn query_active_appearance(&self, board: &str) -> Result<serde_json::Value, String> {
+        let board = validate_expected_board_device_id(board)?;
+        let _exclusive = self.asset_transfer_guard.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => "appearance_recovery_busy",
+            std::sync::TryLockError::Poisoned(_) => "appearance_recovery_owner_unavailable",
+        })?;
+        if self.appearance_sync_active.load(Ordering::Acquire) || self.active_appearance_attempt()?.is_some()
+        { return Err("appearance_recovery_busy".into()); }
+        self.begin_appearance_sync().map_err(|_| "appearance_recovery_busy".to_owned())?;
+        struct Busy<'a>(&'a UsbSerialManager);
+        impl Drop for Busy<'_> { fn drop(&mut self) { self.0.finish_appearance_sync(); } }
+        let _busy = Busy(self);
+        let observed = self.observe_quiescent_state_owned(board, None, &_exclusive)?;
+        Ok(serde_json::json!({ "activeSlot": observed.active_slot, "activePackId": observed.active_pack_id }))
     }
     /// Entry only for a NEW explicit appearance-sync invocation, before its
     /// mutation Attempt exists. Never call from a failed-attempt catch/retry.

@@ -69,6 +69,16 @@ esp_tls_t *pet_live_tls_connect_port(const char *host, uint16_t port, const esp_
 #include "lwip/sockets.h"
 #include "pet_p4_wifi_endpoint.h"
 
+#include "pet_p4_clock_snapshot.h"
+#include <time.h>
+
+bool pet_live_feed_clock(uint64_t now_ms, uint64_t *utc_ms) {
+  uint32_t age_ms;
+  int32_t offset;
+  return pet_p4_miniapp_clock_snapshot(now_ms, utc_ms, &offset, &age_ms)
+      && age_ms <= 86400000 && time(NULL) >= 1704067200;
+}
+
 /* lwIP owns the callback until completion. An abandoned slot stays reserved
  * so a late reply can neither access a caller's stack nor answer a new lookup. */
 enum { DNS_FREE, DNS_PENDING, DNS_ABANDONED, DNS_READY };
@@ -141,20 +151,39 @@ static bool public_dns_resolve(const char *host, int64_t deadline, pet_live_tls_
   return false;
 }
 
+#if PET_P4_COMPONENT_NETWORK
+static bool feed_usb_current(void *unused, uint32_t generation) {
+  (void)unused;
+  (void)generation;
+  return !pet_device_wifi_online();
+}
+#endif
+
 esp_tls_t *pet_live_tls_connect_public_port(const char *host, uint16_t port,
     const esp_tls_cfg_t *config, int64_t deadline, pet_live_tls_current_fn current,
     void *context) {
-  char ip[INET_ADDRSTRLEN] = {0};
-  if (!public_dns_resolve(host, deadline, current, context, ip)) {
-    if (current(context)) pet_device_wifi_note_https(PET_WIFI_HTTPS_DNS, 0);
-    return NULL;
-  }
   esp_tls_cfg_t public_config = *config;
   public_config.common_name = host;
   public_config.skip_common_name = false;
   public_config.cacert_buf = NULL;
   public_config.cacert_bytes = 0;
   public_config.crt_bundle_attach = esp_crt_bundle_attach;
+#if PET_P4_COMPONENT_NETWORK
+  if (!pet_device_wifi_online()) {
+    if (!current(context) || !pet_tunnel_available()) return NULL;
+    /* The SDK client owns the accepted socket. Closing it at cancellation
+     * releases the pump without retaining the caller's stack context. */
+    int listener = pet_tunnel_listen(host, port, NULL, 0, feed_usb_current);
+    if (listener <= 0) return NULL;
+    return pet_live_tls_connect_port("127.0.0.1", (uint16_t)listener, &public_config,
+                                     deadline, current, context);
+  }
+#endif
+  char ip[INET_ADDRSTRLEN] = {0};
+  if (!public_dns_resolve(host, deadline, current, context, ip)) {
+    if (current(context)) pet_device_wifi_note_https(PET_WIFI_HTTPS_DNS, 0);
+    return NULL;
+  }
   return pet_live_tls_connect_port(ip, port, &public_config, deadline, current, context);
 }
 #endif

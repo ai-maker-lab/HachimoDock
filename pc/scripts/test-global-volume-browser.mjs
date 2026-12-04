@@ -114,6 +114,10 @@ try {
   await close.waitFor();
   await page.locator('.modal-backdrop').dispatchEvent('click');
   await dialog.waitFor({state:'detached'});
+  await page.evaluate(()=>window.showVolumePet('未命名形象',1));
+  await page.getByRole('textbox',{name:'名字',exact:true}).fill('花花');
+  await page.getByRole('dialog',{name:'人设与声音 · 花花'}).waitFor();
+  await page.getByRole('heading',{name:'人设与声音 · 花花'}).waitFor();
   assert.deepEqual(errors,[]);
   console.log('PASS: shared volume, preview, required save, partial failures, retry and all four dismiss paths.');
 } finally { await browser.close(); }

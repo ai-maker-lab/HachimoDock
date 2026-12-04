@@ -10,7 +10,7 @@ static atomic_bool write_cancelled;
 
 static bool write_current(void *unused) {
   (void)unused;
-  return !atomic_load(&write_cancelled) && pet_device_wifi_online() &&
+  return !atomic_load(&write_cancelled) && pet_live_feed_online() &&
          write_job.epoch == pet_private_storage_epoch();
 }
 
@@ -78,10 +78,8 @@ static bool publish_once(mqtt_feed_t *feed) {
 }
 
 static bool write_online(void) {
-  uint64_t utc, age;
-  int32_t offset;
-  return write_current(NULL) && pet_wifi_clock_read(clock_ms(), &utc, &offset, &age) &&
-         age <= 86400000ULL && time(NULL) >= 1704067200;
+  uint64_t utc;
+  return write_current(NULL) && pet_live_feed_clock(clock_ms(), &utc);
 }
 
 

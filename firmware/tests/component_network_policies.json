@@ -185,5 +185,365 @@
         }
       ]
     }
+  },
+  {
+    "valid": true,
+    "policy": {
+      "profile": "component-network-v1",
+      "wss": [
+        "wss://events.example.org"
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "wss": [
+        "ws://events.example.org"
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "wss": [
+        "wss://127.0.0.1"
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "wss": [
+        "wss://events.example.org",
+        "wss://events.example.org"
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "wss": []
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "wss": [
+        "wss://events.example.org/path"
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "wss": "wss://events.example.org"
+    }
+  },
+  {
+    "valid": true,
+    "policy": {
+      "profile": "component-network-v1",
+      "https": [
+        {
+          "origin": "https://mail.example.org",
+          "methods": [
+            "POST"
+          ]
+        }
+      ],
+      "sealedMessages": true,
+      "credentials": {
+        "records": 1,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": true,
+    "policy": {
+      "profile": "component-network-v1",
+      "https": [
+        {
+          "origin": "https://mail.example.org",
+          "methods": [
+            "POST"
+          ]
+        }
+      ],
+      "sealedMessages": true,
+      "sessionCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "https": [
+        {
+          "origin": "https://mail.example.org",
+          "methods": [
+            "POST"
+          ]
+        }
+      ],
+      "sealedMessages": true
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "https": [
+        {
+          "origin": "https://mail.example.org",
+          "methods": [
+            "POST"
+          ]
+        }
+      ],
+      "sealedMessages": true,
+      "sessionCredentials": {
+        "records": 1,
+        "totalBytes": 87
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "https": [
+        {
+          "origin": "https://mail.example.org",
+          "methods": [
+            "POST"
+          ]
+        }
+      ],
+      "sealedMessages": true,
+      "credentials": {
+        "records": 1,
+        "totalBytes": 88
+      },
+      "sessionCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "https": [],
+      "sealedMessages": true,
+      "sessionCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "https": [
+        {
+          "origin": "https://mail.example.org",
+          "methods": [
+            "POST"
+          ]
+        }
+      ],
+      "sealedMessages": "true",
+      "sessionCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": true,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1,
+        "totalBytes": 1
+      }
+    }
+  },
+  {
+    "valid": true,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 8,
+        "totalBytes": 8192
+      }
+    }
+  },
+  {
+    "valid": true,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      },
+      "https": [
+        {
+          "origin": "https://mail.example.org",
+          "methods": [
+            "POST"
+          ]
+        }
+      ],
+      "sealedMessages": true
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1,
+        "totalBytes": 87
+      },
+      "https": [
+        {
+          "origin": "https://mail.example.org",
+          "methods": [
+            "POST"
+          ]
+        }
+      ],
+      "sealedMessages": true
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      },
+      "sealedMessages": true
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      },
+      "credentials": {
+        "records": 1,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      },
+      "sessionCredentials": {
+        "records": 1,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": null,
+      "credentials": {
+        "records": 1,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": null
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 0,
+        "totalBytes": 1
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 9,
+        "totalBytes": 1
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1,
+        "totalBytes": 0
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1,
+        "totalBytes": 8193
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1.5,
+        "totalBytes": 88
+      }
+    }
+  },
+  {
+    "valid": false,
+    "policy": {
+      "profile": "component-network-v1",
+      "localCredentials": {
+        "records": 1
+      }
+    }
   }
 ]

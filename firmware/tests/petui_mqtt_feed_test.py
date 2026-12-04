@@ -78,7 +78,9 @@ def test_mqtt_session_subscribes_without_publishing_and_handles_fragmentation(tm
 #include "pet_p4_mqtt_wire.h"
 typedef struct { char host[128]; } pet_wifi_endpoint_t;
 #define PET_PUBLIC_MQTT 3
-#define pet_live_tls_connect_public_port pet_live_tls_connect_port
+static bool wifi_online = true;
+static bool pet_device_wifi_online(void) { return wifi_online; }
+static unsigned public_connections;
 typedef struct { unsigned kind; uint16_t port; char topic[128]; } pet_private_feed_t;
 typedef struct { char user[65], token[257]; } pet_private_secret_t;
 typedef bool (*pet_mqtt_feed_current_fn)(void *);
@@ -105,6 +107,11 @@ static esp_tls_t *pet_live_tls_connect_port(const char *host, uint16_t port,
   assert(!strcmp(host, "lab.example.org") && port == 8883);
   assert(cfg->non_block && cfg->crt_bundle_attach && current(ctx));
   return &session;
+}
+static esp_tls_t *pet_live_tls_connect_public_port(const char *host, uint16_t port,
+    const esp_tls_cfg_t *cfg, int64_t deadline, pet_mqtt_feed_current_fn current, void *ctx) {
+  ++public_connections;
+  return pet_live_tls_connect_port(host, port, cfg, deadline, current, ctx);
 }
 static void esp_tls_conn_destroy(esp_tls_t *tls) { assert(tls == &session); closed = true; }
 static ssize_t esp_tls_conn_write(esp_tls_t *tls, const void *data, size_t n) {
@@ -151,7 +158,7 @@ int main(void) {
   char workspace[PET_MQTT_BODY_LIMIT] = {0};
   unsigned accepted_count = 0;
   assert(pet_mqtt_feed_run(&endpoint, &feed, &secret, workspace, current, accepted, &accepted_count));
-  assert(closed && accepted_count == 2);
+  assert(closed && accepted_count == 2 && public_connections == 0);
   assert(written[0] == 0x10 && written[9] == 0xc2);
   const size_t subscribe_at = 2 + written[1];
   const uint8_t subscribe_and_ping[] = {0x82, 6, 0, 1, 0, 1, 't', 0, 0xc0, 0};
@@ -172,5 +179,11 @@ int main(void) {
   unsigned subscriptions,messages,applied;
   pet_mqtt_feed_counts(&subscriptions,&messages,&applied);
   assert(subscriptions==3 && messages==6 && applied==4);
+  assert(public_connections == 2);
+  wifi_online = false;
+  written_len = read_at = timestamp = accepted_count = 0;
+  closed = reject_values = false;
+  assert(pet_mqtt_feed_run(&endpoint,&feed,&secret,workspace,current,accepted,&accepted_count));
+  assert(closed && accepted_count == 2 && public_connections == 3);
 }
 ''')

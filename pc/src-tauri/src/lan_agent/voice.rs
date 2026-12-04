@@ -88,6 +88,20 @@ struct Capture {
     until: Instant,
 }
 
+fn capture_selection_matches(
+    queue_empty: bool,
+    pressed: Option<&super::LocalSelection>,
+    target: Option<&crate::P4SessionBinding>,
+) -> bool {
+    match pressed {
+        Some(pressed) => target.is_some_and(|target| {
+            target.agent_id == pressed.agent_id
+                && (queue_empty || (!pressed.session_id.is_empty() && target.session_id == pressed.session_id))
+        }),
+        None => queue_empty,
+    }
+}
+
 fn capture(
     app: &tauri::AppHandle,
     route: &Route,
@@ -115,8 +129,7 @@ fn capture(
     let board = route.target.board_id();
     let boot = route.target.boot_id();
     let target = super::voice_target(board, boot);
-    if pressed.as_ref().is_some_and(|p| !target.as_ref().is_some_and(|t|
-        t.agent_id == p.agent_id && (queue_empty || t.session_id == p.session_id))) {
+    if !capture_selection_matches(queue_empty, pressed.as_ref(), target.as_ref()) {
         return None;
     }
     let utterance_id = uuid::Uuid::new_v4().to_string();
@@ -301,6 +314,28 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wireless_capture_with_cards_requires_the_authenticated_selection() {
+        let mut pressed = super::super::LocalSelection {
+            direction: 0, navigation_poll: true, boot_id: "boot".into(), sequence: 1,
+            agent_id: "codex".into(), session_id: "selected".into(),
+        };
+        let target = crate::P4SessionBinding {
+            agent_id: "codex".into(), session_id: "selected".into(), ..Default::default()
+        };
+        assert!(capture_selection_matches(false, Some(&pressed), Some(&target)));
+        assert!(!capture_selection_matches(false, None, Some(&target)));
+        assert!(!capture_selection_matches(false, Some(&pressed), None));
+        pressed.session_id = "other".into();
+        assert!(!capture_selection_matches(false, Some(&pressed), Some(&target)));
+        pressed.session_id.clear();
+        assert!(!capture_selection_matches(false, Some(&pressed), Some(&target)));
+        assert!(capture_selection_matches(true, None, None));
+        assert!(capture_selection_matches(true, Some(&pressed), Some(&target)));
+        pressed.agent_id = "claude-code".into();
+        assert!(!capture_selection_matches(true, Some(&pressed), Some(&target)));
+    }
 
     #[test]
     fn controls_decode_only_fixed_length_and_separate_the_two_tokens() {

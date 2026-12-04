@@ -1,0 +1,156 @@
+{
+  "format": "p4-h264-v1",
+  "packId": "2ef64766bd8ecc4a3d93c918e9b035c9f763ad97b8e08ebb8cb115edad91a3d5",
+  "codec": "h264",
+  "container": "annex-b",
+  "width": 640,
+  "height": 368,
+  "fps": 24,
+  "families": [
+    {
+      "family": "done",
+      "path": "p4/families/sha256-68fa67d96e6b52553887f8a3.h264",
+      "frames": 242,
+      "streamBytes": 331814,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 10080
+    },
+    {
+      "family": "error",
+      "path": "p4/families/sha256-aebfade615f45ef9c76029f0.h264",
+      "frames": 363,
+      "streamBytes": 495864,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "idle.begging",
+      "path": "p4/families/sha256-5c78981cbbd84996a4901f29.h264",
+      "frames": 291,
+      "streamBytes": 434596,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 12130
+    },
+    {
+      "family": "idle.daydreaming",
+      "path": "p4/families/sha256-a5fa280d4daa71c3c556c077.h264",
+      "frames": 363,
+      "streamBytes": 523843,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "idle.eating",
+      "path": "p4/families/sha256-b5c8b0b19f2a8536045c4fd2.h264",
+      "frames": 363,
+      "streamBytes": 513259,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "idle.playing",
+      "path": "p4/families/sha256-dd788dcb9e3e7c45dec50908.h264",
+      "frames": 363,
+      "streamBytes": 685341,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "idle.reading",
+      "path": "p4/families/sha256-ab615a2b6d9b22040f0c739a.h264",
+      "frames": 339,
+      "streamBytes": 465598,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 14130
+    },
+    {
+      "family": "idle.traveling",
+      "path": "p4/families/sha256-a1eb978d706aafaf3060e37e.h264",
+      "frames": 363,
+      "streamBytes": 539750,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "idle.wandering",
+      "path": "p4/families/sha256-31f6687b6836791c108b7201.h264",
+      "frames": 363,
+      "streamBytes": 492182,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "touch.lick",
+      "path": "p4/families/sha256-dfed887d24279e0fa77dab40.h264",
+      "frames": 363,
+      "streamBytes": 561038,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "touch.what",
+      "path": "p4/families/sha256-1b09cdc71bf6eaef70614943.h264",
+      "frames": 363,
+      "streamBytes": 490670,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "waiting_user",
+      "path": "p4/families/sha256-14a4d3de2a5d89dcb59f0402.h264",
+      "frames": 363,
+      "streamBytes": 434016,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "welcome",
+      "path": "p4/families/sha256-dc6f26eefefb893ad01e5b58.h264",
+      "frames": 363,
+      "streamBytes": 573821,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "working.browsing",
+      "path": "p4/families/sha256-5607c5f17d26d4cf04d86ce2.h264",
+      "frames": 363,
+      "streamBytes": 522926,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 15130
+    },
+    {
+      "family": "working.thinking",
+      "path": "p4/families/sha256-95b86ef527611828c039b366.h264",
+      "frames": 315,
+      "streamBytes": 384083,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 13130
+    },
+    {
+      "family": "working.typing",
+      "path": "p4/families/sha256-de0dc23fce60d883bc46a2b0.h264",
+      "frames": 291,
+      "streamBytes": 439567,
+      "fps": 24,
+      "frameDurationMs": 42,
+      "durationMs": 12130
+    }
+  ],
+  "systemCues": true
+}

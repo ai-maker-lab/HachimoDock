@@ -96,6 +96,24 @@ static bool prepare_metrics(void){
  * a decode over a live glyph buffer. No font or decoder pointer leaves C. */
 #if PET_FONT_NATIVE_32
 #include "pet_p4_font_glyph_columns_size.h"
+#ifdef PET_FONT_PICO_PREDICTIVE
+#include "pet_p4_font_predictive.h"
+#include "esp_heap_caps.h"
+extern const uint8_t predictive_start[] asm("_binary_pet_cn_16_predictive_bin_start");
+extern const uint8_t predictive_end[] asm("_binary_pet_cn_16_predictive_bin_end");
+static bool prepare_bitmap_after_columns(void) {
+  size_t contexts = PET_FONT_PIXEL_CONTEXTS + PET_FONT_DISTANCE_CONTEXTS;
+  pet_font_probability_t *scratch = heap_caps_malloc(contexts * sizeof(*scratch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!scratch) return false;
+  bool ok = pet_font_decode_predictive(predictive_start, predictive_end - predictive_start,
+      pet_font_metrics, PET_FONT_METRIC_RECORDS, pet_font_bitmap, sizeof(pet_font_bitmap), scratch);
+  heap_caps_free(scratch);
+  if (!ok) return false;
+  uint32_t hash = UINT32_C(2166136261);
+  for (size_t i = 0; i < sizeof(pet_font_bitmap); ++i) hash = (hash ^ pet_font_bitmap[i]) * UINT32_C(16777619);
+  return hash == PET_FONT_GLYPH_COLUMNS_RESTORED_FNV;
+}
+#else
 extern const unsigned char font_glyph_columns_packed[] asm("_binary_pet_cn_16_glyph_columns_deflate_start");
 extern const unsigned char font_glyph_columns_packed_end[] asm("_binary_pet_cn_16_glyph_columns_deflate_end");
 static bool restore_bitmap_glyphs(void){
@@ -140,6 +158,7 @@ static bool prepare_bitmap_after_columns(void){
     &&restore_bitmap_glyphs();
   return bitmap_ok;
 }
+#endif /* Pico predictive asset */
 #endif
 bool pet_p4_font_bitmap_init(void){
   if(attempted)return ready;

@@ -8,7 +8,8 @@ extern "C" {
 #endif
 
 #define PET_P4_ASSET_CATALOG_MAX_FAMILIES 24
-#define PET_P4_ASSET_CATALOG_MAX_FRAMES 320
+#define PET_P4_ASSET_CATALOG_MAX_FRAMES 384
+#define PET_P4_ASSET_MAX_MJPEG_FRAMES 320
 #define PET_P4_ASSET_FAMILY_MAX 48
 #define PET_P4_ASSET_PATH_MAX 128
 
@@ -22,7 +23,7 @@ typedef struct {
   char path[PET_P4_ASSET_PATH_MAX];
   char audio_path[PET_P4_ASSET_PATH_MAX];
   bool audio_custom;
-  uint32_t frame_sizes[PET_P4_ASSET_CATALOG_MAX_FRAMES];
+  uint32_t frame_sizes[PET_P4_ASSET_MAX_MJPEG_FRAMES];
   uint32_t stream_bytes;
   uint16_t frames;
   uint16_t fps;

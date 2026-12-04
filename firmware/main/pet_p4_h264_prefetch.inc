@@ -5,8 +5,18 @@
 #if PET_P4_H264_PREFETCH
 static char g_h264_presented_path[80];
 static uint64_t g_h264_first_presented_ms;
+static uint32_t g_h264_playback_duration_ms, g_h264_playback_frames;
+static uint32_t g_h264_playback_presented;
+static int g_h264_playback_last_frame = -1;
+#if PET_P4_SYSTEM_WIFI && PET_P4_H264_WORKER_PACK && CONFIG_ESP32P4_REV_MIN_FULL >= 300
+#define PET_H264_OVERLAP_APPEARANCE 1
+static bool g_h264_appearance_queued_early;
+#else
+#define PET_H264_OVERLAP_APPEARANCE 0
+#endif
 static uint64_t g_h264_selection_ms;
 static bool g_h264_tail_confirmed;
+static uint64_t g_h264_tail_lcd_ms;
 #if PET_P4_CONVERSATION_VIDEO
 static uint64_t g_h264_last_ptt_offer_us;
 #define PET_P4_PTT_VIDEO_INTERVAL_US 125000ULL
@@ -35,6 +45,7 @@ static void h264_frame_offer_begin(void){
   g_h264_frame_offer.storage_epoch=g_asset_prepare_storage_epoch;
   portEXIT_CRITICAL(&g_asset_prepare_mux);
 }
+#if !PET_P4_H264_EARLY_OFFER
 static bool h264_frame_offer_stage(pet_p4_asset_cache_entry_t *source,const char *path,
   int width,int height,bool restart,int frame){
   portENTER_CRITICAL(&g_asset_prepare_mux);
@@ -53,6 +64,7 @@ static bool h264_frame_offer_stage(pet_p4_asset_cache_entry_t *source,const char
   if(room)snprintf(g_h264_frame_offer.path,sizeof(g_h264_frame_offer.path),"%s",path?path:"");
   return room;
 }
+#endif
 /* Two PSRAM packed-YUV420 buffers (1.5 B/px at the logical frame size). The
  * "front" is g_h264_packed_current.data (render-thread readers only); the
  * "back" is job.packed (worker writer only, WORKING phase only). Static, so no
@@ -99,7 +111,7 @@ static void h264_prefetch_cancel_locked(void){
 
 static bool h264_prefetch_offer(pet_p4_asset_cache_entry_t *source,const char *path,
   int width,int height,bool restart,int frame){
-#if PET_P4_H264_WORKER_PACK
+#if PET_P4_H264_WORKER_PACK && !PET_P4_H264_EARLY_OFFER
   if(g_h264_frame_offer.active)return h264_frame_offer_stage(source,path,width,height,restart,frame);
 #endif
   pet_h264_prefetch_job_t next={.source=source,.width=width,.height=height,
@@ -203,6 +215,12 @@ static bool h264_prefetch_reset(void){
   g_h264_packed_current=(pet_h264_packed_view_t){0};g_h264_presented_frame=-1;
   g_h264_first_presented_ms=0;g_h264_presented_path[0]=0;
   g_h264_tail_confirmed=false;
+  g_h264_tail_lcd_ms=0;
+  g_h264_playback_presented=0;
+  g_h264_playback_last_frame=-1;
+#if PET_H264_OVERLAP_APPEARANCE
+  g_h264_appearance_queued_early=false;
+#endif
   portENTER_CRITICAL(&g_asset_prepare_mux);
   h264_prefetch_cancel_locked();
   pet_resource_owner_t owner=g_h264_prefetch_job.owner;
@@ -281,17 +299,59 @@ static bool h264_prefetch_worker(void){
 }
 
 static void scale_h264_packed_cpu(const pet_h264_packed_view_t *v){
-  int x,y,w,h;
-  if(!v->data||!asset_fit_layout(v->width,v->height,&x,&y,&w,&h,NULL))return;
-  memset(g_framebuffer,0,PET_P4_UI_WIDTH*PET_P4_UI_HEIGHT*sizeof(uint16_t));
-  for(int dy=0;dy<h;dy++){
-    int sy=dy*v->height/h;uint16_t *row=g_framebuffer+(y+dy)*PET_P4_UI_WIDTH+x;
-    for(int dx=0;dx<w;dx++)row[dx]=pet_h264_packed_pixel(v,dx*v->width/w,sy);
+  pet_asset_layout_t area;
+  if (!v->data || !pet_asset_layout(v->width, v->height, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, &area)) return;
+  memset(g_framebuffer, 0, PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t));
+  for (int y = 0; y < area.dst_h; ++y) {
+    int sy = area.y + y * area.height / area.dst_h;
+    uint16_t *row = g_framebuffer + (area.dst_y + y) * PET_P4_UI_WIDTH + area.dst_x;
+    for (int x = 0; x < area.dst_w; ++x) {
+      int sx = area.x + x * area.width / area.dst_w;
+      row[x] = pet_h264_packed_pixel(v, sx, sy);
+    }
   }
 }
 
+bool pet_p4_renderer_appearance_animating(void) {
+  return g_h264_presented_path[0] && g_h264_playback_frames > 1 && !g_h264_tail_confirmed;
+}
+bool pet_p4_renderer_appearance_frame_pending(void) {
+#if PET_H264_OVERLAP_APPEARANCE
+  return g_h264_appearance_queued_early &&
+    g_h264_playback_last_frame == g_h264_presented_frame;
+#else
+  return false;
+#endif
+}
+
+bool pet_p4_renderer_appearance_frame_due(uint64_t now_ms) {
+  if (!g_h264_first_presented_ms || now_ms < g_h264_first_presented_ms ||
+      g_h264_playback_last_frame < 0 || g_h264_playback_last_frame != g_h264_presented_frame) return false;
+  const unsigned step = (unsigned)g_h264_presented_frame + 1;
+  const unsigned next = step == g_h264_playback_frames ? 0 : step;
+  if ((!next && !g_h264_tail_confirmed) ||
+      (now_ms - g_h264_first_presented_ms) * g_h264_playback_frames <
+        (uint64_t)step * g_h264_playback_duration_ms) return false;
+  portENTER_CRITICAL(&g_asset_prepare_mux);
+  const bool ready = !g_h264_reset_requested && g_h264_prefetch_lifetime.phase == PET_PREFETCH_READY &&
+    g_h264_prefetch_job.frame == (int)next &&
+    strcmp(g_h264_prefetch_job.path, g_h264_presented_path) == 0;
+  portEXIT_CRITICAL(&g_asset_prepare_mux);
+  return ready;
+}
+
+static void copy_appearance_rgb565(uint16_t *to, const uint16_t *from, size_t bytes) {
+#if PET_H264_OVERLAP_APPEARANCE && PET_P4_APP_PPA_COPY
+  if (g_jpeg_output_dma_compatible && !strcmp(pet_p4_lcd_panel_name(), "ST7701S")) {
+    app_frame_copy_ppa(to, from, bytes);
+    return;
+  }
+#endif
+  memcpy(to, from, bytes);
+}
+
 static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,const char *path,
-  pet_p4_asset_cache_entry_t *source,uint64_t duration_ms){
+  pet_p4_asset_cache_entry_t *source,uint64_t duration_ms,bool overlap){
   if(!asset||!source||!source->single_slice_valid||!duration_ms||asset->frames<=0||asset->width<=0||asset->height<=0)return false;
   g_asset_cache_pending=false;
   portENTER_CRITICAL(&g_asset_prepare_mux);
@@ -302,22 +362,33 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
     if(!h264_prefetch_reset()){g_asset_cache_pending=true;return false;}
     snprintf(g_h264_presented_path,sizeof(g_h264_presented_path),"%s",path);
     g_h264_selection_ms=asset->selection_ms;
+    g_h264_playback_duration_ms=(uint32_t)duration_ms;
+    g_h264_playback_frames=(uint32_t)asset->frames;
   }
   uint64_t now_ms=renderer_monotonic_ms();
   uint64_t elapsed=g_h264_first_presented_ms&&now_ms>=g_h264_first_presented_ms?now_ms-g_h264_first_presented_ms:0;
   int target=(int)((elapsed*(uint64_t)asset->frames)/duration_ms);
   if(target>=asset->frames)target=asset->frames-1;
-  if(!asset->play_once&&elapsed>=duration_ms&&g_h264_tail_confirmed){
-    (void)h264_prefetch_reset();g_asset_cache_pending=true;return false;
-  }
+  // A looping clip can prepare frame zero in the worker while the LCD owns
+  // the independent tail. Adopt it only after both the timeline and LCD agree.
+  const bool at_tail = g_h264_presented_frame == asset->frames - 1;
+  const bool wrap = at_tail && !asset->play_once && elapsed >= duration_ms && g_h264_tail_confirmed;
+  const int next_frame = wrap ? 0 : g_h264_presented_frame + 1;
   pet_h264_prefetch_job_t ready={0};bool taken=false,failed=false;
+  bool front_confirmed = !overlap || g_h264_playback_last_frame == g_h264_presented_frame;
+#if PET_H264_OVERLAP_APPEARANCE
+  // Keep the previous packed front frame until the LCD confirms it.
+  if (g_h264_appearance_queued_early)
+    front_confirmed = g_h264_playback_last_frame == g_h264_presented_frame;
+#endif
   portENTER_CRITICAL(&g_asset_prepare_mux);
   pet_prefetch_phase_t phase=g_h264_prefetch_lifetime.phase;
   if(phase==PET_PREFETCH_DISCARDED){
     failed=!g_h264_prefetch_lifetime.cancelled&&g_h264_prefetch_job.source;
     (void)pet_prefetch_retire(&g_h264_prefetch_lifetime);
     g_h264_prefetch_job=(pet_h264_prefetch_job_t){0};
-  }else if(phase==PET_PREFETCH_READY&&g_h264_prefetch_job.frame<=target
+  }else if(front_confirmed&&phase==PET_PREFETCH_READY&&g_h264_prefetch_job.frame==next_frame
+      &&next_frame<=target
       &&!strcmp(g_h264_prefetch_job.path,path)){
     ready=g_h264_prefetch_job;taken=pet_prefetch_take(ready.ticket,ready.cancel_epoch+1);
   }
@@ -325,6 +396,9 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
   if(failed){portENTER_CRITICAL(&g_asset_prepare_mux);g_h264_reset_requested=true;portEXIT_CRITICAL(&g_asset_prepare_mux);return false;}
   bool direct_cpu=false;
   if(taken){
+#if PET_H264_OVERLAP_APPEARANCE
+    g_h264_appearance_queued_early=false;
+#endif
     g_h264_rgb_cached = false;
     int stride=0,storage_h=0;const uint8_t *packed=NULL;
     bool layout=resolve_h264_i420_layout(asset->width,asset->height,ready.output_size,&stride,&storage_h);
@@ -359,7 +433,12 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
       g_asset_cache_pending=!current;return false;
     }
     g_h264_presented_frame=ready.frame;
-    if(!g_h264_first_presented_ms)g_h264_first_presented_ms=now_ms;
+    if (wrap) {
+      g_h264_tail_confirmed = false;
+      g_h264_playback_presented = 0;
+      g_h264_playback_last_frame = -1;
+    }
+    if (!g_h264_first_presented_ms || wrap) g_h264_first_presented_ms = now_ms;
     uint32_t latency=elapsed_us_clamped((int64_t)ready.enqueued_us,esp_timer_get_time());
     portENTER_CRITICAL(&g_metrics_lock);
     pet_render_counter_increment(&g_metrics.prefetch.presented_frames);
@@ -370,21 +449,39 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
    * future frame remains held until its declared target; never shown early. */
   if(g_h264_presented_frame<asset->frames-1){
     (void)h264_prefetch_offer(source,path,asset->width,asset->height,g_h264_presented_frame<0,g_h264_presented_frame+1);
+  } else if (!asset->play_once) {
+    (void)h264_prefetch_offer(source,path,asset->width,asset->height,true,0);
   }
   if(direct_cpu)return true;
   if(!g_h264_packed_current.data){g_asset_cache_pending=true;return false;}
+  bool retain_packed = false;
+#if PET_H264_OVERLAP_APPEARANCE
+  /* The front packed buffer is already owned by the renderer. The worker
+   * decodes and packs into the other buffer while PPA reads this one. */
+  const bool worker_front = g_h264_packed_current.data == g_h264_worker_packed[0] ||
+    g_h264_packed_current.data == g_h264_worker_packed[1];
+  retain_packed = overlap && worker_front && !strcmp(pet_p4_lcd_panel_name(), "ST7701S");
+  if (retain_packed && g_h264_frame_offer.pending) {
+    g_h264_appearance_queued_early = true;
+    h264_frame_offer_end(true);
+  }
+#else
+  (void)overlap;
+#endif
   int64_t scale_started=esp_timer_get_time();
   const size_t rgb_bytes = (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t);
   if (g_h264_rgb_cached) {
-    memcpy(g_framebuffer, g_jpeg_output, rgb_bytes);
+    copy_appearance_rgb565(g_framebuffer, g_jpeg_output, rgb_bytes);
   } else {
     if(!h264_frame_supports_ppa_yuv420(asset->width,g_h264_packed_current.storage_height)
       ||!scale_h264_frame_ppa(g_h264_packed_current.data,asset->width,asset->height,g_h264_packed_current.storage_height)){
       g_render_trace.fallback|=PET_RENDER_FALLBACK_H264_CPU;scale_h264_packed_cpu(&g_h264_packed_current);
     }
-    // Save the base before bubbles, controls and all other overlays are drawn.
-    if (g_jpeg_output && g_jpeg_output_capacity >= rgb_bytes) {
-      memcpy(g_jpeg_output, g_framebuffer, rgb_bytes);
+    // On the overlapped path the independent packed front already survives a
+    // retry or overlay refresh. Convert it on demand instead of copying every
+    // clean RGB frame while the decoder is reading PSRAM on the other core.
+    if (!retain_packed && g_jpeg_output && g_jpeg_output_capacity >= rgb_bytes) {
+      copy_appearance_rgb565(g_jpeg_output, g_framebuffer, rgb_bytes);
       g_h264_rgb_cached = true;
     }
   }

@@ -88,7 +88,7 @@ static bool pack_h264_i420_for_ppa(const uint8_t *in,int w,int h,int stride,int 
  }
  g_h264_ppa_input=packed_pixels;g_h264_ppa_input_capacity=sizeof(packed_pixels);*out=packed_pixels;return true;
 }
-static bool asset_fit_layout(int w,int h,int *x,int *y,int *dw,int *dh,float *scale){(void)scale;assert(w==16&&h==16);*x=*y=0;*dw=*dh=16;return true;}
+#include "pet_p4_asset_layout.h"
 static void scale_h264_frame_cpu(const uint8_t *in,int w,int h,int stride,int sh){
  assert(in==decoded&&w==16&&h==16&&stride==16&&sh==16&&g_h264_prefetch_lifetime.phase==PET_PREFETCH_CONSUMING);interleave(3);memset(framebuffer,0,sizeof(framebuffer));
 }
@@ -98,7 +98,7 @@ static bool scale_h264_frame_ppa(const uint8_t *in,int w,int h,int storage_h){
  ++conversions; assert(in==packed_pixels&&w==16&&h==16&&storage_h==16);
  uint8_t before[sizeof(packed_pixels)];memcpy(before,in,sizeof(before));
  pet_h264_packed_view_t view;assert(pet_h264_packed_view_init(&view,in,sizeof(packed_pixels),24,16,16,16));
- expected_pixel=pet_h264_packed_pixel(&view,0,0);
+ expected_pixel=pet_h264_packed_pixel(&view,8,8);
  /* Decode N+1 after packing N, before a failed PPA conversion's CPU fallback. */
  (void)h264_prefetch_worker();assert(!memcmp(before,in,sizeof(before)));return false;
 }
@@ -126,29 +126,30 @@ static void fresh_source(void){
 }
 int main(void){
  g_asset_prepare_task=1;pet_p4_asset_selection_t asset={.frames=3,.width=16,.height=16};fresh_source();
- assert(!render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300)&&g_asset_cache_pending);
+ assert(!render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false)&&g_asset_cache_pending);
  assert(g_h264_prefetch_lifetime.phase==PET_PREFETCH_QUEUED&&g_asset_cache[0].decoder_readers==1);
  assert(pet_p4_renderer_program_window_begin());assert(!pet_p4_renderer_program_window_begin());
  assert(!h264_prefetch_worker()&&!codec_calls);pet_p4_renderer_program_window_end();assert(h264_prefetch_worker());
  assert(g_h264_prefetch_lifetime.phase==PET_PREFETCH_READY&&!g_asset_cache[0].decoder_readers);
- assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300));
- assert(g_h264_presented_frame==0&&framebuffer[0]==expected_pixel&&g_h264_prefetch_job.frame==1);
+ assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false));
+ assert(g_h264_presented_frame==0&&framebuffer[(PET_P4_UI_HEIGHT/2)*PET_P4_UI_WIDTH + PET_P4_UI_WIDTH/2]==expected_pixel&&g_h264_prefetch_job.frame==1);
  unsigned before_repeat=conversions;
  static uint16_t clean_frame[sizeof(framebuffer)/sizeof(framebuffer[0])];
  memcpy(clean_frame,framebuffer,sizeof(framebuffer));
  memset(framebuffer,0xcd,sizeof(framebuffer)); /* overlays dirtied the previous frame */
- assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300));
+ assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false));
  assert(conversions==before_repeat && !memcmp(framebuffer,clean_frame,sizeof(framebuffer)) && g_h264_presented_frame==0); /* no early next-frame display */
- now_us=(g_h264_first_presented_ms+100)*1000;assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300));assert(g_h264_presented_frame==1);
- now_us=(g_h264_first_presented_ms+300)*1000;assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300));assert(g_h264_presented_frame==2);
- assert(g_metrics.prefetch.presented_frames==3&&g_metrics.prefetch.decoded_frames==3);
+ now_us=(g_h264_first_presented_ms+100)*1000;assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false));assert(g_h264_presented_frame==1);
+ now_us=(g_h264_first_presented_ms+300)*1000;assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false));assert(g_h264_presented_frame==2);
+ assert(g_metrics.prefetch.presented_frames==3&&g_metrics.prefetch.decoded_frames==4);
  now_us=(g_h264_first_presented_ms+301)*1000;
- assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300)); /* LCD has not accepted the tail yet */
+ assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false)); /* LCD has not accepted the tail yet */
  g_h264_tail_confirmed=true;
  asset.play_once=true;
- assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300)&&g_h264_presented_frame==2);
+ assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false)&&g_h264_presented_frame==2);
  asset.play_once=false;
- assert(!render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300)); /* confirmed tail permits a loop */
+ assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false));
+ assert(g_h264_presented_frame==0 && !g_h264_tail_confirmed);
  (void)h264_prefetch_worker();fresh_source();
  for(unsigned scenario=0;scenario<5;scenario++){
    unsigned frees=codec_frees,calls=codec_calls;assert(h264_prefetch_offer(&g_asset_cache[0],"cancel",16,16,true,0));
@@ -169,17 +170,17 @@ int main(void){
  assert(pet_resources_realtime_finish(&broker,audio));fresh_source();
  playback_busy=true;assert(!h264_prefetch_offer(&g_asset_cache[0],"busy",16,16,true,0));playback_busy=false;
  /* A cancellation during the consumer/pack join cannot close decoder memory. */
- assert(!render_h264_asset_frame_async(&asset,"consume",&g_asset_cache[0],300));assert(h264_prefetch_worker());
- hook=2;assert(!render_h264_asset_frame_async(&asset,"consume",&g_asset_cache[0],300));
+ assert(!render_h264_asset_frame_async(&asset,"consume",&g_asset_cache[0],300,false));assert(h264_prefetch_worker());
+ hook=2;assert(!render_h264_asset_frame_async(&asset,"consume",&g_asset_cache[0],300,false));
  assert(g_asset_cache_pending&&g_h264_prefetch_lifetime.phase==PET_PREFETCH_DISCARDED);fresh_source();
  /* Allocation failure retains exclusive I420 through the old CPU fallback,
   * then pending next work retains pixels rather than reading overwritten I420. */
- assert(!render_h264_asset_frame_async(&asset,"fallback",&g_asset_cache[0],300));assert(h264_prefetch_worker());
- fail_pack=true;assert(render_h264_asset_frame_async(&asset,"fallback",&g_asset_cache[0],300));
+ assert(!render_h264_asset_frame_async(&asset,"fallback",&g_asset_cache[0],300,false));assert(h264_prefetch_worker());
+ fail_pack=true;assert(render_h264_asset_frame_async(&asset,"fallback",&g_asset_cache[0],300,false));
  assert(g_h264_presented_frame==0&&!g_h264_packed_current.data&&g_h264_prefetch_lifetime.phase==PET_PREFETCH_QUEUED);
  fail_pack=false;assert(h264_prefetch_worker());
- assert(!render_h264_asset_frame_async(&asset,"fallback",&g_asset_cache[0],300)&&g_asset_cache_pending);
- now_us=(g_h264_first_presented_ms+100)*1000;assert(render_h264_asset_frame_async(&asset,"fallback",&g_asset_cache[0],300));
+ assert(!render_h264_asset_frame_async(&asset,"fallback",&g_asset_cache[0],300,false)&&g_asset_cache_pending);
+ now_us=(g_h264_first_presented_ms+100)*1000;assert(render_h264_asset_frame_async(&asset,"fallback",&g_asset_cache[0],300,false));
  assert(g_h264_presented_frame==1);fresh_source();
  /* Other existing filesystem work owns the same single preparation quota. */
  pet_resource_owner_t io={0};pet_resource_lease_t io_lease={0};

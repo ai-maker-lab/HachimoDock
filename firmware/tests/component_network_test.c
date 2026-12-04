@@ -34,8 +34,24 @@ int main(int argc, char **argv) {
     cJSON *cases = cJSON_Parse(raw), *v;
     assert(cases);
     pet_net_policy_t *p = calloc(1, sizeof *p);
-    cJSON_ArrayForEach(v, cases) assert(pet_net_policy_parse(cJSON_GetObjectItem(v, "policy"), p) ==
-                                        cJSON_IsTrue(cJSON_GetObjectItem(v, "valid")));
+    cJSON_ArrayForEach(v, cases) {
+      const cJSON *declaration = cJSON_GetObjectItem(v, "policy");
+      bool valid = cJSON_IsTrue(cJSON_GetObjectItem(v, "valid"));
+      assert(pet_net_policy_parse(declaration, p) == valid);
+      if (!valid) continue;
+      const cJSON *local = cJSON_GetObjectItemCaseSensitive(declaration, "localCredentials");
+      const cJSON *session = cJSON_GetObjectItemCaseSensitive(declaration, "sessionCredentials");
+      assert(p->local_credentials == (local != NULL));
+      assert(p->session_credentials == (session != NULL));
+      const cJSON *quota = local ? local : session;
+      if (!quota) quota = cJSON_GetObjectItemCaseSensitive(declaration, "credentials");
+      if (quota) {
+        assert(p->records == (unsigned)cJSON_GetObjectItem(quota, "records")->valueint);
+        assert(p->credential_bytes == (unsigned)cJSON_GetObjectItem(quota, "totalBytes")->valueint);
+      } else {
+        assert(p->records == 0 && p->credential_bytes == 0);
+      }
+    }
     free(p);
     cJSON_Delete(cases);
   }

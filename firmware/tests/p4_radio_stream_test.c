@@ -24,6 +24,12 @@ static unsigned backpressure, loud;
 static size_t prefetched;
 static int64_t simulated_ms;
 
+bool pet_p4_miniapp_clock_snapshot(uint64_t now, uint64_t *utc, int32_t *offset, uint32_t *age) {
+  *utc = 1704067200000ULL + now;
+  *offset = 0;
+  *age = 0;
+  return true;
+}
 int64_t esp_timer_get_time(void) { return simulated_ms * 1000; }
 void vTaskDelay(int ticks) { simulated_ms += ticks; }
 bool pet_device_wifi_online(void) {

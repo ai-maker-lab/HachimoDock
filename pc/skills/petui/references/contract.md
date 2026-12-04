@@ -50,6 +50,8 @@
 上方是基础能力示例，不是完整能力表。未提供能力文件时，仅使用校验器内置的
 离线创作基线。带 USB 能力要求的包应以目标板 USB 握手逐字段核对。经受信 Wi-Fi 交付时，另核对该安装事务与板上目录提交结果。显式传入空能力表不会获得扩展能力。
 
+声明式组件可以在设备上保存自己的凭据。顶层声明 `hachiCredentials="component-vault-v1"`，并为保存、读取或清除配置普通本地动作。设备需要上报 `widgetCredentialStore=component-vault-v1`。接口、返回码与表单例子见 [组件自己的凭据](hachiapp.md#组件自己的凭据)。
+
 ## 2. 包结构
 
 设备侧 JSON 文件（component.json、negative-screen.json、buttons.json、

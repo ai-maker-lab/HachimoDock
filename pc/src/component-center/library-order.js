@@ -110,7 +110,10 @@ export function componentInstallBlockedReason(component, usb, wifi, target) {
     if (!Number.isSafeInteger(limit)) return `当前 ${transport} 设备未报告有效的 ${key}，请刷新能力或更新固件。`;
     if (needed > limit) return `此组件需要 ${key} 至少为 ${needed}，当前 ${transport} 设备仅支持 ${limit}。`;
   }
-  return missing.length
-    ? `当前 ${transport} 设备未声明组件所需能力：${missing.map(([key, version]) => `${key}=${version}`).join("、")}。请检查固件版本。`
-    : "";
+  if (!missing.length) return "";
+  const reason = `当前 ${transport} 设备未声明组件所需能力：${missing.map(([key, version]) => `${key}=${version}`).join("、")}。`;
+  if (missing.some(([key]) => ["widgetCredentialStore", "widgetLocalCredentials", "widgetComponentCredentials", "widgetSessionCredentials"].includes(key))) {
+    return "当前固件不支持此组件需要的凭据保存方式，请升级设备固件。";
+  }
+  return reason + "请检查固件版本。";
 }

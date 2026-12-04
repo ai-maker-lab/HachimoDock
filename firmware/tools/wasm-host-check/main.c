@@ -7,7 +7,7 @@
 static uint8_t binary[HACHI_MAX_MODULE + 1], pool[HACHI_POOL_BYTES];
 static uint16_t screen[HACHI_NATIVE_W * HACHI_NATIVE_H];
 static uint64_t monotonic_ms;
-static hachi_snapshot_t local_clock, uv;
+static hachi_snapshot_t local_clock, uv, weather;
 static int uv_status;
 static uint64_t token_counts[2];
 static bool tokens_ready;
@@ -25,6 +25,10 @@ static int read_host(int kind, hachi_snapshot_t *out) {
         memcpy(out, token_counts, sizeof(token_counts));
         return HACHI_HOST_READY;
     }
+    if (kind == HACHI_HOST_WEATHER && weather.time_ms) {
+        *out = weather;
+        return HACHI_HOST_READY;
+    }
     if (kind == HACHI_HOST_UV && uv_status) {
         *out = uv;
         return uv_status;
@@ -32,6 +36,19 @@ static int read_host(int kind, hachi_snapshot_t *out) {
     if (kind != HACHI_HOST_MONOTONIC) return HACHI_HOST_UNAVAILABLE;
     out->time_ms = monotonic_ms;
     return HACHI_HOST_READY;
+}
+
+static bool set_weather(const char *line) {
+    unsigned long long timestamp;
+    int temperature, condition, wind;
+    char extra;
+    if (sscanf(line, "weather %llu %d %d %d %c", &timestamp, &temperature, &condition, &wind, &extra) != 4
+        || (timestamp && (timestamp < 1577836800000ULL || timestamp > 4102444799999ULL))
+        || temperature < -10000 || temperature > 7000 || condition < 0 || condition > 7
+        || wind < 0 || (wind > 1500 && wind != 65535)) return false;
+    weather = (hachi_snapshot_t){.time_ms = timestamp, .value = temperature,
+        .age_ms = ((uint32_t)condition << 16) | (uint32_t)wind};
+    return true;
 }
 
 static uint32_t random_state = 0x73a193e4;
@@ -106,6 +123,10 @@ static bool run_trace(hachi_runtime_t *runtime, FILE *trace, unsigned *step) {
         char extra;
         unsigned color;
         unsigned long long timestamp;
+        if (!strncmp(line, "weather ", 8)) {
+            if (!set_weather(line)) return false;
+            continue;
+        }
         if (sscanf(line, "clock %llu %d %c", &timestamp, &a, &extra) == 2
             && timestamp <= 4102444800000ULL && a >= -840 && a <= 840) {
             local_clock = (hachi_snapshot_t){.time_ms = timestamp, .value = a};
@@ -212,6 +233,11 @@ static bool serve(hachi_runtime_t *rt) {
             reply(rt,false);
             continue;
         }
+        if (!strncmp(line, "weather ", 8)) {
+            if (!set_weather(line)) return false;
+            reply(rt, false);
+            continue;
+        }
         if(sscanf(line,"clock %llu %d %c",&epoch,&a,&extra)==2 && a>=-840&&a<=840) {
             local_clock=(hachi_snapshot_t){.time_ms=epoch?epoch-monotonic_ms:0,.value=a};
         } else if(sscanf(line,"frame %d %c",&a,&extra)==1&&a>=0&&a<=80){frame=true;ok=draw(rt,a);}
@@ -219,7 +245,6 @@ static bool serve(hachi_runtime_t *rt) {
         else return false;
         if(!ok){printf("{\"error\":");json_string(wasm_runtime_get_exception(rt->instance));printf("}\n");fflush(stdout);return false;}
         reply(rt,frame);
-        if(frame && rt->width==HACHI_W)rt->screen=rt->screen==screen?observed_pixels:screen;
     }
     return true;
 }

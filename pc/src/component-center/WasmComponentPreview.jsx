@@ -4,6 +4,7 @@ import "./wasm-preview/screen.css";
 
 import {missingDeviceGlyphs} from "./device-text.js";
 import fonts from "virtual:p4-wasm-font";
+import {deviceFaces} from "./wasm-preview/device-faces.mjs";
 import { createWasmFrameRenderer } from "./wasm-preview/frame.mjs";
 import { AUDIO_PROFILE, MAX_WASM_BYTES } from "./wasm-preview/runtime.mjs";
 import { loadAudioBank, SAMPLE_RATE } from "./wasm-preview/audio-bank.mjs";
@@ -102,6 +103,7 @@ export default function WasmComponentPreview({ component, bindings, active, rese
   const [visible, setVisible] = useState(() => !document.hidden);
   const [phase, setPhase] = useState("loading");
   const [error, setError] = useState("");
+  const [fallbackGlyphs, setFallbackGlyphs] = useState("");
   const [missingGlyphs, setMissingGlyphs] = useState("");
   const [sound, setSound] = useState(false);
   const [clockUnsynced, setClockUnsynced] = useState(false);
@@ -144,6 +146,9 @@ export default function WasmComponentPreview({ component, bindings, active, rese
     };
     const seenTexts = new Set();
     const missing = new Set();
+    const fallback = new Set();
+    const faces = deviceFaces(fonts);
+    setFallbackGlyphs("");
     setMissingGlyphs("");
     const send = async (message) => {
       busy = true;
@@ -155,10 +160,18 @@ export default function WasmComponentPreview({ component, bindings, active, rese
         for (const result of results) {
           if (result.cue !== undefined && result.cue !== -2) effect = result.cue;
           if (result.music !== undefined && result.music !== -2) background = result.music;
-          for (const {value} of result.texts || []) {
-            if (seenTexts.has(value) || missing.size >= 16) continue;
+          for (const {value,px} of result.texts || []) {
+            const key = px + "/" + value;
+            if (seenTexts.has(key)) continue;
             if (seenTexts.size >= 256) seenTexts.clear();
-            seenTexts.add(value);
+            seenTexts.add(key);
+            const oldSize = fallback.size;
+            for (const ch of value) {
+              if (fallback.size >= 16) break;
+              const cp = ch.codePointAt(0);
+              if (faces.font16.lookup[cp] && faces.ink(cp, px).em === 16) fallback.add(ch);
+            }
+            if (fallback.size !== oldSize) setFallbackGlyphs([...fallback].join(" "));
             const before = missing.size;
             for (const ch of missingDeviceGlyphs(value, true)) if (missing.size < 16) missing.add(ch);
             if (missing.size !== before) setMissingGlyphs([...missing].join(" "));
@@ -247,7 +260,7 @@ export default function WasmComponentPreview({ component, bindings, active, rese
   };
   const position = (event) => {
     const box = event.currentTarget.getBoundingClientRect();
-    const { width, height } = event.currentTarget;
+    const width = 640, height = 480;
     return [
       Math.max(0, Math.min(width - 1, Math.floor((event.clientX - box.left) * width / box.width))),
       Math.max(0, Math.min(height - 1, Math.floor((event.clientY - box.top) * height / box.height))),
@@ -276,12 +289,11 @@ export default function WasmComponentPreview({ component, bindings, active, rese
     }
   };
   const canPlay = phase === "ready" && running;
-  const native = preview.canvas === "640x480-v1";
 
   return (
     <section className="wasm-component-preview" data-wasm-preview={running ? phase : "paused"}>
       <div className="wasm-component-preview__screen">
-        <canvas ref={canvas} width={native ? 640 : 320} height={native ? 480 : 240} tabIndex={0}
+        <canvas ref={canvas} width={640} height={480} tabIndex={0}
           aria-label={`${component.name} · WASM 试玩屏幕`}
           onPointerDown={(event) => touch(TOUCH_DOWN, event)}
           onPointerMove={(event) => touch(TOUCH_MOVE, event)}
@@ -293,6 +305,7 @@ export default function WasmComponentPreview({ component, bindings, active, rese
           onBlur={() => keys.current.clear()} />
         {phase !== "ready" && component.coverDataUrl && <img src={component.coverDataUrl} alt="" />}
       </div>
+      {fallbackGlyphs && <details><summary>文字清晰度</summary>这些字符使用 16 像素备用字形：{fallbackGlyphs}</details>}
       {missingGlyphs && <p role="status">设备字库缺少字符：{missingGlyphs}</p>}
       {running && phase === "error" && <p role="alert">试玩失败：{error}</p>}
       {running && phase === "loading" && <p role="status">正在启动组件…</p>}

@@ -17,7 +17,7 @@
 enum { HACHI_SAMPLE_NONE = -2, HACHI_SAMPLE_STOP = -1, HACHI_SAMPLE_MAX = 64,
        HACHI_MUSIC_FIRST = 64, HACHI_MUSIC_STOP = 128 };
 
-enum { HACHI_W = 320, HACHI_H = 240, HACHI_NATIVE_W = 640, HACHI_NATIVE_H = 480 };
+enum { HACHI_NATIVE_W = 640, HACHI_NATIVE_H = 480 };
 enum { HACHI_MAX_MODULE = 192 * 1024, HACHI_MAX_MEMORY_PAGES = 4, HACHI_MAX_SPRITE = 64 * 1024 };
 enum { HACHI_POOL_BYTES = 768 * 1024 };
 enum { HACHI_TEXT_LIMIT = 40, HACHI_TEXT_BYTES = 127, HACHI_TEXT_WORK = 240000 };
@@ -47,7 +47,7 @@ typedef struct {
     uint32_t age_ms;
 } hachi_snapshot_t;
 
-enum { HACHI_HOST_LOCAL, HACHI_HOST_MONOTONIC, HACHI_HOST_UV, HACHI_HOST_AGENT_USAGE };
+enum { HACHI_HOST_LOCAL, HACHI_HOST_MONOTONIC, HACHI_HOST_UV, HACHI_HOST_AGENT_USAGE, HACHI_HOST_WEATHER };
 enum { HACHI_HOST_UNAVAILABLE, HACHI_HOST_READY, HACHI_HOST_STALE };
 #define HACHI_HOST_PROFILE "hachi-host-v1"
 #define HACHI_FRAME_CONTINUATION_PROFILE "hachi-frame-continuation-v1"
@@ -56,7 +56,17 @@ typedef int (*hachi_host_read_fn)(int kind, hachi_snapshot_t *out);
 
 typedef int (*hachi_service_fn)(void *,unsigned,const void *,unsigned,void *,unsigned);
 
+#define HACHI_CREDENTIALS_PROFILE "component-vault-v1"
+enum { HACHI_CREDENTIAL_SLOTS = 8, HACHI_CREDENTIAL_BYTES = 512, HACHI_CREDENTIAL_CALLS = 8 };
+typedef enum { HACHI_CREDENTIAL_WRITE, HACHI_CREDENTIAL_READ, HACHI_CREDENTIAL_ERASE } hachi_credential_op_t;
+typedef int (*hachi_credential_fn)(void *context, hachi_credential_op_t op, unsigned slot,
+                                   void *buffer, size_t size);
+
 typedef struct {
+    hachi_credential_fn credential;
+    void *credential_context;
+    struct hachi_preview_vault *preview_vault;
+    unsigned credential_calls;
     hachi_service_fn service;
     void *service_context;
     unsigned service_calls;
@@ -66,11 +76,11 @@ typedef struct {
     int width, height;
     hachi_text_layer_t text;
     unsigned text_work;
-    bool drawing_frame;
-    bool frame_continuation, half_resolution_world;
+    bool drawing_frame, inbox_callback;
+    bool frame_continuation;
     bool frame_pending;
 #if HACHI_STACK_ENABLED
-    void *stack_context, *terrain_context, *world_160_context, *scene_context;
+    void *stack_context, *terrain_context;
     bool stack_drawn, terrain_drawn;
 #endif
     hachi_saves_t *saves;
@@ -102,6 +112,10 @@ bool hachi_open_host(hachi_runtime_t *runtime, uint8_t *wasm, uint32_t size,
                      hachi_host_read_fn read, uint32_t (*random)(void), char *error, size_t error_size);
 bool hachi_open_services(hachi_runtime_t *,uint8_t *,uint32_t,uint16_t *,size_t,hachi_saves_t *,
                         hachi_host_read_fn,uint32_t (*)(void),hachi_service_fn,void *,char *,size_t);
+bool hachi_open_bound(hachi_runtime_t *,uint8_t *,uint32_t,uint16_t *,size_t,hachi_saves_t *,
+                      hachi_host_read_fn,uint32_t (*)(void),hachi_service_fn,void *,
+                      hachi_credential_fn,void *,char *,size_t);
+bool hachi_module_credentials_profile(const uint8_t *module, size_t size, bool *uses);
 bool hachi_module_network_profile(const uint8_t *,size_t,bool *);
 bool hachi_module_stack_profile(const uint8_t *, size_t, bool *, bool *, bool *, bool *);
 #if HACHI_STACK_ENABLED && defined(ESP_PLATFORM)

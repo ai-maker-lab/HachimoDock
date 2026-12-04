@@ -1,6 +1,6 @@
 /* Validates full snapshots before atomic replacement; expires by monotonic time. */
 #include "pet_p4_widget_data.h"
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include "pet_p4_wifi_data.h"
 #include "esp_timer.h"
 #include <stdio.h>
@@ -34,10 +34,16 @@ static portMUX_TYPE g_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool snapshot_stale(const data_snapshot_t *s,uint64_t now_ms){
   return s->restored||now_ms<s->received_ms||now_ms-s->received_ms>s->ttl_ms;
 }
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 static EXT_RAM_BSS_ATTR data_snapshot_t g_local_stock, g_local_news, g_local_feed;
 static EXT_RAM_BSS_ATTR pet_wifi_watchlist_t g_watchlist;
 static uint64_t g_watchlist_revision;
+static pet_component_route_t network_route;
+void pet_p4_widget_data_set_route(pet_component_route_t route) {
+  portENTER_CRITICAL(&g_lock);
+  network_route = route;
+  portEXIT_CRITICAL(&g_lock);
+}
 static bool feed_source(const char *source) {
   return !strcmp(source, PET_WIFI_DATA_FEED) ||
     !strncmp(source, PET_WIFI_DATA_FEED_PREFIX, sizeof(PET_WIFI_DATA_FEED_PREFIX) - 1);
@@ -60,8 +66,10 @@ static const data_snapshot_t *snapshot_for(const char *source, uint64_t now_ms) 
       break;
     }
   }
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   const data_snapshot_t *local = local_slot(source);
+  if (network_route == PET_COMPONENT_USB_HOST && pc && !snapshot_stale(pc, now_ms))
+    return pc;
   if (local && local->used && !strcmp(local->source, source) && (!pc || !snapshot_stale(local, now_ms) ||
       (snapshot_stale(pc, now_ms) &&
        (local->restored ? !pc->count : local->received_ms >= pc->received_ms)))) return local;
@@ -158,7 +166,7 @@ static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t wa
       }
     }
   }
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   const cJSON *settings = cJSON_GetObjectItemCaseSensitive(payload, "deviceWatchlist");
   pet_wifi_watchlist_t list;
   uint64_t settings_revision = 0;
@@ -194,7 +202,7 @@ static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t wa
   next->clear_on_expire = cJSON_IsTrue(clear_on_expire);
   next->restored = restored;
   portENTER_CRITICAL(&g_lock);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   if (local) {
     data_snapshot_t *slot = local_slot(next->source);
     if ((!restored || !slot->used || (slot == &g_local_feed && strcmp(slot->source, next->source))) &&
@@ -223,7 +231,7 @@ static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t wa
       ok = true;
     }
   }
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   if (ok && settings) {
     if (!g_watchlist_revision || !pet_wifi_watchlist_equal(&g_watchlist, &list)) {
       g_watchlist = list;
@@ -234,7 +242,7 @@ static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t wa
   }
 #endif
   portEXIT_CRITICAL(&g_lock);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   if (settings_revision) pet_wifi_data_set_watchlist(&list, settings_revision);
 #endif
 done:
@@ -255,7 +263,7 @@ cJSON *pet_p4_widget_data_diagnostics(uint64_t now_ms) {
   } streams[TOTAL_SLOTS];
   size_t count = 0;
   portENTER_CRITICAL(&g_lock);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   int local_rows = g_local_feed.used && !snapshot_stale(&g_local_feed, now_ms)
     ? g_local_feed.count : -1;
 #endif
@@ -271,7 +279,7 @@ cJSON *pet_p4_widget_data_diagnostics(uint64_t now_ms) {
 
   cJSON *root = cJSON_CreateObject();
   if (!root) return NULL;
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   if (local_rows >= 0) {
     cJSON *feed = cJSON_AddObjectToObject(root, "device.feed");
     if (feed) cJSON_AddNumberToObject(feed, "freshRows", local_rows);
@@ -290,7 +298,7 @@ cJSON *pet_p4_widget_data_diagnostics(uint64_t now_ms) {
   return root;
 }
 
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 bool pet_p4_widget_data_apply_local(const cJSON *payload, uint64_t now_ms, uint64_t watchlist_revision) {
   return apply(payload, now_ms, true, watchlist_revision, false, false);
 }
@@ -324,12 +332,12 @@ pet_p4_data_paging_t pet_p4_widget_data_paging(const char *source,int32_t page){
   pet_p4_data_paging_t out={.pages=1};
   if(!source||!source[0])return out;
   uint64_t now_ms = 0;
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   now_ms = (uint64_t)esp_timer_get_time() / 1000;
 #endif
   portENTER_CRITICAL(&g_lock);
   const data_snapshot_t *s = snapshot_for(source, now_ms);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   if (s == &g_local_feed && s->clear_on_expire && snapshot_stale(s, now_ms)) s = NULL;
 #endif
   if (s) out = snapshot_paging(s, page);
@@ -339,7 +347,7 @@ void pet_p4_widget_data_view(const char *source, int32_t page, uint64_t now_ms, 
   memset(out, 0, sizeof(*out));
   out->enabled = source && source[0]; out->pages = 1;
   if (!out->enabled) return;
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   bool stock_local = false, feed_local = false;
 #endif
   portENTER_CRITICAL(&g_lock);
@@ -347,7 +355,7 @@ void pet_p4_widget_data_view(const char *source, int32_t page, uint64_t now_ms, 
   if (s) {
     out->received = true;
     out->stale = snapshot_stale(s,now_ms);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
     out->restored = s->restored;
     out->age_ms = now_ms >= s->received_ms ? now_ms - s->received_ms : UINT64_MAX;
 #endif
@@ -361,7 +369,7 @@ void pet_p4_widget_data_view(const char *source, int32_t page, uint64_t now_ms, 
     out->pages=paging.pages;out->page=paging.page;
     strcpy(out->status, s->status); strcpy(out->message, s->message);
     strcpy(out->date, s->date);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
     stock_local = s == &g_local_stock;
     feed_local = s == &g_local_feed;
 #endif
@@ -378,7 +386,7 @@ void pet_p4_widget_data_view(const char *source, int32_t page, uint64_t now_ms, 
 #endif
   }
   portEXIT_CRITICAL(&g_lock);
-#if PET_P4_SYSTEM_WIFI
+#if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   if ((stock_local || feed_local) && out->restored)
     snprintf(out->message, sizeof(out->message), "离线缓存（已过期）");
   else if (feed_local && out->stale)

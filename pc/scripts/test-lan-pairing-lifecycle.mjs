@@ -41,6 +41,7 @@ try {
       devices:[{id:b,ip:"192.0.2.2",ready:true,supportsAutomatic:true,paired:false}],
       calls:[], hold:{}, replies:{}, trustFails:false,
     };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener() {}};
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
       invoke: async (cmd, args) => {
@@ -187,6 +188,7 @@ try {
 
   await page.evaluate(()=>{fixture.status=null;fixture.readError="发现了候选地址，未取得可验证的认证回执";});
   await refresh.click();
+  await page.getByText("连接详情",{exact:true}).click();
   await page.getByText("发现了候选地址，未取得可验证的认证回执", {exact:true}).waitFor();
   await reboot.waitFor({state:"detached"});
   await page.getByRole("button",{name:"忘记本机配对"}).waitFor();

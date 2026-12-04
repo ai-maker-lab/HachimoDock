@@ -135,14 +135,13 @@ pub(super) fn check_wasm_device_budget(bytes: &[u8], capabilities: &Value) -> Re
 
 #[test]
 fn expanded_wasm_requires_both_advertised_device_budgets() {
-    let mut module = b"\0asm\x01\0\0\0\x05\x04\x01\x01\x02\x02".to_vec();
+    let mut module = crate::clawpkg::wasm_profile_fixture(&[b"canvas640"], 2);
     let legacy = serde_json::json!({});
     let expanded = serde_json::json!({"widgetWasmMaxBytes": 192 * 1024, "widgetWasmMemoryPages": 4});
     assert!(check_wasm_device_budget(&module, &legacy).is_ok());
-    module[12..14].copy_from_slice(&[4, 4]);
-    assert!(check_wasm_device_budget(&module, &legacy).is_err());
-    assert!(check_wasm_device_budget(&module, &expanded).is_ok());
-    module[12..14].copy_from_slice(&[2, 2]);
+    let four_pages = crate::clawpkg::wasm_profile_fixture(&[b"canvas640"], 4);
+    assert!(check_wasm_device_budget(&four_pages, &legacy).is_err());
+    assert!(check_wasm_device_budget(&four_pages, &expanded).is_ok());
     // Custom section of 65,536 bytes, including an empty section name.
     module.extend([0, 0x80, 0x80, 0x04]);
     module.resize(module.len() + 65536, 0);
@@ -152,15 +151,15 @@ fn expanded_wasm_requires_both_advertised_device_budgets() {
 
 #[test]
 fn speech_module_requires_audio_and_the_file_transaction() {
-    let module = b"\0asm\x01\0\0\0\x02\x10\x01\x05hachi\x06sample\0\0\x05\x04\x01\x01\x02\x02";
+    let module = crate::clawpkg::wasm_profile_fixture(&[b"canvas640", b"sample"], 2);
     let mut capabilities = serde_json::json!({"widgetWasmAudio": crate::wasm_audio::PROFILE});
-    assert!(check_wasm_device_budget(module, &capabilities).is_err());
+    assert!(check_wasm_device_budget(&module, &capabilities).is_err());
     capabilities["widgetTransfer"] = serde_json::json!(WIDGET_FILE_TRANSFER);
-    assert!(check_wasm_device_budget(module, &capabilities).is_err());
+    assert!(check_wasm_device_budget(&module, &capabilities).is_err());
     capabilities["widgetResourceOrder"] = serde_json::json!("p4-widget-resource-id-v1");
-    assert!(check_wasm_device_budget(module, &capabilities).is_ok());
+    assert!(check_wasm_device_budget(&module, &capabilities).is_ok());
     capabilities["widgetWasmAudio"] = serde_json::json!("other");
-    assert!(check_wasm_device_budget(module, &capabilities).is_err());
+    assert!(check_wasm_device_budget(&module, &capabilities).is_err());
 }
 
 pub(super) fn legacy_chunk_bytes(path: &str, size: usize) -> usize {

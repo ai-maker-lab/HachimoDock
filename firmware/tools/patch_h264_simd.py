@@ -37,9 +37,12 @@ def patch(source, output, ar, nm, objcopy):
         for member in members:
             if Path(member).name != member:
                 raise ValueError('Unexpected archive member path')
-            original = subprocess.check_output([ar, 'p', str(source), member])
+            # `ar p` streams the member through stdout, where Windows text-mode
+            # pipes translate LF to CRLF and corrupt object bytes. Extract to a
+            # file instead: `ar x` writes binary unconditionally.
+            subprocess.run([ar, 'x', str(source), member], check=True,
+                           cwd=tmp, stdout=subprocess.DEVNULL)
             obj = tmp / member
-            obj.write_bytes(original)
             undefined = {line.split()[-1] for line in subprocess.check_output(
                 [nm, '-u', str(obj)], text=True).splitlines() if line.split()}
             names = sorted(undefined & RENAMES.keys())

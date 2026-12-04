@@ -20,6 +20,8 @@ async function sourceBytes(row, path) {
   return readFile(path, fs);
 }
 
+export const readPreviewFile = path => readFile(path, fs);
+
 export async function coverBytes(row, video, file) {
   const useVideo = !file;
   const blob = file || new Blob([await sourceBytes(row, video.videoPath)], { type: "video/mp4" });
@@ -72,8 +74,13 @@ export async function publishAppearance(row, author, preparedCover, settings, pr
   progress("正在提交审核");
   const persona = Object.fromEntries(["display_name","intro","style","address","language","forbidden","greeting"]
     .map(key => [key, row.personaVoice.persona[key] || ""]));
-  return appearanceRequest("appearanceSubmit",{ metadata:{ sourceId:row.id, name:row.name, author, description:row.description || "",
+  const submission = await appearanceRequest("appearanceSubmit",{ metadata:{ sourceId:row.id, name:row.name, author, description:row.description || "",
     cover, families, persona, voice:shareVoice(row.personaVoice.voice,settings) } });
+  // Cache the exact submitted JPEG, including covers chosen by the author.
+  if (/^[a-zA-Z0-9_-]+$/.test(row.id)) {
+    await writeFile("custom-appearances/" + row.id + "/submission-cover.jpg", preparedCover, fs).catch(() => {});
+  }
+  return submission;
 }
 
 async function download(hash, onBytes) {

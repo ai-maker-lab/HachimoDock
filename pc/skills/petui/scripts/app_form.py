@@ -87,6 +87,11 @@ def apply(runtime,state,op):
     else:v[q['draft_var']]+=q['step']*(1 if op=='increase' else -1)
     return True
 def text(runtime,state,field_id):
+    if "hachiCredentials" in runtime:
+        from pack_hachiapp import vault_private_vars
+        private = vault_private_vars(runtime)
+        if any(f["id"] == field_id and f["var"] in private for f in runtime.get("form", {}).get("fields", [])):
+            return ""
     if _v3(runtime):
         from app_form_v3 import text as v3_text
         return v3_text(runtime,state,field_id)

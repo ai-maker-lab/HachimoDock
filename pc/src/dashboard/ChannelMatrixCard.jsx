@@ -1,11 +1,11 @@
 /**
- * [Input] useDeviceContext for the shared appearance, ordered follow queue and verified USB/Wi-Fi status; useToast for notices.
- * [Output] Agent matrix with USB-priority follow switching, authenticated Wi-Fi appearance sync, cancel controls, and Devin cloud configuration.
+ * [Input] useDeviceContext for the shared appearance, ordered follow queue, verified USB/Wi-Fi status and the settled-switch result; useToast for notices.
+ * [Output] Agent matrix with USB-priority follow switching, authenticated Wi-Fi appearance sync, a byte/file/ETA progress strip, cancel controls, locked appearance switching while transferring, settled success/failure toasts with a retry entry, and Devin cloud configuration.
  * [Pos] component node in pc/src/dashboard
  * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
  */
 
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle,
   Pause,
@@ -16,6 +16,7 @@ import {
   Code,
   Ghost,
   Loader,
+  Timer,
   Terminal,
   UploadCloud,
   X,
@@ -29,7 +30,16 @@ import { BUILTIN_TERRIER_APPEARANCE_ID } from "../lib/builtin-appearances.js";
 import {
   APPEARANCE_SYNC_CANCELLED_MESSAGE,
   APPEARANCE_CHANGE_USB_REQUIRED_MESSAGE,
+  FOLLOW_ASSIGNMENT_BUSY_MESSAGE,
 } from "../lib/desktop-pet-assignment.js";
+import {
+  describeAppearanceOutcome,
+  describeTransferProgress,
+  estimateTransferRate,
+  normalizeTransferProgress,
+  recordTransferSample,
+  shouldToastSettledAppearance,
+} from "../lib/appearance-transfer-progress.js";
 import AppearancePreview from "../AppearancePreview.jsx";
 import { resolveDashboardPreviewMedia } from "../lib/appearance-preview.js";
 import { useDeviceContext } from "../shell/DeviceContext.jsx";
@@ -58,17 +68,30 @@ function appearanceKindLabel(appearance) {
   return "自定义";
 }
 
-function normalizeSyncProgress(progress = {}) {
-  const bytesSent = Number(progress.bytesSent || 0);
-  const bytesTotal = Number(progress.bytesTotal || 0);
-  const hasBytes = Number.isSafeInteger(bytesSent) && Number.isSafeInteger(bytesTotal)
-    && bytesSent > 0 && bytesSent <= bytesTotal;
-  return {
-    text: progress.text || "正在核对设备形象…",
-    followOnly: progress.followOnly === true,
-    indeterminate: !hasBytes || progress.followOnly === true || progress.indeterminate === true,
-    percent: hasBytes ? progress.percent ?? Math.floor(bytesSent / bytesTotal * 100) : null,
-  };
+const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function"
+  ? performance.now() : Date.now());
+
+/**
+ * Accumulate device-reported transfer samples between progress entries and expose the
+ * resulting estimate. Samples are keyed by the progress entry identity, so a new
+ * switch never inherits the previous transfer's rate history.
+ */
+function useTransferProgress(appearanceSync, syncing) {
+  const historyRef = useRef({ key: null, samples: [] });
+  const progress = appearanceSync?.progress || null;
+  const progressKey = progress
+    ? `${appearanceSync?.appearanceId || ""}|${progress.stage || progress.type || ""}`
+    : null;
+  if (progressKey !== historyRef.current.key) {
+    historyRef.current = { key: progressKey, samples: [] };
+  }
+  const { bytes } = normalizeTransferProgress(progress || {});
+  if (bytes && syncing) {
+    historyRef.current.samples = recordTransferSample(historyRef.current.samples, bytes, nowMs());
+  }
+  const rate = bytes ? estimateTransferRate(historyRef.current.samples, bytes) : null;
+  const view = describeTransferProgress(progress || {}, progress || {}, rate);
+  return { progress: view, bytes, rate };
 }
 
 export default function ChannelMatrixCard({ children, subtitle, actions, onOpenPersona }) {
@@ -81,8 +104,10 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     usb,
     wifi,
     appearanceSync,
+    appearanceSettled,
     refreshAppearances,
     applyDesktopPet,
+    retryAppearanceSwitch,
     rememberAgent, enableQueuedAgent, removeQueuedAgent,
     cancelAppearanceSync,
 
@@ -91,9 +116,8 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
 
   const [pickerState, setPickerState] = useState(null); // { agentId }
   const syncing = appearanceSync?.pending === true;
-  const syncProgress = appearanceSync?.progress
-    ? normalizeSyncProgress(appearanceSync.progress)
-    : null;
+  const { progress: transferProgress } = useTransferProgress(appearanceSync, syncing);
+  const syncProgress = appearanceSync?.progress ? transferProgress : null;
 
   const visibleAgents = useMemo(() => agentOptions.filter((agent) => agent?.id), [agentOptions]);
   const activeAgentId = currentDisplay.agentId;
@@ -108,6 +132,31 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     });
   }, [refreshAppearances]);
 
+  // Failure toast → retry entry. The retry re-enters the same explicit switch, which
+  // DeviceContext only runs while the failed device session is still current; this
+  // keeps the toast open long enough for a slow link.
+  const handleRetryAppearance = useCallback(async (appearanceId, appearanceName) => {
+    try {
+      const { notice } = await retryAppearanceSwitch(appearanceId);
+      push({
+        tone: "success",
+        title: `已切换形象：${appearanceName || ""}`.trim(),
+        message: notice || "设备已确认新形象生效",
+      });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      push(describeAppearanceOutcome({
+        ok: false,
+        appearanceName,
+        errorMessage: msg,
+        tone: msg === APPEARANCE_CHANGE_USB_REQUIRED_MESSAGE ? "warning" : "error",
+        retry: () => { void handleRetryAppearanceRef.current?.(appearanceId, appearanceName); },
+      }));
+    }
+  }, [push, retryAppearanceSwitch]);
+  const handleRetryAppearanceRef = useRef(handleRetryAppearance);
+  handleRetryAppearanceRef.current = handleRetryAppearance;
+
   const handleConfirmAppearance = useCallback(async (appearance) => {
     if (!appearance?.id) return;
     closePicker();
@@ -119,19 +168,44 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
           indeterminate: true,
         },
       });
-      push({ tone: "success", title: notice || `已同步「${appearance.name}」到设备端` });
+      // A switch this view started always reports its own result here, even though
+      // DeviceContext also publishes it for views the user has already left.
+      push({ tone: "success", title: `已切换形象：${appearance.name}`, message: notice || "设备已确认新形象生效" });
     } catch (err) {
       const msg = err?.message || String(err);
-      const cancelled = msg === APPEARANCE_SYNC_CANCELLED_MESSAGE;
-      const tone =
-        cancelled || msg === APPEARANCE_CHANGE_USB_REQUIRED_MESSAGE ? "warning" : "error";
-      push({
-        tone,
-        title: cancelled ? "形象传输已中断" : "更换形象失败",
-        message: cancelled ? "已停止本次操作。" : msg,
-      });
+      if (msg === FOLLOW_ASSIGNMENT_BUSY_MESSAGE || err?.superseded === true) {
+        // The picker locks during a transfer, so this is only a race; never queue a second transfer.
+        push({ tone: "warning", title: "已有形象切换正在处理", message: "请等待当前切换结束后再试。" });
+        return;
+      }
+      if (msg === APPEARANCE_SYNC_CANCELLED_MESSAGE) {
+        push({ tone: "warning", title: "形象传输已中断", message: "已停止本次操作。" });
+        return;
+      }
+      push(describeAppearanceOutcome({
+        ok: false,
+        appearanceName: appearance.name,
+        errorMessage: msg,
+        tone: msg === APPEARANCE_CHANGE_USB_REQUIRED_MESSAGE ? "warning" : "error",
+        retry: () => { void handleRetryAppearance(appearance.id, appearance.name); },
+      }));
     }
-  }, [applyDesktopPet, closePicker, push]);
+  }, [applyDesktopPet, closePicker, handleRetryAppearance, push]);
+
+  // Escalate a device-confirmed outcome from any other view (gallery, another tab) into
+  // a toast. Consumes only the newest settled entry, exactly once.
+  const consumedSettledRef = useRef(0);
+  useEffect(() => {
+    if (!appearanceSettled?.seq || consumedSettledRef.current === appearanceSettled.seq) return;
+    consumedSettledRef.current = appearanceSettled.seq;
+    if (!shouldToastSettledAppearance(appearanceSettled)) return;
+    push(describeAppearanceOutcome({
+      ...appearanceSettled,
+      tone: "error",
+      retry: appearanceSettled.ok === true ? null
+        : () => { void handleRetryAppearanceRef.current?.(appearanceSettled.appearanceId, appearanceSettled.appearanceName); },
+    }));
+  }, [appearanceSettled, push]);
 
   const changeFollow = async (operation, id) => {
     try {
@@ -156,7 +230,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
   const appearance = currentDisplay.appearance;
   const media = resolveDashboardPreviewMedia(appearance);
   let pickerHint = "";
-  if (syncing) pickerHint = "当前同步完成后可更换形象。";
+  if (syncing) pickerHint = "形象正在传输，完成后才能更换；请勿重复点击。";
   else if (!activeAgentId) pickerHint = agentScan?.scannedAt && !agentScan.detectedCount
     ? "安装 Agent 后，点击重新扫描。" : "先在下方选择要跟随的 Agent。";
   else if (!canFollow) pickerHint = "设备连接 USB 或 Wi-Fi 后可更换形象。";
@@ -189,8 +263,10 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
             <AudioLines size={15} /> 人设和声音
           </button>
           <button type="button" className="companion-hero__switch" onClick={() => openPicker(activeAgentId)}
-            disabled={Boolean(pickerHint)} aria-describedby={pickerHint ? "appearance-picker-hint" : undefined}>
-            <Repeat2 size={15} /> 更换形象
+            disabled={Boolean(pickerHint)} aria-busy={syncing || undefined}
+            aria-describedby={pickerHint ? "appearance-picker-hint" : undefined}>
+            {syncing ? <Loader size={15} className="spin" /> : <Repeat2 size={15} />}
+            {syncing ? "形象传输中…" : "更换形象"}
           </button>
         </div>
         {pickerHint && <p id="appearance-picker-hint" className="muted small">{pickerHint}</p>}
@@ -214,8 +290,11 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
           <div className="channel-matrix-sync__copy">
             {syncProgress.indeterminate ? <Loader size={15} className="spin" /> : <UploadCloud size={15} />}
             <div>
-              <strong>{syncProgress.followOnly ? "正在切换跟随" : "正在切换形象"}</strong>
-              <span>{syncProgress.text}</span>
+              <strong>
+                {syncProgress.followOnly ? "正在切换跟随"
+                  : syncProgress.bytes ? "正在切换形象 · 形象素材传输中" : "正在切换形象"}
+              </strong>
+              <span title={syncProgress.text}>{syncProgress.text}</span>
             </div>
           </div>
           {!syncProgress.indeterminate && <div className="channel-matrix-sync__meter">
@@ -225,6 +304,11 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
               aria-valuenow={syncProgress.percent}>
               <span style={{ "--sync-progress": `${syncProgress.percent}%` }} />
             </div>
+          </div>}
+          {syncProgress.remainingText && <div className="channel-matrix-sync__eta" title={`当前速率 ${syncProgress.rateText}`}>
+            <Timer size={13} />
+            <span>{syncProgress.remainingText}</span>
+            {syncProgress.rateText && <em>{syncProgress.rateText}</em>}
           </div>}
           {!syncProgress.followOnly && <Button
             className="channel-matrix-sync__cancel"
@@ -343,6 +427,11 @@ function AgentAppearancePickerModal({
           </button>
         </div>
         <div className="modal-body">
+          {syncing && (
+            <div className="message-banner message-banner--info formosa-picker__lock" role="status">
+              形象正在传输，已锁定重复提交。请稍候，完成后可再次更换。
+            </div>
+          )}
           <div className="formosa-picker__grid">
             {appearances.map((row) => (
               <button
@@ -380,7 +469,7 @@ function AgentAppearancePickerModal({
             disabled={!canConfirm}
           >
             {syncing ? <Loader size={14} className="spin" /> : <UploadCloud size={14} />}
-            确认
+            {syncing ? "传输中…" : "确认"}
           </button>
         </div>
       </div>

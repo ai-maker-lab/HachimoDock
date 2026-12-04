@@ -16,7 +16,7 @@ def test_actual_pack_rows_exact_planes_alignments_padding_splits_and_tails(tmp_p
             f'-DPET_P4_H264_PACK_WORD_IO={enabled}','-I',str(ROOT/'main'),str(path),'-o',str(binary)],check=True)
         subprocess.run([str(binary)],check=True,timeout=25)
 
-def test_pack_word_stays_private_and_keeps_original_worker_and_fence():
+def test_pack_word_is_enabled_for_wifi6_and_keeps_original_worker_and_fence():
     config=configparser.ConfigParser(interpolation=None);config.read(ROOT/'platformio.ini')
     for section in config.sections():
         flags=config[section].get('build_flags','')
@@ -24,10 +24,13 @@ def test_pack_word_stays_private_and_keeps_original_worker_and_fence():
             assert config[section]['extends']=='env:esp32_p4_render_queue_probe'
             assert '-DPET_P4_H264_PACK_WORD_IO=1' in flags
             assert 'ROTATE_TILE' not in flags
-        else:assert 'PET_P4_H264_PACK_WORD_IO=1' not in flags
+        elif section == 'wifi6_h264_decode':
+            assert '-DPET_P4_H264_PACK_WORD_IO=1' in flags
+        else:
+            assert 'PET_P4_H264_PACK_WORD_IO=1' not in flags
     helper=(ROOT/'main/pet_p4_h264_pack_word.h').read_text()
     assert '#define PET_P4_H264_PACK_WORD_IO 0' in helper
-    assert helper.index('&3U))return false')<helper.index('__builtin_assume_aligned')
+    assert helper.index('& 3U') < helper.index('__builtin_assume_aligned')
     for forbidden in ('malloc(', 'uint32_t *', 'may_alias', 'vTaskDelay(', 'portENTER_', 'esp_cache_'):assert forbidden not in helper
     from p4_render_trace_test import function
     source=(ROOT/'main/pet_p4_renderer.c').read_text()

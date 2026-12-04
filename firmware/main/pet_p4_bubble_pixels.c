@@ -388,7 +388,7 @@ pet_bubble_pixels_desire(const cJSON * payload, const void *ctx, const char *sco
   const           cJSON *m = cJSON_GetObjectItemCaseSensitive(payload, "textPixels");
   xSemaphoreTake(mutex, portMAX_DELAY);
   if (!cJSON_IsObject(m)) {
-    if (client[0]) {
+    if (client[0] && route == (uintptr_t)ctx) {
       clear_stage();
       retire_cache();
       client[0] = 0;

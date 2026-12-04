@@ -48,7 +48,8 @@ def bound_chip_image(source, target, env):
         budget = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(budget)
         size_tool = env.subst("$CC").replace("gcc", "size")
-        budget.check(output, project / "partitions.csv", size_tool)
+        budget.check(output, project / "partitions.csv", size_tool,
+                     pico=env.GetProjectOption("custom_p4_usb_network", "0") == "1")
         # Re-merge from bounded inputs so no generated image keeps stale limits.
         merged = output.with_name("firmware.factory.bin")
         command = ("$ERASETOOL --chip esp32p4 merge-bin --flash-mode dio"

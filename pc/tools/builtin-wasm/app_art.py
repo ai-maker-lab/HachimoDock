@@ -24,6 +24,15 @@ def line(im, points, fill, width=1):
 
 
 def text(im, pos, value, size, color, *, bold=False, center=False):
+    if "labels" in im.info:
+        px = size * 2
+        x, y = (round(v * 2) for v in pos)
+        if center:
+            width = sum(px if ord(c) > 127 else px * (0.32 if c == " " else 0.58) for c in value)
+            x -= round(width / 2)
+            y -= px // 2
+        im.info["labels"].append((x, y, px, color, value.replace("·", " ")))
+        return
     ImageDraw.Draw(im).text(scale_box(pos), value, color, font(size, bold, not value.isascii()),
                             anchor="mm" if center else "lt")
 
@@ -50,13 +59,16 @@ def gradient(im, rect, radius, top, bottom, outline=None):
     im.alpha_composite(tile, (x*S, y*S))
 
 
-def canvas(w, h):
-    return Image.new("RGBA", (w * S, h * S))
+def canvas(w, h, *, native_labels=False):
+    image = Image.new("RGBA", (w * S, h * S))
+    if native_labels:
+        image.info["labels"] = []
+    return image
 
 
 def artwork_piano():
     art = {}
-    im = canvas(320, 240)
+    im = canvas(320, 240, native_labels=True)
     gradient(im, (0, 0, 320, 240), 0, "#392725", "#171419")
     gradient(im, (8, 8, 304, 74), 13, "#49362f", "#2f2528", "#695146")
     text(im, (20, 17), "模拟琴键", 23, "#fff0dc")
@@ -87,7 +99,7 @@ def artwork_piano():
     art["divider"] = divider
     art["backdrop"] = im
     for name, value in [("low", "低八度"), ("high", "高八度")]:
-        badge = canvas(72, 27)
+        badge = canvas(72, 27, native_labels=True)
         text(badge, (36, 13), value, 15, "#ffecd4", center=True)
         art[name] = badge
     return art
@@ -116,7 +128,7 @@ def packbits(data):
 def encode(im, colors=80):
     # Composite edge pixels against a near-black frame before palette reduction.
     # Keep the interior antialiasing and skip the fully transparent exterior.
-    im = im.resize((im.width // S, im.height // S), Image.Resampling.LANCZOS)
+    im = im.resize((im.width * 2 // S, im.height * 2 // S), Image.Resampling.LANCZOS)
     base = Image.new("RGB", im.size, "#241d21")
     alpha = im.getchannel("A")
     base.paste(im, mask=alpha)

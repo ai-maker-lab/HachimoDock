@@ -2214,7 +2214,15 @@ def validate_widget(
         and "scene" not in runtime
         and "game" not in runtime
     )
-    from pack_hachiapp import RENDER_PROFILES
+    from pack_hachiapp import RENDER_PROFILES, VAULT_PROFILE, validate_vault
+
+    if isinstance(runtime, dict):
+        try:
+            validate_vault(runtime)
+            if "hachiCredentials" in runtime and negotiated and capabilities.get("widgetCredentialStore") != VAULT_PROFILE:
+                raise ValueError(f"设备未声明 widgetCredentialStore={VAULT_PROFILE}。请升级设备固件。")
+        except ValueError as error:
+            errors.append(str(error))
 
     wasm_canvas = False
     if verified_wasm_gameplay and isinstance(runtime, dict) and runtime.get("hachiWasm"):
@@ -2222,16 +2230,27 @@ def validate_widget(
         try:
             with (widget_dir / "runtime/app.wasm").open("rb") as file:
                 module = file.read(MAX_WASM_BYTES + 1)
-            canvas, host, audio, network, render = wasm_profile(
-                module, include_network=True, include_render=True,
+            canvas, host, audio, network, render, vault = wasm_profile(
+                module, include_network=True, include_render=True, include_vault=True,
                 component_id=manifest.get("id") if isinstance(manifest, dict) else None)
+            validate_vault(runtime, vault)
             if network:
-                from component_network import PROFILE, CREDENTIAL_PROFILE, validate as validate_network
+                from component_network import PROFILE, CREDENTIAL_PROFILE, LOCAL_CREDENTIAL_PROFILE, validate as validate_network
                 policy = validate_network(runtime.get("hachiNetwork"))
                 if negotiated and capabilities.get("widgetWasmNetwork") != PROFILE:
                     raise ValueError(f"设备未声明 widgetWasmNetwork={PROFILE}")
+                if negotiated and "backgroundInbox" in policy and capabilities.get("widgetBackgroundInbox") != "component-inbox-v1":
+                    raise ValueError("设备未声明 widgetBackgroundInbox=component-inbox-v1")
+                if negotiated and "sealedMessages" in policy and capabilities.get("widgetSealedMessages") != "component-box-v1":
+                    raise ValueError("设备未声明 widgetSealedMessages=component-box-v1")
+                if negotiated and "localCredentials" in policy and capabilities.get("widgetLocalCredentials") != LOCAL_CREDENTIAL_PROFILE:
+                    raise ValueError(f"设备未声明 widgetLocalCredentials={LOCAL_CREDENTIAL_PROFILE}。请升级设备固件。")
+                if negotiated and "sessionCredentials" in policy and capabilities.get("widgetSessionCredentials") != "component-credentials-boot-v1":
+                    raise ValueError("设备未声明 widgetSessionCredentials=component-credentials-boot-v1。请升级设备固件。")
+                if negotiated and "wss" in policy and capabilities.get("widgetWasmWss") != "component-wss-v1":
+                    raise ValueError("设备未声明 widgetWasmWss=component-wss-v1")
                 if negotiated and "credentials" in policy and capabilities.get("widgetComponentCredentials") != CREDENTIAL_PROFILE:
-                    raise ValueError(f"设备未声明 widgetComponentCredentials={CREDENTIAL_PROFILE}")
+                    raise ValueError(f"设备未声明 widgetComponentCredentials={CREDENTIAL_PROFILE}。请升级设备固件。")
             elif "hachiNetwork" in runtime:
                 raise ValueError("Unused component network declaration")
             if (hashlib.sha256(module).hexdigest() != runtime["hachiWasm"]

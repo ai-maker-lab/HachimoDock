@@ -1,5 +1,11 @@
 # ESP-P4 USB Protocol
 
+## Component connectivity
+
+For news and watchlist quotes, a connected device Wi-Fi station takes priority even while USB is attached. On loss of Wi-Fi, an active USB client supplies news and quotes. Cached quotes may be shown until a fresh snapshot arrives. A cable supplying power alone does not establish a desktop session.
+
+The device presents an accepted `widget/notify` as a temporary component card. Agent status, task text and their timestamps are independent of this card.
+
 ## Display profile
 
 The four release targets support `auto` (factory default), `nv3049` and
@@ -1109,13 +1115,12 @@ PC to board:
   part of the same snapshot, so install, delete, and selection never expose a
   mixed widget/buttons/catalog/active-id state. Commit may take several seconds
   when SPIFFS garbage collection is active; firmware yields between writes.
-  WASM packages that import `hachi.canvas640` declare
+  All WASM packages must import `hachi.canvas640` and declare
   `hachiCanvas: "640x480-v1"` in `runtime/widget.json`. This declaration
   must match the module. Devices advertising `widgetWasmCanvas: "640x480-v1"`
   render these modules at 640×480 and deliver touch in the same coordinates.
-  The `hachi.text` import is available only to this profile, in the frame
-  callback, with bounded single-line UTF-8, coordinates, size, and per-frame
-  work. Legacy WASM modules retain the 320×240 coordinate system.
+  The `hachi.text` import accepts bounded single-line UTF-8 during the frame
+  callback. All graphics, text and input use the native 640×480 canvas.
   `widgetWasmFrameContinuation="hachi-frame-continuation-v1"` supports the
   same-named empty WebAssembly custom section on native-canvas modules.
   Supporting hosts set bit 16 in the `hachi_frame` argument. The low bits
@@ -1136,12 +1141,9 @@ PC to board:
   | `hachi.world_draw` | `hachiWorld` | `widgetWasmStackWorld` | `mirui-world-canvas-v1` |
   | `hachi.scene_draw` | `hachiScene` | `widgetWasmScene` | `mirui-scene-v1` |
 
-  `scene_draw(scene, render_width, render_height)` accepts 160×120, 240×180
-  and 320×240. The scene fills the 640×480 logical canvas with nearest-neighbour
-  scaling. Camera, HUD and input coordinates use the same conventions at every size.
-
-  `widgetWasmStackWorld160=mirui-world-canvas-160-v1` selects support for the
-  optional same-named custom section on world modules. See the
+  All four Mirui imports require `widgetWasmRaster: "640x480-v1"` in addition to their individual capability.
+  `scene_draw(scene, 640, 480)` renders directly at native panel resolution.
+  Older viewport parameters are accepted with the same native raster. See the
   [Mirui 3D ABI](../pc/skills/petui/references/mirui-3d.md) for layout, quotas,
   camera conventions and compatibility.
   Imports `hachi.clock_read`, `hachi.uv_read`, and `hachi.random_u32`
@@ -1976,13 +1978,16 @@ The Linux runtime consumes MP4/WAV. The P4 runtime consumes preprocessed packs:
 
 - `p4/manifest.json` with format `p4-h264-v1`.
 - `p4/families/sha256-<digest>.h264` H.264 Annex-B streams.
-- Each family is aspect-fitted into a 640x480 canvas with black letterboxing and at most
-  225 frames. Clips up to 15 seconds retain the 15 fps ceiling; longer clips
-  lower the sampling rate so those frames span the complete source timeline.
+- Each family is aspect-fitted into a 640x480 canvas with black letterboxing.
+  The factory Westie retains every frame of its 24 fps originals. Its 640x368 streams are centered on the display. The firmware accepts up to 384 frames per action. Newly generated
+  and imported appearances can use 24 fps and up to 320 frames. Longer clips
+  lower the sampling rate so the chosen frames span the complete source timeline.
+  The desktop retries at 15 fps when a new pack exceeds the 8 MiB budget or a
+  clip exceeds the 2 MiB cache limit.
 - Every family records `fps` for older-firmware fallback and exact
   `durationMs` timing. Firmware selects frames proportionally across that exact
   duration; `frameDurationMs` remains available as an older-firmware fallback.
-- FFmpeg exports yuv420p Baseline H.264 at CRF 27 with no B-frames. The desktop
+- The factory prebuilder exports yuv420p Baseline H.264 at CRF 28 with no B-frames. The desktop
   and packaging prebuilder then replace x264's SPS with the minimal SPS proven
   against `esp_h264`; device synchronization only validates and transfers the
   finished ready pack and never invokes FFmpeg.
@@ -2858,12 +2863,34 @@ LAN 扩展状态使用 `pf` 表示同一存储状态。
 
 当 P4 麦克风编解码器及采集任务就绪，hello.capabilities 上报 widgetMicLevel=microphone-level-v1。包内 runtime.hardware.service 选择该原生工具，quiet_below 为可选 1–100 整数。实体短按 SW1 只授权当前组件此次前台运行。原生采集任务只向该前台页提供 0–100 的相对峰值。切换、同 ID 替换、退出、争用和帧过期回收授权。该服务没有 USB、LAN 或 WASM 授权命令。
 
-### Component networking on Wi-Fi 6
+### Component-owned credential storage
 
-Wi-Fi 6 v1 and v3 announce `widgetWasmNetwork=component-network-v1`. A device with
-hardware-protected credential storage also announces
-`widgetComponentCredentials=component-credentials-secure-v1`. Components request only
-their declared HTTPS origins, methods and MQTT destinations. Service completions belong
+USB hello and the full Wi-Fi installation descriptor advertise
+`widgetCredentialStore=component-vault-v1`. A component opts in with the runtime
+declaration `hachiCredentials: "component-vault-v1"`. Declarative and WASM
+components can use this facility offline. The installed component ID scopes its
+eight private slots. Each slot holds up to 512 bytes on the device and survives
+restart. Deleting component data clears these slots. This declaration grants no
+network destinations and does not advertise hardware-backed encryption.
+
+### Component networking
+
+Firmware with component networking enabled advertises `widgetWasmNetwork=component-network-v1`.
+An optional `hachiNetwork` credential declaration selects one storage contract. USB hello
+and the full trusted Wi-Fi install descriptor (selector 3) report the corresponding capabilities.
+
+| Declaration | Required capability | Lifetime and protection |
+| --- | --- | --- |
+| `credentials` | `widgetComponentCredentials=component-credentials-secure-v1` | Persistent, hardware-protected storage. Firmware advertises this only when the secure backend is ready. |
+| `sessionCredentials` | `widgetSessionCredentials=component-credentials-boot-v1` | RAM for the current boot. Restarting the device clears the credentials. |
+| `localCredentials` | `widgetLocalCredentials=component-credentials-local-v1` | Device-local persistent storage. Available on component-network builds. Use `credentials` when hardware protection is required. |
+
+Each declaration takes the same two integer quotas, `records` (1–8) and `totalBytes`
+(1–8192). Declaring more than one storage contract is invalid. Installation requires
+the exact capability selected by the package. A sealed identity also requires a
+declared HTTPS origin, at least 88 credential bytes and `widgetSealedMessages=component-box-v1`.
+
+Components request only their declared HTTPS, WSS and MQTT destinations. Service completions belong
 to the active component generation. Replacement invalidates its queued operations,
 handles and subscriptions. The SDK documents limits, credential binding, the wired
 write-only provisioning message and status codes in the
@@ -2872,3 +2899,7 @@ write-only provisioning message and status codes in the
 ### Independent desktop test message
 
 On a physical USB connection, `ui/test-message` replies on `ui/test-message/status`; P4 hello advertises `testMessageReceipt`. The paired Wi-Fi panel uses opcode 13, the 16-byte boot ID and a bounded JSON request. Both transports use the same two phases. Send `phase=prepare` with the board ID, boot ID and a fresh 32-character lowercase hexadecimal intent. USB also carries a per-frame request ID. A `ready` receipt includes a 32-bit token bound to the active agent, session and route. Within five seconds send `phase=send` with the same fields and token. Only the fixed main-screen test notice is eligible for display. A delivered receipt confirms device acceptance. Repeating the same commit cannot extend the three-second display. Busy, changed and expired reservations do not display a notice. The desktop does not repeat a commit after an uncertain result. Session identifiers and message text are absent from these requests and receipts.
+
+### CST3530 test diagnostics
+
+Touch diagnostics add `probe0x58` and `probe0x1a` address-probe results. `controller` reports `CST3530` only after a valid 32-bit information response. Chip/project IDs, raw coordinates and existing polling-error/contact counters remain available. A missing CST328 no longer suppresses a post-display-wake CST3530 probe on NV3049. No new touch identity changes the selected display.

@@ -535,6 +535,22 @@ pub(crate) async fn lan_read_appearance_slot(
     }).await
 }
 
+#[tauri::command]
+pub(crate) async fn lan_query_active_appearance(
+    app: tauri::AppHandle, usb_manager: tauri::State<'_, UsbSerialManager>,
+    board_device_id: String, boot_id: String,
+) -> Result<serde_json::Value, String> {
+    let root = app.path().app_local_data_dir().map_err(|_| NOT_READY.to_string())?;
+    with_current_slots(usb_manager.inner().clone(), board_device_id, boot_id, None, move |transfer| {
+        let snapshot = transfer.slots()?;
+        let active = snapshot.active_slot.ok_or(NOT_READY)?;
+        let slot = snapshot.slots.iter().find(|slot| slot.slot == active && !slot.pack_id.is_empty())
+            .ok_or(NOT_READY)?;
+        let id = crate::appearance_recovery_ipc::resolve_appearance_id_for_pack(&root, active.into(), &slot.pack_id);
+        Ok(serde_json::json!({"activeSlot":active,"appearanceId":id}))
+    }).await
+}
+
 async fn with_current_slots<T: Send + 'static>(
     usb: UsbSerialManager, board_device_id: String, boot_id: String, request_id: Option<String>,
     operation: impl FnOnce(&Transfer<'_>) -> Result<T, String> + Send + 'static,

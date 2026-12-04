@@ -23,6 +23,7 @@
 extern "C" {
 #endif
 
+bool pet_p4_envelope_allowed(const pet_p4_runtime_state_t *, uint64_t now);
 esp_err_t pet_p4_renderer_init(void);
 void pet_p4_renderer_voice_usb_notice(unsigned long long now_ms);
 pet_render_cache_memory_t pet_p4_renderer_cache_memory(void);
@@ -36,7 +37,10 @@ typedef struct {
 #if PET_P4_H264_WORKER_PACK
     uint32_t last_offer_us,max_offer_us;
 #endif
-    uint32_t max_ready_latency_us,min_worker_free_bytes;} prefetch;
+    uint32_t max_ready_latency_us,min_worker_free_bytes;
+    uint32_t completed_clips, last_clip_duration_ms, last_clip_expected_ms, last_clip_source_frames, last_clip_presented_frames;
+    uint32_t last_loop_gap_ms;
+  } prefetch;
 #endif
 } pet_p4_render_metrics_t;
 /* Thread-safe bounded snapshot; p95/max represent the last complete window.
@@ -46,6 +50,19 @@ pet_p4_render_metrics_t pet_p4_renderer_metrics(void);
  * NEW program slices defer while the secondary codec physically owns a job. */
 bool pet_p4_renderer_program_window_begin(void);
 void pet_p4_renderer_program_window_end(void);
+/* Main task only. A ready, sequential pet frame that has reached its presentation time. */
+#if PET_P4_H264_PREFETCH
+bool pet_p4_renderer_appearance_animating(void);
+bool pet_p4_renderer_appearance_frame_due(uint64_t now_ms);
+bool pet_p4_renderer_appearance_frame_pending(void);
+#else
+static inline bool pet_p4_renderer_appearance_animating(void) { return false; }
+static inline bool pet_p4_renderer_appearance_frame_due(uint64_t now_ms) {
+  (void)now_ms;
+  return false;
+}
+static inline bool pet_p4_renderer_appearance_frame_pending(void) { return false; }
+#endif
 /* Main task, while the backlight is still off. Reports whether the
  * successfully submitted boot frame contains the selected appearance. */
 esp_err_t pet_p4_renderer_render_boot(
