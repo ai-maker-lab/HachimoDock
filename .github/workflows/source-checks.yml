@@ -240,6 +240,8 @@ jobs:
             ${{ runner.temp }}/p4-ci-inputs/*.tar.gz
           key: p4-sdk-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini', 'firmware/dependencies*.lock', 'firmware/tools/prepare_ci_sdk.py') }}
           restore-keys: p4-sdk-${{ runner.os }}-
+      - name: Install the pinned Mirui Rust toolchain and ESP32-P4 target
+        run: rustup toolchain install 1.97.0 --profile minimal --target riscv32imafc-unknown-none-elf
       - name: Prepare pinned WAMR and locked v1, v3 and Hosted SDK test inputs
         run: |
           set -euo pipefail
