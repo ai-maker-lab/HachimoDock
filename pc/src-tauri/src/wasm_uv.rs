@@ -60,16 +60,60 @@ pub(super) fn requested(connection: u64) {
 
 fn parse(value: &Value, now: i64) -> Option<Sample> {
     let timestamp = value["current"]["time"].as_i64()?;
+    if !(now.saturating_sub(MAX_AGE)..=now.saturating_add(60)).contains(&timestamp) {
+        return None;
+    }
+    // Packed weather wins: v = 2001 + cond * 60 + (temp + 30), the component
+    // side decodes cond = (v - 2001) / 60, temp = (v - 2001) % 60 - 30.
+    // Values <= 2000 stay a plain UV index for older components.
+    if let Some(packed) = current_weather(value) {
+        return Some(Sample {
+            timestamp,
+            index_centi: packed,
+        });
+    }
     let uv = value["current"]["uv_index"].as_f64()?;
-    if !(0.0..=25.0).contains(&uv)
-        || !(now.saturating_sub(MAX_AGE)..=now.saturating_add(60)).contains(&timestamp)
-    {
+    if !(0.0..=25.0).contains(&uv) {
         return None;
     }
     Some(Sample {
         timestamp,
-        index_centi: (uv * 100.0).round() as u32,
+        index_centi: (uv * 100.0).round().min(2000.0) as u32,
     })
+}
+
+/// WMO weather code to the shared condition vocabulary:
+/// 0 clear, 1 cloudy, 2 rain, 3 snow, 4 fog, 5 wind (>= 30 km/h wins).
+fn weather_cond(code: u32, wind_kmh: f64) -> Option<u8> {
+    if wind_kmh >= 30.0 {
+        return Some(5);
+    }
+    Some(match code {
+        0 => 0,
+        1 | 2 | 3 => 1,
+        45 | 48 => 4,
+        51..=57 | 61..=67 | 80..=82 | 95 | 96 | 99 => 2,
+        71..=77 | 85 | 86 => 3,
+        _ => return None,
+    })
+}
+
+/// Packs the current weather into the UV value band 2001..=2360.
+/// Missing data or a temperature outside -30..=29 falls back to the plain UV.
+fn current_weather(value: &Value) -> Option<u32> {
+    let current = &value["current"];
+    let temp = current["temperature_2m"].as_f64()?;
+    let code = current["weather_code"].as_f64()?;
+    if !temp.is_finite() || !(0.0..=999.0).contains(&code) {
+        return None;
+    }
+    let wind = current["wind_speed_10m"].as_f64().unwrap_or(0.0);
+    let temp = temp.round();
+    if !(-30.0..=29.0).contains(&temp) {
+        return None;
+    }
+    let cond = weather_cond(code as u32, if wind.is_finite() { wind } else { 0.0 })?;
+    Some(2001 + u32::from(cond) * 60 + (temp + 30.0) as u32)
 }
 
 fn fetch(city: City, provider: Provider) -> Option<Sample> {
@@ -91,7 +135,7 @@ fn fetch(city: City, provider: Provider) -> Option<Sample> {
     let mut request = client.get(format!("https://{host}/v1/forecast")).query(&[
         ("latitude", latitude.as_str()),
         ("longitude", longitude.as_str()),
-        ("current", "uv_index"),
+        ("current", "uv_index,temperature_2m,weather_code,wind_speed_10m"),
         ("timeformat", "unixtime"),
         ("forecast_days", "1"),
     ]);
@@ -181,21 +225,61 @@ mod tests {
     #[test]
     fn accepts_zero_and_rejects_expired_future_and_invalid_samples() {
         let now = 1_800_000_000;
-        let payload = |time, uv| json!({"current": {"time": time, "uv_index": uv}});
+        let payload = |time, uv| {
+            json!({"current": {"time": time, "uv_index": uv,
+                 "temperature_2m": 3.0, "weather_code": 0, "wind_speed_10m": 5.0}})
+        };
         assert_eq!(
             parse(&payload(now, 0.0), now),
+            Some(Sample {
+                timestamp: now,
+                index_centi: 2034
+            })
+        );
+        // Without weather fields the plain UV band applies (capped at 2000).
+        let uv_only = |time, uv| json!({"current": {"time": time, "uv_index": uv}});
+        assert_eq!(
+            parse(&uv_only(now, 0.0), now),
             Some(Sample {
                 timestamp: now,
                 index_centi: 0
             })
         );
         assert_eq!(
-            parse(&payload(now - 900, 4.567), now).unwrap().index_centi,
+            parse(&uv_only(now - 900, 4.567), now).unwrap().index_centi,
             457
         );
         assert!(parse(&payload(now - 3601, 3.0), now).is_none());
         assert!(parse(&payload(now + 61, 3.0), now).is_none());
-        assert!(parse(&payload(now, -1.0), now).is_none());
+        assert!(parse(&uv_only(now, -1.0), now).is_none());
         assert!(parse(&json!({"current": {"time": now}}), now).is_none());
+    }
+
+    #[test]
+    fn packs_weather_into_the_uv_band_and_falls_back_to_the_index() {
+        let now = 1_800_000_000;
+        let payload = |code: f64, temp: f64, wind: f64| {
+            json!({"current": {"time": now, "uv_index": 3.0,
+                 "temperature_2m": temp, "weather_code": code, "wind_speed_10m": wind}})
+        };
+        // v = 2001 + cond*60 + (temp+30): clear 3°C -> 2034, rain 10°C -> 2161.
+        assert_eq!(parse(&payload(0.0, 3.0, 5.0), now).unwrap().index_centi, 2034);
+        assert_eq!(parse(&payload(61.0, 10.0, 5.0), now).unwrap().index_centi, 2161);
+        // Snow and fog.
+        assert_eq!(parse(&payload(71.0, -10.0, 5.0), now).unwrap().index_centi, 2201);
+        assert_eq!(parse(&payload(45.0, 0.0, 5.0), now).unwrap().index_centi, 2271);
+        // Wind >= 30 km/h overrides the code to cond 5.
+        assert_eq!(parse(&payload(0.0, 3.0, 30.0), now).unwrap().index_centi, 2334);
+        assert_eq!(parse(&payload(61.0, 10.0, 42.5), now).unwrap().index_centi, 2341);
+        // Boundaries: temp -30 and 29 stay packed.
+        assert_eq!(parse(&payload(0.0, -30.0, 0.0), now).unwrap().index_centi, 2001);
+        assert_eq!(parse(&payload(0.0, 29.0, 0.0), now).unwrap().index_centi, 2060);
+        // Out-of-range temperature or unknown code falls back to plain UV.
+        assert_eq!(parse(&payload(0.0, 30.0, 5.0), now).unwrap().index_centi, 300);
+        assert_eq!(parse(&payload(-5.0, 3.0, 5.0), now).unwrap().index_centi, 300);
+        // The packed band never exceeds 2360 (windy 29°C is the maximum).
+        let packed = parse(&payload(0.0, 29.0, 35.0), now).unwrap().index_centi;
+        assert_eq!(packed, 2360);
+        assert!((2001..=2360).contains(&packed));
     }
 }
