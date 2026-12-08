@@ -17,7 +17,14 @@ const source = readFileSync(join(here, "FirmwareUpdateNavItem.jsx"), "utf8");
 const app = readFileSync(join(here, "..", "App.jsx"), "utf8");
 
 test("firmware module sits directly below API configuration without a page route", () => {
-  assert.match(app, /title="其它设置"[\s\S]*?<FirmwareUpdateNavItem usb=\{usb\} wifi=\{wifi\} \/>/);
+  assert.match(app, /data-tooltip="其它设置"[\s\S]*?<FirmwareUpdateNavItem usb=\{usb\} wifi=\{wifi\} collapsed=\{sidebarCollapsed\} \/>/);
+});
+
+test("the collapsed firmware icon explains its state and runs the pending action", () => {
+  assert.match(source, /isLatest \? "当前固件已是最新"/);
+  assert.match(source, /offersUpdate \? "有新固件，点击更新"/);
+  assert.match(source, /data-tooltip=\{collapsed \? collapsedStatus : undefined\}/);
+  assert.match(source, /onClick=\{activateCollapsed\}/);
   assert.doesNotMatch(source, /onOpenWirelessMaintenance|setView\(/);
   assert.doesNotMatch(app, /view === "firmware"|setView\("firmware"\)/);
 });

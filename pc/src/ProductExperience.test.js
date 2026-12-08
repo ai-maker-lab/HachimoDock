@@ -495,7 +495,7 @@ test("bound dashboard keeps its controller mounted but drops visual content off-
 
   assert.match(app, /\{dashboardBinding && \(\s*<DeviceDashboard[\s\S]*active=\{isDashboard\}/);
   assert.doesNotMatch(app, /\{isDashboard && dashboardBinding && \(/);
-  assert.match(app, /title="键盘配置"[\s\S]*title="模型配置"/);
+  assert.match(app, /data-tooltip="键盘配置"[\s\S]*data-tooltip="模型配置"/);
   assert.match(app, /keyboardActive=\{view === "keyboard"\}/);
   const settings = readSource("src/DeviceSettings.jsx");
   assert.doesNotMatch(settings, /BluetoothShortcutPanel/);
@@ -516,8 +516,9 @@ test("desktop sidebar stays viewport-bound instead of stretching with page heigh
   assert.match(styles, /\.app-sidebar\s*{[\s\S]*top:\s*0/);
   assert.match(styles, /\.app-sidebar\s*{[\s\S]*height:\s*100vh/);
   assert.match(styles, /\.app-sidebar\s*{[\s\S]*overflow-y:\s*auto/);
-  assert.match(styles, /@media\s*\(max-width:\s*1080px\)[\s\S]*\.app-sidebar\s*{[\s\S]*position:\s*static/);
-  assert.match(styles, /@media\s*\(max-width:\s*1080px\)[\s\S]*\.app-sidebar\s*{[\s\S]*height:\s*auto/);
+  // Narrow windows collapse the sidebar into an icon rail instead of stacking it on top.
+  assert.doesNotMatch(styles, /@media\s*\(max-width:\s*1080px\)\s*{\s*\.app-layout\s*{\s*grid-template-columns:\s*1fr/);
+  assert.doesNotMatch(styles, /\.app-sidebar\s*{[^}]*position:\s*static/);
 });
 
 test("device dashboard remains the management surface with one desktop-pet assignment", () => {

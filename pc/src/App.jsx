@@ -18,6 +18,8 @@ import {
   Keyboard,
   Settings,
   Home,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from "lucide-react";
 import DeviceSetup from "./DeviceSetup";
 import DeviceDashboard from "./DeviceDashboard";
@@ -35,6 +37,15 @@ const SmartHome = lazy(() => import("./SmartHome.jsx"));
 import { DeviceContextProvider, useDeviceContext } from "./shell/DeviceContext.jsx";
 import ToastStack, { ToastProvider, useToast } from "./shell/ToastStack.jsx";
 import FirmwareUpdateNavItem from "./shell/FirmwareUpdateNavItem.jsx";
+import hachimoMark from "./assets/logo/hachimodock-mark.png";
+import {
+  SIDEBAR_NARROW_QUERY,
+  createSidebarBreakpointTracker,
+  initialSidebarCollapsed,
+  isSidebarToggleShortcut,
+  loadSidebarChoice,
+  saveSidebarChoice,
+} from "./lib/sidebar-collapse.js";
 import {
   acknowledgeGenerationTask,
   subscribeGenerationTask,
@@ -251,6 +262,41 @@ function AppInner({
   const isSetup = (view === "setup" && (Boolean(binding) || !wifi)) || (view === "dashboard" && !dashboardBinding);
   const lastEpochRef = useRef(0);
   const generationToastRef = useRef(null);
+  const narrowQuery = () => globalThis.window?.matchMedia?.(SIDEBAR_NARROW_QUERY);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => initialSidebarCollapsed(loadSidebarChoice(), Boolean(narrowQuery()?.matches)),
+  );
+  const sidebarCollapsedRef = useRef(sidebarCollapsed);
+  sidebarCollapsedRef.current = sidebarCollapsed;
+  const isMacHost = /mac/i.test(globalThis.navigator?.platform || "");
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((collapsed) => {
+      saveSidebarChoice(!collapsed);
+      return !collapsed;
+    });
+  }, []);
+  useEffect(() => {
+    const query = narrowQuery();
+    if (!query) return undefined;
+    const onWidthChange = createSidebarBreakpointTracker(query.matches, loadSidebarChoice());
+    const onChange = () => {
+      const next = onWidthChange(query.matches, sidebarCollapsedRef.current);
+      if (next === null) return;
+      sidebarCollapsedRef.current = next;
+      setSidebarCollapsed(next);
+    };
+    query.addEventListener?.("change", onChange);
+    return () => query.removeEventListener?.("change", onChange);
+  }, []);
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (!isSidebarToggleShortcut(event, isMacHost)) return;
+      event.preventDefault();
+      toggleSidebar();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isMacHost, toggleSidebar]);
   const [componentsVisited, setComponentsVisited] = useState(view === "components");
   useEffect(() => { if (view === "components") setComponentsVisited(true); }, [view]);
   const [settingsVisited, setSettingsVisited] = useState(view === "settings");
@@ -310,10 +356,11 @@ function AppInner({
 
   return (
     <div className="app-shell">
-      <div className="app-layout">
+      <div className={`app-layout${sidebarCollapsed ? " is-sidebar-collapsed" : ""}`}>
         <aside className="app-sidebar">
           <div className="sidebar-head">
             <div className="sidebar-brand">
+              <img className="sidebar-brand__cat" src={hachimoMark} alt="HachimoDock" />
               <span className="sidebar-brand__copy">
                 <strong className="sidebar-brand-name">HachimoDock</strong>
                 <span>桌宠管理端 · v{clientVersion}</span>
@@ -325,7 +372,7 @@ function AppInner({
               type="button"
               className={`sidebar-nav__item ${activeTab === "device" ? "is-active" : ""}`} aria-current={activeTab === "device" ? "page" : undefined}
               onClick={() => setView(dashboardBinding ? "dashboard" : "setup")}
-              title="桌宠伙伴"
+              data-tooltip="桌宠伙伴"
             >
               <MonitorSmartphone size={16} />
               <span className="sidebar-nav-label">桌宠伙伴</span>
@@ -334,7 +381,7 @@ function AppInner({
               type="button"
               className={`sidebar-nav__item ${activeTab === "gallery" ? "is-active" : ""}`} aria-current={activeTab === "gallery" ? "page" : undefined}
               onClick={handleOpenGallery}
-              title="形象画廊"
+              data-tooltip="形象画廊"
             >
               <ImagePlus size={16} />
               <span className="sidebar-nav-label">形象画廊</span>
@@ -343,36 +390,48 @@ function AppInner({
               type="button"
               className={`sidebar-nav__item ${activeTab === "components" ? "is-active" : ""}`} aria-current={activeTab === "components" ? "page" : undefined}
               onClick={handleOpenComponents}
-              title="组件中心"
+              data-tooltip="组件中心"
             >
               <Blocks size={16} />
               <span className="sidebar-nav-label">组件中心</span>
             </button>
-            <button type="button" className={`sidebar-nav__item ${activeTab === "home" ? "is-active" : ""}`} aria-current={activeTab === "home" ? "page" : undefined} onClick={() => setView("home")} title="智能家居">
+            <button type="button" className={`sidebar-nav__item ${activeTab === "home" ? "is-active" : ""}`} aria-current={activeTab === "home" ? "page" : undefined} onClick={() => setView("home")} data-tooltip="智能家居">
               <Home size={16} /><span className="sidebar-nav-label">智能家居</span>
             </button>
-            <button type="button" className={`sidebar-nav__item ${activeTab === "keyboard" ? "is-active" : ""}`} aria-current={activeTab === "keyboard" ? "page" : undefined} onClick={() => setView("keyboard")} title="键盘配置">
+            <button type="button" className={`sidebar-nav__item ${activeTab === "keyboard" ? "is-active" : ""}`} aria-current={activeTab === "keyboard" ? "page" : undefined} onClick={() => setView("keyboard")} data-tooltip="键盘配置">
               <Keyboard size={16} /><span className="sidebar-nav-label">键盘配置</span>
             </button>
             <button
               type="button"
               className={`sidebar-nav__item ${activeTab === "api" ? "is-active" : ""}`} aria-current={activeTab === "api" ? "page" : undefined}
               onClick={handleOpenApiSettings}
-              title="模型配置"
+              data-tooltip="模型配置"
             >
               <KeyRound size={16} />
               <span className="sidebar-nav-label">模型配置</span>
             </button>
-            <button type="button" className={`sidebar-nav__item ${activeTab === "settings" ? "is-active" : ""}`} aria-current={activeTab === "settings" ? "page" : undefined} onClick={() => setView("settings")} title="其它设置">
+            <button type="button" className={`sidebar-nav__item ${activeTab === "settings" ? "is-active" : ""}`} aria-current={activeTab === "settings" ? "page" : undefined} onClick={() => setView("settings")} data-tooltip="其它设置">
               <Settings size={16} /><span className="sidebar-nav-label">其它设置</span>
             </button>
-            <FirmwareUpdateNavItem usb={usb} wifi={wifi} />
+            <FirmwareUpdateNavItem usb={usb} wifi={wifi} collapsed={sidebarCollapsed} />
           </nav>
           {!activeBoardDeviceId && (
-            <button type="button" className="sidebar-bind" onClick={() => setView("setup")}>
+            <button type="button" className="sidebar-bind" title="绑定设备" onClick={() => setView("setup")}>
               <Plus size={14} />绑定设备
             </button>
           )}
+          <button
+            type="button"
+            className="sidebar-collapse-toggle"
+            onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+            aria-expanded={!sidebarCollapsed}
+            data-tooltip={sidebarCollapsed ? "展开侧边栏" : undefined}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            <span className="sidebar-nav-label">收起侧边栏</span>
+            <kbd className="sidebar-collapse-toggle__keys">{isMacHost ? "⌘\\" : "Ctrl+\\"}</kbd>
+          </button>
         </aside>
         <section className="app-main">
           <main className="app-content" ref={contentRef}>

@@ -723,6 +723,9 @@ fn device_voice_platform_block_reason(agent_id: &str, is_macos: bool) -> Option<
     if agent_id == "kiro" {
         return Some("Kiro 支持状态跟随，暂不支持按键语音输入。");
     }
+    if agent_id == "mico" {
+        return Some("MiCO 支持任务状态跟随，暂不支持按键语音输入。");
+    }
     if agent_id == "antigravity" && !is_macos {
         return Some("Antigravity 按键语音输入目前支持 macOS 桌面版。");
     }
@@ -4123,7 +4126,7 @@ const BRIDGE_WINDOWS_LAUNCH_SCRIPT_FILE_NAME: &str = "run-status-bridge.ps1";
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
-const KNOWN_USB_STATE_SOURCES: [&str; 12] = [
+const KNOWN_USB_STATE_SOURCES: [&str; 13] = [
     "claude-code",
     "codex",
     "openclaw",
@@ -4136,6 +4139,7 @@ const KNOWN_USB_STATE_SOURCES: [&str; 12] = [
     "doubao-work",
     "trae",
     "kiro",
+    "mico",
 ];
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
@@ -8206,6 +8210,34 @@ fn detect_hermes() -> DetectedAgent {
     }
 }
 
+/// MiCO Desktop has no hook API; the bridge follows the task lifecycle lines
+/// its daemon writes to `~/.mico/profiles/<profile>/daemon.log` (read only).
+fn mico_daemon_log(home: &Path) -> Option<PathBuf> {
+    let root = std::env::var_os("MICO_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".mico"));
+    fs::read_dir(root.join("profiles")).ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("daemon.log"))
+        .filter(|path| path.is_file())
+        .max_by_key(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+}
+
+fn detect_mico() -> DetectedAgent {
+    let path = get_home_dir().ok().and_then(|home| mico_daemon_log(&home));
+    let detected = path.is_some();
+    DetectedAgent {
+        id: "mico".into(),
+        label: "MiCO".into(),
+        detected,
+        ready: detected,
+        status: if detected { "ready" } else { "not_found" }.into(),
+        detail: if detected { "跟随 MiCO Desktop 任务状态" } else { "尚未找到 MiCO Desktop 运行日志" }.into(),
+        command_path: String::new(),
+        config_path: String::new(),
+        activity_path: path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+        can_sync_hook: false,
+    }
+}
+
 fn detect_antigravity() -> DetectedAgent {
     let home = get_home_dir().ok();
     let brain = home.as_ref().map(|home| home.join(".gemini/antigravity/brain"));
@@ -8305,6 +8337,7 @@ fn detect_local_agents_inner(devin_cloud_enabled: bool) -> Result<AgentDiscovery
         detect_antigravity(),
         detect_cursor(),
         detect_kiro(),
+        detect_mico(),
         #[cfg(not(target_os = "linux"))]
         detect_desktop_work_agent("doubao-work", "豆包工作", &["DoubaoWork"]),
         detect_desktop_work_agent("trae", "TRAE", &["Trae CN", "Trae"]),
@@ -12315,6 +12348,7 @@ fn usb_source_display_name(source: &str) -> String {
         "doubao-work" => "豆包工作".into(),
         "trae" => "TRAE".into(),
         "kiro" | "kiro-ide" | "kiro-cli" => "Kiro".to_string(),
+        "mico" => "MiCO".to_string(),
         other if !other.is_empty() => other.to_string(),
         _ => "桌宠".to_string(),
     }
@@ -13902,6 +13936,7 @@ fn selected_agent_to_channel_id(value: &str) -> String {
         "cursor-agent" => "cursor-agent".to_string(),
         id @ ("doubao-work" | "trae") => id.to_string(),
         "kiro" | "kiro-ide" | "kiro-cli" => "kiro".to_string(),
+        "mico" => "mico".to_string(),
         _ => DEFAULT_PET_CHANNEL_ID.to_string(),
     }
 }
@@ -13920,6 +13955,7 @@ fn normalize_pet_channel_id(value: String) -> String {
         "cursor" | "cursor-agent" | "cursor agent" => "cursor-agent".to_string(),
         id @ ("doubao-work" | "trae") => id.to_string(),
         "kiro" | "kiro-ide" | "kiro-cli" => "kiro".to_string(),
+        "mico" => "mico".to_string(),
         _ => DEFAULT_PET_CHANNEL_ID.to_string(),
     }
 }
@@ -15707,6 +15743,33 @@ mod tests {
     }
 
     #[test]
+    fn mico_channel_follows_the_daemon_log_and_stays_state_only() {
+        assert_eq!(normalize_agent_id("MiCO").as_deref(), Some("mico"));
+        assert_eq!(selected_agent_to_channel_id("mico"), "mico");
+        assert_eq!(normalize_pet_channel_id("MiCO".into()), "mico");
+        assert_eq!(usb_source_display_name("mico"), "MiCO");
+        assert_eq!(usb_state_source_from_file_stem("mico--session-abc"), "mico");
+        assert!(KNOWN_USB_STATE_SOURCES.contains(&"mico"));
+        assert!(!agent_uses_visible_composer("mico"));
+        for macos in [false, true] { assert!(device_voice_platform_block_reason("mico", macos).is_some()); }
+        let home = tempfile::tempdir().unwrap();
+        assert!(mico_daemon_log(home.path()).is_none());
+        let old = home.path().join(".mico/profiles/old");
+        let new = home.path().join(".mico/profiles/new");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("daemon.log"), b"{}\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(new.join("daemon.log"), b"{}\n").unwrap();
+        if std::env::var_os("MICO_HOME").is_none() {
+            assert_eq!(mico_daemon_log(home.path()), Some(new.join("daemon.log")));
+        }
+        let detected = detect_mico();
+        assert_eq!(detected.id, "mico");
+        assert_eq!(detected.label, "MiCO");
+    }
+
+    #[test]
     fn cursor_agent_uses_the_hook_id_and_cli_inject_path() {
         assert_eq!(normalize_agent_id("Cursor").as_deref(), Some("cursor-agent"));
         assert_eq!(normalize_agent_id("cursor-agent").as_deref(), Some("cursor-agent"));
@@ -17224,6 +17287,7 @@ mod tests {
                 "doubao-work".to_string(),
                 "hermes".to_string(),
                 "kiro".to_string(),
+                "mico".to_string(),
                 "mimocode".to_string(),
                 "openclaw".to_string(),
                 "trae".to_string(),

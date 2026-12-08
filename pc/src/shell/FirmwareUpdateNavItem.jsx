@@ -67,7 +67,7 @@ function FirmwareBoardDialog({ onCancel, onConfirm }) {
   );
 }
 
-export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
+export default function FirmwareUpdateNavItem({ usb = {}, wifi, collapsed = false }) {
   const { push } = useToast();
   const [probe, setProbe] = useState(null);
   const [probeRefresh, setProbeRefresh] = useState(0);
@@ -254,11 +254,39 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
     packageVersion && `内置 ${packageVersion}`,
   ].filter(Boolean).join(" · ");
 
+  // The collapsed rail hides the inline labels and buttons, so the icon itself
+  // carries the status as a tooltip and, when an action is available, runs it.
+  const offersUpdate = !pending && !showRollback && (disposition === "update" || wifiUpdate || requiresBoardChoice);
+  const offersFontRetry = !pending && fontState === "failed";
+  const isLatest = !pending && (disposition === "latest" || wifiDisposition === "latest")
+    && (!needsFontCheck || fontState === "ready" || (!usb.connected && !fontBoard));
+  const collapsedStatus = pending ? `${stageLabel}${stage === "upload" ? ` ${percent}%` : "…"}`
+    : offersFontRetry ? "字库核对失败，点击重试"
+    : fontState === "checking" ? "正在核对字库"
+    : !usb.connected && !wifi ? "设备未连接"
+    : isBle ? "蓝牙模式不支持固件升级，请连接 USB 后升级"
+    : showRollback ? "固件已回退"
+    : offersUpdate ? "有新固件，点击更新"
+    : isLatest ? "当前固件已是最新"
+    : connectedP4 ? (currentProbe?.label || "正在识别设备")
+    : "固件升级";
+  const collapsedAction = offersFontRetry ? () => setFontAttempt(n => n + 1)
+    : offersUpdate ? () => (requiresBoardChoice ? setChoosingBoard(probeKey) : startUpdate())
+    : null;
+  const activateCollapsed = collapsed && collapsedAction ? collapsedAction : undefined;
+
   return (
     <div
-      className="sidebar-nav__item sidebar-firmware-update"
-      aria-label="固件升级"
-      title={firmwareDetails || "固件升级"}
+      className={`sidebar-nav__item sidebar-firmware-update${activateCollapsed ? " is-actionable" : ""}`}
+      aria-label={collapsed ? `固件升级：${collapsedStatus}` : "固件升级"}
+      title={collapsed ? undefined : firmwareDetails || "固件升级"}
+      data-tooltip={collapsed ? collapsedStatus : undefined}
+      role={activateCollapsed ? "button" : undefined}
+      tabIndex={collapsed ? 0 : undefined}
+      onClick={activateCollapsed}
+      onKeyDown={activateCollapsed ? (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activateCollapsed(); }
+      } : undefined}
     >
       {pending ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}
       <span className="sidebar-nav-label">固件升级</span>

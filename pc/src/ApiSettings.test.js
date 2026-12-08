@@ -165,7 +165,7 @@ test("app exposes API configuration as a first-level sidebar page", () => {
 
   assert.match(app, /const ApiSettings = lazy\(\(\) => import\("\.\/ApiSettings"\)\)/);
   assert.match(app, /activeTab = view === "api"/);
-  assert.match(app, /title="模型配置"/);
+  assert.match(app, /data-tooltip="模型配置"/);
   assert.match(app, /view === "api"[\s\S]*<ApiSettings/);
   assert.match(app, /onOpenApiSettings/);
 });

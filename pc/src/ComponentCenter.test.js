@@ -387,7 +387,7 @@ test("component center uses PageShell and shell components", () => {
 
   // App.jsx wiring
   assert.match(app, /const ComponentCenter = lazy\(\(\) => import\("\.\/ComponentCenter"\)\)/);
-  assert.match(app, /title="组件中心"/);
+  assert.match(app, /data-tooltip="组件中心"/);
   assert.match(app, /<ComponentCenter active=\{view === "components"\} onOpenWirelessMaintenance=\{openWirelessMaintenance\} \/>/);
   assert.match(component, /wifi\?\.componentDelivery && !wirelessInventoryReady && onOpenWirelessMaintenance/);
 });

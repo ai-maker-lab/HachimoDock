@@ -1,0 +1,168 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { test } = require("node:test");
+const { createTitleResolver, createTracker, findDaemonLog, parseLine, startMicoMonitor } = require("../agents/mico-monitor");
+
+const T0 = Date.parse("2026-12-08T10:00:00");
+function stamp(ms) {
+  const d = new Date(ms);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+function line(ms, message) { return JSON.stringify({ timestamp: stamp(ms), level: "INFO", message, podName: "host" }) + "\n"; }
+const attempt = (event, id, extra = "") => `${event} task_id:t-${id} mico_task_id:t-${id} attempt_id:a-${id} runtime_id:r ${extra}`.trim();
+
+test("MiCO lifecycle lines map to pet states and ignore everything else", () => {
+  assert.equal(parseLine("not json"), null);
+  assert.equal(parseLine(line(T0, "draft model unavailable component:daemon task_id:x issue_id:y")), null);
+  assert.equal(parseLine(line(T0, "task.attempt.pre_start task_id:t attempt_id:a")), null);
+  assert.deepEqual(parseLine(line(T0, attempt("task.attempt.claimed", 1))),
+    { kind: "event", attemptId: "a-1", event: "mico_claimed", state: "working", at: T0 });
+  assert.equal(parseLine(line(T0, attempt("acp.prompt.started", 1))).event, "mico_running");
+  assert.equal(parseLine(line(T0, attempt("acp.prompt.finished", 1, "outcome:succeeded"))).state, "attention");
+  assert.equal(parseLine(line(T0, attempt("acp.prompt.finished", 1, "outcome:failed failure_reason:x"))).state, "error");
+  assert.equal(parseLine(line(T0, attempt("task.attempt.execution_settled", 1, "outcome:succeeded run_status:finished operation_succeeded:false"))).state, "error");
+  assert.equal(parseLine(line(T0, attempt("provider.process.exited", 1, "phase:provider_process outcome:succeeded exit_code:-1"))), null);
+  assert.equal(parseLine(line(T0, attempt("provider.process.exited", 1, "phase:provider_process outcome:cancelled exit_code:-1"))).event, "mico_cancelled");
+  assert.deepEqual(parseLine(line(T0, "execenv: reusing env component:daemon task_id:a-1 issue_id:abcdef12-0000 user_name:someone workdir:/private")),
+    { kind: "issue", attemptId: "a-1", issueId: "abcdef12-0000", workspaceId: "", at: T0 });
+});
+
+test("the newest running attempt wins, finished attempts linger then clear", () => {
+  const tracker = createTracker();
+  tracker.apply(parseLine(line(T0, attempt("task.attempt.running", 1))));
+  tracker.apply(parseLine(line(T0 + 1000, attempt("task.attempt.running", 2))));
+  assert.equal(tracker.current(T0 + 2000).id, "a-2");
+  tracker.apply(parseLine(line(T0 + 3000, attempt("task.attempt.execution_settled", 2, "outcome:succeeded"))));
+  assert.equal(tracker.current(T0 + 4000).id, "a-1");
+  tracker.apply(parseLine(line(T0 + 5000, attempt("task.attempt.execution_settled", 1, "outcome:succeeded"))));
+  tracker.apply(parseLine(line(T0 + 6000, attempt("acp.prompt.started", 1))));
+  assert.equal(tracker.current(T0 + 7000).state, "attention");
+  assert.equal(tracker.current(T0 + 5000 + 61000), null);
+  tracker.apply(parseLine(line(T0, attempt("task.attempt.running", 3))));
+  assert.equal(tracker.current(T0 + 3 * 60 * 60 * 1000), null);
+});
+
+test("parallel attempts each keep their own device card", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-parallel-"));
+  const log = path.join(home, "profiles", "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  let now = Date.now();
+  fs.writeFileSync(log, line(now, attempt("task.attempt.running", 1)) + line(now + 1, attempt("task.attempt.running", 2))
+    + line(now + 2, attempt("acp.prompt.started", 3)) + line(now + 3, attempt("provider.process.exited", 3, "outcome:cancelled")));
+  const states = [];
+  const titles = { get: () => "" };
+  const monitor = startMicoMonitor({ onState: s => states.push(s), findLog: () => log, titles, now: () => now });
+  const wait = async (fn) => { for (let i = 0; i < 40 && !fn(); i++) await new Promise(r => setTimeout(r, 100)); };
+  try {
+    const latest = () => Object.fromEntries(states.map(s => [s.session_id, s.state]));
+    assert.deepEqual(latest(), { "a-1": "working", "a-2": "working", "a-3": "attention" });
+    fs.appendFileSync(log, line(now + 4, attempt("task.attempt.execution_settled", 1, "outcome:succeeded")));
+    await wait(() => latest()["a-1"] === "attention");
+    assert.deepEqual(latest(), { "a-1": "attention", "a-2": "working", "a-3": "attention" });
+    now += 120000;
+    await wait(() => latest()["a-1"] === "idle" && latest()["a-3"] === "idle");
+    assert.deepEqual(latest(), { "a-1": "idle", "a-2": "working", "a-3": "idle" });
+  } finally {
+    monitor.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("monitor tails the newest profile log, survives rotation and never forwards log bodies", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-monitor-"));
+  const profiles = path.join(home, "profiles");
+  const log = path.join(profiles, "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.mkdirSync(path.join(profiles, "empty"));
+  let now = Date.now();
+  fs.writeFileSync(log, "partial garbage line\n" + line(now, attempt("task.attempt.running", 1))
+    + line(now, "execenv: reusing env component:daemon task_id:a-1 issue_id:0123abcd-1 workdir:/secret/path"));
+  assert.equal(findDaemonLog(profiles), log);
+  const lookups = [];
+  const titles = createTitleResolver({ cli: "/fake/mico", run(cli, args, options, done) { lookups.push(args); setImmediate(() => done(null, JSON.stringify({ title: "修复登录" }))); } });
+  const states = [];
+  const monitor = startMicoMonitor({ onState: s => states.push(s), findLog: () => findDaemonLog(profiles), titles, now: () => now });
+  const wait = async (fn) => { for (let i = 0; i < 40 && !fn(); i++) await new Promise(r => setTimeout(r, 100)); };
+  try {
+    assert.equal(states[0].agent_id, "mico");
+    assert.equal(states[0].state, "working");
+    assert.equal(states[0].session_id, "issue-0123abcd-1");
+    await wait(() => states.some(s => s.session_title === "修复登录"));
+    assert.ok(states.some(s => s.session_title === "修复登录" && s.session_title_explicit));
+    assert.deepEqual(lookups, [["issue", "get", "0123abcd-1", "--output", "json"]]);
+    fs.renameSync(log, log + ".1");
+    fs.writeFileSync(log, line(now, attempt("task.attempt.execution_settled", 1, "outcome:succeeded")));
+    await wait(() => states.at(-1).state === "attention");
+    assert.equal(states.at(-1).event, "mico_done");
+    now += 120000;
+    await wait(() => states.at(-1).state === "idle");
+    assert.equal(states.at(-1).state, "idle");
+    assert.doesNotMatch(JSON.stringify(states), /secret|garbage|workdir/);
+  } finally {
+    monitor.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("attempts of the same issue share one card that reports the round", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-issue-"));
+  const log = path.join(home, "profiles", "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  let now = Date.now();
+  const env = (id, issue) => line(now, `execenv: reusing env component:daemon task_id:a-${id} issue_id:${issue}`);
+  fs.writeFileSync(log, env(1, "iss-1") + line(now, attempt("task.attempt.running", 1))
+    + line(now + 1, attempt("task.attempt.execution_settled", 1, "outcome:succeeded")));
+  const states = [];
+  const monitor = startMicoMonitor({ onState: s => states.push(s), findLog: () => log, titles: { get: () => "" }, now: () => now });
+  const wait = async (fn) => { for (let i = 0; i < 40 && !fn(); i++) await new Promise(r => setTimeout(r, 100)); };
+  try {
+    assert.deepEqual([states.at(-1).session_id, states.at(-1).state, states.at(-1).round], ["issue-iss-1", "attention", 1]);
+    now += 30000;
+    fs.appendFileSync(log, env(2, "iss-1") + line(now, attempt("task.attempt.running", 2)));
+    await wait(() => states.at(-1).state === "working");
+    assert.deepEqual([states.at(-1).session_id, states.at(-1).state, states.at(-1).round], ["issue-iss-1", "working", 2]);
+    fs.appendFileSync(log, env(3, "iss-1") + line(now + 5, attempt("task.attempt.running", 3))
+      + line(now + 6, attempt("task.attempt.execution_settled", 2, "outcome:succeeded")));
+    await wait(() => states.at(-1).round === 3);
+    assert.equal(states.at(-1).state, "working");
+    assert.deepEqual([...new Set(states.map(s => s.session_id))], ["issue-iss-1"]);
+  } finally {
+    monitor.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a finished issue card resumes working in the real status tracker", async () => {
+  const { SessionMetricsTracker } = require("../packages/clawd-backend-service/src/status-metrics");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-resume-"));
+  const log = path.join(home, "profiles", "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  let now = Date.now();
+  const env = (id) => line(now, `execenv: reusing env component:daemon task_id:a-${id} issue_id:9abc0000-1 workspace_id:47606642-40f0`);
+  fs.writeFileSync(log, env(1) + line(now, attempt("task.attempt.running", 1))
+    + line(now + 1, attempt("task.attempt.execution_settled", 1, "outcome:succeeded")));
+  const tracker = new SessionMetricsTracker();
+  const lookups = [];
+  const titles = createTitleResolver({ cli: "/fake/mico", run(cli, args, options, done) { lookups.push(args); setImmediate(() => done(null, "{\"title\":\"H5迁移\"}")); } });
+  // publishClawdState maps the hook state to a status before the tracker sees it.
+  const status = { attention: "done", working: "working", error: "error", idle: "idle" };
+  const toTracker = ({ agent_id, state, event, session_id }) => tracker.apply({ source: agent_id, sessionId: session_id, state: status[state], event });
+  const monitor = startMicoMonitor({ onState: toTracker, findLog: () => log, titles, now: () => now });
+  const card = () => tracker.sessionStatuses("mico").find((s) => s.id === "issue-9abc0000-1");
+  const wait = async (fn) => { for (let i = 0; i < 40 && !fn(); i++) await new Promise(r => setTimeout(r, 100)); };
+  try {
+    assert.equal(card().state, "done");
+    fs.appendFileSync(log, env(2) + line(now + 2, attempt("task.attempt.running", 2)));
+    await wait(() => card().state === "working");
+    assert.equal(card().state, "working");
+    assert.deepEqual(lookups[0], ["--workspace-id", "47606642-40f0", "issue", "get", "9abc0000-1", "--output", "json"]);
+  } finally {
+    monitor.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

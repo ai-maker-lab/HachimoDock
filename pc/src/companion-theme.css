@@ -383,14 +383,6 @@ button,input,select,textarea {
   .companion-hero .screen {
     max-width:400px;
   }
-  .app-sidebar {
-    padding:8px!important;
-  }
-  .sidebar-head {
-    margin-bottom:0;
-    padding:0;
-    border:0;
-  }
 }
 
 /* Secondary workspaces share the desktop palette. Device previews keep their own colors. */
@@ -618,3 +610,118 @@ dialog.devin-config-dialog {
   border-color:var(--accent-action);
 }
 .companion-hero__switch:disabled { opacity:.55; }
+
+/* Collapsible sidebar. Collapsed, it is a 64 px icon rail led by the app mark;
+ * narrow windows collapse it automatically (see lib/sidebar-collapse.js). */
+.app-layout {
+  transition: grid-template-columns .18s ease;
+}
+.app-layout.is-sidebar-collapsed {
+  --sidebar-width: 64px;
+}
+.sidebar-brand__cat {
+  display: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  flex-shrink: 0;
+}
+.sidebar-collapse-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  margin-top: auto;
+  padding: 7px 10px;
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.sidebar-collapse-toggle > svg {
+  flex-shrink: 0;
+}
+.sidebar-collapse-toggle:hover {
+  background: rgb(0 0 0 / 5%);
+  color: var(--text);
+}
+.sidebar-bind ~ .sidebar-collapse-toggle {
+  margin-top: 8px;
+}
+.sidebar-collapse-toggle__keys {
+  margin-left: auto;
+  font: inherit;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.is-sidebar-collapsed .app-sidebar {
+  z-index: 20;
+  align-items: center;
+  padding: 20px 12px 14px !important;
+  overflow: visible;
+}
+.is-sidebar-collapsed .sidebar-head {
+  justify-content: center;
+}
+.is-sidebar-collapsed .sidebar-brand {
+  justify-content: center;
+  padding: 0;
+}
+.is-sidebar-collapsed .sidebar-brand__cat {
+  display: block;
+}
+.is-sidebar-collapsed :is(.sidebar-brand__copy, .sidebar-collapse-toggle__keys,
+    .sidebar-firmware-update__latest, .sidebar-firmware-update__action,
+    .sidebar-firmware-update [role="status"]) {
+  display: none;
+}
+/* Labels stay in the accessibility tree; only their pixels are removed. */
+.is-sidebar-collapsed .sidebar-nav-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.is-sidebar-collapsed :is(.sidebar-nav__item, .sidebar-collapse-toggle, .sidebar-bind) {
+  position: relative;
+  justify-content: center;
+  width: 40px;
+  min-height: 36px;
+  padding: 0;
+  gap: 0;
+}
+.is-sidebar-collapsed .sidebar-bind {
+  font-size: 0;
+}
+.is-sidebar-collapsed [data-tooltip]:is(:hover, :focus-visible)::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: #272727;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 50;
+}
+.is-sidebar-collapsed .sidebar-firmware-update.is-actionable { cursor: pointer; }
+.is-sidebar-collapsed .sidebar-firmware-update.is-actionable:hover { background: var(--accent-soft); }
+/* A pending firmware action stays visible as a dot on the collapsed icon. */
+.is-sidebar-collapsed .sidebar-firmware-update:has(.sidebar-firmware-update__action)::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  right: 9px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
