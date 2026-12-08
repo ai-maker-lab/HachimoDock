@@ -15,6 +15,7 @@ import {
   Braces,
   Code,
   Ghost,
+  Infinity as InfinityIcon,
   Loader,
   Timer,
   Terminal,
@@ -49,7 +50,6 @@ import { appearanceStateLabel } from "../lib/appearance-state-label.js";
 import Button from "../shell/Button.jsx";
 import { useToast } from "../shell/ToastStack.jsx";
 import DevinConfigurationButton from "./DevinConfigurationButton.jsx";
-import MicoIcon from "./MicoIcon.jsx";
 
 const AGENT_ICONS = {
   "claude-code": Code,
@@ -61,7 +61,7 @@ const AGENT_ICONS = {
   devin: Code,
   "deepseek-harness": Braces,
   kiro: Ghost,
-  mico: MicoIcon,
+  mico: InfinityIcon,
 };
 
 function appearanceKindLabel(appearance) {
