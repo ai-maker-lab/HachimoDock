@@ -26,6 +26,8 @@ test("MiCO lifecycle lines map to pet states and ignore everything else", () => 
   assert.equal(parseLine(line(T0, attempt("acp.prompt.finished", 1, "outcome:succeeded"))).state, "attention");
   assert.equal(parseLine(line(T0, attempt("acp.prompt.finished", 1, "outcome:failed failure_reason:x"))).state, "error");
   assert.equal(parseLine(line(T0, attempt("task.attempt.execution_settled", 1, "outcome:succeeded run_status:finished operation_succeeded:false"))).state, "error");
+  assert.equal(parseLine(line(T0, attempt("provider.process.exited", 1, "phase:provider_process outcome:succeeded exit_code:-1"))), null);
+  assert.equal(parseLine(line(T0, attempt("provider.process.exited", 1, "phase:provider_process outcome:cancelled exit_code:-1"))).event, "mico_cancelled");
   assert.deepEqual(parseLine(line(T0, "execenv: reusing env component:daemon task_id:a-1 issue_id:abcdef12-0000 user_name:someone workdir:/private")),
     { kind: "issue", attemptId: "a-1", issueId: "abcdef12-0000", at: T0 });
 });
@@ -43,6 +45,32 @@ test("the newest running attempt wins, finished attempts linger then clear", () 
   assert.equal(tracker.current(T0 + 5000 + 61000), null);
   tracker.apply(parseLine(line(T0, attempt("task.attempt.running", 3))));
   assert.equal(tracker.current(T0 + 3 * 60 * 60 * 1000), null);
+});
+
+test("parallel attempts each keep their own device card", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-parallel-"));
+  const log = path.join(home, "profiles", "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  let now = Date.now();
+  fs.writeFileSync(log, line(now, attempt("task.attempt.running", 1)) + line(now + 1, attempt("task.attempt.running", 2))
+    + line(now + 2, attempt("acp.prompt.started", 3)) + line(now + 3, attempt("provider.process.exited", 3, "outcome:cancelled")));
+  const states = [];
+  const titles = { get: () => "" };
+  const monitor = startMicoMonitor({ onState: s => states.push(s), findLog: () => log, titles, now: () => now });
+  const wait = async (fn) => { for (let i = 0; i < 40 && !fn(); i++) await new Promise(r => setTimeout(r, 100)); };
+  try {
+    const latest = () => Object.fromEntries(states.map(s => [s.session_id, s.state]));
+    assert.deepEqual(latest(), { "a-1": "working", "a-2": "working", "a-3": "attention" });
+    fs.appendFileSync(log, line(now + 4, attempt("task.attempt.execution_settled", 1, "outcome:succeeded")));
+    await wait(() => latest()["a-1"] === "attention");
+    assert.deepEqual(latest(), { "a-1": "attention", "a-2": "working", "a-3": "attention" });
+    now += 120000;
+    await wait(() => latest()["a-1"] === "idle" && latest()["a-3"] === "idle");
+    assert.deepEqual(latest(), { "a-1": "idle", "a-2": "working", "a-3": "idle" });
+  } finally {
+    monitor.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("monitor tails the newest profile log, survives rotation and never forwards log bodies", async () => {

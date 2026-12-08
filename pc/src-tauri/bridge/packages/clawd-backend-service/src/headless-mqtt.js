@@ -1836,7 +1836,7 @@ function hermesDisplay(status, event) {
 }
 const MICO_CAPTIONS = Object.freeze({
   mico_claimed: "已领取任务", mico_running: "正在处理任务", mico_done: "任务已完成",
-  mico_failed: "任务执行失败", mico_idle: "等待任务",
+  mico_failed: "任务执行失败", mico_cancelled: "任务已停止", mico_idle: "等待任务",
 });
 function micoDisplay(payload, status, event) {
   return {title: compactHookText(payload?.session_title, 120) || "MiCO",
@@ -2734,6 +2734,7 @@ async function main() {
       CursorAgentAdapter,
       DesktopComposerAdapter,
   KiroAdapter,
+  MicoAdapter,
     } = busModule;
     const busLog = (level, message, details) => log(level, `bus :: ${message}`, details);
     const adapters = [
@@ -2745,6 +2746,7 @@ async function main() {
       new DshAdapter({ log: busLog }),
       new CursorAgentAdapter({ log: busLog }),
       new KiroAdapter({ log: busLog }),
+      new MicoAdapter({ log: busLog }),
       ...["trae","doubao-work"].map(agentId => new DesktopComposerAdapter({agentId,log:busLog})),
     ];
     agentBus = createAgentSessionBus({

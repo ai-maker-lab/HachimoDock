@@ -24,6 +24,7 @@ const maxReadBytes = 1024 * 1024;
 const maxLineBytes = 64 * 1024;
 const maxTasks = 32;
 const maxTitles = 64;
+const maxVisible = 8; // the device session queue holds at most 8 cards
 
 const EVENTS = Object.freeze({
   "task.attempt.received": "mico_claimed",
@@ -33,6 +34,7 @@ const EVENTS = Object.freeze({
   "acp.prompt.started": "mico_running",
   "acp.prompt.finished": "mico_prompt_finished",
   "task.attempt.execution_settled": "mico_settled",
+  "provider.process.exited": "mico_exited",
 });
 
 function profilesDir(home = os.homedir()) {
@@ -77,7 +79,7 @@ function lineTime(record, fallback) {
  */
 function parseLine(line, now = Date.now()) {
   if (line.length > maxLineBytes || !line.includes("\"message\"")) return null;
-  const quick = /"message":"(task\.attempt\.[a-z_]+|acp\.prompt\.[a-z_]+|execenv: )/.exec(line);
+  const quick = /"message":"(task\.attempt\.[a-z_]+|acp\.prompt\.[a-z_]+|provider\.process\.exited|execenv: )/.exec(line);
   if (!quick) return null;
   let record;
   try { record = JSON.parse(line); } catch { return null; }
@@ -95,12 +97,19 @@ function parseLine(line, now = Date.now()) {
   const f = fields(message);
   const attemptId = f.attempt_id || f.task_id;
   if (!attemptId) return null;
-  let state = "working";
+  if (event === "mico_exited") {
+    // A provider exit only matters when the attempt was stopped; a normal
+    // exit is followed by execution_settled, which carries the outcome.
+    if (f.outcome === "cancelled") return { kind: "event", attemptId, event: "mico_cancelled", state: "attention", at };
+    if (f.outcome && f.outcome !== "succeeded") return { kind: "event", attemptId, event: "mico_failed", state: "error", at };
+    return null;
+  }
   if (event === "mico_prompt_finished" || event === "mico_settled") {
     const ok = f.outcome === "succeeded" && (event !== "mico_settled" || f.operation_succeeded !== "false");
-    state = ok ? "attention" : "error";
+    if (f.outcome === "cancelled") return { kind: "event", attemptId, event: "mico_cancelled", state: "attention", at };
+    return { kind: "event", attemptId, event: ok ? "mico_done" : "mico_failed", state: ok ? "attention" : "error", at };
   }
-  return { kind: "event", attemptId, event: state === "error" ? "mico_failed" : event === "mico_settled" || event === "mico_prompt_finished" ? "mico_done" : event, state, at };
+  return { kind: "event", attemptId, event, state: "working", at };
 }
 
 /** Tracks attempts and picks the one shown on the pet. */
@@ -124,6 +133,15 @@ function createTracker() {
       if (item.state === "working" && task.state !== "working") return;
       if (item.at < task.at && item.state === "working") return;
       task.state = item.state; task.event = item.event; task.at = Math.max(task.at, item.at);
+    },
+    /** Every attempt that should be on the device: running ones, and finished ones while they linger. */
+    visible(now = Date.now()) {
+      const out = [];
+      for (const task of tasks.values()) {
+        if (!task.at) continue;
+        if (task.state === "working" ? now - task.at <= staleWorkingMs : now - task.at <= doneLingerMs) out.push(task);
+      }
+      return out.sort((a, b) => b.at - a.at).slice(0, maxVisible);
     },
     current(now = Date.now()) {
       let working = null;
@@ -191,10 +209,7 @@ function startMicoMonitor({
   let identity = "";
   let offset = 0;
   let rest = "";
-  let lastKey = "";
-  let lastReport = 0;
   let lastLookup = 0;
-  let shownIdle = true;
   let warned = false;
 
   function consume(text) {
@@ -226,22 +241,31 @@ function startMicoMonitor({
     consume(text);
   }
 
+  // One device card per MiCO attempt. Each card reports on its own session id;
+  // a card that leaves the visible set is sent once more as idle, then dropped.
+  const shown = new Map();
+  function send(task, state, event, title) {
+    onState({ agent_id: "mico", state, event, session_id: task.id,
+      session_title: title || "MiCO", session_title_explicit: Boolean(title), headless: true });
+  }
   function report() {
     const now = clock();
-    const task = tracker.current(now);
-    if (!task) {
-      if (shownIdle) return;
-      shownIdle = true; lastKey = "";
-      onState({ agent_id: "mico", state: "idle", event: "mico_idle", session_id: "mico", session_title: "MiCO",
-        session_title_explicit: false, headless: true });
-      return;
+    const visible = tracker.visible(now);
+    const ids = new Set();
+    for (const task of visible) {
+      ids.add(task.id);
+      const title = titles.get(task.issueId);
+      const key = `${task.state}:${task.event}:${title}`;
+      const last = shown.get(task.id);
+      if (last && last.key === key && now - last.at < reportEverySeconds * 1000) continue;
+      shown.set(task.id, { key, at: now, title });
+      send(task, task.state, task.event, title);
     }
-    const title = titles.get(task.issueId);
-    const key = `${task.id}:${task.state}:${task.event}:${title}`;
-    if (key === lastKey && now - lastReport < reportEverySeconds * 1000) return;
-    shownIdle = false; lastKey = key; lastReport = now;
-    onState({ agent_id: "mico", state: task.state, event: task.event, session_id: task.id,
-      session_title: title || "MiCO", session_title_explicit: Boolean(title), headless: true });
+    for (const [id, last] of shown) {
+      if (ids.has(id)) continue;
+      shown.delete(id);
+      send({ id }, "idle", "mico_idle", last.title);
+    }
   }
 
   function poll() {

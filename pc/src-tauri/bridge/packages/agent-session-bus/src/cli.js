@@ -23,6 +23,7 @@ const {
   CursorAgentAdapter,
   DesktopComposerAdapter,
   KiroAdapter,
+  MicoAdapter,
 } = require("./index");
 const { defaultLog, withScope } = require("./log");
 const { readBool } = require("./env");
@@ -49,6 +50,7 @@ async function main() {
   adapters.push(new CursorAgentAdapter({ log: withScope(defaultLog, "cursor-agent") }));
   for (const agentId of ["trae","doubao-work"]) adapters.push(new DesktopComposerAdapter({agentId,log:withScope(defaultLog,agentId)}));
   adapters.push(new KiroAdapter({ log: withScope(defaultLog, "kiro") }));
+  adapters.push(new MicoAdapter({ log: withScope(defaultLog, "mico") }));
 
   const bus = createAgentSessionBus({ adapters, log: withScope(defaultLog, "bus") });
   const port = await bus.start();
