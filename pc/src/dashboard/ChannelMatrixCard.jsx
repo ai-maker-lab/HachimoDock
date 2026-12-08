@@ -15,6 +15,7 @@ import {
   Braces,
   Code,
   Ghost,
+  Infinity as InfinityIcon,
   Loader,
   Timer,
   Terminal,
@@ -60,6 +61,7 @@ const AGENT_ICONS = {
   devin: Code,
   "deepseek-harness": Braces,
   kiro: Ghost,
+  mico: InfinityIcon,
 };
 
 function appearanceKindLabel(appearance) {

@@ -14,6 +14,7 @@ const { DshAdapter } = require("./adapters/dsh");
 const { CursorAgentAdapter } = require("./adapters/cursor-agent");
 const { DesktopComposerAdapter } = require("./adapters/desktop-composer");
 const { KiroAdapter } = require("./adapters/kiro");
+const { MicoAdapter } = require("./adapters/mico");
 const { defaultLog } = require("./log");
 const { readPort } = require("./env");
 
@@ -68,4 +69,5 @@ module.exports = {
   CursorAgentAdapter,
   DesktopComposerAdapter,
   KiroAdapter,
+  MicoAdapter,
 };

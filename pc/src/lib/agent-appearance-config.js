@@ -71,6 +71,11 @@ const AGENT_OPTIONS = [
     label: "Kiro",
     detail: "通过 Kiro hooks 跟随 Kiro IDE / CLI 会话状态与气泡；暂不支持语音输入",
   },
+  {
+    id: "mico",
+    label: "MiCO",
+    detail: "跟随 MiCO Desktop 任务状态与 Issue 标题；暂不支持语音输入",
+  },
 ];
 
 export function agentAvailableOnPlatform(id, host = platform) {
