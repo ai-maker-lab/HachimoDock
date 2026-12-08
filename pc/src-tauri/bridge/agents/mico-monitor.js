@@ -134,12 +134,29 @@ function createTracker() {
       if (item.at < task.at && item.state === "working") return;
       task.state = item.state; task.event = item.event; task.at = Math.max(task.at, item.at);
     },
-    /** Every attempt that should be on the device: running ones, and finished ones while they linger. */
+    /**
+     * Device cards, one per MiCO issue (attempts without a known issue keep their own card).
+     * A card is working while any of its attempts runs; otherwise it shows the newest
+     * finished attempt while that lingers. `round` is the number of attempts seen for the issue.
+     */
     visible(now = Date.now()) {
-      const out = [];
+      const groups = new Map();
       for (const task of tasks.values()) {
         if (!task.at) continue;
-        if (task.state === "working" ? now - task.at <= staleWorkingMs : now - task.at <= doneLingerMs) out.push(task);
+        const key = task.issueId ? `issue-${task.issueId}` : task.id;
+        let group = groups.get(key);
+        if (!group) groups.set(key, group = { id: key, issueId: task.issueId, attempts: [] });
+        group.attempts.push(task);
+      }
+      const out = [];
+      for (const group of groups.values()) {
+        const running = group.attempts.filter((t) => t.state === "working" && now - t.at <= staleWorkingMs);
+        const finished = group.attempts.filter((t) => t.state !== "working").sort((a, b) => b.at - a.at)[0];
+        const shown = running.length ? running.sort((a, b) => b.at - a.at)[0]
+          : finished && now - finished.at <= doneLingerMs ? finished : null;
+        if (!shown) continue;
+        out.push({ id: group.id, issueId: group.issueId, state: running.length ? "working" : shown.state,
+          event: running.length ? "mico_running" : shown.event, at: shown.at, round: group.attempts.length });
       }
       return out.sort((a, b) => b.at - a.at).slice(0, maxVisible);
     },
@@ -241,11 +258,11 @@ function startMicoMonitor({
     consume(text);
   }
 
-  // One device card per MiCO attempt. Each card reports on its own session id;
+  // One device card per MiCO issue (see tracker.visible). Each card reports on its own session id;
   // a card that leaves the visible set is sent once more as idle, then dropped.
   const shown = new Map();
   function send(task, state, event, title) {
-    onState({ agent_id: "mico", state, event, session_id: task.id,
+    onState({ agent_id: "mico", state, event, session_id: task.id, round: task.round || 0,
       session_title: title || "MiCO", session_title_explicit: Boolean(title), headless: true });
   }
   function report() {
@@ -255,7 +272,7 @@ function startMicoMonitor({
     for (const task of visible) {
       ids.add(task.id);
       const title = titles.get(task.issueId);
-      const key = `${task.state}:${task.event}:${title}`;
+      const key = `${task.state}:${task.event}:${task.round}:${title}`;
       const last = shown.get(task.id);
       if (last && last.key === key && now - last.at < reportEverySeconds * 1000) continue;
       shown.set(task.id, { key, at: now, title });

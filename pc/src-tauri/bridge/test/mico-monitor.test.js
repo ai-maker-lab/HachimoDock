@@ -91,7 +91,7 @@ test("monitor tails the newest profile log, survives rotation and never forwards
   try {
     assert.equal(states[0].agent_id, "mico");
     assert.equal(states[0].state, "working");
-    assert.equal(states[0].session_id, "a-1");
+    assert.equal(states[0].session_id, "issue-0123abcd-1");
     await wait(() => states.some(s => s.session_title === "修复登录"));
     assert.ok(states.some(s => s.session_title === "修复登录" && s.session_title_explicit));
     assert.deepEqual(lookups, [["issue", "get", "0123abcd-1", "--output", "json"]]);
@@ -103,6 +103,34 @@ test("monitor tails the newest profile log, survives rotation and never forwards
     await wait(() => states.at(-1).state === "idle");
     assert.equal(states.at(-1).state, "idle");
     assert.doesNotMatch(JSON.stringify(states), /secret|garbage|workdir/);
+  } finally {
+    monitor.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("attempts of the same issue share one card that reports the round", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-issue-"));
+  const log = path.join(home, "profiles", "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  let now = Date.now();
+  const env = (id, issue) => line(now, `execenv: reusing env component:daemon task_id:a-${id} issue_id:${issue}`);
+  fs.writeFileSync(log, env(1, "iss-1") + line(now, attempt("task.attempt.running", 1))
+    + line(now + 1, attempt("task.attempt.execution_settled", 1, "outcome:succeeded")));
+  const states = [];
+  const monitor = startMicoMonitor({ onState: s => states.push(s), findLog: () => log, titles: { get: () => "" }, now: () => now });
+  const wait = async (fn) => { for (let i = 0; i < 40 && !fn(); i++) await new Promise(r => setTimeout(r, 100)); };
+  try {
+    assert.deepEqual([states.at(-1).session_id, states.at(-1).state, states.at(-1).round], ["issue-iss-1", "attention", 1]);
+    now += 30000;
+    fs.appendFileSync(log, env(2, "iss-1") + line(now, attempt("task.attempt.running", 2)));
+    await wait(() => states.at(-1).state === "working");
+    assert.deepEqual([states.at(-1).session_id, states.at(-1).state, states.at(-1).round], ["issue-iss-1", "working", 2]);
+    fs.appendFileSync(log, env(3, "iss-1") + line(now + 5, attempt("task.attempt.running", 3))
+      + line(now + 6, attempt("task.attempt.execution_settled", 2, "outcome:succeeded")));
+    await wait(() => states.at(-1).round === 3);
+    assert.equal(states.at(-1).state, "working");
+    assert.deepEqual([...new Set(states.map(s => s.session_id))], ["issue-iss-1"]);
   } finally {
     monitor.stop();
     fs.rmSync(home, { recursive: true, force: true });
