@@ -1835,13 +1835,13 @@ function hermesDisplay(status, event) {
     status, event, updatedAtMs: Date.now()};
 }
 const MICO_CAPTIONS = Object.freeze({
-  mico_claimed: "已领取任务", mico_running: "正在处理任务", mico_done: "任务已完成",
+  mico_claimed: "已领取任务", mico_task_started: "正在处理任务", mico_running: "正在处理任务", mico_done: "任务已完成",
   mico_failed: "任务执行失败", mico_cancelled: "任务已停止", mico_idle: "等待任务",
 });
 function micoDisplay(payload, status, event) {
   // A MiCO issue can run several attempts back to back; the card shows which round this is.
   const round = Number.isInteger(payload?.round) && payload.round > 1 ? payload.round : 0;
-  const content = event === "mico_running" && round ? `正在处理（第 ${round} 次）`
+  const content = (event === "mico_running" || event === "mico_task_started") && round ? `正在处理（第 ${round} 次）`
     : event === "mico_done" && round ? "本次已完成" : MICO_CAPTIONS[event] || "正在处理任务";
   return {title: compactHookText(payload?.session_title, 120) || "MiCO",
     content, status, event, updatedAtMs: Date.now()};

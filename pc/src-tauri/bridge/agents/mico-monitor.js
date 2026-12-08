@@ -89,7 +89,7 @@ function parseLine(line, now = Date.now()) {
   if (message.startsWith("execenv: ")) {
     const f = fields(message);
     if (!f.task_id || !f.issue_id) return null;
-    return { kind: "issue", attemptId: f.task_id, issueId: f.issue_id, at };
+    return { kind: "issue", attemptId: f.task_id, issueId: f.issue_id, workspaceId: f.workspace_id || "", at };
   }
   const name = message.split(" ", 1)[0];
   const event = EVENTS[name];
@@ -118,7 +118,7 @@ function createTracker() {
   function touch(id) {
     let task = tasks.get(id);
     if (!task) {
-      task = { id, state: "working", event: "mico_claimed", at: 0, issueId: "" };
+      task = { id, state: "working", event: "mico_claimed", at: 0, issueId: "", workspaceId: "" };
       tasks.set(id, task);
       if (tasks.size > maxTasks) tasks.delete(tasks.keys().next().value);
     }
@@ -128,7 +128,7 @@ function createTracker() {
     apply(item) {
       if (!item) return;
       const task = touch(item.attemptId);
-      if (item.kind === "issue") { task.issueId = item.issueId; return; }
+      if (item.kind === "issue") { task.issueId = item.issueId; task.workspaceId = item.workspaceId || ""; return; }
       // A late "running" line never reopens an attempt that already finished.
       if (item.state === "working" && task.state !== "working") return;
       if (item.at < task.at && item.state === "working") return;
@@ -145,7 +145,7 @@ function createTracker() {
         if (!task.at) continue;
         const key = task.issueId ? `issue-${task.issueId}` : task.id;
         let group = groups.get(key);
-        if (!group) groups.set(key, group = { id: key, issueId: task.issueId, attempts: [] });
+        if (!group) groups.set(key, group = { id: key, issueId: task.issueId, workspaceId: task.workspaceId, attempts: [] });
         group.attempts.push(task);
       }
       const out = [];
@@ -155,7 +155,7 @@ function createTracker() {
         const shown = running.length ? running.sort((a, b) => b.at - a.at)[0]
           : finished && now - finished.at <= doneLingerMs ? finished : null;
         if (!shown) continue;
-        out.push({ id: group.id, issueId: group.issueId, state: running.length ? "working" : shown.state,
+        out.push({ id: group.id, issueId: group.issueId, workspaceId: group.workspaceId, state: running.length ? "working" : shown.state,
           event: running.length ? "mico_running" : shown.event, at: shown.at, round: group.attempts.length });
       }
       return out.sort((a, b) => b.at - a.at).slice(0, maxVisible);
@@ -195,12 +195,14 @@ function createTitleResolver({ cli = micoCliPath(), run = execFile } = {}) {
   const titles = new Map();
   const pending = new Set();
   return {
-    get(issueId) {
+    get(issueId, workspaceId = "") {
       if (!issueId || !/^[0-9a-f-]{8,64}$/i.test(issueId)) return "";
       if (titles.has(issueId)) return titles.get(issueId);
       if (!cli || pending.has(issueId)) return "";
       pending.add(issueId);
-      run(cli, ["issue", "get", issueId, "--output", "json"], { timeout: 8000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
+      // The issue may live in another workspace than the CLI's default one.
+      const scope = /^[0-9a-f-]{8,64}$/i.test(workspaceId) ? ["--workspace-id", workspaceId] : [];
+      run(cli, [...scope, "issue", "get", issueId, "--output", "json"], { timeout: 8000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
         pending.delete(issueId);
         let title = "";
         if (!error) {
@@ -271,12 +273,15 @@ function startMicoMonitor({
     const ids = new Set();
     for (const task of visible) {
       ids.add(task.id);
-      const title = titles.get(task.issueId);
+      const title = titles.get(task.issueId, task.workspaceId);
       const key = `${task.state}:${task.event}:${task.round}:${title}`;
       const last = shown.get(task.id);
       if (last && last.key === key && now - last.at < reportEverySeconds * 1000) continue;
-      shown.set(task.id, { key, at: now, title });
-      send(task, task.state, task.event, title);
+      // The status tracker keeps a finished card finished unless the next report
+      // is a new-turn signal ("task_started"); send one whenever a card resumes work.
+      const resumed = task.state === "working" && (!last || last.state !== "working");
+      shown.set(task.id, { key, at: now, title, state: task.state });
+      send(task, task.state, resumed ? "mico_task_started" : task.event, title);
     }
     for (const [id, last] of shown) {
       if (ids.has(id)) continue;

@@ -29,7 +29,7 @@ test("MiCO lifecycle lines map to pet states and ignore everything else", () => 
   assert.equal(parseLine(line(T0, attempt("provider.process.exited", 1, "phase:provider_process outcome:succeeded exit_code:-1"))), null);
   assert.equal(parseLine(line(T0, attempt("provider.process.exited", 1, "phase:provider_process outcome:cancelled exit_code:-1"))).event, "mico_cancelled");
   assert.deepEqual(parseLine(line(T0, "execenv: reusing env component:daemon task_id:a-1 issue_id:abcdef12-0000 user_name:someone workdir:/private")),
-    { kind: "issue", attemptId: "a-1", issueId: "abcdef12-0000", at: T0 });
+    { kind: "issue", attemptId: "a-1", issueId: "abcdef12-0000", workspaceId: "", at: T0 });
 });
 
 test("the newest running attempt wins, finished attempts linger then clear", () => {
@@ -131,6 +131,36 @@ test("attempts of the same issue share one card that reports the round", async (
     await wait(() => states.at(-1).round === 3);
     assert.equal(states.at(-1).state, "working");
     assert.deepEqual([...new Set(states.map(s => s.session_id))], ["issue-iss-1"]);
+  } finally {
+    monitor.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a finished issue card resumes working in the real status tracker", async () => {
+  const { SessionMetricsTracker } = require("../packages/clawd-backend-service/src/status-metrics");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-resume-"));
+  const log = path.join(home, "profiles", "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  let now = Date.now();
+  const env = (id) => line(now, `execenv: reusing env component:daemon task_id:a-${id} issue_id:9abc0000-1 workspace_id:47606642-40f0`);
+  fs.writeFileSync(log, env(1) + line(now, attempt("task.attempt.running", 1))
+    + line(now + 1, attempt("task.attempt.execution_settled", 1, "outcome:succeeded")));
+  const tracker = new SessionMetricsTracker();
+  const lookups = [];
+  const titles = createTitleResolver({ cli: "/fake/mico", run(cli, args, options, done) { lookups.push(args); setImmediate(() => done(null, "{\"title\":\"H5迁移\"}")); } });
+  // publishClawdState maps the hook state to a status before the tracker sees it.
+  const status = { attention: "done", working: "working", error: "error", idle: "idle" };
+  const toTracker = ({ agent_id, state, event, session_id }) => tracker.apply({ source: agent_id, sessionId: session_id, state: status[state], event });
+  const monitor = startMicoMonitor({ onState: toTracker, findLog: () => log, titles, now: () => now });
+  const card = () => tracker.sessionStatuses("mico").find((s) => s.id === "issue-9abc0000-1");
+  const wait = async (fn) => { for (let i = 0; i < 40 && !fn(); i++) await new Promise(r => setTimeout(r, 100)); };
+  try {
+    assert.equal(card().state, "done");
+    fs.appendFileSync(log, env(2) + line(now + 2, attempt("task.attempt.running", 2)));
+    await wait(() => card().state === "working");
+    assert.equal(card().state, "working");
+    assert.deepEqual(lookups[0], ["--workspace-id", "47606642-40f0", "issue", "get", "9abc0000-1", "--output", "json"]);
   } finally {
     monitor.stop();
     fs.rmSync(home, { recursive: true, force: true });
