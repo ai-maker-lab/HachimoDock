@@ -1,0 +1,271 @@
+"use strict";
+/**
+ * [Input] MiCO Desktop daemon log (`~/.mico/profiles/<profile>/daemon.log`, one JSON object per line).
+ * [Output] `onState` payloads with `agent_id: "mico"` for the headless bridge.
+ * [Pos] Read-only status monitor started by clawd-backend-service/headless-mqtt.js when MiCO is followed.
+ *
+ * MiCO does not expose a status API or hooks for its managed agents, so this
+ * follows the task lifecycle lines its daemon already writes. The log format is
+ * not a public contract: only the event names below are recognised, every
+ * other line is ignored, and nothing from the log body is forwarded except the
+ * lifecycle event, the attempt id and (optionally) the issue title.
+ */
+const { execFile } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const pollIntervalMs = 1000;
+const reportEverySeconds = 25;
+const doneLingerMs = 60 * 1000;
+const staleWorkingMs = 2 * 60 * 60 * 1000;
+const backfillBytes = 512 * 1024;
+const maxReadBytes = 1024 * 1024;
+const maxLineBytes = 64 * 1024;
+const maxTasks = 32;
+const maxTitles = 64;
+
+const EVENTS = Object.freeze({
+  "task.attempt.received": "mico_claimed",
+  "task.attempt.claimed": "mico_claimed",
+  "task.attempt.delivery_acknowledged": "mico_claimed",
+  "task.attempt.running": "mico_running",
+  "acp.prompt.started": "mico_running",
+  "acp.prompt.finished": "mico_prompt_finished",
+  "task.attempt.execution_settled": "mico_settled",
+});
+
+function profilesDir(home = os.homedir()) {
+  return path.join(process.env.MICO_HOME || path.join(home, ".mico"), "profiles");
+}
+
+/** Most recently written `daemon.log` across MiCO profiles, or "" when none exists. */
+function findDaemonLog(dir = profilesDir()) {
+  let best = "";
+  let bestTime = -1;
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return ""; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(dir, entry.name, "daemon.log");
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isFile() && stat.mtimeMs > bestTime) { best = file; bestTime = stat.mtimeMs; }
+    } catch {}
+  }
+  return best;
+}
+
+/** `key:value` pairs from the space separated message body. Values never contain spaces here. */
+function fields(message) {
+  const out = {};
+  for (const part of message.split(" ")) {
+    const at = part.indexOf(":");
+    if (at > 0) out[part.slice(0, at)] = part.slice(at + 1);
+  }
+  return out;
+}
+
+function lineTime(record, fallback) {
+  const parsed = typeof record.timestamp === "string" ? Date.parse(record.timestamp.replace(" ", "T")) : NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * Parse one log line into a lifecycle event or an issue association.
+ * Returns null for anything that is not one of the recognised shapes.
+ */
+function parseLine(line, now = Date.now()) {
+  if (line.length > maxLineBytes || !line.includes("\"message\"")) return null;
+  const quick = /"message":"(task\.attempt\.[a-z_]+|acp\.prompt\.[a-z_]+|execenv: )/.exec(line);
+  if (!quick) return null;
+  let record;
+  try { record = JSON.parse(line); } catch { return null; }
+  if (!record || typeof record.message !== "string") return null;
+  const message = record.message;
+  const at = lineTime(record, now);
+  if (message.startsWith("execenv: ")) {
+    const f = fields(message);
+    if (!f.task_id || !f.issue_id) return null;
+    return { kind: "issue", attemptId: f.task_id, issueId: f.issue_id, at };
+  }
+  const name = message.split(" ", 1)[0];
+  const event = EVENTS[name];
+  if (!event) return null;
+  const f = fields(message);
+  const attemptId = f.attempt_id || f.task_id;
+  if (!attemptId) return null;
+  let state = "working";
+  if (event === "mico_prompt_finished" || event === "mico_settled") {
+    const ok = f.outcome === "succeeded" && (event !== "mico_settled" || f.operation_succeeded !== "false");
+    state = ok ? "attention" : "error";
+  }
+  return { kind: "event", attemptId, event: state === "error" ? "mico_failed" : event === "mico_settled" || event === "mico_prompt_finished" ? "mico_done" : event, state, at };
+}
+
+/** Tracks attempts and picks the one shown on the pet. */
+function createTracker() {
+  const tasks = new Map();
+  function touch(id) {
+    let task = tasks.get(id);
+    if (!task) {
+      task = { id, state: "working", event: "mico_claimed", at: 0, issueId: "" };
+      tasks.set(id, task);
+      if (tasks.size > maxTasks) tasks.delete(tasks.keys().next().value);
+    }
+    return task;
+  }
+  return {
+    apply(item) {
+      if (!item) return;
+      const task = touch(item.attemptId);
+      if (item.kind === "issue") { task.issueId = item.issueId; return; }
+      // A late "running" line never reopens an attempt that already finished.
+      if (item.state === "working" && task.state !== "working") return;
+      if (item.at < task.at && item.state === "working") return;
+      task.state = item.state; task.event = item.event; task.at = Math.max(task.at, item.at);
+    },
+    current(now = Date.now()) {
+      let working = null;
+      let finished = null;
+      for (const task of tasks.values()) {
+        if (!task.at) continue;
+        if (task.state === "working") {
+          if (now - task.at > staleWorkingMs) continue;
+          if (!working || task.at > working.at) working = task;
+        } else if (now - task.at <= doneLingerMs && (!finished || task.at > finished.at)) {
+          finished = task;
+        }
+      }
+      return working || finished;
+    },
+    size() { return tasks.size; },
+  };
+}
+
+/** Absolute path of the MiCO CLI recorded by MiCO Desktop, or "" when unknown. */
+function micoCliPath(home = os.homedir()) {
+  try {
+    const root = process.env.MICO_HOME || path.join(home, ".mico");
+    const current = JSON.parse(fs.readFileSync(path.join(root, "desktop-cli", "current.json"), "utf8"));
+    const sha = typeof current.executableSha256 === "string" && /^[0-9a-f]{64}$/.test(current.executableSha256) ? current.executableSha256 : "";
+    if (!sha) return "";
+    const file = path.join(root, "desktop-cli", "versions", sha, process.platform === "win32" ? "mico.exe" : "mico");
+    return fs.statSync(file).isFile() ? file : "";
+  } catch { return ""; }
+}
+
+/** Issue title lookup through the user's own MiCO CLI login; failures are cached as empty. */
+function createTitleResolver({ cli = micoCliPath(), run = execFile } = {}) {
+  const titles = new Map();
+  const pending = new Set();
+  return {
+    get(issueId) {
+      if (!issueId || !/^[0-9a-f-]{8,64}$/i.test(issueId)) return "";
+      if (titles.has(issueId)) return titles.get(issueId);
+      if (!cli || pending.has(issueId)) return "";
+      pending.add(issueId);
+      run(cli, ["issue", "get", issueId, "--output", "json"], { timeout: 8000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
+        pending.delete(issueId);
+        let title = "";
+        if (!error) {
+          try { const issue = JSON.parse(String(stdout)); title = typeof issue.title === "string" ? issue.title.trim().slice(0, 120) : ""; } catch {}
+        }
+        titles.set(issueId, title);
+        if (titles.size > maxTitles) titles.delete(titles.keys().next().value);
+      });
+      return "";
+    },
+  };
+}
+
+function startMicoMonitor({
+  onState,
+  findLog = findDaemonLog,
+  titles = createTitleResolver(),
+  onUnavailable = () => {},
+  now: clock = Date.now,
+} = {}) {
+  const tracker = createTracker();
+  let file = "";
+  let identity = "";
+  let offset = 0;
+  let rest = "";
+  let lastKey = "";
+  let lastReport = 0;
+  let lastLookup = 0;
+  let shownIdle = true;
+  let warned = false;
+
+  function consume(text) {
+    const lines = (rest + text).split("\n");
+    rest = lines.pop();
+    if (rest.length > maxLineBytes) rest = "";
+    const now = clock();
+    for (const line of lines) tracker.apply(parseLine(line, now));
+  }
+
+  function open(target, backfill) {
+    const stat = fs.statSync(target);
+    file = target; identity = `${stat.dev}:${stat.ino}`; rest = "";
+    offset = backfill ? Math.max(0, stat.size - backfillBytes) : 0;
+    if (backfill && offset > 0) rest = "\0"; // drop the partial first line
+  }
+
+  function readNew() {
+    const stat = fs.statSync(file);
+    if (`${stat.dev}:${stat.ino}` !== identity || stat.size < offset) { open(file, false); }
+    if (stat.size <= offset) return;
+    const length = Math.min(stat.size - offset, maxReadBytes);
+    const buffer = Buffer.alloc(length);
+    const fd = fs.openSync(file, "r");
+    try { fs.readSync(fd, buffer, 0, length, offset); } finally { fs.closeSync(fd); }
+    offset += length;
+    let text = buffer.toString("utf8");
+    if (rest === "\0") { const nl = text.indexOf("\n"); text = nl >= 0 ? text.slice(nl + 1) : ""; rest = ""; }
+    consume(text);
+  }
+
+  function report() {
+    const now = clock();
+    const task = tracker.current(now);
+    if (!task) {
+      if (shownIdle) return;
+      shownIdle = true; lastKey = "";
+      onState({ agent_id: "mico", state: "idle", event: "mico_idle", session_id: "mico", session_title: "MiCO",
+        session_title_explicit: false, headless: true });
+      return;
+    }
+    const title = titles.get(task.issueId);
+    const key = `${task.id}:${task.state}:${task.event}:${title}`;
+    if (key === lastKey && now - lastReport < reportEverySeconds * 1000) return;
+    shownIdle = false; lastKey = key; lastReport = now;
+    onState({ agent_id: "mico", state: task.state, event: task.event, session_id: task.id,
+      session_title: title || "MiCO", session_title_explicit: Boolean(title), headless: true });
+  }
+
+  function poll() {
+    try {
+      const now = clock();
+      if (!file || now - lastLookup > 30000) {
+        lastLookup = now;
+        const target = findLog();
+        if (!target) { file = ""; report(); return; }
+        if (target !== file) open(target, true);
+      }
+      readNew();
+      report();
+      warned = false;
+    } catch {
+      file = "";
+      if (!warned) onUnavailable();
+      warned = true;
+    }
+  }
+  poll();
+  const timer = setInterval(poll, pollIntervalMs);
+  timer.unref?.();
+  return { stop() { clearInterval(timer); } };
+}
+
+module.exports = { createTitleResolver, createTracker, findDaemonLog, micoCliPath, parseLine, startMicoMonitor };

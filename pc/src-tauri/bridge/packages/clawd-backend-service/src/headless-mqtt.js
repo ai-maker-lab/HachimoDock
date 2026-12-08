@@ -1684,6 +1684,8 @@ function publishClawdState(config, payload) {
       ? buildCursorHookDisplay(payload, status, event)
     : source === "hermes"
       ? hermesDisplay(status, event)
+    : source === "mico"
+      ? micoDisplay(payload, status, event)
     : source === "trae" || source === "doubao-work"
       ? { title: source === "trae" ? "TRAE" : "豆包工作", status, event,
           content: compactHookText(payload.display_content, 240) || ({working:"正在处理", speaking:"正在回复", waiting_user:"等待确认", done:"已完成", idle:"等待任务"}[status] || ""),
@@ -1831,6 +1833,14 @@ const HERMES_CAPTIONS = Object.freeze({
 function hermesDisplay(status, event) {
   return {title: "Hermes Agent", content: HERMES_CAPTIONS[event] || "正在处理任务",
     status, event, updatedAtMs: Date.now()};
+}
+const MICO_CAPTIONS = Object.freeze({
+  mico_claimed: "已领取任务", mico_running: "正在处理任务", mico_done: "任务已完成",
+  mico_failed: "任务执行失败", mico_idle: "等待任务",
+});
+function micoDisplay(payload, status, event) {
+  return {title: compactHookText(payload?.session_title, 120) || "MiCO",
+    content: MICO_CAPTIONS[event] || "正在处理任务", status, event, updatedAtMs: Date.now()};
 }
 function buildKiroHookDisplay(payload, status, event) {
   const cwd = typeof payload?.cwd === "string" ? payload.cwd : "";
@@ -2356,6 +2366,10 @@ function resolveConfig() {
       enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("hermes")
         || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "hermes",
     },
+    mico: {
+      enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("mico")
+        || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "mico",
+    },
     dsh: {
       enabled: require("../../../agents/dsh-status-monitor").isDshFollowEnabled(),
     },
@@ -2659,6 +2673,18 @@ async function main() {
     }
   }
 
+  let micoMonitor = { stop() {} };
+  if (config.mico.enabled) {
+    try {
+      micoMonitor = require("../../../agents/mico-monitor").startMicoMonitor({
+        onState: (payload) => publishClawdState({ publisher, metricsTracker, includeRaw: false }, payload),
+        onUnavailable: () => log("warn", "MiCO daemon log unavailable"),
+      });
+    } catch (error) {
+      log("warn", "MiCO monitor not started", { error: String(error.message || error) });
+    }
+  }
+
   const dshMonitor = require("../../../agents/dsh-status-monitor").startDshMonitor({
     enabled: config.dsh.enabled,
     onState: (payload, options) => publisher.publishSource(enrichPayloadMetrics(metricsTracker, payload), options),
@@ -2780,6 +2806,7 @@ async function main() {
     mimoDesktopMonitor.stop();
     antigravityMonitor.stop();
     hermesMonitor.stop();
+    micoMonitor.stop();
     dshMonitor.stop();
     server.stop();
     publisher.stop();

@@ -1,0 +1,82 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { test } = require("node:test");
+const { createTitleResolver, createTracker, findDaemonLog, parseLine, startMicoMonitor } = require("../agents/mico-monitor");
+
+const T0 = Date.parse("2026-12-08T10:00:00");
+function stamp(ms) {
+  const d = new Date(ms);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+function line(ms, message) { return JSON.stringify({ timestamp: stamp(ms), level: "INFO", message, podName: "host" }) + "\n"; }
+const attempt = (event, id, extra = "") => `${event} task_id:t-${id} mico_task_id:t-${id} attempt_id:a-${id} runtime_id:r ${extra}`.trim();
+
+test("MiCO lifecycle lines map to pet states and ignore everything else", () => {
+  assert.equal(parseLine("not json"), null);
+  assert.equal(parseLine(line(T0, "draft model unavailable component:daemon task_id:x issue_id:y")), null);
+  assert.equal(parseLine(line(T0, "task.attempt.pre_start task_id:t attempt_id:a")), null);
+  assert.deepEqual(parseLine(line(T0, attempt("task.attempt.claimed", 1))),
+    { kind: "event", attemptId: "a-1", event: "mico_claimed", state: "working", at: T0 });
+  assert.equal(parseLine(line(T0, attempt("acp.prompt.started", 1))).event, "mico_running");
+  assert.equal(parseLine(line(T0, attempt("acp.prompt.finished", 1, "outcome:succeeded"))).state, "attention");
+  assert.equal(parseLine(line(T0, attempt("acp.prompt.finished", 1, "outcome:failed failure_reason:x"))).state, "error");
+  assert.equal(parseLine(line(T0, attempt("task.attempt.execution_settled", 1, "outcome:succeeded run_status:finished operation_succeeded:false"))).state, "error");
+  assert.deepEqual(parseLine(line(T0, "execenv: reusing env component:daemon task_id:a-1 issue_id:abcdef12-0000 user_name:someone workdir:/private")),
+    { kind: "issue", attemptId: "a-1", issueId: "abcdef12-0000", at: T0 });
+});
+
+test("the newest running attempt wins, finished attempts linger then clear", () => {
+  const tracker = createTracker();
+  tracker.apply(parseLine(line(T0, attempt("task.attempt.running", 1))));
+  tracker.apply(parseLine(line(T0 + 1000, attempt("task.attempt.running", 2))));
+  assert.equal(tracker.current(T0 + 2000).id, "a-2");
+  tracker.apply(parseLine(line(T0 + 3000, attempt("task.attempt.execution_settled", 2, "outcome:succeeded"))));
+  assert.equal(tracker.current(T0 + 4000).id, "a-1");
+  tracker.apply(parseLine(line(T0 + 5000, attempt("task.attempt.execution_settled", 1, "outcome:succeeded"))));
+  tracker.apply(parseLine(line(T0 + 6000, attempt("acp.prompt.started", 1))));
+  assert.equal(tracker.current(T0 + 7000).state, "attention");
+  assert.equal(tracker.current(T0 + 5000 + 61000), null);
+  tracker.apply(parseLine(line(T0, attempt("task.attempt.running", 3))));
+  assert.equal(tracker.current(T0 + 3 * 60 * 60 * 1000), null);
+});
+
+test("monitor tails the newest profile log, survives rotation and never forwards log bodies", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-monitor-"));
+  const profiles = path.join(home, "profiles");
+  const log = path.join(profiles, "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.mkdirSync(path.join(profiles, "empty"));
+  let now = Date.now();
+  fs.writeFileSync(log, "partial garbage line\n" + line(now, attempt("task.attempt.running", 1))
+    + line(now, "execenv: reusing env component:daemon task_id:a-1 issue_id:0123abcd-1 workdir:/secret/path"));
+  assert.equal(findDaemonLog(profiles), log);
+  const lookups = [];
+  const titles = createTitleResolver({ cli: "/fake/mico", run(cli, args, options, done) { lookups.push(args); setImmediate(() => done(null, JSON.stringify({ title: "修复登录" }))); } });
+  const states = [];
+  const monitor = startMicoMonitor({ onState: s => states.push(s), findLog: () => findDaemonLog(profiles), titles, now: () => now });
+  const wait = async (fn) => { for (let i = 0; i < 40 && !fn(); i++) await new Promise(r => setTimeout(r, 100)); };
+  try {
+    assert.equal(states[0].agent_id, "mico");
+    assert.equal(states[0].state, "working");
+    assert.equal(states[0].session_id, "a-1");
+    await wait(() => states.some(s => s.session_title === "修复登录"));
+    assert.ok(states.some(s => s.session_title === "修复登录" && s.session_title_explicit));
+    assert.deepEqual(lookups, [["issue", "get", "0123abcd-1", "--output", "json"]]);
+    fs.renameSync(log, log + ".1");
+    fs.writeFileSync(log, line(now, attempt("task.attempt.execution_settled", 1, "outcome:succeeded")));
+    await wait(() => states.at(-1).state === "attention");
+    assert.equal(states.at(-1).event, "mico_done");
+    now += 120000;
+    await wait(() => states.at(-1).state === "idle");
+    assert.equal(states.at(-1).state, "idle");
+    assert.doesNotMatch(JSON.stringify(states), /secret|garbage|workdir/);
+  } finally {
+    monitor.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
