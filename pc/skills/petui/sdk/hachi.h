@@ -108,7 +108,8 @@ typedef struct {
 
 /* Textures are 16×16 indices into 16 RGBA8888 colors. Map cells are 0 (empty)
  * or a one-based opaque texture. Billboard index zero is transparent.
- * Scene geometry and camera parameters use Q8. Pass HACHI_WIDTH and HACHI_HEIGHT for native rendering.
+ * Scene geometry and camera parameters use Q8. Supported sizes: 160x120,
+ * 240x180, 320x240 (upscaled), and 640x480 (native).
  * Submit HUD and text afterward. */
 HACHI_IMPORT(scene_draw) int hachi_scene_draw(const hachi_scene_t *scene,
                                               unsigned render_width, unsigned render_height);
