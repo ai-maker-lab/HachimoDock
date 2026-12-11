@@ -57,7 +57,12 @@ def test_opt_in_real_sdk_archive_wrap_relocations(tmp_path):
     for component,member,symbols,external in cases:
         archive=build/"esp-idf"/component/f"lib{component}.a"
         # Outputs are private, disposable linker products, not SDK modifications.
-        data=subprocess.run([str(ar),"p",str(archive),member],capture_output=True,check=True).stdout
+        members = subprocess.check_output([str(ar), "t", str(archive)], text=True).splitlines()
+        names = {member, Path(member).with_suffix(".obj").name}
+        matches = [name for name in members if name in names]
+        assert len(matches) == 1, (archive.name, member, matches)
+        data = subprocess.check_output([str(ar), "p", str(archive), matches[0]])
+        assert data.startswith(b"\x7fELF"), (archive.name, matches[0])
         source=tmp_path/member;source.write_bytes(data)
         out=tmp_path/(member+".wrapped")
         subprocess.run([str(ld),"-r",*["--wrap="+s for s in symbols],str(source),"-o",str(out)],check=True)

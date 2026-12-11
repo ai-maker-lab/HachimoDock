@@ -1,12 +1,14 @@
 """Extract the installed official IDF SPIFFS/VFS directory error path unchanged."""
 from pathlib import Path
+import os
 import subprocess
 import pytest
 from p4_render_trace_test import function
 
 
 def test_sdk_directory_errors_and_shared_error_interleaving(tmp_path):
-    sdk = Path.home() / ".platformio/packages/framework-espidf/components/spiffs"
+    core = Path(os.environ.get("PLATFORMIO_CORE_DIR", Path.home() / ".platformio"))
+    sdk = core / "packages/framework-espidf/components/spiffs"
     if not (sdk / "esp_spiffs.c").exists():
         pytest.skip("local official ESP-IDF SPIFFS sources unavailable")
     vfs = (sdk / "esp_spiffs.c").read_text()
