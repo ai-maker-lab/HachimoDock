@@ -1,9 +1,4 @@
-/*
- * [Input] Structured USB appearance and firmware transfer lifecycle/ack events.
- * [Output] Bounded JSONL diagnostics persisted under the current app-data directory.
- * [Pos] Release-safe USB transfer observability helper for usb_serial.
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 use serde_json::Value;
 use sha2::{Digest,Sha256};
@@ -20,7 +15,7 @@ const TRANSFER_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 struct TransferLogState {
     path: PathBuf,
-    write_guard: Mutex<()>,
+    writer: Mutex<Option<(fs::File, u64)>>,
 }
 
 static TRANSFER_LOG_STATE: OnceLock<TransferLogState> = OnceLock::new();
@@ -36,7 +31,7 @@ pub fn configure(app_data_dir: &Path) -> Result<PathBuf, String> {
     let path = log_dir.join(TRANSFER_LOG_FILE);
     let configured = TRANSFER_LOG_STATE.get_or_init(|| TransferLogState {
         path: path.clone(),
-        write_guard: Mutex::new(()),
+        writer: Mutex::new(None),
     });
     record("logger", "configured", serde_json::json!({}));
     Ok(configured.path.clone())
@@ -46,16 +41,16 @@ pub fn record(scope: &str, event: &str, details: Value) {
     let Some(state) = TRANSFER_LOG_STATE.get() else {
         return;
     };
-    let Ok(_guard) = state.write_guard.lock() else {
+    let Ok(mut writer) = state.writer.lock() else {
         return;
     };
-    if append_record(&state.path, scope, event, details).is_err() {
+    if append_record_cached(&state.path, &mut writer, scope, event, details).is_err() {
+        *writer = None;
         eprintln!("[usb-transfer-log] append failed");
     }
 }
 
-fn append_record(path: &Path, scope: &str, event: &str, details: Value) -> Result<(), String> {
-    rotate_if_needed(path)?;
+fn encode_record_line(scope: &str, event: &str, details: Value) -> Result<Vec<u8>, String> {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -68,13 +63,45 @@ fn append_record(path: &Path, scope: &str, event: &str, details: Value) -> Resul
     }))
     .map_err(|error| format!("encode USB transfer log failed: {error}"))?;
     line.push(b'\n');
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| format!("open USB transfer log failed {}: {error}", path.display()))?;
+    Ok(line)
+}
+
+fn append_record_cached(
+    path: &Path,
+    cached: &mut Option<(fs::File, u64)>,
+    scope: &str,
+    event: &str,
+    details: Value,
+) -> Result<(), String> {
+    let should_check_disk = cached
+        .as_ref()
+        .map_or(true, |(_, bytes)| *bytes >= TRANSFER_LOG_MAX_BYTES);
+    if should_check_disk {
+        // Drop any open file handle before rename on Windows.
+        *cached = None;
+        rotate_if_needed(path)?;
+    }
+    let line = encode_record_line(scope, event, details)?;
+    if cached.is_none() {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| format!("open USB transfer log failed {}: {error}", path.display()))?;
+        let current_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        *cached = Some((file, current_len));
+    }
+    let (file, written) = cached.as_mut().expect("transfer log handle initialized");
     file.write_all(&line)
-        .map_err(|error| format!("write USB transfer log failed {}: {error}", path.display()))
+        .map_err(|error| format!("write USB transfer log failed {}: {error}", path.display()))?;
+    *written = written.saturating_add(line.len() as u64);
+    Ok(())
+}
+
+#[cfg(test)]
+fn append_record(path: &Path, scope: &str, event: &str, details: Value) -> Result<(), String> {
+    let mut transient = None;
+    append_record_cached(path, &mut transient, scope, event, details)
 }
 
 // Diagnostic output is a separate, deliberately smaller schema than the wire

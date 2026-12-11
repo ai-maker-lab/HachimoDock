@@ -66,9 +66,11 @@ pub fn validate(c:&Value,runtime:Option<&Value>)->Result<(),String>{
     Ok(())
 }
 /// A v1 declaration installs on a v1 or v2 device; a v2 declaration needs widgetCanvas=p4-canvas-v2.
+#[allow(dead_code)]
 pub fn capability_accepts(engine:&str,capability:&Value)->bool{
     if engine==ENGINE_V2{capability==ENGINE_V2}else{capability==ENGINE||capability==ENGINE_V2}
 }
+#[allow(dead_code)]
 pub fn require_capability(runtime:&Value,capabilities:&Value)->Result<(),String>{
     if let Some(canvas)=runtime["surface"].get("canvas"){
         if !capability_accepts(canvas["engine"].as_str().unwrap_or(""),&capabilities["widgetCanvas"]){

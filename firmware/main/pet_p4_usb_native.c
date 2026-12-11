@@ -1,11 +1,4 @@
-/*
- * [Input] TinyUSB vendor frames for JSON control and raw asset payloads.
- * [Output] framed native-USB responses, callback-safe queued protocol work,
- *          serialized runtime mutations, transactional asset writes,
- *          restart-safe/idle-timeout slot cleanup, and legacy-pack migration.
- * [Pos] ESP32-P4 high-speed USB device transport.
- * [Sync] If this file changes, update firmware/protocol.md and .folder.md.
- */
+
 
 #include <dirent.h>
 #include <errno.h>
@@ -27,6 +20,7 @@
 #include "freertos/task.h"
 #include "tusb.h"
 
+#include "pet_p4_bluetooth_keys.h"
 #include "pet_p4_build_info.h"
 #include "pet_p4_diagnostics.h"
 #include "pet_p4_ota.h"
@@ -783,29 +777,44 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const *buffer, uint16_t bufsize) {
   observation_changed();
 }
 
-enum { VOICE_KEY_NONE, VOICE_KEY_WIN_CTRL, VOICE_KEY_WIN_H, VOICE_KEY_MAC_CTRL_ALT_D };
+enum { VOICE_KEY_NONE = 0 };
 static _Atomic int g_voice_key_pending;
 static _Atomic bool g_keyboard_online;
 static uint64_t g_keyboard_release_at;
 
-static int voice_key_preset(const char *profile) {
+static bool voice_key_chord_is_dangerous(uint16_t chord) {
+  return chord == 0x054cu /* Ctrl+Alt+Del */
+    || chord == 0x0c29u   /* Cmd+Option+Esc */
+    || chord == 0x043du   /* Alt+F4 */
+    || chord == 0x0814u;  /* Cmd+Q */
+}
+
+static int voice_key_chord(const char *profile) {
   if (!profile) return VOICE_KEY_NONE;
-  if (strcmp(profile, "win-ctrl") == 0) return VOICE_KEY_WIN_CTRL;
-  if (strcmp(profile, "win-h") == 0) return VOICE_KEY_WIN_H;
-  if (strcmp(profile, "mac-ctrl-alt-d") == 0) return VOICE_KEY_MAC_CTRL_ALT_D;
-  return VOICE_KEY_NONE;
+  if (strcmp(profile, "win-ctrl") == 0) {
+    return (int)((uint16_t)((KEYBOARD_MODIFIER_LEFTGUI | KEYBOARD_MODIFIER_LEFTCTRL) << 8));
+  }
+  if (strcmp(profile, "win-h") == 0) {
+    return (int)((uint16_t)((KEYBOARD_MODIFIER_LEFTGUI << 8) | HID_KEY_H));
+  }
+  if (strcmp(profile, "mac-ctrl-alt-d") == 0) {
+    return (int)((uint16_t)(((KEYBOARD_MODIFIER_LEFTCTRL | KEYBOARD_MODIFIER_LEFTALT) << 8) | HID_KEY_D));
+  }
+  uint16_t chord = pet_p4_bluetooth_chord(profile);
+  if (!chord || voice_key_chord_is_dangerous(chord)) return VOICE_KEY_NONE;
+  return (int)chord;
 }
 
 bool pet_p4_native_voice_key_profile_valid(const char *profile) {
-  return voice_key_preset(profile) != VOICE_KEY_NONE;
+  return voice_key_chord(profile) != VOICE_KEY_NONE;
 }
 
 bool pet_p4_native_voice_key_tap(const char *profile) {
-  int preset = voice_key_preset(profile);
+  int chord = voice_key_chord(profile);
   int empty = VOICE_KEY_NONE;
-  return preset != VOICE_KEY_NONE
+  return chord != VOICE_KEY_NONE
     && atomic_load_explicit(&g_keyboard_online, memory_order_acquire)
-    && atomic_compare_exchange_strong(&g_voice_key_pending, &empty, preset);
+    && atomic_compare_exchange_strong(&g_voice_key_pending, &empty, chord);
 }
 
 static void native_keyboard_poll(void) {
@@ -815,16 +824,10 @@ static void native_keyboard_poll(void) {
     if (now >= g_keyboard_release_at && tud_hid_keyboard_report(0, 0, NULL)) g_keyboard_release_at = 0;
     return;
   }
-  int preset = atomic_exchange(&g_voice_key_pending, VOICE_KEY_NONE);
-  if (preset == VOICE_KEY_NONE) return;
-  uint8_t keys[6] = {0};
-  uint8_t modifiers = KEYBOARD_MODIFIER_LEFTGUI;
-  if (preset == VOICE_KEY_WIN_CTRL) modifiers |= KEYBOARD_MODIFIER_LEFTCTRL;
-  if (preset == VOICE_KEY_WIN_H) keys[0] = HID_KEY_H;
-  if (preset == VOICE_KEY_MAC_CTRL_ALT_D) {
-    modifiers = KEYBOARD_MODIFIER_LEFTCTRL | KEYBOARD_MODIFIER_LEFTALT;
-    keys[0] = HID_KEY_D;
-  }
+  int chord = atomic_exchange(&g_voice_key_pending, VOICE_KEY_NONE);
+  if (chord == VOICE_KEY_NONE) return;
+  uint8_t keys[6] = { (uint8_t)(chord & 0xff), 0, 0, 0, 0, 0 };
+  uint8_t modifiers = (uint8_t)((chord >> 8) & 0xff);
   if (tud_hid_keyboard_report(0, modifiers, keys)) g_keyboard_release_at = now + 45;
 }
 

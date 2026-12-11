@@ -1,12 +1,4 @@
-/**
- * [Input] Desktop sources (DeviceContext, DeviceDashboard, RealtimeChatPanel, ApiSettings,
- *         PersonaVoiceModal), the Tauri Rust modules, the ESP32-P4 firmware sources and protocol doc.
- * [Output] Cross-module contract coverage for 实时对话: the board key round-trips through Rust to
- *          the UI, the persona/voice start payload, credential storage, the streamed playback and
- *          conversation topics, the HUD/animation override, and the docs that declare them.
- * [Pos] test node in ref/src
- * [Sync] If this file changes, update `ref/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

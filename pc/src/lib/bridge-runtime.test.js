@@ -1,8 +1,4 @@
-/**
- * [Input] bridge-runtime.js readiness gate.
- * [Output] Regression coverage for concurrent-call coalescing, ready-result TTL, and failure retries.
- * [Pos] test node in pc/src/lib
- */
+
 
 import assert from "node:assert/strict";
 import test from "node:test";

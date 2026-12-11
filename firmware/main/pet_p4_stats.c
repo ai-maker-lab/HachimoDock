@@ -1,9 +1,4 @@
-/*
- * [Input] Followed-Agent lifecycle payloads with per-Session or current-day Token usage.
- * [Output] Bounded P4 stats model that resets safely when the Agent source changes.
- * [Pos] Shared telemetry parser feeding declarative tools such as Token 仪表盘.
- * [Sync] If this file changes, update `firmware/.folder.md` and protocol tests.
- */
+
 
 #include "pet_p4_stats.h"
 

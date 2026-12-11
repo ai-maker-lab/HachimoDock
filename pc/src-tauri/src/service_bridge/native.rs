@@ -246,6 +246,7 @@ pub fn detach_device(id:&str){
 pub fn interrupt_media(){if let Ok(all)=players().lock(){for p in all.values(){p.player.interrupt();}}}
 /// An explicit desktop file-picker result. No declaration, device event, timer
 /// or workflow may reach this operation or submit filesystem paths.
+#[allow(dead_code)]
 pub fn import_local(id:&str,alias:&str,paths:Vec<String>)->Result<Value>{
     let key=format!("{id}:{alias}");let player=players().lock().map_err(|_|fail())?.get(&key).map(|p|p.player.clone()).ok_or_else(fail)?;player.import(paths)
 }

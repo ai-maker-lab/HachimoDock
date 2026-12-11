@@ -3,17 +3,7 @@
 #include "pet_p4_wasm_trial.h"
 #include "hachi_runtime.h"
 #include "mbedtls/sha256.h"
-/*
- * [Input] Bounded v3/v4 widget/button JSON, compiled RGB565-alpha sprites,
- *         sprite-complete firmware-embedded built-ins, install/delete actions, ticks, and stats.
- * [Output] Persisted declarative mini-app catalog, active state, context-resolvable
- *          buttons, post-OTA built-in package migration, and fixed-size
- *          dashboard/component-center views plus generation-safe sprite packs.
- *          Newly installed user packages lead the device catalog; firmware-owned
- *          defaults follow in product order without pinning over user content.
- * [Pos] ESP32-P4 negative-screen runtime and transactional multi-widget installer.
- * [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
- */
+
 
 #include "pet_p4_miniapp.h"
 #include "pet_p4_builtin_index.h"
@@ -858,6 +848,7 @@ static size_t g_image_used;
 static uint32_t g_image_next;
 static char g_image_id[16];
 static bool g_builtin_sync_in_progress;
+static char g_builtin_sync_version[48];
 /* Catalog absence is a durable membership tombstone after any user transaction.
  * Only an explicitly unfinished first-boot seed may add missing defaults. */
 static bool g_catalog_seed_pending;
@@ -869,7 +860,7 @@ static bool g_catalog_cursor_dirty;
 static uint64_t g_catalog_cursor_retry_ms;
 static void catalog_cursor_retry(uint64_t now_ms);
 
-static miniapp_catalog_item_t g_catalog[PET_P4_MINIAPP_CATALOG_MAX];
+static EXT_RAM_BSS_ATTR miniapp_catalog_item_t g_catalog[PET_P4_MINIAPP_CATALOG_MAX];
 static size_t g_catalog_count;
 static void widget_install_stage_reset(void) {
 #if PET_P4_SYSTEM_WIFI
@@ -3374,7 +3365,7 @@ static bool __attribute__((optimize("Oz"))) parse_runtime_impl(
 ) {
   PET_WIDGET_TRACE_SCOPE(trace_parse, PET_WTRACE_PARSE);
   static const char *const allowed[] = {
-    "accessory", "hardware", "schema_version", "vars", "states", "initial_state", "pages", "initial_page", "hachiWasm", "hachiCanvas", "hachiHost", "hachiCredentials", "hachiNetwork", "hachiStack", "hachiTerrain", "hachiWorld", "hachiScene",
+    "accessory", "hardware", "schema_version", "vars", "states", "initial_state", "pages", "initial_page", "offlineReading", "hachiWasm", "hachiCanvas", "hachiHost", "hachiCredentials", "hachiNetwork", "hachiStack", "hachiTerrain", "hachiWorld", "hachiScene",
 #if PET_P4_WASM_AUDIO
     "hachiAudio", "hachiAudioSha256",
 #endif
@@ -5582,11 +5573,8 @@ bool pet_p4_miniapp_private_feed(pet_private_feed_t *feed, pet_wifi_endpoint_t *
 }
 #endif
 
-void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected,bool usb_client_online){
+void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool lan_connected,bool usb_client_online){
   char media_source[PET_P4_MEDIA_SOURCE_MAX]="";
-#if !PET_P4_SYSTEM_WIFI
-  (void)usb_client_online;
-#endif
 #if PET_P4_SYSTEM_WIFI
   char media_widget[PET_P4_MINIAPP_WIDGET_ID_MAX] = "";
   static bool wifi_playlist_visible;
@@ -5609,15 +5597,14 @@ void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected,
   if (load_playlist) memcpy(playlist_snapshot, g_runtime.wifi_playlist, sizeof(playlist_snapshot));
 #endif
   miniapp_runtime_unlock();
+  pet_p4_media_set_links(usb_client_online, lan_connected);
 #if PET_P4_SYSTEM_WIFI
   cJSON *playlist = load_playlist ? cJSON_Parse(playlist_snapshot) : NULL;
   pet_p4_media_authorize_live_playlist_revision(media_widget, media_source, visible && media_active,
-    pc_connected, media_revision, playlist);
+    usb_client_online, media_revision, playlist);
   wifi_playlist_visible = use_playlist && (!load_playlist || playlist != NULL);
   wifi_playlist_revision = media_revision;
   cJSON_Delete(playlist);
-#else
-  (void)pc_connected;
 #endif
   pet_p4_media_visibility(media_source,visible,now_ms);
   char id[48]="";uint32_t rev;uint8_t page;
@@ -8528,6 +8515,7 @@ static miniapp_catalog_snapshot_t *catalog_latest_snapshot(miniapp_catalog_snaps
   *sequence=latest?latest->sequence:0;return latest;
 }
 
+__attribute__((optimize("Oz")))
 esp_err_t pet_p4_miniapp_init(void) {
   if(!miniapp_runtime_lock_init())return ESP_ERR_NO_MEM;
   pet_p4_media_init();
@@ -9069,6 +9057,10 @@ bool pet_p4_miniapp_install_begin(const cJSON *payload, char *error, size_t erro
 #endif
   copy_utf8(g_staging.transfer_id, sizeof(g_staging.transfer_id), transfer_id);
   copy_utf8(g_staging.widget_id, sizeof(g_staging.widget_id), widget_id);
+  if (g_builtin_sync_version[0]) {
+    copy_utf8(g_staging.package_metadata.version, sizeof(g_staging.package_metadata.version),
+              g_builtin_sync_version);
+  }
   return true;
 }
 
@@ -9765,6 +9757,7 @@ bool pet_p4_miniapp_install_commit(const cJSON *payload, char *error, size_t err
   return !g_lan_bundle_owned && install_commit_fenced(payload, error, error_size, NULL, NULL);
 }
 
+__attribute__((optimize("Oz")))
 static bool install_commit_fenced(const cJSON *payload, char *error, size_t error_size,
                                   widget_commit_live_fn live, void *context) {
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
@@ -9992,8 +9985,19 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
     sizeof(next_catalog[catalog_index].title),
     next_title
   );
-  if (!g_staging.repair_resources)
+  if (!g_staging.repair_resources) {
+    if (g_builtin_sync_in_progress && existing >= 0) {
+      if (!g_staging.package_metadata.kind[0]) {
+        copy_utf8(g_staging.package_metadata.kind, sizeof(g_staging.package_metadata.kind),
+                  next_catalog[catalog_index].package_metadata.kind);
+      }
+      if (!g_staging.package_metadata.version[0]) {
+        copy_utf8(g_staging.package_metadata.version, sizeof(g_staging.package_metadata.version),
+                  next_catalog[catalog_index].package_metadata.version);
+      }
+    }
     next_catalog[catalog_index].package_metadata = g_staging.package_metadata;
+  }
 #if PET_P4_SYSTEM_WIFI
   /* Only the verified on-device path can set this stamp. Ordinary installs
    * replacing an ID also replace its provenance in the same catalog commit. */
@@ -10169,6 +10173,7 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
   return true;
 }
 
+__attribute__((optimize("Oz")))
 static bool commit_builtin_package(
   const char *widget_id,
   const char *widget_json,
@@ -10185,6 +10190,10 @@ static bool commit_builtin_package(
   g_staging.active = true;
   copy_utf8(g_staging.transfer_id, sizeof(g_staging.transfer_id), transfer_id);
   copy_utf8(g_staging.widget_id, sizeof(g_staging.widget_id), widget_id);
+  if (g_builtin_sync_version[0]) {
+    copy_utf8(g_staging.package_metadata.version, sizeof(g_staging.package_metadata.version),
+              g_builtin_sync_version);
+  }
   g_staging.widget_len = strlen(widget_json);
   g_staging.buttons_len = strlen(buttons_json);
   memcpy(g_staging.widget_json, widget_json, g_staging.widget_len + 1);
@@ -10268,6 +10277,7 @@ static bool restore_active_after_builtin_sync(const char *preferred_widget_id) {
   return index < 0 || activate_catalog_index((size_t) index);
 }
 
+__attribute__((optimize("Oz")))
 static bool reorder_catalog_for_builtin_bundle(const cJSON *components) {
   miniapp_catalog_item_t *ordered __attribute__((cleanup(catalog_scratch_free))) = calloc(PET_P4_MINIAPP_CATALOG_MAX, sizeof(*ordered));
   if (!ordered) return false;
@@ -10318,6 +10328,7 @@ static bool reorder_catalog_for_builtin_bundle(const cJSON *components) {
 static void builtin_raw_free(char **raw) { free(*raw); }
 static void builtin_package_free(cJSON **package) { cJSON_Delete(*package); }
 
+__attribute__((optimize("Oz")))
 esp_err_t pet_p4_miniapp_sync_builtins(void) {
   if (g_catalog_recovery_blocked) return ESP_ERR_INVALID_STATE;
   char marker[128] = {0};
@@ -10333,12 +10344,21 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
   size_t updated = 0;
   size_t failed = 0;
 
+  bool repair_embedded_wasm = false;
+  for (size_t i = 0; i < g_catalog_count; ++i) {
+    size_t z = 0, d = 0;
+    if (g_catalog[i].resource_state != 1
+        && pet_p4_builtin_wasm(g_catalog[i].widget_id, &z, &d) != NULL) {
+      repair_embedded_wasm = true;
+      break;
+    }
+  }
   /* Dirty builds may share an identity while their bundled components change. */
   snprintf(expected_marker, sizeof(expected_marker), "%s:%08lx", PET_P4_BUILD_ID,
     (unsigned long) miniapp_checksum((const char *) pet_p4_builtin_components_zlib,
       pet_p4_builtin_components_zlib_size));
   if (read_file(MINIAPP_BUILTIN_MARKER_PATH, marker, sizeof(marker))
-      && strcmp(marker, expected_marker) == 0 && !seed_missing) {
+      && strcmp(marker, expected_marker) == 0 && !seed_missing && !repair_embedded_wasm) {
     return ESP_OK;
   }
   /* Build-owned, bounded data only. Allocate once on migration, release before
@@ -10410,10 +10430,15 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
     /* Missing membership is the durable uninstall tombstone, independent of
      * firmware build/bundle markers. Explicit PC/factory install can add it. */
     if(existing<0&&!seed_missing)continue;
+    size_t embedded_wasm_z = 0, embedded_wasm_raw = 0;
+    const bool has_embedded_wasm =
+      pet_p4_builtin_wasm(widget_id, &embedded_wasm_z, &embedded_wasm_raw) != NULL;
     /* Artwork-rich packages are upgraded by PC/factory resource transactions.
-     * Never replace an installed complete package with the OTA bootstrap. */
+     * Never replace an installed complete package with the OTA bootstrap.
+     * Self-contained embedded WASM built-ins repair damaged copies AND upgrade
+     * cleanly when the OTA image carries a newer module/metadata checksum. */
     if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(indexed, "resourcePackage"))
-        && existing >= 0) continue;
+        && existing >= 0 && !has_embedded_wasm) continue;
     cJSON *package __attribute__((cleanup(builtin_package_free))) = pet_builtin_parse_slice(
       json, pet_p4_builtin_components_json_size, &pet_p4_builtin_slices[slice_index]);
     if (!package || strcmp(json_string(package, "id"), widget_id) != 0) {
@@ -10444,11 +10469,13 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
     const uint32_t widget_checksum = miniapp_checksum(widget_json, strlen(widget_json));
     const uint32_t buttons_checksum = miniapp_checksum(buttons_json, strlen(buttons_json));
     const bool current = existing >= 0
+      && g_catalog[existing].resource_state == 1
       && g_catalog[existing].widget_checksum == widget_checksum
       && g_catalog[existing].buttons_checksum == buttons_checksum
       && g_catalog[existing].sprites_checksum == sprites_checksum;
     if (!current) {
       error[0] = '\0';
+      copy_utf8(g_builtin_sync_version, sizeof(g_builtin_sync_version), json_string(package, "version"));
       if (!commit_builtin_package(
             widget_id,
             widget_json,
@@ -10471,6 +10498,7 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
     vTaskDelay(pdMS_TO_TICKS(1));
   }
   g_builtin_sync_in_progress = false;
+  g_builtin_sync_version[0] = '\0';
   if(g_catalog_recovery_blocked){cJSON_Delete(bundle);return ESP_ERR_INVALID_STATE;}
 
   if (seed_missing && reorder_catalog_for_builtin_bundle(components)) {

@@ -33,8 +33,20 @@ pub(crate) fn manifest(id: &str, runtime: &Value, app: Option<&Value>, extension
     let alarm = runtime["alarms"]
         .as_array()
         .is_some_and(|items| items.iter().any(|v| v["background"] == true));
+    let wifi_audio_hls = runtime["media"]["source"] == "wifi.audio"
+        && runtime["media"]["playlist"].as_array().is_some_and(|tracks| {
+            tracks.iter().any(|track| {
+                track["url"].as_str().is_some_and(|url| {
+                    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+                    path.ends_with(".m3u8") || path.ends_with(".aac")
+                })
+            })
+        });
     // Borrow the large runtime/application documents. Only fixed public rule fields leave this function.
-    let derived = json!({"id":id,"extension":extension,"fetchRows":fetch_rows,"pythonInput":python,"backgroundAlarm":alarm});
+    let mut derived = json!({"id":id,"extension":extension,"fetchRows":fetch_rows,"pythonInput":python,"backgroundAlarm":alarm});
+    if wifi_audio_hls {
+        derived["wifiAudioHls"] = true.into();
+    }
     let lookup = |path: &str| {
         if let Some(rest) = path.strip_prefix("/runtime") {
             return runtime.pointer(rest);

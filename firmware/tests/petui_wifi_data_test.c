@@ -58,10 +58,11 @@ static void symbols_and_quote_parser(void) {
   pet_p4_data_view_t view;
   pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 2000, &view);
   assert(view.count == 3 && !view.stale && view.age_ms == 1000);
-  assert(!strcmp(view.rows[0].id, "usAAPL") && !strcmp(view.rows[0].detail, "+0.02%"));
-  assert(!strcmp(view.rows[1].value, "30.100") && !strcmp(view.rows[1].detail, "-1.63%"));
+  assert(!strcmp(view.rows[0].id, "usAAPL") && !strcmp(view.rows[0].detail, "+0.02%") && view.rows[0].tone == 1);
+  assert(!strcmp(view.rows[1].label, "小米集团-W"));
+  assert(!strcmp(view.rows[1].value, "30.100") && !strcmp(view.rows[1].detail, "-1.63%") && view.rows[1].tone == -1);
   assert(!strcmp(view.rows[1].meta, "HKD 2026-11-11 16:08:11"));
-  assert(!strcmp(view.rows[2].value, "--"));
+  assert(!strcmp(view.rows[2].value, "--") && view.rows[2].tone == 0);
 }
 
 static void fallback_and_settings(void) {
@@ -83,6 +84,37 @@ static void fallback_and_settings(void) {
   pet_p4_widget_data_set_route(pet_component_route(true, true));
   pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 31000, &view);
   assert(view.count == 3);
+  /* Fresh ok PC quotes (Chinese names + session tone) win over device-direct
+   * quotes even when Wi-Fi is active, and cache labels for offline fallback. */
+  const char *pc_ok_payload =
+      "{\"schema\":1,\"source\":\"stocks.watchlist\",\"ttlMs\":30000,\"status\":\"ok\",\"message\":\"\","
+      "\"rows\":[{\"id\":\"sh600000\",\"label\":\"浦发银行\",\"value\":\"10.20\",\"detail\":\"+1.50%\","
+      "\"meta\":\"sh600000 CNY\",\"tone\":1}]}";
+  cJSON *pc_ok = cJSON_Parse(pc_ok_payload);
+  assert(pc_ok && pet_p4_widget_data_apply_lan(pc_ok, 31000));
+  pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 31000, &view);
+  assert(view.count == 1 && !strcmp(view.rows[0].label, "浦发银行") && view.rows[0].tone == 1);
+  /* Once PC quote expires, fresh local snapshot reuses cached PC label. */
+  const char *local_again =
+      "{\"schema\":1,\"source\":\"stocks.watchlist\",\"ttlMs\":30000,\"status\":\"ok\",\"message\":\"\","
+      "\"rows\":[{\"id\":\"sh600000\",\"label\":\"sh600000\",\"value\":\"10.25\",\"detail\":\"+2.00%\","
+      "\"meta\":\"CNY 2026-11-11 16:09:00\",\"tone\":1}]}";
+  cJSON *local_json = cJSON_Parse(local_again);
+  assert(local_json && pet_p4_widget_data_apply_local(local_json, 61001, 0));
+  cJSON_Delete(local_json);
+  pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 61001, &view);
+  assert(view.count == 1 && !strcmp(view.rows[0].label, "浦发银行") && view.rows[0].tone == 1);
+  cJSON_Delete(pc_ok);
+  /* Restore original pc (empty) + local timing to verify expiry fallback below. */
+  assert(pet_p4_widget_data_apply(pc, 31000));
+  const char *local_restore =
+      "{\"schema\":1,\"source\":\"stocks.watchlist\",\"ttlMs\":30000,\"status\":\"ok\",\"message\":\"\","
+      "\"rows\":[{\"id\":\"usAAPL\",\"label\":\"usAAPL\",\"value\":\"1\",\"detail\":\"+0.02%\",\"meta\":\"\",\"tone\":1},"
+      "{\"id\":\"hk01810\",\"label\":\"hk01810\",\"value\":\"30.100\",\"detail\":\"-1.63%\",\"meta\":\"\",\"tone\":-1},"
+      "{\"id\":\"sh600000\",\"label\":\"sh600000\",\"value\":\"--\",\"detail\":\"--\",\"meta\":\"\",\"tone\":0}]}";
+  local_json = cJSON_Parse(local_restore);
+  assert(local_json && pet_p4_widget_data_apply_local(local_json, 1000, 0));
+  cJSON_Delete(local_json);
   pet_p4_widget_data_view(PET_WIFI_DATA_STOCKS, 0, 31001, &view);
   assert(view.count == 0 && !strcmp(view.message, "pc"));
   cJSON_AddItemToObject(pc, "deviceWatchlist", cJSON_Parse("[\"usA?\"]"));

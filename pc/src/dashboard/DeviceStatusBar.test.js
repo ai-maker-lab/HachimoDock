@@ -1,9 +1,4 @@
-/**
- * [Input] Read DeviceStatusBar.jsx source.
- * [Output] Static Node coverage for the P4 status bar's USB and Wi-Fi states and manual serial rescan.
- * [Pos] test node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

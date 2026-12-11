@@ -149,6 +149,7 @@ pub mod pure {
             self.total_bytes = 0;
         }
 
+        #[allow(dead_code)]
         pub fn is_empty(&self) -> bool {
             self.items.is_empty()
         }
@@ -236,40 +237,61 @@ pub fn ble_topic_allowed(topic: &str, payload: &serde_json::Value) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct BleStatus {
     pub secure_bonded: bool,
+    pub pairing_removed: bool,
     pub generation: u64,
     pub board_device_id: Option<String>,
     pub hello: Option<serde_json::Value>,
 }
 
 /// Keep macOS from putting the backgrounded companion app into App Nap while
-/// still allowing normal idle system sleep.
+/// an active USB, BLE, or paired LAN device link is maintained, releasing the
+/// assertion automatically via RAII when no device link is active.
 #[cfg(target_os = "macos")]
-pub fn prevent_macos_app_nap() {
+pub fn set_macos_app_nap_suppressed(active: bool) {
     use objc2::rc::Retained;
     use objc2::runtime::NSObjectProtocol;
     use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
 
-    struct ActivityToken(#[allow(dead_code)] Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>);
+    struct ActivityToken(Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>);
     unsafe impl Send for ActivityToken {}
     unsafe impl Sync for ActivityToken {}
+    impl Drop for ActivityToken {
+        fn drop(&mut self) {
+            unsafe {
+                NSProcessInfo::processInfo().endActivity(&self.0);
+            }
+        }
+    }
 
-    static ACTIVITY: OnceLock<ActivityToken> = OnceLock::new();
-    let _ = ACTIVITY.get_or_init(|| {
-        let info = NSProcessInfo::processInfo();
-        let reason = NSString::from_str(
-            "Maintain HachimiDock companion BLE/USB link and agent status synchronization",
-        );
-        let token = info.beginActivityWithOptions_reason(
-            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-            &reason,
-        );
-        ActivityToken(token)
-    });
+    static ACTIVITY: OnceLock<Mutex<Option<ActivityToken>>> = OnceLock::new();
+    let Ok(mut guard) = ACTIVITY.get_or_init(|| Mutex::new(None)).lock() else {
+        return;
+    };
+    if active {
+        if guard.is_none() {
+            let info = NSProcessInfo::processInfo();
+            let reason = NSString::from_str(
+                "Maintain HachimiDock companion BLE/USB/LAN link and agent status synchronization",
+            );
+            let token = info.beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+                &reason,
+            );
+            *guard = Some(ActivityToken(token));
+        }
+    } else {
+        *guard = None;
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn prevent_macos_app_nap() {}
+pub fn set_macos_app_nap_suppressed(_active: bool) {}
+
+#[allow(dead_code)]
+pub fn prevent_macos_app_nap() {
+    set_macos_app_nap_suppressed(true);
+}
 
 #[cfg(target_os = "macos")]
 pub mod imp {
@@ -326,6 +348,7 @@ pub mod imp {
 
     struct Runtime {
         target: Mutex<Option<String>>,
+        keyboard_assist_until: Mutex<Option<Instant>>,
         queue: DispatchRetained<DispatchQueue>,
         status: Mutex<BleStatus>,
         tx_queue: Mutex<BoundedLineQueue>,
@@ -338,6 +361,27 @@ pub mod imp {
     impl Runtime {
         fn enabled(&self) -> bool {
             self.target.lock().is_ok_and(|target| target.is_some())
+        }
+        fn keyboard_assist_active(&self) -> bool {
+            let now = Instant::now();
+            self.keyboard_assist_until.lock().is_ok_and(|mut guard| {
+                if guard.is_some_and(|until| until <= now) {
+                    *guard = None;
+                }
+                guard.is_some()
+            })
+        }
+        fn want_connection(&self) -> bool {
+            self.enabled() || self.keyboard_assist_active()
+        }
+        fn note_pairing_removed(&self) {
+            if let Ok(mut guard) = self.keyboard_assist_until.lock() {
+                *guard = None;
+            }
+            if let Ok(mut status) = self.status.lock() {
+                status.pairing_removed = true;
+            }
+            self.emit_event(BleEvent::PairingRemoved);
         }
         fn emit_event(&self, event: BleEvent) {
             if let Ok(tx) = self.tx_event.lock() {
@@ -465,7 +509,7 @@ pub mod imp {
                 .lock()
                 .ok()
                 .is_some_and(|cb| cb.periph.is_none() && cb.scan_epoch == expected_epoch);
-            if !should_poll || !rt_clone.enabled() {
+            if !should_poll || !rt_clone.want_connection() {
                 return;
             }
             let Some(owned) = CENTRAL.get() else { return };
@@ -488,7 +532,7 @@ pub mod imp {
             return;
         }
         let Some(rt) = runtime() else { return };
-        if !rt.enabled() { return; }
+        if !rt.want_connection() { return; }
         if let Some(board) = find_connected_board_on_queue(rt, central) {
             connect_board_on_queue(delegate, central, &board);
             return;
@@ -523,7 +567,7 @@ pub mod imp {
         board: &CBPeripheral,
     ) {
         let Some(rt) = runtime() else { return };
-        if !rt.enabled() { return; }
+        if !rt.want_connection() { return; }
         central.stopScan();
         board.setDelegate(Some(ProtocolObject::from_ref::<BleDelegate>(delegate)));
         if let Ok(mut cb) = rt.cb_state.lock() {
@@ -543,7 +587,7 @@ pub mod imp {
                 .lock()
                 .ok()
                 .is_some_and(|cb| cb.periph.is_none() && cb.scan_epoch == expected_epoch);
-            if !should_scan {
+            if !should_scan || !rt_clone.want_connection() {
                 return;
             }
             if let Some(owned) = CENTRAL.get() {
@@ -664,18 +708,29 @@ pub mod imp {
                 _rssi: &objc2_foundation::NSNumber,
             ) {
                 let Some(rt) = runtime() else { return };
+                if !rt.want_connection() {
+                    c.stopScan();
+                    return;
+                }
                 if rt.cb_state.lock().ok().is_some_and(|cb| cb.periph.is_some()) {
                     return;
                 }
                 let advertised = ad
                     .objectForKey(CBAdvertisementDataServiceUUIDsKey)
                     .and_then(|value| value.downcast::<NSArray>().ok())
-                    .is_some_and(|services| services.containsObject(&data_uuid()));
+                    .is_some_and(|services| {
+                        services.containsObject(&data_uuid()) || services.containsObject(&hid_uuid())
+                    });
                 let local_name = ad
                     .objectForKey(CBAdvertisementDataLocalNameKey)
                     .and_then(|value| value.downcast::<NSString>().ok())
                     .is_some_and(|name| name.to_string() == BOARD_NAME);
-                if (advertised || local_name || p.name().is_some_and(|name| name.to_string() == BOARD_NAME))
+                let named_board = local_name || p.name().is_some_and(|name| name.to_string() == BOARD_NAME);
+                let advertised_data = ad
+                    .objectForKey(CBAdvertisementDataServiceUUIDsKey)
+                    .and_then(|value| value.downcast::<NSArray>().ok())
+                    .is_some_and(|services| services.containsObject(&data_uuid()));
+                if (advertised_data || (advertised && named_board) || named_board)
                     && !is_incompatible_on_queue(rt, p)
                 {
                     connect_board_on_queue(self, c, p);
@@ -689,7 +744,7 @@ pub mod imp {
                     return;
                 }
                 rt.emit_event(BleEvent::Connected);
-                let services = NSArray::from_retained_slice(&[data_uuid()]);
+                let services = NSArray::from_retained_slice(&[data_uuid(), hid_uuid()]);
                 p.discoverServices(Some(&services));
             }
 
@@ -705,7 +760,7 @@ pub mod imp {
                     return;
                 }
                 if e.is_some_and(|err| err.code() == 14) {
-                    rt.emit_event(BleEvent::PairingRemoved);
+                    rt.note_pairing_removed();
                 }
                 let old_gen = rt.status.lock().ok().map(|mut status| {
                     let prev = if status.secure_bonded { status.generation } else { 0 };
@@ -747,7 +802,7 @@ pub mod imp {
                     return;
                 }
                 if e.is_some_and(|err| err.code() == 14) {
-                    rt.emit_event(BleEvent::PairingRemoved);
+                    rt.note_pairing_removed();
                 }
                 mark_cooldown_on_queue(rt, p, AUTH_FAILURE_COOLDOWN);
                 let epoch = rt.cb_state.lock().ok().map(|mut cb| {
@@ -789,9 +844,14 @@ pub mod imp {
                     }
                 }
                 if !found {
-                    eprintln!("[ble] data service missing on connected peripheral; cooling down");
-                    mark_incompatible_on_queue(rt, p);
-                    cancel_peripheral_on_queue(p);
+                    if rt.enabled() {
+                        eprintln!("[ble] data service missing on connected peripheral; cooling down");
+                        mark_incompatible_on_queue(rt, p);
+                        cancel_peripheral_on_queue(p);
+                    } else if let Ok(mut guard) = rt.keyboard_assist_until.lock() {
+                        // Keyboard-only peripheral connected at the OS BLE level; keep the HID link up.
+                        *guard = None;
+                    }
                 }
             }
 
@@ -820,11 +880,17 @@ pub mod imp {
                                 cb.ctl = Some(ch.clone());
                                 cb.notification_rearm = NotificationRearm::Unused;
                             }
-                            p.setNotifyValue_forCharacteristic(true, &ch);
+                            if rt.enabled() {
+                                p.setNotifyValue_forCharacteristic(true, &ch);
+                            } else {
+                                // Encrypted read triggers macOS SMP pairing/encryption immediately
+                                // so bluetoothd attaches the 0x1812 HID keyboard service automatically.
+                                p.readValueForCharacteristic(&ch);
+                            }
                         }
                     }
                 }
-                if !found_ctl {
+                if !found_ctl && rt.enabled() {
                     eprintln!("[ble] control characteristic missing; cooling down");
                     mark_incompatible_on_queue(rt, p);
                     cancel_peripheral_on_queue(p);
@@ -883,16 +949,27 @@ pub mod imp {
                         "[ble] value update failed for {}: {error:?}",
                         ch.UUID().UUIDString()
                     );
+                    if error.code() == 14 || error.code() == 15 {
+                        rt.note_pairing_removed();
+                    }
                     let not_secure = rt.status.lock().ok().is_none_or(|s| !s.secure_bonded);
-                    if not_secure {
+                    if not_secure && rt.enabled() {
                         cancel_peripheral_on_queue(p);
                     }
                     return;
                 }
+                if let Ok(mut status) = rt.status.lock() {
+                    status.pairing_removed = false;
+                }
                 let Some(data) = ch.value() else { return };
                 let bytes = data.to_vec();
 
-                if !rt.enabled() { return; }
+                if !rt.enabled() {
+                    if let Ok(mut guard) = rt.keyboard_assist_until.lock() {
+                        *guard = None;
+                    }
+                    return;
+                }
                 let probe = pure::probe_subscription(&bytes);
                 if probe.is_some() {
                     let identity = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
@@ -999,6 +1076,7 @@ pub mod imp {
             let queue = DispatchQueue::new("com.hachimodock.ble", None);
             let rt = Arc::new(Runtime {
                 target: Mutex::new(None),
+                keyboard_assist_until: Mutex::new(None),
                 queue,
                 status: Mutex::new(BleStatus::default()),
                 tx_queue: Mutex::new(BoundedLineQueue::new(MAX_PENDING_LINES, MAX_PENDING_BYTES)),
@@ -1036,10 +1114,35 @@ pub mod imp {
 
         pub fn set_target(&self, target: Option<String>) {
             let Ok(mut previous) = self.runtime.target.lock() else { return };
-            if *previous == target { return; }
+            if *previous == target {
+                drop(previous);
+                if target.is_some() {
+                    if let Ok(mut status) = self.runtime.status.lock() {
+                        status.pairing_removed = false;
+                    }
+                    let rt = self.runtime.clone();
+                    rt.queue.clone().exec_async(move || {
+                        let Some(owned) = CENTRAL.get() else { return };
+                        let idle = rt.cb_state.lock().ok().is_some_and(|mut state| {
+                            state.incompatible.clear();
+                            state.periph.is_none()
+                        });
+                        if idle && rt.want_connection() {
+                            unsafe {
+                                start_scan_on_queue(&owned.delegate, &owned.central);
+                            }
+                        }
+                    });
+                }
+                return;
+            }
+            let enabling = target.is_some();
             *previous = target;
             drop(previous);
             if let Ok(mut status) = self.runtime.status.lock() {
+                if enabling {
+                    status.pairing_removed = false;
+                }
                 if status.secure_bonded {
                     let generation = status.generation;
                     status.secure_bonded = false;
@@ -1055,14 +1158,92 @@ pub mod imp {
                 let peripheral = rt.cb_state.lock().ok().and_then(|mut state| {
                     state.scan_epoch = state.scan_epoch.wrapping_add(1);
                     state.incompatible.clear();
+                    // A partial notification from the previous session must not prefix
+                    // the first hello/control line of the next one.
+                    state.lines = LineReassembler::default();
                     state.periph.clone()
                 });
                 unsafe {
                     owned.central.stopScan();
-                    if let Some(p) = peripheral { cancel_peripheral_on_queue(&p); }
-                    else if rt.enabled() { start_scan_on_queue(&owned.delegate,&owned.central); }
+                    if let Some(p) = peripheral {
+                        if rt.enabled() {
+                            // Reuse an already-connected keyboard-assist peripheral seamlessly.
+                            let services = NSArray::from_retained_slice(&[data_uuid()]);
+                            p.discoverServices(Some(&services));
+                        } else {
+                            cancel_peripheral_on_queue(&p);
+                        }
+                    } else if rt.want_connection() {
+                        start_scan_on_queue(&owned.delegate, &owned.central);
+                    }
                 }
             });
+        }
+
+        /// Assist macOS Bluetooth HID keyboard auto-connect and initial SMP pairing
+        /// when the user enables `蓝牙快捷键盘` or clicks reconnect, even if the
+        /// separate `蓝牙数据连接` switch is off.
+        pub fn request_keyboard_assist(&self, duration: Duration, clear_stale_error: bool) {
+            if clear_stale_error {
+                if let Ok(mut status) = self.runtime.status.lock() {
+                    status.pairing_removed = false;
+                }
+            } else if self.runtime.status.lock().is_ok_and(|s| s.pairing_removed) {
+                return;
+            }
+            let deadline = Instant::now() + duration;
+            if let Ok(mut guard) = self.runtime.keyboard_assist_until.lock() {
+                *guard = Some(guard.map_or(deadline, |prev| prev.max(deadline)));
+            }
+            let rt = self.runtime.clone();
+            rt.queue.clone().exec_async(move || {
+                let Some(owned) = CENTRAL.get() else { return };
+                // An assist-only peripheral (data link off) that ended on a missing
+                // service, a read error or a finished assist kept `periph` forever,
+                // which turned every later assist into a no-op. Drop it and rescan.
+                let mut stale = None;
+                let idle = rt.cb_state.lock().ok().is_some_and(|mut cb| {
+                    if clear_stale_error {
+                        cb.incompatible.clear();
+                    }
+                    if !rt.enabled() {
+                        stale = cb.periph.take();
+                        cb.lines = LineReassembler::default();
+                    }
+                    cb.periph.is_none()
+                });
+                if let Some(p) = stale.as_ref() {
+                    unsafe { cancel_peripheral_on_queue(p); }
+                }
+                if idle {
+                    unsafe {
+                        start_scan_on_queue(&owned.delegate, &owned.central);
+                    }
+                }
+            });
+        }
+
+        pub fn stop_keyboard_assist(&self) {
+            if let Ok(mut guard) = self.runtime.keyboard_assist_until.lock() {
+                *guard = None;
+            }
+            let rt = self.runtime.clone();
+            rt.queue.clone().exec_async(move || {
+                if rt.enabled() {
+                    return;
+                }
+                if let Some(owned) = CENTRAL.get() {
+                    unsafe {
+                        owned.central.stopScan();
+                    }
+                }
+            });
+        }
+
+        pub fn clear_pairing_removed(&self) {
+            if let Ok(mut status) = self.runtime.status.lock() {
+                status.pairing_removed = false;
+            }
         }
 
         /// Start `CBCentralManager` on the dedicated serial GCD queue after the

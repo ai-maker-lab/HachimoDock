@@ -22,8 +22,6 @@ published in the MIT period:
 | HachimoDock path | Git blob | Audited upstream evidence |
 |---|---|---|
 | `pc/src-tauri/bridge/hooks/auto-start.js` | `d782a2912f3e559ab2848affc4b382c901bea789` | `hooks/auto-start.js`, present at `df9573a4` |
-| `pc/src-tauri/bridge/hooks/cursor-install.js` | `63a25e971aed989392eb16231875f72ac569598e` | `hooks/cursor-install.js`, present at `0ed767a6` |
-| `pc/src-tauri/bridge/hooks/gemini-install.js` | `952b537d22db7c860341db44c7c61aa8c9b22a90` | `hooks/gemini-install.js`, present at `0ed767a6` |
 
 The full upstream MIT notice is preserved in
 [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
@@ -36,6 +34,8 @@ hook and Agent-monitor implementation. They include:
 | Modified file | MIT-era base blob | Audited upstream evidence |
 |---|---|---|
 | `pc/src-tauri/bridge/hooks/codebuddy-install.js` | `50a4e75a0044d67425f64a06fb7457bb7f994ad1` | `hooks/codebuddy-install.js`, present at `1b87fc80` |
+| `pc/src-tauri/bridge/hooks/cursor-install.js` | `63a25e971aed989392eb16231875f72ac569598e` | `hooks/cursor-install.js`, present at `0ed767a6` |
+| `pc/src-tauri/bridge/hooks/gemini-install.js` | `952b537d22db7c860341db44c7c61aa8c9b22a90` | `hooks/gemini-install.js`, present at `0ed767a6` |
 | `pc/src-tauri/bridge/hooks/server-config.js` | `aa3c722880e237a1b2b6afe10c841fc206ff0259` | `hooks/server-config.js`, present at `0ed767a6` |
 
 The local permission and state hooks were adapted to authenticate with the desktop bridge. The upstream attribution and MIT notice continue to apply. Other modified files include:
@@ -54,10 +54,21 @@ These files have since received substantial Pet Manager-specific changes, but
 their source lineage must continue to retain the upstream MIT notice.
 
 The local Windows compatibility patch in `cbec01f` moves directory creation
-inside the existing error handling in `hooks/server-config.js`. Its reviewed
-file SHA-256 is `ef0cf30891573cfbeababec510d679ec04fdd63471869545e8146097e4d972b2`.
-The patch adds no code from a new upstream revision. The MIT-era base and its
-attribution above continue to apply.
+inside the existing error handling in `hooks/server-config.js`, and the
+2026-12-09 local hardening patch adds bundled Windows `node.exe` path
+resolution (`isAbsoluteNodeBinPath` / `resolveNodeBin`) plus UTF-8 BOM and
+plain-object JSON validation via local helper `hooks/hook-settings-json.js`
+across `hooks/codebuddy-install.js`, `hooks/cursor-install.js`,
+`hooks/gemini-install.js`, and `hooks/server-config.js`. Their reviewed file
+SHA-256 digests are:
+
+- `pc/src-tauri/bridge/hooks/codebuddy-install.js`: `d84c10cd12d7a95d0aebd3dccc08514ed3acf688059df84921a800dfb15ea3dd`
+- `pc/src-tauri/bridge/hooks/cursor-install.js`: `662a17540ae3f0baf03f9e1dcfc2ec1e9ed73a1dfbc2c2194853e496034e8cf6`
+- `pc/src-tauri/bridge/hooks/gemini-install.js`: `82cd37ed413c903e80059c57a5a45252fbb42b3e3cd941c4b347ea244cdfafd7`
+- `pc/src-tauri/bridge/hooks/server-config.js`: `5302861ba1e2e43055ee1681ecbacb05aa0bfa33f7a2b190f6cf081b7bdbb0d3`
+
+None of these local fixes add code from any new upstream revision; the MIT-era
+base blobs and attribution above continue to apply.
 
 ## Current runtime reachability
 

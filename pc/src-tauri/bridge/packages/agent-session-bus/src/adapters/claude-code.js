@@ -12,6 +12,7 @@ const {
 } = require("../util/binary-resolver");
 const { listClaudeSessions } = require("../util/claude-paths");
 const { parseLine, frameToEvents } = require("../util/stream-json");
+const { resolveSpawnCommand } = require("../util/windows-cmd-spawn");
 
 /**
  * Claude Code adapter — drives `claude -p ... --resume <sid>
@@ -56,6 +57,7 @@ class ClaudeCodeAdapter extends BaseAdapter {
     /** @type {string | null} */
     this._cachedBin = null;
     this._cachedAvailability = null;
+    this._availabilityProbe = null;
     this._cachedAt = 0;
   }
 
@@ -104,6 +106,13 @@ class ClaudeCodeAdapter extends BaseAdapter {
     if (this._cachedAvailability && now - this._cachedAt < 5000) {
       return this._cachedAvailability;
     }
+    if (!this._availabilityProbe) {
+      this._availabilityProbe = this._probeAvailability().finally(() => { this._availabilityProbe = null; });
+    }
+    return this._availabilityProbe;
+  }
+
+  async _probeAvailability() {
     let value;
     const bin = this._resolveBinary();
     if (!bin) {
@@ -112,8 +121,9 @@ class ClaudeCodeAdapter extends BaseAdapter {
         reason: "claude CLI 未找到（请运行 `npm i -g @anthropic-ai/claude-code` 或设置 CLAUDE_CLI_PATH）",
       };
     } else {
-      const version = readVersion(bin, { env: this._env });
+      const version = await readVersion(bin, { env: this._env });
       if (!version) {
+        this._cachedBin = null;
         value = { ready: false, reason: `claude --version 调用失败 (${bin})` };
       } else if (compareVersions(version, this._minVersion) < 0) {
         value = {
@@ -125,7 +135,7 @@ class ClaudeCodeAdapter extends BaseAdapter {
       }
     }
     this._cachedAvailability = value;
-    this._cachedAt = now;
+    this._cachedAt = Date.now();
     return value;
   }
 
@@ -177,12 +187,11 @@ class ClaudeCodeAdapter extends BaseAdapter {
 
   async *_spawnAndIterate({ bin, args, cwd, signal, fallbackSessionId }) {
     this.log("info", "spawning claude", { bin, args, cwd, hasSession: Boolean(fallbackSessionId) });
-    const useWindowsCmdShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const child = spawn(bin, args, {
+    const command = resolveSpawnCommand(bin, args, this._spawnEnv());
+    const child = spawn(command.file, command.args, {
       cwd,
-      env: this._spawnEnv(),
+      ...command.options,
       stdio: ["ignore", "pipe", "pipe"],
-      shell: useWindowsCmdShell,
     });
 
     const aborter = signal && !signal.aborted

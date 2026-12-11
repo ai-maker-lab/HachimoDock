@@ -1,12 +1,4 @@
-/*
- * [Input] Raw physical samples and elapsed sampling time.
- * [Output] Public state and APIs for button, legacy rotary, and four-direction
- *          joystick decoding with center-aware directional thresholds and no
- *          ESP-IDF dependencies.
- * [Pos] Testable input-decoder contract shared by firmware and host tests.
- * [Sync] If this file changes, update `pet_p4_input_core.c`, host tests, and
- *        `firmware/.folder.md`.
- */
+
 
 #pragma once
 

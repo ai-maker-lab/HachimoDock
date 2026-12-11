@@ -226,19 +226,25 @@ int main(int argc,char**argv){
 def test_actual_protocol_entry_refuses_before_transport_registration_or_topic_dispatch(tmp_path):
     protocol=(ROOT/'firmware/main/pet_p4_protocol.c').read_text()
     native=(ROOT/'firmware/main/pet_p4_usb_native.c').read_text()
-    body=function(protocol,'pet_p4_handle_line_with_reply').split('  topic = json_string(root, "topic");')[0]
+    body=function(protocol,'pet_p4_handle_line_with_reply').split('  if (!strncmp(topic, "state/", 6)')[0]
     code=r'''
 #include "pet_p4_json_source.h"
 #include "pet_p4_query_reply.h"
 #include "cJSON.h"
 #include <assert.h>
 typedef void(*pet_p4_send_line_fn)(const char*,void*);
-typedef struct{char board_device_id[48];} pet_p4_runtime_state_t;
-static unsigned transports,acks;
-static void pet_app_host_transport(pet_p4_send_line_fn f,void*c,const char*id){(void)f;(void)c;(void)id;transports++;}
-static void pet_p4_media_transport(pet_p4_send_line_fn f,void*c){(void)f;(void)c;transports++;}
+typedef struct{char board_device_id[48];bool lan_client_connected;} pet_p4_runtime_state_t;
+static unsigned app_transports,media_transports,acks;
+static bool is_ble;
+static bool pet_p4_ble_is_transport(pet_p4_send_line_fn f){(void)f;return is_ble;}
+static uint32_t pet_p4_ble_reply_epoch(void){return 0;}
+static bool pet_p4_ble_link_ready(void){return true;}
+static uint32_t pet_p4_ble_link_epoch(void){return 1;}
+static const char *json_string(const cJSON *o,const char *k){const cJSON *v=cJSON_GetObjectItemCaseSensitive(o,k);return cJSON_IsString(v)?v->valuestring:"";}
+static void pet_app_host_transport(pet_p4_send_line_fn f,void*c,const char*id){(void)f;(void)c;(void)id;app_transports++;}
+static void pet_p4_media_transport(pet_p4_send_line_fn f,void*c){(void)f;(void)c;media_transports++;}
 static void send_protocol_ack(pet_p4_send_line_fn f,void*c,const char*t,const cJSON*p,bool ok,const char*code,const char*message){
- (void)f;(void)c;(void)p;(void)message;assert(!ok&&!t[0]&&!strcmp(code,"invalid_json"));acks++;
+ (void)f;(void)c;(void)p;(void)t;(void)code;(void)message;assert(!ok);acks++;
 }
 '''+r'''
 #include <stdatomic.h>
@@ -247,40 +253,54 @@ static void send_protocol_ack(pet_p4_send_line_fn f,void*c,const char*t,const cJ
 static _Atomic uint32_t g_connection_generation=7;
 static void pet_p4_native_usb_send_json_line(const char*line,void*ctx){(void)line;(void)ctx;abort();}
 '''+'\n'+function(native,'native_route_context')+'\n'+function(native,'pet_p4_native_usb_route_current')+'\n'+function(protocol,'asset_phase_send_current')+'\n'+function(protocol,'pet_p4_protocol_source_valid')+'\n'+body+r'''
-  (void)payload;(void)topic;cJSON_Delete(root);return true;
+  cJSON_Delete(root);return true;
 }
 '''+function(protocol,'pet_p4_handle_line')+r'''
 int main(void){
  pet_p4_runtime_state_t state={0};
  assert(!pet_p4_handle_line(&state,"{\"topic\":\"widget/delete\\u0000ignored\",\"payload\":{}}",NULL,NULL));
- assert(!transports&&acks==1);
+ assert(!app_transports&&!media_transports&&acks==1);
  const char invalid[]={ '{','"','t','o','p','i','c','"',':','"',0xc0,0x80,'"','}',0 };
- assert(!pet_p4_handle_line(&state,invalid,NULL,NULL)&&!transports&&acks==2);
- assert(!pet_p4_handle_line(&state,"{\"topic\":\"\\ud800\",\"payload\":{}}",NULL,NULL)&&!transports&&acks==3);
+ assert(!pet_p4_handle_line(&state,invalid,NULL,NULL)&&!app_transports&&!media_transports&&acks==2);
+ assert(!pet_p4_handle_line(&state,"{\"topic\":\"\\ud800\",\"payload\":{}}",NULL,NULL)&&!app_transports&&!media_transports&&acks==3);
  char deep[80];memset(deep,'[',33);deep[33]='0';memset(deep+34,']',33);deep[67]=0;
- assert(!pet_p4_handle_line(&state,deep,NULL,NULL)&&!transports&&acks==4);
- assert(pet_p4_handle_line(&state,"{\"topic\":\"test\",\"payload\":{\"label\":\"A\\\\u0000B\"}}",NULL,NULL)&&transports==2);
+ assert(!pet_p4_handle_line(&state,deep,NULL,NULL)&&!app_transports&&!media_transports&&acks==4);
+ /* Valid JSON missing topic/payload must also refuse before transport registration. */
+ assert(!pet_p4_handle_line(&state,"{}",NULL,NULL)&&!app_transports&&!media_transports&&acks==5);
+ assert(pet_p4_handle_line(&state,"{\"topic\":\"test\",\"payload\":{\"label\":\"A\\\\u0000B\"}}",NULL,NULL)&&app_transports==1&&media_transports==1);
  pet_p4_query_reply_t reply={0};
- assert(!pet_p4_handle_line_with_reply(&state,invalid,NULL,NULL,&reply)&&transports==2&&acks==5&&!reply.line);
+ assert(!pet_p4_handle_line_with_reply(&state,invalid,NULL,NULL,&reply)&&app_transports==1&&media_transports==1&&acks==6&&!reply.line);
  reply.line=(char*)"still-owned";
- assert(!pet_p4_handle_line_with_reply(&state,"{}",NULL,NULL,&reply)&&transports==2&&acks==5&&!strcmp(reply.line,"still-owned"));
+ assert(!pet_p4_handle_line_with_reply(&state,"{}",NULL,NULL,&reply)&&app_transports==1&&media_transports==1&&acks==6&&!strcmp(reply.line,"still-owned"));
  /* Actual new route preflight: retired ingress is consumed before transport,
   * ACK or parsing; current ingress still follows the strict source checks. */
  assert(pet_p4_handle_line(&state,"malformed",pet_p4_native_usb_send_json_line,(void*)(uintptr_t)7));
- assert(transports==2&&acks==5);
+ assert(app_transports==1&&media_transports==1&&acks==6);
  assert(pet_p4_handle_line(&state,"{\"topic\":\"test\",\"payload\":{}}",pet_p4_native_usb_send_json_line,(void*)(uintptr_t)8));
- assert(transports==4&&acks==5);
+ assert(app_transports==2&&media_transports==2&&acks==6);
  assert(!pet_p4_handle_line(&state,invalid,pet_p4_native_usb_send_json_line,(void*)(uintptr_t)8));
- assert(transports==4&&acks==6);
-
+ assert(app_transports==2&&media_transports==2&&acks==7);
+#if PET_P4_HAS_BLE
+ /* BLE heartbeats must never clobber an active Wi-Fi LAN app.* route. */
+ is_ble=true;state.lan_client_connected=true;
+ assert(pet_p4_handle_line(&state,"{\"topic\":\"state/heartbeat\",\"payload\":{}}",NULL,NULL));
+ assert(app_transports==2&&media_transports==2);
+ state.lan_client_connected=false;
+ assert(pet_p4_handle_line(&state,"{\"topic\":\"state/heartbeat\",\"payload\":{}}",NULL,NULL));
+ assert(app_transports==3&&media_transports==2);
+ is_ble=false;state.lan_client_connected=true;
+ assert(pet_p4_handle_line(&state,"{\"topic\":\"state/heartbeat\",\"payload\":{}}",NULL,NULL));
+ assert(app_transports==4&&media_transports==3);
+#endif
  return 0;
 }
 '''
     source=tmp_path/'entry.c';source.write_text(code);binary=tmp_path/'entry'
     vendor=ROOT/'firmware/managed_components/espressif__cjson/cJSON'
-    run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations',
-         '-fsanitize=address,undefined','-I',ROOT/'firmware/main','-I',vendor,source,vendor/'cJSON.c','-o',binary])
-    run([binary])
+    for ble in (0, 1):
+        run(['cc','-std=c11',f'-DPET_P4_HAS_BLE={ble}','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations',
+             '-Wno-unused-function','-fsanitize=address,undefined','-I',ROOT/'firmware/main','-I',vendor,source,vendor/'cJSON.c','-o',binary])
+        run([binary])
 
 def test_runtime_guard_precedes_parse_allocation_and_keeps_legacy_text_readers_separate():
     source=(ROOT/'firmware/main/pet_p4_miniapp.c').read_text();runtime=function(source,'parse_runtime_impl')

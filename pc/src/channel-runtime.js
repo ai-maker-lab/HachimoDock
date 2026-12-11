@@ -1,9 +1,4 @@
-/**
- * [Input] Consume Tauri channel commands plus `pc/src/agent-discovery-contract.js`[Pos].
- * [Output] Provide a local-first runtime adapter for persisted channel config, agent-derived channel generation, and terminal-backed path verification.
- * [Pos] runtime node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import { invoke } from "@tauri-apps/api/core";
 import {

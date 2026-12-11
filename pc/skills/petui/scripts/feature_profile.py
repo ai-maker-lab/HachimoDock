@@ -22,9 +22,17 @@ def feature_manifest(component_id, runtime, application=None, extension=False):
         isinstance(item, dict) and isinstance(item.get('id'), str)
         and runtime.get('data', {}).get('source') == 'fetch.' + item['id']
         and isinstance(item.get('map', {}).get('rows'), dict) for item in items)
+    media = runtime.get('media') if isinstance(runtime.get('media'), dict) else {}
+    playlist = media.get('playlist') if isinstance(media.get('playlist'), list) else []
+    wifi_audio_hls = media.get('source') == 'wifi.audio' and any(
+        isinstance(track, dict) and isinstance(track.get('url'), str)
+        and track['url'].split('?', 1)[0].lower().endswith(('.m3u8', '.aac'))
+        for track in playlist)
     context = dict(id=component_id, runtime=runtime, app=app, extension=extension,
                    pythonInput=plugin.get('input', {}).get('kind'), fetchRows=fetch_rows,
                    backgroundAlarm=any(a.get('background') is True for a in runtime.get('alarms', [])))
+    if wifi_audio_hls:
+        context['wifiAudioHls'] = True
 
     def read(path):
         value = context

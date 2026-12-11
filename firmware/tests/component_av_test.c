@@ -23,19 +23,21 @@ static int64_t now=1;
 static int64_t esp_timer_get_time(void){return now;}
 static unsigned generation=2,association=3,starts,stops;
 static _Atomic bool rtc_wire_busy,usb_client_active,forget_pending,control_trusted=true;
-static bool online=true,visible=true;
+static bool online=true,visible=true,radio_visible=true,music_active=false;
 static const char g_board_device_id[]="p4-010203040506";
 static const char *pet_p4_boot_identity(void){return "0000000000000001";}
 static int esp_read_mac(uint8_t *b,int kind){assert(kind==ESP_MAC_BASE);for(int i=0;i<6;i++)b[i]=i+1;return 0;}
 static bool volume_available(void){return online;}
 static bool pet_p4_ota_active(void){return false;}
+static bool pet_p4_audio_music_active(void){return music_active;}
 static unsigned pet_device_wifi_association(void){return association;}
 static uint32_t bundle_u32(const uint8_t *p){return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|(p[2]<<8)|p[3];}
 static bool pet_app_host_instance_matches(const char *id,const char *token){return visible && !strcmp(id,"journal") && !strcmp(token,"ab-1");}
-bool pet_p4_media_radio_matches(const char *s,const char *i){return !strcmp(s,"pc.radio")&&!strcmp(i,"1-1");}
+bool pet_p4_media_radio_matches(const char *s,const char *i){return radio_visible && !strcmp(s,"pc.radio")&&!strcmp(i,"1-1");}
 cJSON *pet_p4_media_radio_poll(uint32_t gen,uint32_t assoc){assert(gen==generation&&assoc==association);return NULL;}
+static const char *mock_media_reply="{\"ok\":true}";
 cJSON *pet_p4_media_lan(const char *topic,const cJSON *p,const char *s,const char *i,bool cleanup){
-  (void)topic;(void)p;(void)s;(void)i;(void)cleanup;return cJSON_Parse("{\"ok\":true}");
+  (void)topic;(void)p;(void)s;(void)i;(void)cleanup;return cJSON_Parse(mock_media_reply);
 }
 #include "pet_p4_note_frames.inc"
 esp_err_t pet_p4_note_start(const char *owner){if(!note_reserve(owner))return -1;starts++;return 0;}
@@ -88,5 +90,70 @@ int main(void){
     assert(!CALL("media/chunk","{\"sessionId\":\"music-Y\"}"));
     assert(CALL("media/chunk","{\"sessionId\":\"music-X\"}"));
     assert(!CALL("media/stop","{}"));online=false;lan_component_av_tick();assert(!av.session[0]);
+    online=true;
+    /* Idle query with empty sessionId retires av.session so next media/begin succeeds immediately. */
+    assert(call("pc.radio","1-1","media/begin","{\"sessionId\":\"music-1\"}",2,4,-1));
+    mock_media_reply="{\"ok\":false,\"sessionId\":\"\",\"state\":\"idle\",\"bufferedMs\":0,\"message\":\"音乐会话不匹配\"}";
+    assert(!call("pc.radio","1-1","media/query","{\"sessionId\":\"music-1\"}",2,4,-1));
+    assert(!av.session[0]);
+    mock_media_reply="{\"ok\":true,\"sessionId\":\"music-2\",\"state\":\"buffering\",\"bufferedMs\":0}";
+    assert(!call("pc.radio","1-1","media/begin","{\"sessionId\":\"music-1\"}",2,4,-1));
+    assert(call("pc.radio","1-1","media/begin","{\"sessionId\":\"music-2\"}",2,4,-1));
+    /* Same-session interrupted query allows either owned media/stop OR fresh media/begin. */
+    mock_media_reply="{\"ok\":true,\"sessionId\":\"music-2\",\"state\":\"interrupted\",\"bufferedMs\":0}";
+    assert(call("pc.radio","1-1","media/query","{\"sessionId\":\"music-2\"}",2,4,-1));
+    assert(av.stopped && !strcmp(av.session,"music-2"));
+    mock_media_reply="{\"ok\":true,\"sessionId\":\"music-3\",\"state\":\"buffering\",\"bufferedMs\":0}";
+    assert(!call("pc.radio","1-1","media/begin","{\"sessionId\":\"music-2\"}",2,4,-1));
+    assert(call("pc.radio","1-1","media/begin","{\"sessionId\":\"music-3\"}",2,4,-1));
+    assert(!strcmp(av.session,"music-3") && !av.stopped);
+    /* Same-session interrupted query followed by explicit media/stop also succeeds. */
+    mock_media_reply="{\"ok\":true,\"sessionId\":\"music-3\",\"state\":\"interrupted\",\"bufferedMs\":0}";
+    assert(call("pc.radio","1-1","media/query","{\"sessionId\":\"music-3\"}",2,4,-1));
+    mock_media_reply="{\"ok\":true,\"sessionId\":\"\",\"state\":\"idle\",\"bufferedMs\":0}";
+    assert(call("pc.radio","1-1","media/stop","{\"sessionId\":\"music-3\"}",2,4,-1));
+    assert(!av.session[0]);
+    /* Exiting the radio view retires av.session; an in-flight chunk/query/stop
+     * from that exact retired session receives a typed idle proof when music is
+     * genuinely idle, rather than bare {"ok":false} that would poison PC state. */
+    mock_media_reply="{\"ok\":true,\"sessionId\":\"music-4\",\"state\":\"playing\",\"bufferedMs\":400}";
+    assert(call("pc.radio","1-1","media/begin","{\"sessionId\":\"music-4\"}",2,4,-1));
+    radio_visible=false;music_active=false;
+    lan_component_av_tick();
+    assert(!av.session[0] && !strcmp(av.retired,"music-4"));
+    {
+        uint8_t buf[LAN_AV_MAX+2];
+        memcpy(buf,pet_p4_boot_identity(),16);memcpy(buf+16,g_board_device_id,15);
+        memset(buf+31,0,4);buf[34]=4;
+        int n=snprintf((char*)buf+35,sizeof(buf)-35,"{\"source\":\"pc.radio\",\"instance\":\"1-1\",\"topic\":\"media/chunk\",\"payload\":{\"sessionId\":\"music-4\",\"seq\":9}}");
+        lan_component_av_request(buf,35+n,2);
+        cJSON *r=cJSON_Parse((char*)buf);assert(r);
+        assert(cJSON_IsFalse(cJSON_GetObjectItem(r,"ok")));
+        assert(!strcmp(cJSON_GetObjectItem(r,"sessionId")->valuestring,""));
+        assert(!strcmp(cJSON_GetObjectItem(r,"state")->valuestring,"idle"));
+        assert(cJSON_GetObjectItem(r,"bufferedMs")->valueint==0);
+        cJSON_Delete(r);
+        memcpy(buf,pet_p4_boot_identity(),16);memcpy(buf+16,g_board_device_id,15);
+        memset(buf+31,0,4);buf[34]=4;
+        n=snprintf((char*)buf+35,sizeof(buf)-35,"{\"source\":\"pc.radio\",\"instance\":\"1-1\",\"topic\":\"media/stop\",\"payload\":{\"sessionId\":\"music-4\"}}");
+        lan_component_av_request(buf,35+n,2);
+        r=cJSON_Parse((char*)buf);assert(r);
+        assert(cJSON_IsTrue(cJSON_GetObjectItem(r,"ok")));
+        assert(!strcmp(cJSON_GetObjectItem(r,"sessionId")->valuestring,""));
+        assert(!strcmp(cJSON_GetObjectItem(r,"state")->valuestring,"idle"));
+        assert(cJSON_GetObjectItem(r,"bufferedMs")->valueint==0);
+        cJSON_Delete(r);
+        /* If another music stream is active, never synthesize an idle proof. */
+        music_active=true;
+        memcpy(buf,pet_p4_boot_identity(),16);memcpy(buf+16,g_board_device_id,15);
+        memset(buf+31,0,4);buf[34]=4;
+        n=snprintf((char*)buf+35,sizeof(buf)-35,"{\"source\":\"pc.radio\",\"instance\":\"1-1\",\"topic\":\"media/chunk\",\"payload\":{\"sessionId\":\"music-4\",\"seq\":10}}");
+        lan_component_av_request(buf,35+n,2);
+        r=cJSON_Parse((char*)buf);assert(r);
+        assert(cJSON_IsFalse(cJSON_GetObjectItem(r,"ok")) && !cJSON_GetObjectItem(r,"bufferedMs"));
+        cJSON_Delete(r);
+        music_active=false;
+    }
+    radio_visible=true;
     return 0;
 }

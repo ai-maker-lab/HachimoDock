@@ -5,8 +5,13 @@ export function builtinFeatureManifest(id, runtime, app, extension) {
   const fetchRows = app?.engine === 'pc-fetch-v1' && app.content?.some(item =>
     runtime.data?.source === 'fetch.' + item.id && item.map?.rows);
   const python = Object.values(app?.content?.[0]?.sources || {}).find(s => s?.kind === 'python');
+  const wifiAudioHls = runtime.media?.source === 'wifi.audio' && (runtime.media?.playlist || []).some(track => {
+    const path = String(track?.url || '').split('?')[0].toLowerCase();
+    return path.endsWith('.m3u8') || path.endsWith('.aac');
+  });
   const context = {id,runtime,app,extension:!!extension,fetchRows:!!fetchRows,
-    pythonInput:python?.input?.kind,backgroundAlarm:runtime.alarms?.some(a=>a.background === true)};
+    pythonInput:python?.input?.kind,backgroundAlarm:runtime.alarms?.some(a=>a.background === true),
+    ...(wifiAudioHls ? {wifiAudioHls: true} : {})};
   const read = path => path.slice(1).split('/').reduce((o,k)=>o?.[k],context);
   const groups = new Set(), features = [];
   let feed;

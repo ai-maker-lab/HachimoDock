@@ -1,9 +1,4 @@
-/**
- * [Input] user-uploaded image Blob, optional visual-style description and Ark cloud-background configuration.
- * [Output] Ark-edited, alpha-normalized black 4:3 PNG; moderation always stops downstream work, other failures allow only explicitly selected original fallback.
- * [Pos] lib node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update this header, run.js, pipeline-defaults.js, providers/volcano-image.js, and pc/src/.folder.md.
- */
+
 
 import { bytesToDataUrl } from "./image.js";
 import {

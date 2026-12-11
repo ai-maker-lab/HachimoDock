@@ -1,9 +1,4 @@
-/**
- * [Input] firmware-version.js pure helpers.
- * [Output] Regression coverage for older, equal, newer, suffixed, and invalid versions.
- * [Pos] test node in pc/src/lib.
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import { currentFirmwareCompletion } from "./firmware-version.js";
 import test from "node:test";

@@ -1,10 +1,4 @@
-/**
- * [Input] Tauri `ensure_bridge_runtime` plus repeated callers from setup, polling, and voice recovery.
- * [Output] One shared Bridge readiness gate that coalesces concurrent checks and briefly reuses a
- *          confirmed-ready result without caching failures.
- * [Pos] local runtime lifecycle helper in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import { invoke } from "@tauri-apps/api/core";
 

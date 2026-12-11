@@ -1,11 +1,4 @@
-/**
- * [Input] DeviceGuideModal.jsx, lib/device-guide-content.js, and styles.css source.
- * [Output] Static Node coverage for the compact three-step guide, accessible shared
- *          controls, SW1-confirm/SW2-page-toggle/SW3-back defaults, all twelve P4 gestures,
- *          and responsive hardware-shaped layout.
- * [Pos] test node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -56,19 +56,25 @@ static cJSON *reply;
 static char current_owner[64];
 #if PET_P4_SYSTEM_WIFI
 #include "pet_p4_radio.h"
-static const pet_radio_station_t local[]={{"cr-a","Local A","10"},{"cr-b","Local B","20"}};
+static const pet_radio_station_t local[]={
+  {"cr-a","Local A","10",PET_RADIO_CDN_XMCDN},
+  {"cr-b","Local B","20",PET_RADIO_CDN_XMCDN},
+  {"cr-c","Local C","30",PET_RADIO_CDN_LS_QT},
+};
+static unsigned local_count=2;
 static bool online=true, voice;
 static uint32_t submitted;
+static const pet_radio_station_t *submitted_station;
 static bool submitted_live;
 static pet_wifi_endpoint_t submitted_endpoint;
 bool pet_device_wifi_online(void){return online;}
-const pet_radio_station_t *pet_radio_station_at(unsigned i){return i<2?&local[i]:NULL;}
+const pet_radio_station_t *pet_radio_station_at(unsigned i){return i<local_count?&local[i]:NULL;}
 const pet_radio_station_t *pet_radio_station_find(const char *id){
-  for(unsigned i=0;i<2;++i)if(!strcmp(id,local[i].id))return &local[i];
+  for(unsigned i=0;i<local_count;++i)if(!strcmp(id,local[i].id))return &local[i];
   return NULL;
 }
 bool pet_radio_submit(const pet_radio_station_t *station,uint32_t generation){
-  assert(station==&local[0]||station==&local[1]);submitted=generation;return true;
+  assert(station==&local[0]||station==&local[1]||station==&local[2]);submitted_station=station;submitted=generation;return true;
 }
 bool pet_network_audio_submit_public(const pet_wifi_endpoint_t *endpoint,bool live,uint32_t generation){
   submitted_endpoint=*endpoint;submitted_live=live;submitted=generation;return true;
@@ -433,8 +439,8 @@ int main(void){
   assert(submitted==before_hls_submit); // never pass HLS into the local MP3 decoder
   pet_p4_media_authorize_live(NULL,NULL,false,false);
 
-  // Fresh entry may hand off only a known pre-PCM format failure. Exercise
-  // actual C lifecycle and notices; no network/codec/device is involved.
+  // Fresh entry may hand off pre-PCM format or transport failures to PC.
+  // Non-fallback errors (OOM), user stop, post-PCM, voice active, and no PC must not.
   for (int scenario=0; scenario<6; ++scenario) {
     pet_p4_media_authorize_live(NULL,NULL,false,false);
     pet_p4_media_visibility("",false,30000+scenario*10000);
@@ -447,7 +453,7 @@ int main(void){
     int entry_epoch=cJSON_GetObjectItemCaseSensitive(payload(),"epoch")->valueint;
     if(scenario==3)assert(pet_p4_media_radio_write(attempt,pcm,3)==PET_RADIO_WRITTEN);
     if(scenario==4)voice=true;
-    pet_p4_media_radio_finished(attempt,scenario==1?PET_RADIO_SOURCE_FAILED:PET_RADIO_FORMAT_UNSUPPORTED);
+    pet_p4_media_radio_finished(attempt,scenario==1?PET_RADIO_OUT_OF_MEMORY:PET_RADIO_FORMAT_UNSUPPORTED);
     pet_p4_media_view(&view);assert(!strcmp(view.status,"error"));
     assert(call("media/notice","{\"source\":\"pc.city-radio\",\"state\":\"idle\",\"message\":\"catalog ready\"}"));
     pet_p4_media_view(&view);assert(!strcmp(view.status,"error")&&strcmp(view.message,"catalog ready"));
@@ -472,6 +478,57 @@ int main(void){
       assert(cJSON_GetObjectItemCaseSensitive(payload(),"epoch")->valueint==entry_epoch);
     }
     assert(submitted==attempt); // No background restart of the local decoder.
+  }
+  // Pre-PCM connect/source failures hand off via "device_failed" when PC is paired (including pure Wi-Fi).
+  {
+    voice=false;active=false;online=true;
+    pet_p4_media_authorize_live(NULL,NULL,false,false);
+    pet_p4_media_visibility("",false,92000);
+    clock_us=92000000LL;
+    pet_p4_media_set_links(false,true);
+    pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+    uint32_t attempt=submitted;
+    assert(pet_p4_media_radio_has_pc_fallback(attempt));
+    // Pre-PCM stall with PC ready fails fast instead of reconnecting in a buffering loop.
+    assert(!pet_p4_media_radio_reconnecting(attempt));
+    pet_p4_media_visibility(PET_RADIO_SOURCE,true,92010);
+    cJSON *p1=pet_p4_media_radio_poll(11,1);
+    assert(p1);
+    int e1=cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(p1,"event"),"epoch")->valueint;
+    cJSON_Delete(p1);
+    pet_p4_media_radio_finished(attempt,PET_RADIO_CONNECT_FAILED);
+    // Wi-Fi poll immediately promotes fallback epoch without waiting for USB heartbeat.
+    cJSON *p2=pet_p4_media_radio_poll(11,1);
+    assert(p2);
+    cJSON *ev2=cJSON_GetObjectItemCaseSensitive(p2,"event");
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ev2,"deviceDirect")));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(ev2,"fallback")->valuestring,"device_failed"));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(ev2,"key")->valuestring,"cr-a"));
+    assert(cJSON_GetObjectItemCaseSensitive(ev2,"epoch")->valueint>e1);
+    cJSON_Delete(p2);
+    // Explicit toggle after pre-PCM failure also forwards select to PC.
+    assert(pet_p4_media_live_action(PET_RADIO_SOURCE,"media.toggle"));
+    cJSON *p3=pet_p4_media_radio_poll(11,1);
+    cJSON *ev3=cJSON_GetObjectItemCaseSensitive(p3,"event");
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(ev3,"operation")->valuestring,"select"));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(ev3,"key")->valuestring,"cr-a"));
+    cJSON_Delete(p3);
+    pet_p4_media_set_links(true,false);
+    // Standalone Wi-Fi (no PC): pre-PCM connect failure rotates through distinct presets.
+    pet_p4_media_authorize_live(NULL,NULL,false,false);
+    pet_p4_media_visibility("",false,95000);
+    clock_us=100000000LL; // expire media_listener
+    pet_p4_media_set_links(false,false);
+    pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+    uint32_t try1=submitted;
+    pet_p4_media_radio_finished(try1,PET_RADIO_CONNECT_FAILED);
+    uint32_t try2=submitted;
+    assert(try2==try1+1);
+    pet_p4_media_view(&view);assert(!strcmp(view.title,"Local B")&&!strcmp(view.status,"buffering"));
+    pet_p4_media_radio_finished(try2,PET_RADIO_RESPONSE_FAILED);
+    assert(submitted==try2); // no 3rd preset in 2-station fixture; stops cleanly without repeating cr-a
+    pet_p4_media_view(&view);assert(!strcmp(view.status,"error"));
+    pet_p4_media_set_links(true,false);
   }
   voice=false;active=false;
   pet_p4_media_authorize_live(NULL,NULL,false,false);
@@ -498,6 +555,54 @@ int main(void){
   pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,true);
   assert(submitted==no_local && !active);
   pet_p4_media_authorize_live(NULL,NULL,false,false);
+  pet_p4_media_visibility("",false,109500);
+
+  // Wireless-only City Radio (USB unplugged: pc_connected=false, media_listener()=true)
+  // must keep PC-relayed playback alive across UI frames and active chunks, and only
+  // fall back to local radio once the wireless listener genuinely times out.
+  clock_us=120000000LL;
+  pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+  pet_p4_media_visibility(PET_RADIO_SOURCE,true,120000);
+  cJSON *poll=pet_p4_media_radio_poll(7,9);
+  assert(poll && cJSON_IsTrue(cJSON_GetObjectItem(poll,"ok")));
+  char wifi_inst[32];
+  snprintf(wifi_inst,sizeof(wifi_inst),"%s",cJSON_GetObjectItem(poll,"instance")->valuestring);
+  cJSON_Delete(poll);
+  cJSON *wifi_begin=cJSON_Parse(begin);
+  cJSON_AddStringToObject(wifi_begin,"source",PET_RADIO_SOURCE);
+  ack=pet_p4_media_lan("media/begin",wifi_begin,PET_RADIO_SOURCE,wifi_inst,false);
+  assert(ack && cJSON_IsTrue(cJSON_GetObjectItem(ack,"ok")));cJSON_Delete(ack);cJSON_Delete(wifi_begin);
+  assert(active);
+  // Next UI frame with USB disconnected (pc_connected=false) must NOT flush the Wi-Fi stream.
+  pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+  assert(active);
+  p=cJSON_Parse("{\"sessionId\":\"music-new\",\"seq\":0,\"data\":\"AAAoAAEA\"}");
+  ack=pet_p4_media_lan("media/chunk",p,PET_RADIO_SOURCE,wifi_inst,false);
+  assert(ack && cJSON_IsTrue(cJSON_GetObjectItem(ack,"ok")) && cJSON_GetObjectItem(ack,"nextSeq")->valueint==1);cJSON_Delete(ack);
+  // Active chunks refresh the wireless listener lease even if media/poll is delayed past 3.5 s.
+  clock_us+=2000000LL;
+  cJSON_ReplaceItemInObject(p,"seq",cJSON_CreateNumber(1));
+  ack=pet_p4_media_lan("media/chunk",p,PET_RADIO_SOURCE,wifi_inst,false);
+  assert(ack && cJSON_IsTrue(cJSON_GetObjectItem(ack,"ok")) && cJSON_GetObjectItem(ack,"nextSeq")->valueint==2);cJSON_Delete(ack);
+  clock_us+=2000000LL;
+  pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+  assert(active);
+  // After 3.5 s with neither poll nor chunk, the wireless stream is flushed and local radio resumes.
+  clock_us+=4000000LL;
+  pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+  assert(!active);
+  buffered_ms=0;
+  // An in-flight chunk after session was cleared returns a typed stopped-state JSON proof (not NULL).
+  cJSON_ReplaceItemInObject(p,"seq",cJSON_CreateNumber(2));
+  ack=pet_p4_media_lan("media/chunk",p,PET_RADIO_SOURCE,wifi_inst,false);
+  assert(ack && cJSON_IsFalse(cJSON_GetObjectItem(ack,"ok")) &&
+         !strcmp(cJSON_GetObjectItem(ack,"sessionId")->valuestring,"") &&
+         cJSON_GetObjectItem(ack,"bufferedMs")->valueint==0);
+  cJSON_Delete(ack);
+  buffered_ms=200;
+  cJSON_Delete(p);
+  pet_p4_media_authorize_live(NULL,NULL,false,false);
+  pet_p4_media_visibility("",false,129000);
 
   cJSON *playlist=cJSON_Parse("[{\"title\":\"Station\",\"url\":\"https://AUDIO.example/radio\",\"live\":true},"
                               "{\"title\":\"Track\",\"url\":\"https://audio.example/track.wav\"}]");
@@ -554,7 +659,72 @@ int main(void){
   assert(pet_p4_media_radio_write(wifi_playing,pcm,3)==PET_RADIO_CANCELLED);
   assert(component_stops==stops_before_exit); // This Wi-Fi stream had no desktop owner.
   assert(!pet_p4_media_live_action(PET_P4_MEDIA_WIFI_SOURCE,"media.toggle"));
+
+  // Bug #4 regressions: BLE-only / stale send_line must not spam UART or hijack
+  // City Radio into radio_remote; pure Wi-Fi LAN entering City Radio before the
+  // first media/poll must preserve a selected HLS station for PC fallback.
+  pet_p4_media_authorize_live(NULL,NULL,false,false);
+  pet_p4_media_visibility("",false,130000);
+  assert(call("media/library","{\"source\":\"pc.city-radio\",\"queue\":[\"HLS Only\"],\"keys\":[\"cr-hls\"]}"));
+  // Simulate USB unplugged / BLE-only with stale send_line still registered.
+  pet_p4_media_set_links(false,false);
+  unsigned ble_sends=sends;
+  uint32_t ble_submit=submitted;
+  pet_p4_media_stop_background(sent,NULL);
+  assert(sends==ble_sends); // stop_background must not emit or poison send_line when USB is unplugged
+  pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+  pet_p4_media_visibility(PET_RADIO_SOURCE,true,130100);
+  pet_p4_media_visibility(PET_RADIO_SOURCE,true,133100);
+  assert(sends==ble_sends); // no 2s UART visibility spam
+  assert(submitted!=ble_submit); // falls back locally (BLE cannot relay HLS)
+  pet_p4_media_authorize_live(NULL,NULL,false,false);
+  pet_p4_media_visibility("",false,134000);
+  assert(sends==ble_sends);
+
+  // Pure Wi-Fi LAN (usb=false, lan=true) before first media/poll preserves selected HLS row.
+  assert(call("media/library","{\"source\":\"pc.city-radio\",\"queue\":[\"HLS Only\"],\"keys\":[\"cr-hls\"]}"));
+  pet_p4_media_set_links(false,true);
+  clock_us=140000000LL; // prior media_poll_us is expired -> media_listener() == false
+  unsigned lan_sends=sends;
+  uint32_t lan_submit=submitted;
+  pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+  pet_p4_media_visibility(PET_RADIO_SOURCE,true,140000);
+  assert(sends==lan_sends); // no UART spam on pure Wi-Fi
+  assert(submitted==lan_submit); // did NOT overwrite selected HLS station with preset(0)
+  pet_p4_media_view(&view);
+  assert(view.selected==0 && !strcmp(view.queue[0],"HLS Only"));
+  cJSON *first_poll=pet_p4_media_radio_poll(8,10);
+  assert(first_poll && cJSON_IsTrue(cJSON_GetObjectItem(first_poll,"ok")));
+  const cJSON *ev=cJSON_GetObjectItemCaseSensitive(first_poll,"event");
+  assert(ev && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev,"fallback")),"format_unsupported"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev,"key")),"cr-hls"));
+  cJSON_Delete(first_poll);
+  // Verify cross-CDN offline auto-probe before restoring USB.
+  local_count=3;
+  pet_p4_media_set_links(false,false);
+  pet_p4_media_authorize_live(NULL,NULL,false,false);
+  pet_p4_media_visibility("",false,140500);
+  assert(call("media/library","{\"source\":\"pc.city-radio\",\"queue\":[\"Local A\",\"Local B\",\"Local C\"],\"keys\":[\"cr-a\",\"cr-b\",\"cr-c\"]}"));
+  pet_p4_media_authorize_live("city-radio",PET_RADIO_SOURCE,true,false);
+  assert(submitted_station==&local[0]);
+  pet_p4_media_radio_finished(submitted,PET_RADIO_CONNECT_FAILED);
+  // Must skip cr-b (same XMCDN) and jump straight to cr-c (independent LS_QT CDN).
+  assert(submitted_station==&local[2]);
+  local_count=2;
+
+  pet_p4_media_set_links(true,false);
+  pet_p4_media_authorize_live(NULL,NULL,false,false);
+  pet_p4_media_visibility("",false,141000);
 #endif
+  // Even on Pico (wifi=0), unplugged USB must stop stale send_line visibility spam.
+  pet_p4_media_transport(sent,NULL);
+  pet_p4_media_set_links(false,false);
+  unsigned unplug_sends=sends;
+  pet_p4_media_visibility("pc.test",true,150000);
+  pet_p4_media_visibility("pc.test",true,153000);
+  pet_p4_media_stop_background(sent,NULL);
+  pet_p4_media_visibility("",false,154000);
+  assert(sends==unplug_sends);
   cJSON_Delete(reply);puts("PASS media stale sessions, seq, queue identities, atomic validation, controls, lease expiry, source-scoped notices");
 }
 ''')
@@ -566,3 +736,9 @@ int main(void){
     # Every chunk status must match the legacy path byte-for-byte, including
     # failed/stale/duplicate chunks, while the full navigation/lease suite runs.
     assert results[0] == results[1]
+
+
+def test_renderer_shows_dashboard_state_pill_on_pure_wifi():
+    renderer = (ROOT / "main/pet_p4_renderer.c").read_text()
+    pill = renderer[renderer.index("bool show_app_state = state"):renderer.index("if (app->state[0] && show_app_state)")]
+    assert "pet_p4_state_host_connected(state, now_ms) || state->lan_client_connected" in pill

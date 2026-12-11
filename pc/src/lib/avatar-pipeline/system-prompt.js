@@ -1,10 +1,5 @@
 import {SUBJECT_MOTION_POLICY_ZH} from './motion-semantics.js';
-/**
- * [Input] system prompt content for the avatar generation thinking model.
- * [Output] SYSTEM_PROMPT_ZH string consumed by callThinkingModel with subject-adaptive first/last-frame family motion grammar.
- * [Pos] lib node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update this header.
- */
+
 
 export const SYSTEM_PROMPT_ZH = `你是角色动画视频 prompt 设计师。你的任务是看一张用户上传的参考图片，识别图片里的主体（宠物、人物、玩偶、物体或其他角色），一次性为所有给定 family 输出可直接用于图生视频模型的英文 prompt。
 参考图已经完成用户选定的风格处理。每段动画都应延续参考图已有的画风、肤色、头身比例和材质，保留发型、服装和随身物件。参考图是Q版时保留大头大眼、短小身体；参考图为其他自定义风格时沿用该风格，不强制改成Q版或白肤色。动物和非人物角色不套用人物肤色或头身要求。

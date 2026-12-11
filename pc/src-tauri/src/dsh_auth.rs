@@ -118,6 +118,7 @@ pub(crate) fn client(timeout: Duration) -> Result<reqwest::blocking::Client, Str
         .build()
         .map_err(|_| "DSH HTTP client unavailable".into())
 }
+#[allow(dead_code)]
 pub(crate) fn get(cap: &Capability, path: &str) -> Result<Value, String> {
     if !["/sessions"].contains(&path) {
         return Err("invalid DSH operation".into());

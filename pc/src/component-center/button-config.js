@@ -1,12 +1,4 @@
-/**
- * [Input] Per-component buttons.json bindings and install-time control-label overrides.
- * [Output] Shared screen/SW1-SW3/joystick option catalog, label resolution,
- *          exact shipped-v7 board-default migration, authoritative optional
- *          global-exit event resolution, and button-config model-v9 signaling.
- *          Current installs keep bindings package-owned.
- * [Pos] component-center contract helper in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 export const COMPONENT_CONTROL_OPTIONS = [
   {

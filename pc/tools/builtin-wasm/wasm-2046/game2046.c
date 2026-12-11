@@ -155,7 +155,7 @@ static void move(int direction) {
     if (score > best) best = score;
     spawn();
     refresh_state();
-    hachi_tone(gain ? 590 : 370, gain ? 55 : 30, gain ? 19 : 11);
+    hachi_tone(gain ? 590 : 370, gain ? 55 : 30, gain ? 80 : 60);
     save();
 }
 

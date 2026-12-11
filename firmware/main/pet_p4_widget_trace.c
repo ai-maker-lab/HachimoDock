@@ -1,4 +1,5 @@
 #include "pet_p4_widget_trace.h"
+#if (defined(ESP_PLATFORM) && PET_P4_HIL_PROBES) || defined(PET_WIDGET_TRACE_TEST)
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -173,3 +174,4 @@ void pet_widget_trace_snapshot(pet_widget_trace_snapshot_t *out) {
   }
   portEXIT_CRITICAL(&trace_mux);
 }
+#endif

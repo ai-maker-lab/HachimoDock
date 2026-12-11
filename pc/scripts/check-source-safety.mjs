@@ -1,5 +1,4 @@
-/** [Input] Public tracked and unignored files. [Output] A fail-closed credential/artifact gate.
- * [Pos] Public source CI; complementary to Gitleaks, not a full security audit. */
+
 import { execFileSync } from 'node:child_process';
 import { readFileSync, lstatSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';

@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""
-[Input] Canonical built-in component manifests, runtime/button JSON, and bounded PNG sprites under pc/.
-[Output] Deterministic firmware-embedded component bundle with compiled P4 sprites, or a stale-bundle check.
-[Pos] ESP32-P4 build-time generator used by main/CMakeLists.txt.
-[Sync] If this file changes, update firmware/.folder.md and protocol.md.
-"""
 
 from __future__ import annotations
 
@@ -207,13 +201,6 @@ def render_data_source(bundle: str, previous=None, encoder=None) -> str:
         checks.append(f'  if (checksum == 0x{value:08x}U && strcmp(id, "{package["id"]}") == 0) return true;')
     return "\n".join(
         [
-            "/*",
-            " * [Input] Generated deterministic JSON from pc/builtin-clawpkgs.",
-            " * [Output] Zlib-compressed bounded bootstrap bundle; full art stays in resource packages.",
-            " * [Pos] Generated data source linked into the ESP32-P4 application image.",
-            " * [Sync] Regenerate with tools/build_builtin_bundle.py; do not edit manually.",
-            " */",
-            "",
             "#include <stddef.h>",
             "#include <stdint.h>",
             "#include <stdbool.h>",

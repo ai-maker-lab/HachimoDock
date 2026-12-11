@@ -1,22 +1,3 @@
-"""
-[Input] ESP32-P4 source, protocol docs, desktop counterparts, and built-in widget manifests.
-[Output] Static cross-module regression coverage for the P4 firmware contract,
-including client-authoritative NVS input-config reconciliation and desktop/device
-widget visual-preset parity, including SW1-confirm/SW2-page-toggle/SW3-back
-global defaults, page-local previous/next selection, global-exit-first component
-controls, and firmware-embedded built-ins.
-Also locks Session-independent daily Token telemetry and cached-stat replay on mini-app activation.
-Also locks selected-Session lifecycle authority for appearance playback.
-Also locks GPIO20/GPIO21 four-direction joystick decoding and legacy aliases.
-Also verifies the installable native Flappy Bird package and its one-button contract.
-Also locks logical RGB565 to the matching RGB element order used by the panel.
-Also locks completed conversation visibility to 60 seconds before returning idle.
-Also locks deterministic H.264 appearance pack IDs and protected slot roles.
-Also locks paced CH343 writes for firmware, raw appearance, and JSON control frames.
-Also locks interrupted OTA recovery, visible transfer feedback, the component-runtime
-indicator-free viewport, and sprite-complete built-in packages on the device.
-[Pos] Fast host-side contract suite run before firmware build and hardware smoke tests.
-"""
 
 from pathlib import Path
 from p4_render_trace_test import function

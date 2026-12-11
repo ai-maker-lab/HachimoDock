@@ -1,0 +1,13 @@
+# At zero roll, changing only the scene resolution must change the output.
+frame 33
+observe
+frame 33
+changed
+observe
+frame 33
+changed
+
+# Exercise the rotated resolve path at native, half and quarter resolution.
+frame 33
+frame 33
+frame 33

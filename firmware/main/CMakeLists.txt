@@ -1,7 +1,3 @@
-# [Input] ESP-IDF component sources, build identity, and canonical PC built-in component JSON.
-# [Output] P4 runtime with a bounded 29-component bootstrap and cached native launcher artwork.
-# [Pos] ESP32-P4 main firmware component build definition.
-# [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
 
 set(ble_desktop_source "pet_p4_ble_disabled.c")
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{HACHIMI_BLE_DESKTOP}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED)
@@ -13,7 +9,7 @@ if("$ENV{PET_P4_LCD_PANEL_AUTO}" STREQUAL "1")
 endif()
 
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
-  set(settings_requires esp_wifi esp_event esp_netif esp-tls protocomm efuse esp_hw_support bootloader_support mqtt esp_http_client)
+  set(settings_requires esp_wifi esp_event esp_netif esp-tls protocomm efuse esp_hw_support bootloader_support mqtt esp_http_client espressif__esp_audio_codec)
   set(settings_sources
     "pet_p4_system_settings.c"
     "pet_p4_community.c"
@@ -227,7 +223,7 @@ set_source_files_properties("pet_p4_renderer.c" PROPERTIES COMPILE_OPTIONS "-fst
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
   # Wi-Fi control/transport and metadata paths share the existing OTA slot.
   # Leave the renderer, PCM mixer and game/VM execution flags alone.
-  set_source_files_properties("pet_p4_protocol.c" "pet_p4_media.c"
+  set_source_files_properties("pet_p4_protocol.c" "pet_p4_media.c" "pet_p4_radio.c"
     "pet_p4_widget_data.c" "pet_p4_wifi_data.c" "pet_p4_wifi_data_cache.c" "pet_p4_wifi_data_sources.c"
     "pet_p4_device_wifi.c" "pet_p4_lan.c" "pet_p4_main.c"
     "pet_p4_raw_assets.c" "pet_p4_storage_io_trace_rpc.c" "pet_p4_component_ext.c"
@@ -688,6 +684,9 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED
   set_property(SOURCE "pet_component_network.c" "pet_component_network_device.c"
     "pet_component_usb_tunnel.c" "pet_p4_protocol.c" "pet_p4_surface.c"
     "pet_p4_program_probe.c" "pet_p4_trusted_services.c" "pet_p4_builtin_index.c"
+    "pet_p4_radio.c" "pet_p4_media.c" "pet_p4_lan.c" "pet_p4_device_wifi.c"
+    "pet_p4_wifi_data.c" "pet_p4_wifi_data_cache.c" "pet_p4_wifi_data_sources.c"
+    "pet_p4_live_tls.c" "pet_p4_mqtt_feed.c" "pet_p4_ota.c" "pet_p4_ble.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-functions-called-once")
   # SDK certificate, provisioning and host RPC parsers are control-plane code.
   # Keep primitive ciphers, packet movement, BLE controller and media separately optimized.
@@ -705,6 +704,17 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED
     "pet_p4_trusted_services_device.c" "pet_p4_diagnostics.c" "pet_p4_control_session.c"
     "pet_p4_component_program_session.c" "pet_p4_component_program.c"
     "pet_p4_local_tools.c" "pet_p4_program_activation.c" "pet_p4_program_group.c"
+    "pet_p4_widget_data.c" "pet_p4_component_events.c" "pet_p4_side_scene.c"
+    "pet_p4_stats.c" "pet_p4_conversation.c" "pet_p4_file_cleanup.c"
+    "pet_p4_board_probe.c" "pet_p4_observation.c" "pet_p4_selection.c"
+    "pet_p4_storage_io_trace_rpc.c" "pet_p4_sched_trace_rpc.c"
+    "pet_p4_widget_trace.c" "pet_p4_transport_audit.c"
+    "pet_component_vault.c" "pet_p4_community.c" "pet_p4_community_crypto.c"
+    "pet_p4_side_scene_json.c" "pet_p4_app_store.c" "pet_p4_ble_accessory.c"
+    "pet_p4_wifi_clock.c" "pet_p4_game.c" "pet_p4_behavior.c" "pet_p4_collection.c"
+    "pet_p4_host_collection.c" "pet_p4_event_bus.c" "pet_p4_storage_lane.c"
+    "pet_p4_native_work_window.c" "pet_p4_program_core.c" "pet_p4_program_image.c"
+    "pet_p4_program_runtime.c" "pet_p4_program_timers.c" "pet_p4_program_scheduler.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-functions-called-once")
   get_target_property(ble_sources ${pet_bt_lib} SOURCES)
   foreach(ble_source IN LISTS ble_sources)
@@ -725,9 +735,12 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED
   endforeach()
 endif()
 
-if("$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" OR "$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
   set_property(SOURCE "pet_p4_font_bitmap.c" APPEND PROPERTY COMPILE_DEFINITIONS PET_FONT_PICO_PREDICTIVE=1)
   target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/fonts/pet_cn_16_predictive.bin" BINARY)
+endif()
+
+if("$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
   # These tasks run on demand. Keep ISR, audio, media and rendering objects on
   # their original profiles, including the renderer's measured stack frames.
   set_property(SOURCE "pet_p4_protocol.c" "pet_p4_component_ext.c" "pet_p4_miniapp.c"

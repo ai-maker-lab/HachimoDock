@@ -29,6 +29,8 @@ description: Generate, validate, and publish ESP32-P4 desktop-pet games, tools, 
 
 组件需要读写自己的凭据字节时，使用[组件凭据接口](references/hachiapp.md#组件自己的凭据)，单独声明 `hachiCredentials` 并核对 `widgetCredentialStore`。联网操作另按联网契约声明。
 
+WASM 组件在保持设备端独立运行的前提下，若希望在 PC 端「组件详情页」提供中文文本、单选、多选或开关等快捷配置，可在 `runtime/widget.json` 声明 `"hachiCredentials": "component-vault-v1"` 并在包内新增独立文件 `pc/wasm-config.json`（`engine: "p4-wasm-config-v1"`，复用槽位 0–7；**不要**写进 `runtime/widget.json`，否则设备固件会拒收未知顶层字段），见 [WASM 组件详情页通用配置](references/hachiapp.md#wasm-组件详情页通用配置pcwasm-configjson)。设备端必须始终可脱离 PC 独立完成核心流程，`pc/wasm-config.json` 仅在 PC 端使用，不发送给设备，不阻断旧固件同步。
+
 ## 统一组件包
 
 - 先读 [hachiapp.md](references/hachiapp.md)。根据需求在包内使用声明式运行时或有界 WASM，向用户交付同一种文件格式。
@@ -43,7 +45,7 @@ description: Generate, validate, and publish ESP32-P4 desktop-pet games, tools, 
 - WASM 验收要通过固件同源 WAMR 的执行预算，覆盖首帧、首次解包、页面切换和密集输入。检查器、回放格式和命令见 [hachiapp.md](references/hachiapp.md#wasm-执行预算验收)。需要验收实体按键、触屏或屏幕实际表现时，用目标设备核对。
 - 捕鱼、航海等组件可从 [Agent 用量](references/live-data.md#agent-用量) 读取所有可计量 Agent 的今日 Token 和近 60 秒增量；数据不可用时保留离线玩法。
 - 校验结果里的 `warnings` 会指出设备字库缺少的字符和字段。发布前在 `share.json` 填写 `summary`、`category`、`description` 和当前版本的 `releaseNotes`，发布表单会优先使用这些值。
-- 需要设备本地日期、时分秒、单调计时、随机数或当地 UV 时，使用 [WASM 宿主能力](references/hachiapp.md#wasm-宿主能力)。先核验 `widgetWasmHost=hachi-host-v1`，然后用 SDK 的 `hachi_clock_read`、`hachi_random_u32`、`hachi_uv_read`；紫外线必须处理缺测和过期。
+- 需要设备本地日期、时分秒、单调计时、随机数、当地天气或当地 UV 时，使用 [WASM 宿主能力](references/hachiapp.md#wasm-宿主能力)。先核验 `widgetWasmHost=hachi-host-v1`，然后用 SDK 的 `hachi_clock_read`、`hachi_random_u32`、`hachi_weather_read`（温度、天气码、风速）或 `hachi_uv_read`（纯 UV 指数）；天气与紫外线分别读取、互不复用数值域，且必须处理缺测和过期。
 - 需要按键或游戏事件触发离线语音时，按 [WASM 离线语音](references/hachiapp.md#wasm-离线语音) 使用 `hachi_sample`、`hachi_music` 和最多 512 KiB 的包内音频资源。同步前核验真实设备报告 `widgetWasmAudio=hachi-audio-v2`，用设备扬声器验证实际播报。
 - 历史 `.clawpkg` 可从组件中心的同一个导入入口读取，兼容原 ID 和设备存档。
 
@@ -64,7 +66,7 @@ description: Generate, validate, and publish ESP32-P4 desktop-pet games, tools, 
 - 多服务组合、本地文件导入、动态封面和播放进度：读取 [service-bridge.md](references/service-bridge.md)，核验服务桥的精确协商与包配对。新建本地播放器使用 `kind: "local-media"`，旧 `media.source: "audio.player"` 已停用。没有服务桥能力时不得伪造能力下发。
 - 合成旋律、短采样、组件视频、大图分片、跨组件事件与持久闹钟：读取 [component-media-events.md](references/component-media-events.md)，逐项核验独立能力；固定 sfx 的六个提示音不是这组扩展的上限，也不代表允许任意媒体/程序混用。
 - 各能力的精确字段与拒绝边界同时见 `contracts/` 中对应向量。向量不是可发布模板。
-- 账号与支付不属于本轮功能。PC 网络请求由宿主按用户授予的域名权限执行。支持 `widgetWifiFeed` 或 `widgetWifiAudio` 的 WiFi6 设备可直接读取组件声明的公开 HTTPS 数据或音频，见 [设备联网约定](references/wifi-data.md)。
+- 账号与支付不属于本轮功能。PC 网络请求由宿主按用户授予的域名权限执行。支持 `widgetWifiFeed` 或 `widgetWifiAudio`（含 `widgetWifiAudioHls` 的 AAC / HTTPS HLS `.m3u8` 直播与点播流）的 WiFi6 设备可直接读取组件声明的公开 HTTPS 数据或音频，见 [设备联网约定](references/wifi-data.md)。
 
 ## 工作流
 

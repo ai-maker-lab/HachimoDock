@@ -1,17 +1,4 @@
-/**
- * [Input] One appearance record (with its normalized `personaVoice`), an optional
- *         `required` flag for first-save gating, and the persona/voice helpers in
- *         `lib/persona-voice.js`.
- * [Output] The 人设与声音 modal: persona form (name, intro, style, address, language,
- *          forbidden, greeting) with one-tap templates, service-scoped MiMo/custom voices and Doubao Seed TTS 2.0 voice picker
- *          (complete official catalog with language groups/search, or a cloned speaker id,
- *          speed, volume), validation, save via
- *          `savePersonaVoice`, a "restore factory persona" action for the built-in Terrier,
- *          current-key chat instructions, API navigation without discarding drafts,
- *          shared realtime volume with native persistence, and a preview button that refreshes after speech configuration changes.
- * [Pos] component node in ref/src, opened from AppearanceGallery cards and creation flows.
- * [Sync] If this file changes, update this header and `ref/src/.folder.md`.
- */
+
 
 import { speechModelMessage } from "./lib/realtime-feedback.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -105,7 +92,7 @@ export default function PersonaVoiceModal(props) {
   return <PersonaVoiceEditor key={props.appearance?.id} {...props} />;
 }
 
-function PersonaVoiceEditor({ appearance, required = false, onClose, onSaved, onOpenApiSettings, previewAvailable: previewAvailableProp, onPreview = playPersonaPreview }) {
+function PersonaVoiceEditor({ appearance, required = false, onClose, onSkip, onSaved, onOpenApiSettings, previewAvailable: previewAvailableProp, onPreview = playPersonaPreview }) {
   const isBuiltin = appearance?.type === "builtin";
   const [form, setForm] = useState(() => initialFormState(appearance));
   const titleName = (!isBuiltin && form.persona.display_name.trim()) || appearance?.name || "宠物";
@@ -532,6 +519,11 @@ function PersonaVoiceEditor({ appearance, required = false, onClose, onSaved, on
             {isBuiltin ? "恢复出厂人设" : "恢复默认"}
           </button>
           <div className="persona-voice-modal__footer-actions">
+            {required && !savedOnce && typeof onSkip === "function" && (
+              <button type="button" className="btn-ghost" onClick={() => { cancelPreview(); setPreviewing(false); onSkip(); }} disabled={saving || confirmingClose}>
+                稍后设置
+              </button>
+            )}
             {canDismiss && (
               <button type="button" className="btn-secondary" onClick={requestClose} disabled={saving || confirmingClose}>
                 取消

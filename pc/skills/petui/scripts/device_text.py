@@ -3,7 +3,7 @@ from bisect import bisect_right
 import json
 from pathlib import Path
 
-CONTRACT = json.loads((Path(__file__).resolve().parents[1] / "contracts/device-text-coverage.json").read_text())
+CONTRACT = json.loads((Path(__file__).resolve().parents[1] / "contracts/device-text-coverage.json").read_text(encoding="utf-8"))
 STARTS = [r[0] for r in CONTRACT["ranges"]]
 FIELDS = set(CONTRACT["fields"])
 

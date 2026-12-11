@@ -1,10 +1,6 @@
 "use strict";
 
-/*
- * [Input] Temporary MiMoCode config roots and synthetic official plugin events.
- * [Output] Regression coverage for managed plugin installation and Pet Manager state payloads.
- * [Pos] Node tests for the MiMoCode status integration.
- */
+
 
 const test = require("node:test");
 const assert = require("node:assert/strict");

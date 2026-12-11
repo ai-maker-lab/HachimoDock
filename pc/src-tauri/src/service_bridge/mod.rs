@@ -198,6 +198,7 @@ pub struct Session {
 }
 impl Session {
     pub fn enter(generation:u64)->Self{Self{generation,nonce:uuid::Uuid::new_v4().to_string(),active:true,..Default::default()}}
+    #[allow(dead_code)]
     pub fn revoke(&mut self){self.active=false;self.observations.clear();self.pending.clear();}
     fn capture(&mut self,plan:&Plan,p:&dyn Provider)->Result<BTreeMap<String,Snapshot>>{
         if !self.active{return Err(fail());}

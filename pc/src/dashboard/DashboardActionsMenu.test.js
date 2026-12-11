@@ -1,9 +1,4 @@
-/**
- * [Input] Read DashboardActionsMenu.jsx source.
- * [Output] Static Node coverage for core and optional P4 menu items, the danger styling on 解绑, and the expected callback prop signature.
- * [Pos] test node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -58,4 +53,15 @@ test("Menu exposes P4 diagnostics only when its callback is provided", () => {
   assert.match(source, /\bonDiagnostics\b/);
   assert.match(source, /onDiagnostics\s*&&/);
   assert.match(source, /ESP32-P4 设备诊断/);
+});
+
+test("Menu exposes macOS keep-awake switch only when boolean prop is provided", () => {
+  assert.match(source, /typeof keepAwake === "boolean"/);
+  assert.match(source, /role="menuitemcheckbox"/);
+  assert.match(source, /阻止合盖睡眠/);
+});
+
+test("Menu no longer hosts bubble opacity controls (moved to DeviceSettings)", () => {
+  assert.doesNotMatch(source, /onSelectBubbleOpacity/);
+  assert.doesNotMatch(source, /气泡背景透明度/);
 });

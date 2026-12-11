@@ -46,11 +46,11 @@ function main() {
     finished = true;
     const body = stateForHook(payload);
     const done = () => { process.stdout.write("{}\n"); process.exit(0); };
-    if (body) postStateToRunningServer(JSON.stringify(body), { timeoutMs: 100 }, done);
+    if (body) postStateToRunningServer(JSON.stringify(body), { timeoutMs: 750 }, done);
     else done();
   };
   // Observational hooks: never approve, deny, or wait for a permission choice.
-  setTimeout(() => finish(null), 800);
+  setTimeout(() => finish(null), 1200);
   process.stdin.on("data", chunk => {
     bytes += chunk.length;
     if (bytes > 1024 * 1024) { finish(null); return; }

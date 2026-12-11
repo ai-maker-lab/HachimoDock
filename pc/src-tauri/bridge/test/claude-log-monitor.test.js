@@ -1,11 +1,6 @@
 "use strict";
 
-/*
- * [Input] Synthetic Claude transcript JSONL files with lifecycle, tool, and usage records.
- * [Output] Regression coverage for Claude session cards, per-Session/current-day token accounting, deduplication, and non-blocking process probes.
- * [Pos] Unit tests for the managed bridge's Claude transcript monitor.
- * [Sync] If Claude transcript monitor behavior changes, update `pc/.folder.md`.
- */
+
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -517,4 +512,51 @@ test("ClaudeLogMonitor start baselines existing history before incremental polli
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("ClaudeLogMonitor caps tokenUsageEventIds and dailyTokenUsageEventIds with FIFO eviction", () => {
+  const monitor = new ClaudeLogMonitor({
+    PROCESS_NAMES_UNIX: [],
+    PROCESS_NAMES_WIN: [],
+  }, () => {});
+  const entry = monitor.createEntry("session-fifo.jsonl", 0, false);
+  const nowIso = new Date().toISOString();
+
+  for (let i = 0; i < 4200; i += 1) {
+    monitor.processLine(JSON.stringify({
+      type: "assistant",
+      sessionId: "session-fifo",
+      timestamp: nowIso,
+      message: {
+        id: `msg-${i}`,
+        role: "assistant",
+        content: [],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    }), entry);
+  }
+
+  assert.equal(entry.tokenUsageEventIds.size, 4096);
+  assert.equal(entry.dailyTokenUsageEventIds.size, 4096);
+  assert.equal(entry.tokenUsageEventIds.has("message:msg-0"), false);
+  assert.equal(entry.tokenUsageEventIds.has("message:msg-103"), false);
+  assert.equal(entry.tokenUsageEventIds.has("message:msg-104"), true);
+  assert.equal(entry.tokenUsageEventIds.has("message:msg-4199"), true);
+  assert.equal(entry.dailyTokenUsageEventIds.has("message:msg-0"), false);
+  assert.equal(entry.dailyTokenUsageEventIds.has("message:msg-4199"), true);
+
+  // Recent keys remain deduplicated.
+  const beforeTotal = entry.tokenUsage.totalTokens;
+  monitor.processLine(JSON.stringify({
+    type: "assistant",
+    sessionId: "session-fifo",
+    timestamp: nowIso,
+    message: {
+      id: "msg-4199",
+      role: "assistant",
+      content: [],
+      usage: { input_tokens: 50, output_tokens: 50 },
+    },
+  }), entry);
+  assert.equal(entry.tokenUsage.totalTokens, beforeTotal);
 });

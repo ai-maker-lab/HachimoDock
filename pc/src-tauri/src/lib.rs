@@ -1,57 +1,4 @@
-/*
- * [Input] Tauri commands invoked by the React Pet Manager client.
- * [Output] Desktop runtime services for device pairing, single-instance bridge management,
- *          local agent discovery, atomic all-Agent petui Skill replacement,
- *          Codex pet import, external/community help links,
- *          controlled Codex Pets CLI installs, exact-board USB-only device
- *          follow-source binding, background Bridge/voice lifecycle and
- *          Session/audio commands that never wait on the window thread,
- *          stale-state-safe, bounded local-file USB-first forwarding with Session-independent
- *          current-followed-Agent daily Token telemetry, SSH state fallback, and
- *          active speech sync plus immediate reconnect replay, a P4 host
- *          heartbeat, and verified USB binding refresh, built-in
- *          appearance default/override WAV cue sync plus P4 cached-slot reuse,
- *          persistent USB transfer diagnostics, and serialized, exact-board
- *          native-only appearance attempts,
- *          USB desktop identity propagation,
- *          foreground-Agent-first / device-bubble-fallback append-only-across-recordings visible-composer
- *          voice drafts consumed only by an explicit same-board global Confirm action,
- *          plus exact selected-card routing for authenticated Wi-Fi dictation,
- *          formal local component latest-version listing/deletion with game/tool kind
- *          and manifest descriptions for component-center card summaries, without a manual import command,
- *          .clawpkg USB/SSH installs with per-component button-function
- *          overrides plus explicit target-bound transactional removal and
- *          live USB/SSH installed-component inventory,
- *          runtime-aware Linux/P4 input configuration with
- *          transfer-serialized reads/writes, backend-held ACK confirmation,
- *          client-authoritative reconciliation, and configurable P4
- *          two-page/enter/back navigation,
- *          P4 hardware Agent-event injection,
- *          Agent-switch-isolated selected-Session title/position/display-enable
- *          and active-ID sync to the P4 display plus
- *          explicit-action-only Codex/Claude Desktop task navigation,
- *          and stale USB writer reconnect retry,
- *          ACK-gated ESP32-P4 A/B firmware OTA with SHA-256 verification,
- *          a version-guarded bundled-image update path with source-tree fallback
- *          restricted to debug builds, and desktop progress events,
- *          validated P4 device-microphone PCM with capture-start frozen
- *          Agent/Session routing, utterance-correlated delivery events,
- *          single-claim final recognition, cloud speech recognition, and
- *          prompt-free owner-only macOS ASR credential-file initialization,
- *          activation-gated, prefix-preserving, AX-node-rebindable live/final Codex/Claude visible-composer synchronization
- *          plus macOS MiMoCode current-caret draft insertion, with Return/send reserved for the device Confirm action,
- *          with non-prompting macOS Accessibility diagnostics and native system-consent requests at startup and protected operations,
- *          without background fallback, managed bridge-only non-visible-agent voice injection, stale
- *          LaunchAgent/legacy bridge cleanup with install-relative Node resources
- *          and user PATH propagation for CLI shims, environment-relative coding-agent
- *          discovery including Finder-standard macOS application directories and
- *          Claude Desktop's newest bundled Code runtime, credential-preserving partial bridge-profile updates,
- *          selected-agent adapter health self-restart, creation-time-sorted component
- *          draft discovery, immutable app-local component sync snapshots, and
- *          packaged bridge assets.
- * [Pos] Tauri runtime node in pc/src-tauri/src
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 mod startup_policy;
 mod workbuddy_paths;
@@ -67,6 +14,7 @@ mod dsh_windows_acl;
 mod clawpkg;
 mod component_network;
 mod component_vault;
+mod wasm_config;
 mod wasm_audio;
 mod json_canonical;
 mod app_shell;
@@ -129,6 +77,7 @@ mod media_dns;
 mod media_codec;
 mod local_widget_data;
 mod hotkeys;
+mod keep_awake;
 mod auth_provider;
 mod codex_composer;
 mod codex_import;
@@ -388,6 +337,7 @@ fn resolve_button_config_ack(topic: &str, payload: &serde_json::Value) {
     }
 }
 
+#[allow(dead_code)]
 fn reconnect_usb_serial_for_command(
     app_handle: &tauri::AppHandle,
     usb_manager: &usb_serial::UsbSerialManager,
@@ -710,18 +660,21 @@ fn agent_uses_visible_composer(agent_id: &str) -> bool {
     /* DeepSeek Harness desktop voice is the OS accessibility composer adapter
      * (see integrations/dsh-hachimodock/README.md); the plugin voice endpoints
      * are a legacy ticket flow and do not register a desktop voice owner. */
-    matches!(agent_id, "codex" | "claude-code" | "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "trae")
+    matches!(agent_id, "codex" | "claude-code" | "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder")
 }
 
 fn agent_streams_voice_draft(agent_id: &str) -> bool {
     // Rich-text desktop editors use one final insertion, preserving the same
     // draft and selection rather than pasting every ASR hypothesis.
-    agent_uses_visible_composer(agent_id) && !matches!(agent_id, "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "trae")
+    agent_uses_visible_composer(agent_id) && !matches!(agent_id, "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder")
 }
 
 fn device_voice_platform_block_reason(agent_id: &str, is_macos: bool) -> Option<&'static str> {
     if agent_id == "kiro" {
         return Some("Kiro 支持状态跟随，暂不支持按键语音输入。");
+    }
+    if agent_id == "opencode" {
+        return Some("OpenCode 目前只支持状态跟随，暂不支持按键语音输入。");
     }
     if agent_id == "antigravity" && !is_macos {
         return Some("Antigravity 按键语音输入目前支持 macOS 桌面版。");
@@ -735,18 +688,18 @@ fn device_voice_platform_block_reason(agent_id: &str, is_macos: bool) -> Option<
 }
 
 fn visible_composer_agent_label(agent_id: &str) -> &'static str {
-    if agent_id == "workbuddy" {
-        "WorkBuddy"
-    } else if agent_id == "devin" {
-        "Devin"
-    } else if agent_id == "deepseek-harness" {
-        "DeepSeek"
-    } else if agent_id == "antigravity" {
-        "Antigravity"
-    } else if agent_id == "claude-code" {
-        "Claude"
-    } else {
-        "ChatGPT（Codex）"
+    match agent_id {
+        "workbuddy" => "WorkBuddy",
+        "devin" => "Devin",
+        "deepseek-harness" => "DeepSeek",
+        "antigravity" => "Antigravity",
+        "trae" => "TRAE",
+        "qoder" => "Qoder",
+        "doubao-work" => "豆包工作",
+        "qianwen-work" => "千问办公",
+        "cursor-agent" => "Cursor",
+        "claude-code" => "Claude",
+        _ => "ChatGPT（Codex）",
     }
 }
 
@@ -1203,7 +1156,22 @@ fn should_use_current_visible_session(
     agent_uses_visible_composer(agent_id)
         && (agent_is_frontmost
             || session_queue_empty
-            || matches!(agent_id, "workbuddy" | "devin" | "codex" | "deepseek-harness" | "antigravity" | "doubao-work" | "trae"))
+            || matches!(agent_id, "workbuddy" | "devin" | "codex" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder"))
+}
+
+pub(crate) fn agent_uses_current_composer_only(agent_id: &str) -> bool {
+    matches!(
+        agent_id,
+        "workbuddy"
+            | "devin"
+            | "deepseek-harness"
+            | "antigravity"
+            | "doubao-work"
+            | "qianwen-work"
+            | "trae"
+            | "qoder"
+            | "mimocode"
+    )
 }
 
 fn voice_needs_current_composer(
@@ -1212,7 +1180,7 @@ fn voice_needs_current_composer(
     empty_queue: bool,
     wireless: bool,
 ) -> bool {
-    if wireless && !empty_queue {
+    if wireless && !empty_queue && !agent_uses_current_composer_only(&target.agent_id) {
         return false;
     }
     // A queued display entry is not evidence of an addressable session. Fresh
@@ -1231,7 +1199,7 @@ fn device_voice_bound_target_is_addressable(
     session_queue_empty: bool,
     target: &P4SessionBinding,
 ) -> bool {
-    !matches!(target.agent_id.as_str(), "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "trae")
+    !matches!(target.agent_id.as_str(), "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder")
         && !session_queue_empty
         && !target.session_id.is_empty()
         && !target.session_title.is_empty()
@@ -1272,13 +1240,20 @@ fn device_voice_target_is_current(context: &DeviceVoiceContext) -> bool {
     }
     if let Some(route) = &context.wireless_route {
         if !route.is_current() || resolve_usb_inject_agent_id() != context.target.agent_id { return false; }
-        if !context.session_queue_empty_at_start {
+        if !context.session_queue_empty_at_start
+            && !agent_uses_current_composer_only(&context.target.agent_id)
+        {
             return lan_agent::voice_target(&context.board_device_id, &context.boot_id)
                 .is_some_and(|target| target.agent_id == context.target.agent_id
                     && target.session_id == context.target.session_id
                     && !target.session_id.is_empty());
         }
-        if context.target.session_id.is_empty() { return true; }
+        if device_voice_uses_current_visible_session(context)
+            || context.target.agent_id == "mimocode"
+            || context.target.session_id.is_empty()
+        {
+            return true;
+        }
         return lan_agent::voice_target(&context.board_device_id, &context.boot_id)
             .is_some_and(|target| device_voice_binding_matches(&context.target, &target));
     }
@@ -1639,7 +1614,9 @@ fn release_completed_voice_for_desktop_task(board: &str) -> Result<(), &'static 
     ensure_pending_voice_writer_released().map_err(|_| "voice_release_failed")
 }
 
+#[allow(dead_code)]
 static DSH_VOICE_BEGIN_BUSY: AtomicBool = AtomicBool::new(false);
+#[allow(dead_code)]
 struct DshVoiceBeginPermit;
 impl Drop for DshVoiceBeginPermit { fn drop(&mut self) { DSH_VOICE_BEGIN_BUSY.store(false, Ordering::Release); } }
 
@@ -1925,16 +1902,22 @@ fn finalize_device_voice_final(
     );
     if let Some(Err(error)) = &composer_update {
         // Fixed category only; the raw error may quote draft text.
-        let kind = if error.contains("did not confirm") {
+        let kind = if error.contains("did not confirm")
+            || error.contains("未确认语音文字写入")
+            || error.contains("没有确认语音文本")
+        {
             "readback_timeout"
-        } else if error.contains("edited outside") || error.contains("草稿已被其他操作修改") {
+        } else if error.contains("edited outside")
+            || error.contains("草稿已被其他操作修改")
+            || error.contains("输入框已被手动修改")
+        {
             "external_edit"
-        } else if error.contains("changed during") {
+        } else if error.contains("changed during") || error.contains("焦点或草稿已变化") {
             "composer_changed"
-        } else if error.contains("前台") || error.contains("foreground") {
-            "lost_foreground"
-        } else if error.contains("keyboard focus") {
+        } else if error.contains("keyboard focus") || error.contains("无法获得焦点") {
             "focus_rejected"
+        } else if error.contains("已不在前台") || error.contains("foreground") {
+            "lost_foreground"
         } else if error.contains("未确认") {
             "bridge_timeout"
         } else {
@@ -2692,13 +2675,16 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
         return;
     }
     let session_queue_empty_at_start = context.session_queue_empty_at_start;
-    let use_selected_wireless_session = context.wireless_route.is_some() && !session_queue_empty_at_start;
+    let use_selected_wireless_session = context.wireless_route.is_some()
+        && !session_queue_empty_at_start
+        && !agent_uses_current_composer_only(&context.target.agent_id);
     let bound_target_is_addressable =
         device_voice_bound_target_is_addressable(session_queue_empty_at_start, &context.target);
     if use_selected_wireless_session
-        && (context.target.agent_id == "mimocode"
-            || (agent_uses_visible_composer(&context.target.agent_id) && !bound_target_is_addressable))
+        && agent_uses_visible_composer(&context.target.agent_id)
+        && !bound_target_is_addressable
     {
+        record_device_voice_timing(&context, "selected_session_unaddressable", false);
         fail_device_voice_context(&context, "无法定位设备选中的会话，语音草稿未写入。");
         return;
     }
@@ -2837,7 +2823,7 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                 let start_bound = |callback: Arc<
                     dyn Fn(codex_composer::CodexComposerEvent) + Send + Sync,
                 >| {
-                    if matches!(startup_context.target.agent_id.as_str(), "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "trae") {
+                    if matches!(startup_context.target.agent_id.as_str(), "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder") {
                         Err(format!("请打开 {} 的目标对话后再开始语音输入", visible_composer_agent_label(&startup_context.target.agent_id)))
                     } else if startup_context.target.agent_id == "claude-code" {
                         codex_composer::CodexComposerBridge::start_claude(
@@ -3865,22 +3851,7 @@ fn handle_incoming_usb_message_with_voice_feedback(
                     .get("boardDeviceId")
                     .and_then(|value| value.as_str())
                     .unwrap_or_default();
-                let should_disable = pc_audio_board_binding().lock().is_ok_and(|binding| {
-                    !binding.board_device_id.is_empty()
-                        && (disconnected_board_id.is_empty()
-                            || binding.board_device_id == disconnected_board_id)
-                });
-                if should_disable {
-                    if let Ok(mut capture) = pc_audio_capture().lock() {
-                        let _ = capture.configure(false, usb_audio::DEFAULT_PCM_RELAY_PORT);
-                    }
-                    if let Ok(mut binding) = pc_audio_board_binding().lock() {
-                        binding.generation = binding.generation.wrapping_add(1).max(1);
-                        binding.board_device_id.clear();
-                        binding.active_capture_id = None;
-                    }
-                }
-                let _ = emitter.emit("usb-disconnected", ());
+                notify_usb_board_disconnected(emitter, disconnected_board_id);
             }
         }
         return;
@@ -4119,11 +4090,13 @@ const BRIDGE_ENTRY_RELATIVE_PATH: &str = "packages/clawd-backend-service/src/hea
 const BRIDGE_LOG_FILE_NAME: &str = "status-bridge.log";
 const BRIDGE_PID_FILE_NAME: &str = "status-bridge.pid";
 const BRIDGE_LAUNCH_SCRIPT_FILE_NAME: &str = "run-status-bridge.sh";
+#[cfg(windows)]
 const BRIDGE_WINDOWS_LAUNCH_SCRIPT_FILE_NAME: &str = "run-status-bridge.ps1";
+#[cfg(windows)]
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
-const KNOWN_USB_STATE_SOURCES: [&str; 12] = [
+const KNOWN_USB_STATE_SOURCES: [&str; 15] = [
     "claude-code",
     "codex",
     "openclaw",
@@ -4134,8 +4107,11 @@ const KNOWN_USB_STATE_SOURCES: [&str; 12] = [
     "hermes",
     "cursor-agent",
     "doubao-work",
+    "qianwen-work",
     "trae",
+    "qoder",
     "kiro",
+    "opencode",
 ];
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
@@ -4335,6 +4311,7 @@ struct BridgeRuntimeStatusResponse {
 
 #[derive(Debug, Clone)]
 struct BridgeRuntimePaths {
+    #[allow(dead_code)]
     config_dir: PathBuf,
     log_path: PathBuf,
     pid_path: PathBuf,
@@ -4927,11 +4904,34 @@ fn persist_connected_usb_binding(port_name: &str, board_device_id: &str) -> Resu
     Ok(())
 }
 
+fn notify_usb_board_disconnected(emitter: &tauri::AppHandle, disconnected_board_id: &str) {
+    let should_disable = pc_audio_board_binding().lock().is_ok_and(|binding| {
+        !binding.board_device_id.is_empty()
+            && (disconnected_board_id.is_empty()
+                || binding.board_device_id == disconnected_board_id)
+    });
+    if should_disable {
+        if let Ok(mut capture) = pc_audio_capture().lock() {
+            let _ = capture.configure(false, usb_audio::DEFAULT_PCM_RELAY_PORT);
+        }
+        if let Ok(mut binding) = pc_audio_board_binding().lock() {
+            binding.generation = binding.generation.wrapping_add(1).max(1);
+            binding.board_device_id.clear();
+            binding.active_capture_id = None;
+        }
+    }
+    let _ = emitter.emit("usb-disconnected", ());
+}
+
 #[tauri::command]
 #[allow(non_snake_case)]
-fn remove_device_binding(boardDeviceId: String) -> Result<Vec<DeviceBinding>, String> {
-    let board_device_id = boardDeviceId;
+async fn remove_device_binding(boardDeviceId: String) -> Result<Vec<DeviceBinding>, String> {
+    tauri::async_runtime::spawn_blocking(move || remove_device_binding_blocking(boardDeviceId))
+        .await
+        .map_err(|error| error.to_string())?
+}
 
+fn remove_device_binding_blocking(board_device_id: String) -> Result<Vec<DeviceBinding>, String> {
     let bindings_path = get_home_dir()?
         .join(".claw-pet")
         .join(DEVICE_BINDINGS_FILE_NAME);
@@ -4942,7 +4942,7 @@ fn remove_device_binding(boardDeviceId: String) -> Result<Vec<DeviceBinding>, St
     write_private_file(&bindings_path, &payload)?;
 
     // Stop bridge and clear its profile since it was bound to the old device.
-    let _ = clear_bridge_profile();
+    let _ = clear_bridge_profile_blocking();
 
     Ok(bindings)
 }
@@ -5597,18 +5597,7 @@ fn send_button_config_and_wait_for_ack(
 }
 
 fn valid_bluetooth_shortcut_chord(value: &str) -> bool {
-    let [b'h', b'i', b'd', b'-', b'0', modifier, b'-', high, low] = value.as_bytes() else {
-        return false;
-    };
-    fn hex(digit: u8) -> Option<u8> {
-        match digit {
-            b'0'..=b'9' => Some(digit - b'0'),
-            b'a'..=b'f' => Some(digit - b'a' + 10),
-            _ => None,
-        }
-    }
-    matches!(hex(*modifier), Some(1..=15))
-        && matches!(hex(*high).zip(hex(*low)).map(|(hi, lo)| (hi << 4) | lo), Some(0x04..=0x52 | 0x65))
+    hotkeys::valid_safe_hid_voice_chord(value)
 }
 
 fn normalize_button_config_bindings(
@@ -5678,7 +5667,9 @@ async fn button_config_signal(
             .ok_or_else(|| "无法确认设备连接".to_owned())
     }).transpose()?;
     let normalized_bindings = normalize_button_config_bindings(
-        bindings, usb_status.capabilities["bluetoothShortcutKeys"] == "hid-usage-v1",
+        bindings,
+        usb_status.capabilities["bluetoothShortcutKeys"] == "hid-usage-v1"
+            || usb_status.capabilities["nativeUsbHidChords"] == "hid-usage-v1",
     )?;
     let request_id = requestId
         .as_deref()
@@ -5961,16 +5952,46 @@ fn connect_wifi(interface: &str, ssid: &str, password: &str) -> Result<(), Strin
     })
 }
 
-#[cfg(target_os = "windows")]
-fn connect_wifi(_interface: &str, ssid: &str, password: &str) -> Result<(), String> {
-    // On Windows, netsh requires a saved profile to connect. Create a temporary
-    // profile XML, add it, then connect.
-    let profile_xml = format!(
+#[cfg(any(target_os = "windows", test))]
+fn escape_wlan_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_wlan_profile_xml(ssid: &str, password: &str) -> Result<String, String> {
+    if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(|ch| ch == '\0' || ch == '\r' || ch == '\n') {
+        return Err("WiFi 名称长度或字符无效".to_string());
+    }
+    if password.chars().any(|ch| ch == '\0' || ch == '\r' || ch == '\n') {
+        return Err("WiFi 密码包含无效控制字符".to_string());
+    }
+    let escaped_ssid = escape_wlan_xml_text(ssid);
+    let escaped_password = escape_wlan_xml_text(password);
+    let mut ssid_hex = String::with_capacity(ssid.len() * 2);
+    for byte in ssid.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut ssid_hex, "{byte:02X}");
+    }
+    Ok(format!(
         r#"<?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-    <name>{ssid}</name>
+    <name>{escaped_ssid}</name>
     <SSIDConfig>
-        <SSID><name>{ssid}</name></SSID>
+        <SSID>
+            <hex>{ssid_hex}</hex>
+            <name>{escaped_ssid}</name>
+        </SSID>
     </SSIDConfig>
     <connectionType>ESS</connectionType>
     <connectionMode>manual</connectionMode>
@@ -5984,25 +6005,36 @@ fn connect_wifi(_interface: &str, ssid: &str, password: &str) -> Result<(), Stri
             <sharedKey>
                 <keyType>passPhrase</keyType>
                 <protected>false</protected>
-                <keyMaterial>{password}</keyMaterial>
+                <keyMaterial>{escaped_password}</keyMaterial>
             </sharedKey>
         </security>
     </MSM>
 </WLANProfile>"#
-    );
+    ))
+}
 
-    // Write profile to a temp file
-    let temp_dir = env::temp_dir();
-    let profile_path = temp_dir.join(format!("claw-pet-wifi-{}.xml", ssid));
-    fs::write(&profile_path, &profile_xml).map_err(|e| format!("写入 WiFi 配置文件失败: {e}"))?;
+#[cfg(target_os = "windows")]
+fn connect_wifi(_interface: &str, ssid: &str, password: &str) -> Result<(), String> {
+    // On Windows, netsh requires a saved profile to connect. Create an owner-only
+    // unpredictable temporary profile XML, add it, then immediately delete it.
+    let profile_xml = build_windows_wlan_profile_xml(ssid, password)?;
+    let mut temp_profile = tempfile::Builder::new()
+        .prefix("claw-pet-wifi-")
+        .suffix(".xml")
+        .tempfile()
+        .map_err(|e| format!("创建临时 WiFi 配置文件失败: {e}"))?;
+    temp_profile
+        .write_all(profile_xml.as_bytes())
+        .and_then(|_| temp_profile.flush())
+        .map_err(|e| format!("写入 WiFi 配置文件失败: {e}"))?;
 
     // Add profile
     let output = command_for_host("netsh")
         .args(["wlan", "add", "profile"])
-        .arg(format!("filename={}", profile_path.display()))
+        .arg(format!("filename={}", temp_profile.path().display()))
         .output()
         .map_err(|e| format!("添加 WiFi 配置失败: {e}"))?;
-    let _ = fs::remove_file(&profile_path);
+    drop(temp_profile);
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -6102,7 +6134,13 @@ fn bridge_profile_write_gate() -> &'static Mutex<()> {
 }
 
 #[tauri::command]
-fn save_bridge_profile(input: BridgeProfileInput) -> Result<BridgeProfileResponse, String> {
+async fn save_bridge_profile(input: BridgeProfileInput) -> Result<BridgeProfileResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || save_bridge_profile_blocking(input))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn save_bridge_profile_blocking(input: BridgeProfileInput) -> Result<BridgeProfileResponse, String> {
     let _profile_gate = bridge_profile_write_gate().lock().map_err(|_| "profile update unavailable".to_string())?;
     let config_path = get_bridge_profile_path()?;
     let existing = read_bridge_profile(&config_path)?.unwrap_or_default();
@@ -6162,7 +6200,16 @@ fn save_dsh_approval_timeout(timeout_ms: u64) -> Result<u64, String> {
 }
 
 #[tauri::command]
-fn clear_bridge_profile() -> Result<BridgeProfileResponse, String> {
+async fn clear_bridge_profile() -> Result<BridgeProfileResponse, String> {
+    tauri::async_runtime::spawn_blocking(clear_bridge_profile_blocking)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn clear_bridge_profile_blocking() -> Result<BridgeProfileResponse, String> {
+    let _lifecycle_guard = bridge_runtime_lifecycle_lock()
+        .lock()
+        .map_err(|_| "Bridge 生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
     let config_path = get_bridge_profile_path()?;
     let runtime_paths = resolve_bridge_runtime_paths(&config_path)?;
 
@@ -6263,11 +6310,15 @@ fn persist_agent_selection(input: AgentSelectionInput, only_if_unset: bool) -> R
 }
 
 #[tauri::command]
-fn save_agent_selection(
+async fn save_agent_selection(
     input: AgentSelectionInput,
     only_if_unset: Option<bool>,
 ) -> Result<AgentSelectionResponse, String> {
-    persist_agent_selection(input, only_if_unset.unwrap_or(false))
+    tauri::async_runtime::spawn_blocking(move || {
+        persist_agent_selection(input, only_if_unset.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn bridge_runtime_lifecycle_lock() -> &'static Mutex<()> {
@@ -6467,9 +6518,20 @@ fn ensure_bridge_runtime_blocking(
 }
 
 #[tauri::command]
-fn stop_bridge_runtime(
+async fn stop_bridge_runtime(
     app_handle: tauri::AppHandle,
 ) -> Result<BridgeRuntimeStatusResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || stop_bridge_runtime_blocking(app_handle))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn stop_bridge_runtime_blocking(
+    app_handle: tauri::AppHandle,
+) -> Result<BridgeRuntimeStatusResponse, String> {
+    let _lifecycle_guard = bridge_runtime_lifecycle_lock()
+        .lock()
+        .map_err(|_| "Bridge 生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
     let config_path = get_bridge_profile_path()?;
     let profile = apply_bridge_profile_defaults(normalize_bridge_profile(
         read_bridge_profile(&config_path)?.unwrap_or_default(),
@@ -6803,7 +6865,13 @@ fn ensure_voice_runtime_blocking(
 }
 
 #[tauri::command]
-fn stop_voice_runtime(app_handle: tauri::AppHandle) -> Result<VoiceRuntimeStatusResponse, String> {
+async fn stop_voice_runtime(app_handle: tauri::AppHandle) -> Result<VoiceRuntimeStatusResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || stop_voice_runtime_blocking(app_handle))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn stop_voice_runtime_blocking(app_handle: tauri::AppHandle) -> Result<VoiceRuntimeStatusResponse, String> {
     let _lifecycle_guard = voice_runtime_lifecycle_lock()
         .lock()
         .map_err(|_| "语音服务生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
@@ -7378,29 +7446,58 @@ fn detect_claude_code() -> DetectedAgent {
     }
 }
 
+fn codex_activity_path(
+    home: Option<&Path>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let configured = |key| {
+        let value = get_env(key)?;
+        let path = value.trim();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    };
+    let root = configured("CLAWD_CODEX_HOME")
+        .or_else(|| configured("CODEX_HOME"))
+        .or_else(|| home.map(|dir| dir.join(".codex")));
+    let sessions = configured("CLAWD_CODEX_SESSION_DIR")
+        .or_else(|| configured("CODEX_SESSION_DIR"))
+        .or_else(|| root.as_ref().map(|dir| dir.join("sessions")));
+    sessions.filter(|dir| dir.is_dir())
+        .or_else(|| root.map(|dir| dir.join("logs_2.sqlite")).filter(|file| file.is_file()))
+}
+
+#[cfg(test)]
+#[test]
+fn codex_detection_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let default = home.join(".codex/sessions");
+    let custom = home.join("自定义 Codex");
+    let other = home.join("independent sessions");
+    for dir in [&default, &custom.join("sessions"), &other] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let locate = |items: &[(&str, &Path)]| {
+        codex_activity_path(Some(home), |key| {
+            items.iter().find(|(name, _)| *name == key)
+                .map(|(_, value)| value.display().to_string())
+        })
+    };
+    assert_eq!(locate(&[]), Some(default));
+    assert_eq!(locate(&[("CODEX_HOME", &custom)]), Some(custom.join("sessions")));
+    let absent = home.join("absent");
+    assert_eq!(locate(&[("CODEX_HOME", &absent)]), None);
+    assert_eq!(locate(&[("CLAWD_CODEX_HOME", &custom), ("CODEX_HOME", &absent)]), Some(custom.join("sessions")));
+    assert_eq!(locate(&[("CODEX_SESSION_DIR", &other), ("CODEX_HOME", &custom)]), Some(other.clone()));
+    assert_eq!(locate(&[("CLAWD_CODEX_SESSION_DIR", &other), ("CODEX_SESSION_DIR", &absent)]), Some(other));
+    let logs = custom.join("logs_2.sqlite");
+    std::fs::write(&logs, []).unwrap();
+    assert_eq!(locate(&[("CODEX_SESSION_DIR", &absent), ("CODEX_HOME", &custom)]), Some(logs));
+}
+
 fn detect_codex() -> DetectedAgent {
     let home = get_home_dir().ok();
     let cli_path = find_codex_executable(home.as_deref());
-    let sessions_dir = home
-        .as_ref()
-        .map(|path| {
-            path.join(".codex")
-                .join("sessions")
-                .to_string_lossy()
-                .to_string()
-        })
-        .unwrap_or_default();
-    let logs_sqlite_path = home
-        .as_ref()
-        .map(|path| {
-            path.join(".codex")
-                .join("logs_2.sqlite")
-                .to_string_lossy()
-                .to_string()
-        })
-        .unwrap_or_default();
-    let has_sessions = !sessions_dir.is_empty() && Path::new(&sessions_dir).exists();
-    let has_logs_sqlite = !logs_sqlite_path.is_empty() && Path::new(&logs_sqlite_path).exists();
+    let activity_path = codex_activity_path(home.as_deref(), |key| env::var(key).ok());
 
     let mut desktop_markers: Vec<String> = Vec::new();
     #[cfg(windows)]
@@ -7444,7 +7541,7 @@ fn detect_codex() -> DetectedAgent {
         .find(|candidate| Path::new(candidate.as_str()).exists())
         .cloned();
 
-    let has_activity_data = has_sessions || has_logs_sqlite;
+    let has_activity_data = activity_path.is_some();
     let (detected, status, detail) = match &cli_path {
         Some(path) => {
             if has_activity_data {
@@ -7484,14 +7581,6 @@ fn detect_codex() -> DetectedAgent {
         }
     };
 
-    let activity_path = if has_sessions {
-        sessions_dir.clone()
-    } else if has_logs_sqlite {
-        logs_sqlite_path.clone()
-    } else {
-        String::new()
-    };
-
     DetectedAgent {
         id: "codex".to_string(),
         label: "ChatGPT（Codex）".to_string(),
@@ -7501,7 +7590,7 @@ fn detect_codex() -> DetectedAgent {
         detail,
         command_path: cli_path.unwrap_or_default(),
         config_path: String::new(),
-        activity_path,
+        activity_path: activity_path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         can_sync_hook: false,
     }
 }
@@ -8045,18 +8134,66 @@ fn detect_desktop_work_agent(id: &str, name: &str, apps: &[&str]) -> DetectedAge
     })).find(|path| path.exists());
     let config = if id == "trae" {
         home.as_ref().and_then(|root| [".trae-cn", ".trae"].iter()
-            .map(|dir|root.join(dir)).find(|p| p.is_dir()))
+            .map(|dir| root.join(dir)).find(|p| p.is_dir()))
+    } else if id == "qianwen-work" {
+        if cfg!(target_os = "macos") {
+            home.as_ref().and_then(|root| {
+                ["Library/Application Support/QwenWorkCN", "Library/Application Support/QwenWork"]
+                    .iter()
+                    .map(|dir| root.join(dir))
+                    .find(|p| p.is_dir())
+                    .or_else(|| Some(root.join("Library/Application Support/QwenWorkCN")))
+            })
+        } else {
+            let candidates: Vec<PathBuf> = [
+                std::env::var_os("APPDATA").map(PathBuf::from),
+                std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(|root| [root.join("QwenWorkCN"), root.join("QwenWork")])
+            .collect();
+            let found = candidates.iter().find(|p| p.is_dir()).cloned();
+            found.or_else(|| candidates.into_iter().next())
+        }
+    } else if id == "qoder" {
+        home.as_ref().and_then(|root| [".qoder-cn", ".qoder"].iter()
+            .map(|dir| root.join(dir)).find(|p| p.is_dir()))
+            .or_else(|| {
+                if cfg!(target_os = "macos") {
+                    home.as_ref().and_then(|root| [
+                        "Library/Application Support/com.qodercn.app.stable",
+                        "Library/Application Support/com.qoder.app.stable",
+                    ].iter().map(|dir| root.join(dir)).find(|p| p.is_dir()))
+                } else if cfg!(windows) {
+                    std::env::var_os("APPDATA").and_then(|p| {
+                        let base = PathBuf::from(p);
+                        ["com.qodercn.app.stable", "com.qoder.app.stable"].iter()
+                            .map(|dir| base.join(dir)).find(|path| path.is_dir())
+                    })
+                } else {
+                    None
+                }
+            })
     } else if cfg!(target_os = "macos") {
-        home.map(|root|root.join("Library/Application Support/DoubaoWork"))
+        home.map(|root| root.join("Library/Application Support/DoubaoWork"))
     } else { std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("DoubaoWork")) };
-    let detected = app.is_some() || config.as_ref().is_some_and(|p|p.is_dir());
+    let activity = if id == "qoder" {
+        config.as_ref()
+            .map(|p| p.join("logs").join("sessions"))
+            .filter(|p| p.is_dir())
+    } else {
+        None
+    };
+    let detected = app.is_some() || config.as_ref().is_some_and(|p| p.is_dir());
     DetectedAgent {
         id: id.into(), label: name.into(), detected, ready: detected,
         status: if detected {"detected"} else {"missing"}.into(),
         detail: format!("跟随 {name} 的会话状态，向当前对话输入语音。"),
         command_path: app.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         config_path: config.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
-        activity_path: String::new(), can_sync_hook: detected && id == "trae",
+        activity_path: activity.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        can_sync_hook: detected && (id == "trae" || id == "qoder"),
     }
 }
 
@@ -8187,6 +8324,47 @@ fn detect_cursor() -> DetectedAgent {
     }
 }
 
+fn detect_opencode() -> DetectedAgent {
+    let home = get_home_dir().ok();
+    let config_dir = home.as_ref().map(|path| path.join(".config").join("opencode"));
+    let data_dir = home.as_ref().map(|path| path.join(".local").join("share").join("opencode"));
+    let server_url = std::env::var("OPENCODE_SERVER_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let cli = find_agent_executable(
+        "opencode",
+        home.as_deref(),
+        &[".opencode/bin/opencode", ".local/bin/opencode", ".local/bin/opencode.exe"],
+        "opencode.exe",
+    );
+    let detected = server_url.is_some()
+        || cli.is_some()
+        || config_dir.as_ref().is_some_and(|path| path.is_dir())
+        || data_dir.as_ref().is_some_and(|path| path.is_dir());
+    DetectedAgent {
+        id: "opencode".to_string(),
+        label: "OpenCode".to_string(),
+        detected,
+        ready: detected,
+        status: if detected { "ready" } else { "not_found" }.to_string(),
+        detail: if detected {
+            "跟随 OpenCode V2 本地或远程会话状态"
+        } else {
+            "尚未检测到 OpenCode V2（可配置远程监控脚本上报）"
+        }
+        .to_string(),
+        command_path: cli.unwrap_or_default(),
+        config_path: config_dir
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        activity_path: server_url
+            .or_else(|| data_dir.map(|path| path.to_string_lossy().into_owned()))
+            .unwrap_or_default(),
+        can_sync_hook: false,
+    }
+}
+
 fn detect_hermes() -> DetectedAgent {
     let path = std::env::var_os("HERMES_HOME").map(PathBuf::from)
         .or_else(|| get_home_dir().ok().map(|home| home.join(".hermes")))
@@ -8305,9 +8483,13 @@ fn detect_local_agents_inner(devin_cloud_enabled: bool) -> Result<AgentDiscovery
         detect_antigravity(),
         detect_cursor(),
         detect_kiro(),
+        detect_opencode(),
         #[cfg(not(target_os = "linux"))]
         detect_desktop_work_agent("doubao-work", "豆包工作", &["DoubaoWork"]),
+        #[cfg(not(target_os = "linux"))]
+        detect_desktop_work_agent("qianwen-work", "千问办公", &["QwenWorkCN", "QwenWork"]),
         detect_desktop_work_agent("trae", "TRAE", &["Trae CN", "Trae"]),
+        detect_desktop_work_agent("qoder", "Qoder", &["Qoder CN", "Qoder"]),
     ];
 
     Ok(AgentDiscoveryResponse {
@@ -8383,10 +8565,11 @@ async fn download_bytes(url: String, timeout_ms: Option<u64>, max_bytes: Option<
     let timeout_ms = timeout_ms.unwrap_or(120_000).clamp(1, 120_000);
     let mut diagnostic = generation_diagnostics::Record::new("download", timeout_ms);
     let result = async {
+        let parsed = llm_network::validate_public_download_url(&url)?;
         let client = llm_network::download_client(Duration::from_millis(timeout_ms))?;
         diagnostic.phase = "request_wait".into();
         let response = client
-            .get(&url)
+            .get(parsed)
             .send().await
             .map_err(|e| diagnostic.transport_error(&e))?;
         let status = response.status();
@@ -8454,11 +8637,12 @@ async fn http_request_text(
     let timeout_ms = generation_http::request_timeout_ms(timeout_ms, diagnostic_stage.as_deref(), &method);
     let mut diagnostic = generation_diagnostics::Record::new(diagnostic_stage.as_deref().unwrap_or("other"), timeout_ms);
     let result: Result<HttpTextResponse, String> = async {
+        let parsed = llm_network::validate_http_url(&url)?;
         let client = llm_network::client(Duration::from_millis(timeout_ms))?;
 
         let req_method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| "请求方法无效".to_string())?;
-        let mut request = client.request(req_method.clone(), &url);
+        let mut request = client.request(req_method.clone(), parsed);
 
         for (name, value) in headers {
             let value = service_credentials::resolve_service_header(&name, &value, &url)?;
@@ -8551,7 +8735,10 @@ async fn import_codex_pet(
 async fn usb_scan_devices(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
 ) -> Result<Vec<usb_serial::UsbDeviceInfo>, String> {
-    Ok(usb_manager.scan_devices())
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.scan_devices())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -8560,12 +8747,17 @@ async fn usb_connect(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
     port_name: String,
 ) -> Result<usb_serial::UsbConnectionStatus, String> {
-    let emitter = app_handle.clone();
-    usb_manager.connect(&port_name, move |topic, payload| {
-        handle_incoming_usb_message(&emitter, topic, payload);
-    })?;
-    program_autostart::native::connected(usb_manager.inner());
-    Ok(usb_manager.status())
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let emitter = app_handle.clone();
+        manager.connect(&port_name, move |topic, payload| {
+            handle_incoming_usb_message(&emitter, topic, payload);
+        })?;
+        program_autostart::native::connected(&manager);
+        Ok(manager.status())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -8595,8 +8787,12 @@ async fn usb_recover_appearance_serial(
 async fn usb_disconnect(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
 ) -> Result<(), String> {
-    usb_manager.disconnect();
-    Ok(())
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.disconnect();
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -8605,7 +8801,10 @@ async fn usb_send_state(
     source: String,
     payload: serde_json::Value,
 ) -> Result<(), String> {
-    usb_manager.send_state(&source, &payload)
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.send_state(&source, &payload))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -8641,7 +8840,10 @@ async fn usb_send_speech(
         tauri::async_runtime::spawn_blocking(move || manager.send_test_speech_confirmed(&board, generation, &text))
             .await.map_err(|_| "测试消息回执未确认。")??;
     } else {
-        usb_manager.send_test_speech_bound(board_device_id, generation, &text)?;
+        let manager = usb_manager.inner().clone();
+        let board = board_device_id.clone();
+        tauri::async_runtime::spawn_blocking(move || manager.send_test_speech_bound(&board, generation, &text))
+            .await.map_err(|error| error.to_string())??;
     }
 
     // Test speech is transient feedback; replay latest active state multiple times
@@ -8721,7 +8923,10 @@ async fn usb_send_command(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
     command: String,
 ) -> Result<(), String> {
-    usb_manager.send_command(&command)
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.send_command(&command))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -8737,11 +8942,16 @@ async fn usb_audio_capture_control(
             "invalid audio capture action '{action}', expected start|stop"
         ));
     }
-    usb_manager.send_to_board(
-        &boardDeviceId,
-        "audio/control",
-        &serde_json::json!({ "action": action }),
-    )
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.send_to_board(
+            &boardDeviceId,
+            "audio/control",
+            &serde_json::json!({ "action": action }),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // Produced by the existing offline scanner; the UI status poll never opens a port.
@@ -8810,11 +9020,115 @@ fn desktop_ble_setting(app: tauri::AppHandle, usb: tauri::State<'_,usb_serial::U
             }
             if let Some(link) = BLE_TRANSPORT.get() { link.set_target(target.clone()); }
         }
-        let connected = BLE_TRANSPORT.get().is_some_and(|t| t.status().secure_bonded) && target.is_some();
-        Ok(serde_json::json!({"supported":true,"target":target,"connected":connected}))
+        let ble_status = BLE_TRANSPORT.get().map(|t| t.status());
+        let connected = ble_status.as_ref().is_some_and(|s| s.secure_bonded) && target.is_some();
+        let pairing_removed = ble_status.as_ref().is_some_and(|s| s.pairing_removed) && !connected;
+        Ok(serde_json::json!({
+            "supported": true,
+            "target": target,
+            "connected": connected,
+            "pairingRemoved": pairing_removed,
+        }))
     }
     #[cfg(not(target_os = "macos"))]
     { let _ = (app,usb,board,enabled); Ok(serde_json::json!({"supported":false})) }
+}
+
+#[tauri::command]
+fn open_system_bluetooth_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        command_for_host("open")
+            .arg("x-apple.systempreferences:com.apple.BluetoothSettings")
+            .spawn()
+            .map_err(|e| format!("无法打开系统蓝牙设置：{e}"))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        command_for_host("explorer.exe")
+            .arg("ms-settings:bluetooth")
+            .spawn()
+            .map_err(|e| format!("无法打开系统蓝牙设置：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Err("当前系统暂不支持直接打开蓝牙设置".into())
+    }
+}
+
+pub(crate) fn assist_bluetooth_keyboard_after_config(
+    app: &tauri::AppHandle,
+    usb: &usb_serial::UsbSerialManager,
+    request: &serde_json::Value,
+    reply: &mut serde_json::Value,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let pair_action = request
+            .get("pairAction")
+            .or_else(|| request.pointer("/conditional/pairAction"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let explicit_enable = request.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+            || request.get("setEnabled").and_then(|v| v.as_bool()) == Some(true)
+            || request.pointer("/conditional/setEnabled").and_then(|v| v.as_bool()) == Some(true)
+            || matches!(pair_action, "open" | "data-on");
+        let explicit_disable = request.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+            || request.get("setEnabled").and_then(|v| v.as_bool()) == Some(false)
+            || request.pointer("/conditional/setEnabled").and_then(|v| v.as_bool()) == Some(false);
+        let connected = reply.get("connected").and_then(|v| v.as_bool()) == Some(true)
+            || reply.get("dataConnected").and_then(|v| v.as_bool()) == Some(true);
+        let waiting_keyboard = reply.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+            && !connected
+            && (reply.get("pairing").and_then(|v| v.as_bool()) == Some(true)
+                || reply.get("paired").and_then(|v| v.as_bool()) == Some(true));
+
+        if connected {
+            if let Some(link) = BLE_TRANSPORT.get() {
+                link.clear_pairing_removed();
+                link.stop_keyboard_assist();
+            }
+        } else if pair_action == "forget" {
+            if let Some(link) = BLE_TRANSPORT.get() {
+                link.clear_pairing_removed();
+                link.stop_keyboard_assist();
+            }
+        } else if explicit_disable {
+            if let Some(link) = BLE_TRANSPORT.get() {
+                link.stop_keyboard_assist();
+            }
+        } else if explicit_enable {
+            if BLE_TRANSPORT.get().is_none() {
+                start_ble_transport(app.clone(), usb.clone());
+            }
+            if let Some(link) = BLE_TRANSPORT.get() {
+                link.request_keyboard_assist(Duration::from_secs(35), true);
+            }
+        } else if waiting_keyboard {
+            if BLE_TRANSPORT.get().is_none() {
+                start_ble_transport(app.clone(), usb.clone());
+            }
+            if let Some(link) = BLE_TRANSPORT.get() {
+                link.request_keyboard_assist(Duration::from_secs(12), false);
+            }
+        }
+
+        let pairing_removed = BLE_TRANSPORT
+            .get()
+            .is_some_and(|t| t.status().pairing_removed)
+            && !connected;
+        if pairing_removed {
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("hostPairingRemoved".to_string(), serde_json::json!(true));
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, usb, request, reply);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -8892,6 +9206,13 @@ fn start_ble_transport(
     app_handle: tauri::AppHandle,
     usb_manager: usb_serial::UsbSerialManager,
 ) {
+    // Settings and keyboard-assist paths can both start the transport; a second
+    // instance would silently replace the USB manager's BLE backend.
+    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _init = INIT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if BLE_TRANSPORT.get().is_some() {
+        return;
+    }
     let emitter_line = app_handle.clone();
     let usb_line = usb_manager.clone();
     let emitter_ev = app_handle.clone();
@@ -8977,6 +9298,154 @@ async fn usb_device_volume(
 /// recovery hatch (when widget OTA leaves the device stuck on app) and a
 /// diagnostic tool (success implies file-write + renderer alive; failure
 /// implies the renderer layer is stuck).
+fn validate_bubble_opacity(opacity: u8) -> Result<u8, String> {
+    if !(40..=100).contains(&opacity) {
+        return Err("气泡透明度仅支持 40% 到 100% 之间的整数".to_string());
+    }
+    Ok(opacity)
+}
+
+#[tauri::command]
+async fn wasm_component_config_read(
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    widget_id: String,
+    slots: Vec<u8>,
+    expected_board_device_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if !component_extension::valid_id(&widget_id) {
+        return Err("组件 ID 无效".into());
+    }
+    let home = get_home_dir()?;
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut merged = wasm_config::load_local(&home, &widget_id);
+        let usb_status = manager.link_status();
+        let (device_synced, device_supported, transport) = if usb_status.connected {
+            if usb_status.capabilities["widgetWasmConfig"] == wasm_config::ENGINE {
+                match manager.get_wasm_config_slots(
+                    expected_board_device_id.as_deref(),
+                    &widget_id,
+                    &slots,
+                ) {
+                    Ok(live) => {
+                        for (k, v) in live {
+                            merged.insert(k, v);
+                        }
+                        (true, true, "usb")
+                    }
+                    Err(_) => (false, true, "usb"),
+                }
+            } else {
+                (false, false, "usb")
+            }
+        } else {
+            match lan_agent::get_wasm_config_slots(
+                expected_board_device_id.as_deref(),
+                &widget_id,
+                &slots,
+            ) {
+                Ok(live) => {
+                    for (k, v) in live {
+                        merged.insert(k, v);
+                    }
+                    (true, true, "wifi")
+                }
+                Err(err) if err.contains("固件暂不支持") => (false, false, "wifi"),
+                Err(_) => (false, false, "offline"),
+            }
+        };
+        Ok(serde_json::json!({
+            "slots": merged,
+            "deviceSynced": device_synced,
+            "deviceSupported": device_supported,
+            "transport": transport
+        }))
+    })
+    .await
+    .map_err(|_| "读取组件配置任务失败".to_string())?
+}
+
+#[tauri::command]
+async fn wasm_component_config_save(
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    widget_id: String,
+    slots: std::collections::BTreeMap<String, String>,
+    expected_board_device_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if !component_extension::valid_id(&widget_id) {
+        return Err("组件 ID 无效".into());
+    }
+    let _ = wasm_config::validate_slot_map(&slots)?;
+    let home = get_home_dir()?;
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        wasm_config::save_local(&home, &widget_id, &slots)?;
+        let usb_status = manager.link_status();
+        if usb_status.connected {
+            if usb_status.capabilities["widgetWasmConfig"] == wasm_config::ENGINE {
+                manager.set_wasm_config_slots(
+                    expected_board_device_id.as_deref(),
+                    &widget_id,
+                    &slots,
+                )?;
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "deviceSynced": true,
+                    "transport": "usb",
+                    "message": "已保存并实时同步到设备（USB）"
+                }));
+            }
+            return Ok(serde_json::json!({
+                "ok": true,
+                "deviceSynced": false,
+                "transport": "usb",
+                "message": "已保存到本机；当前设备固件暂不支持 PC 下发，升级固件后即可实时同步（设备端仍可独立设置）"
+            }));
+        }
+        match lan_agent::set_wasm_config_slots(
+            expected_board_device_id.as_deref(),
+            &widget_id,
+            &slots,
+        ) {
+            Ok(()) => Ok(serde_json::json!({
+                "ok": true,
+                "deviceSynced": true,
+                "transport": "wifi",
+                "message": "已保存并实时同步到设备（Wi-Fi）"
+            })),
+            Err(err) if err.contains("固件暂不支持") => Ok(serde_json::json!({
+                "ok": true,
+                "deviceSynced": false,
+                "transport": "wifi",
+                "message": "已保存到本机；当前设备固件暂不支持 PC 下发，升级固件后即可实时同步（设备端仍可独立设置）"
+            })),
+            Err(_) => Ok(serde_json::json!({
+                "ok": true,
+                "deviceSynced": false,
+                "transport": "offline",
+                "message": "已保存到本机，连接设备后点保存即可同步（设备端仍可独立运行）"
+            })),
+        }
+    })
+    .await
+    .map_err(|_| "保存组件配置任务失败".to_string())?
+}
+
+#[tauri::command]
+async fn usb_set_bubble_opacity(
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    opacity: u8,
+    expected_board_device_id: Option<String>,
+) -> Result<u8, String> {
+    let value = validate_bubble_opacity(opacity)?;
+    let manager = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.set_bubble_opacity(expected_board_device_id.as_deref(), value)
+    })
+    .await
+    .map_err(|_| "设置气泡透明度任务执行失败".to_string())?
+}
+
 #[tauri::command]
 async fn usb_set_screen_page(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
@@ -9097,6 +9566,7 @@ fn bluetooth_keyboard_payload(
 
 #[tauri::command]
 async fn usb_bluetooth_keyboard_config(
+    app_handle: tauri::AppHandle,
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
     board_device_id: String,
     connection_id: String,
@@ -9111,8 +9581,11 @@ async fn usb_bluetooth_keyboard_config(
         .ok_or_else(|| "无法确认设备连接".to_owned())?;
     let manager = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let request = payload.clone();
         let reply = manager.bluetooth_keyboard_config(&board_device_id, connection_id, payload)?;
-        verify_keyboard_update(reply, guarded)
+        let mut verified = verify_keyboard_update(reply, guarded)?;
+        assist_bluetooth_keyboard_after_config(&app_handle, &manager, &request, &mut verified);
+        Ok(verified)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -9333,7 +9806,7 @@ async fn run_usb_firmware_update(
     let rollback_directory = firmware_rollback::directory(&app_handle.path().app_data_dir().map_err(|e| e.to_string())?);
     tauri::async_runtime::spawn_blocking(move || {
         let _update = firmware_rollback::start_update()?;
-        let result = manager.update_firmware(
+        let mut result = manager.update_firmware(
             &firmware_path,
             &expected_board_device_id,
             expected_connection_id.as_deref(),
@@ -9366,8 +9839,7 @@ async fn run_usb_firmware_update(
         )?;
         if shared_font::supports(&result.version) {
             let _ = emitter.emit("usb-firmware-update-progress", serde_json::json!({"stage":"font","percent":100,"updateId":update_id}));
-            manager.ensure_bubble_font(&expected_board_device_id, &result.connection_id)
-                .map_err(|e| format!("固件已升级，气泡字库待同步。{e}"))?;
+            result.font_sync_pending = manager.ensure_bubble_font(&expected_board_device_id, &result.connection_id).is_err();
         }
         Ok(result)
     })
@@ -9383,6 +9855,9 @@ async fn usb_update_firmware(
     expected_board_device_id: String,
     expected_connection_id: Option<String>,
     update_id: Option<String>,
+    // Explicit user choice for boards whose firmware does not report
+    // hardwareBoardModel; never inferred by the client.
+    confirmed_board_model: Option<String>,
 ) -> Result<usb_serial::FirmwareUpdateResult, String> {
     let path = PathBuf::from(firmware_path.trim());
     if !path.is_file() {
@@ -9402,7 +9877,7 @@ async fn usb_update_firmware(
         path,
         expected_board_device_id,
         expected_connection_id,
-        None,
+        confirmed_board_model.filter(|value| !value.trim().is_empty()),
         update_id,
     )
     .await
@@ -9511,6 +9986,7 @@ fn prefer_device_builtin_for_follow(
     appearance_id == "builtin-terrier" && is_p4 && (!serial_connected || builtin_protected)
 }
 
+#[allow(dead_code)]
 fn builtin_terrier_has_audio_overrides(local_dir: &Path) -> Result<bool, String> {
     let path = local_dir.join("audio-overrides.json");
     match fs::read(&path) {
@@ -9673,11 +10149,10 @@ fn start_p4_ready_migration(app_handle: tauri::AppHandle) {
             if !appearance_dir.is_dir()
                 || entry.file_name().to_string_lossy() == "builtin-terrier"
                 || !appearance_dir.join("manifest.json").is_file()
-                || usb_serial::inspect_prepared_p4_appearance(&appearance_dir).is_ok()
             {
                 continue;
             }
-            if let Err(error) = usb_serial::prepare_p4_appearance(&appearance_dir, &app_local_data_dir)
+            if let Err(error) = usb_serial::prepare_p4_appearance_if_needed(&appearance_dir, &app_local_data_dir)
             {
                 eprintln!(
                     "[p4-ready] background migration failed source={}: {}",
@@ -9751,7 +10226,13 @@ async fn usb_sync_appearance(
     } else {
         None
     };
-    let native_usb_available = !is_ble && usb_serial::p4_native_usb_available();
+    let native_usb_available = if !status.connected && !is_ble {
+        tauri::async_runtime::spawn_blocking(usb_serial::p4_native_usb_available)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        false
+    };
     if !status.connected && !native_usb_available {
         return Err("设备未连接，请先通过 USB 或蓝牙连接设备".to_string());
     }
@@ -9811,48 +10292,54 @@ async fn usb_sync_appearance(
         &appearance_id, matches!(sync_runtime, UsbAppearanceSyncRuntime::EspP4),
         serial_connected, status.capabilities["appearance"]["builtinProtected"] == true,
     );
-    let appearance_dir = if protected_builtin {
-        clips_dir.clone()
-    } else if appearance_id == "builtin-terrier" {
-        let local_dir = app_local_data_dir
-            .join("custom-appearances")
-            .join("builtin-terrier");
-        match sync_runtime {
-            UsbAppearanceSyncRuntime::EspP4 => clips_dir.clone(),
-            UsbAppearanceSyncRuntime::Linux => {
-                ensure_builtin_terrier_source(&app_local_data_dir, &clips_dir, true)?
+    let builtin_protected = status.capabilities["appearance"]["builtinProtected"] == true;
+    let ble_appearance_chunks = status.capabilities["bleAppearanceChunks"] == true;
+    let system_cues_supported = status.capabilities["appearance"]["systemCues"] == true;
+    let preflight_data_dir = app_local_data_dir.clone();
+    let (appearance_dir, use_device_builtin) = tauri::async_runtime::spawn_blocking(move || -> Result<(PathBuf, bool), String> {
+        let appearance_dir = if protected_builtin {
+            clips_dir.clone()
+        } else if appearance_id == "builtin-terrier" {
+            match sync_runtime {
+                UsbAppearanceSyncRuntime::EspP4 => clips_dir.clone(),
+                UsbAppearanceSyncRuntime::Linux => {
+                    ensure_builtin_terrier_source(&preflight_data_dir, &clips_dir, true)?
+                }
             }
-        }
-    } else {
-        let dir = app_local_data_dir
-            .join("custom-appearances")
-            .join(&appearance_id);
-        if matches!(sync_runtime, UsbAppearanceSyncRuntime::Linux) {
-            ensure_default_appearance_audio_cues(&dir, &clips_dir)?;
-        }
-        dir
-    };
+        } else {
+            let dir = preflight_data_dir
+                .join("custom-appearances")
+                .join(&appearance_id);
+            if matches!(sync_runtime, UsbAppearanceSyncRuntime::Linux) {
+                ensure_default_appearance_audio_cues(&dir, &clips_dir)?;
+            }
+            dir
+        };
 
-    let use_device_builtin = appearance_id == "builtin-terrier"
-        && appearance_dir == clips_dir
-        && (!serial_connected || status.capabilities["appearance"]["builtinProtected"] == true);
-    if is_ble && !use_device_builtin && status.capabilities["bleAppearanceChunks"] != true {
-        return Err("当前固件不支持通过蓝牙同步形象资源，请使用 USB 连接或升级固件。".into());
-    }
-    match sync_runtime {
-        UsbAppearanceSyncRuntime::EspP4 => {
-            if !use_device_builtin { usb_serial::inspect_prepared_p4_appearance(&appearance_dir)?; }
-            if !use_device_builtin && usb_serial::prepared_p4_requires_system_cues(&appearance_dir)?
-                && serial_connected
-                && status.capabilities["appearance"]["systemCues"] != true {
-                return Err("此形象使用公共提示音，请先升级设备固件至 0.7.63 或更新版本。".into());
+        let use_device_builtin = appearance_id == "builtin-terrier"
+            && appearance_dir == clips_dir
+            && (!serial_connected || builtin_protected);
+        if is_ble && !use_device_builtin && !ble_appearance_chunks {
+            return Err("当前固件不支持通过蓝牙同步形象资源，请使用 USB 连接或升级固件。".into());
+        }
+        match sync_runtime {
+            UsbAppearanceSyncRuntime::EspP4 => {
+                if !use_device_builtin { usb_serial::inspect_prepared_p4_appearance(&appearance_dir)?; }
+                if !use_device_builtin && usb_serial::prepared_p4_requires_system_cues(&appearance_dir)?
+                    && serial_connected
+                    && !system_cues_supported {
+                    return Err("此形象使用公共提示音，请先升级设备固件至 0.7.63 或更新版本。".into());
+                }
             }
+            UsbAppearanceSyncRuntime::Linux if !appearance_dir.join("manifest.json").is_file() => {
+                return Err(format!("未找到形象素材: {}", appearance_dir.display()));
+            }
+            UsbAppearanceSyncRuntime::Linux => {}
         }
-        UsbAppearanceSyncRuntime::Linux if !appearance_dir.join("manifest.json").is_file() => {
-            return Err(format!("未找到形象素材: {}", appearance_dir.display()));
-        }
-        UsbAppearanceSyncRuntime::Linux => {}
-    }
+        Ok((appearance_dir, use_device_builtin))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
 
     usb_manager.begin_owned_appearance_sync(request_id)?;
     let mgr = usb_manager.inner().clone();
@@ -10831,34 +11318,38 @@ async fn resolve_builtin_clawpkg_path(
     app_handle: tauri::AppHandle,
     id: String,
 ) -> Result<String, String> {
-    let id = id.trim();
-    if !is_safe_builtin_clawpkg_id(id) {
+    let id = id.trim().to_string();
+    if !is_safe_builtin_clawpkg_id(&id) {
         return Err("内置组件 ID 非法".to_string());
     }
 
-    let candidates = builtin_clawpkg_candidates(&app_handle, id);
-    let attempted = candidates
-        .iter()
-        .map(|path| format!("  {}", path.display()))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let candidates = builtin_clawpkg_candidates(&app_handle, &id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let attempted = candidates
+            .iter()
+            .map(|path| format!("  {}", path.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
 
-    for candidate in candidates {
-        if !candidate.exists() {
-            continue;
+        for candidate in candidates {
+            if !candidate.exists() {
+                continue;
+            }
+            let validation = crate::clawpkg::validate_clawpkg_at_path(&candidate)?;
+            if validation.ok {
+                return Ok(candidate.to_string_lossy().to_string());
+            }
+            return Err(format!(
+                "内置组件 {} 校验失败: {}",
+                id,
+                validation.errors.join("; ")
+            ));
         }
-        let validation = crate::clawpkg::validate_clawpkg_at_path(&candidate)?;
-        if validation.ok {
-            return Ok(candidate.to_string_lossy().to_string());
-        }
-        return Err(format!(
-            "内置组件 {} 校验失败: {}",
-            id,
-            validation.errors.join("; ")
-        ));
-    }
 
-    Err(format!("找不到内置组件 {}；尝试过:\n{}", id, attempted))
+        Err(format!("找不到内置组件 {}；尝试过:\n{}", id, attempted))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -10876,7 +11367,13 @@ async fn install_clawpkg_over_usb(
 
     /* validate */
     let path = std::path::PathBuf::from(&input.clawpkg_path);
-    let validation = crate::clawpkg::validate_clawpkg_at_path(&path)?;
+    let validation_path = path.clone();
+    let (validation, is_dir) = tauri::async_runtime::spawn_blocking(move || {
+        let validation = crate::clawpkg::validate_clawpkg_at_path(&validation_path)?;
+        Ok::<_, String>((validation, validation_path.is_dir()))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     if !validation.ok {
         return Ok(InstallClawpkgResult {
             ok: false,
@@ -10890,7 +11387,7 @@ async fn install_clawpkg_over_usb(
         .clone()
         .ok_or_else(|| "manifest 缺失".to_string())?;
     manifest.sync_requirements.check_usb(&status.capabilities)?;
-    if !path.is_dir() && manifest.sync_requirements.requires_usb_capabilities() {
+    if !is_dir && manifest.sync_requirements.requires_usb_capabilities() {
         return Err("请先导入组件包，再从「我的组件」同步服务桥组件。".into());
     }
 
@@ -10914,7 +11411,7 @@ async fn install_clawpkg_over_usb(
       no state machine, no buttons functional). Kept for backward compat.
     The directory path is what the v2 skill emits and is what users will
     hit going forward. */
-    if path.is_dir() {
+    if is_dir {
         let mgr = usb_manager.inner().clone();
         let src = path.clone();
         let overrides = input.binding_overrides.clone();
@@ -10967,7 +11464,6 @@ async fn install_clawpkg_over_usb(
     let mut write_line =
         serde_json::to_string(&write_msg).map_err(|e| format!("serialize payload_write: {}", e))?;
     write_line.push('\n');
-    usb_manager.send_command(&write_line)?;
 
     let switch_msg = serde_json::json!({
         "v": 1,
@@ -10978,7 +11474,14 @@ async fn install_clawpkg_over_usb(
     let mut switch_line = serde_json::to_string(&switch_msg)
         .map_err(|e| format!("serialize screen switch: {}", e))?;
     switch_line.push('\n');
-    let _ = usb_manager.send_command(&switch_line);
+    let mgr = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        mgr.send_command(&write_line)?;
+        let _ = mgr.send_command(&switch_line);
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
 
     Ok(InstallClawpkgResult {
         ok: true,
@@ -11591,16 +12094,20 @@ async fn prepare_clawpkg_for_sync(
 ) -> Result<PreparedClawpkgForSyncResult, String> {
     let source = PathBuf::from(&input.path);
     let cache_root = component_sync_cache_root(&app_handle)?;
-    let snapshot_path = copy_clawpkg_sync_snapshot(&source, &cache_root)?;
-    let validation = crate::clawpkg::validate_clawpkg_at_path(&snapshot_path)?;
-    let manifest = validation
-        .manifest
-        .ok_or_else(|| "冻结后的组件包缺少 manifest".to_string())?;
-    Ok(PreparedClawpkgForSyncResult {
-        path: snapshot_path.display().to_string(),
-        id: manifest.id,
-        name: manifest.name,
+    tauri::async_runtime::spawn_blocking(move || {
+        let snapshot_path = copy_clawpkg_sync_snapshot(&source, &cache_root)?;
+        let validation = crate::clawpkg::validate_clawpkg_at_path(&snapshot_path)?;
+        let manifest = validation
+            .manifest
+            .ok_or_else(|| "冻结后的组件包缺少 manifest".to_string())?;
+        Ok(PreparedClawpkgForSyncResult {
+            path: snapshot_path.display().to_string(),
+            id: manifest.id,
+            name: manifest.name,
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -11609,18 +12116,27 @@ async fn release_clawpkg_sync_snapshot(
     input: ReleaseClawpkgSyncSnapshotInput,
 ) -> Result<bool, String> {
     let cache_root = component_sync_cache_root(&app_handle)?;
-    release_clawpkg_sync_snapshot_at_path(Path::new(&input.path), &cache_root)
+    let path = PathBuf::from(input.path);
+    tauri::async_runtime::spawn_blocking(move || {
+        release_clawpkg_sync_snapshot_at_path(&path, &cache_root)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn purge_clawpkg_sync_cache(app_handle: tauri::AppHandle) -> Result<bool, String> {
     let cache_root = component_sync_cache_root(&app_handle)?;
-    if !cache_root.exists() {
-        return Ok(false);
-    }
-    fs::remove_dir_all(&cache_root)
-        .map_err(|error| format!("清理组件同步缓存失败 {}: {}", cache_root.display(), error))?;
-    Ok(true)
+    tauri::async_runtime::spawn_blocking(move || {
+        if !cache_root.exists() {
+            return Ok(false);
+        }
+        fs::remove_dir_all(&cache_root)
+            .map_err(|error| format!("清理组件同步缓存失败 {}: {}", cache_root.display(), error))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Publish the fixed bundled stock widget, without importing personal watchlist settings.
@@ -11642,12 +12158,23 @@ async fn community_request(
     progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<serde_json::Value, String> {
     let home = get_home_dir()?;
+    let preview_cache_dir = webview
+        .app_handle()
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .map(|dir| dir.join(community::PREVIEW_CACHE_DIR_NAME));
     let channel = progress.map(|id| id.channel_on(webview));
     tauri::async_runtime::spawn_blocking(move || {
         let report = |received, total| {
             if let Some(channel) = &channel { let _ = channel.send((received, total)); }
         };
-        community::execute(&home, input, channel.as_ref().map(|_| &report as &dyn Fn(u64, Option<u64>)))
+        community::execute_with_cache(
+            &home,
+            preview_cache_dir.as_deref(),
+            input,
+            channel.as_ref().map(|_| &report as &dyn Fn(u64, Option<u64>)),
+        )
     })
         .await.map_err(|_| "社区操作未完成，请刷新核对结果".to_string())?
 }
@@ -11815,7 +12342,14 @@ fn normalize_agent_id(value: &str) -> Option<String> {
         "gemini" | "gemini-cli" => Some("gemini-cli".to_string()),
         "cursor" | "cursor-agent" | "cursor agent" => Some("cursor-agent".to_string()),
         id @ ("doubao-work" | "trae") => Some(id.to_string()),
+        "qianwen-work" | "qianwen" | "qwenwork" | "qwenworkcn" | "qwen-work" => {
+            Some("qianwen-work".to_string())
+        }
+        "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => Some("qoder".to_string()),
         "kiro" | "kiro-ide" | "kiro-cli" => Some("kiro".to_string()),
+        "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
+            Some("opencode".to_string())
+        }
         _ => {
             if normalized.is_empty() {
                 None
@@ -12250,12 +12784,58 @@ fn usb_source_allowed_by_follow(source: &str, selected_agent: &Option<String>) -
 fn score_usb_state(state: &str) -> i32 {
     match state {
         "error" => 60,
+        "waiting_user" => 55,
         "working" | "tool_running" | "thinking" => 50,
         "speaking" => 40,
-        "waiting_user" => 30,
         "done" => 15,
         "idle" | "sleeping" => 10,
         _ => 5,
+    }
+}
+
+fn score_usb_state_with_age(state: &str, ts_ms: u64, now_ms: u64) -> i32 {
+    let age_ms = if ts_ms > 0 { now_ms.saturating_sub(ts_ms) } else { 0 };
+    match state {
+        "error" if age_ms > 20_000 => 12,
+        "done" if age_ms > 15_000 => 10,
+        _ => score_usb_state(state),
+    }
+}
+
+fn usb_state_owner_process_alive(payload: &serde_json::Value, state: &str, ts_ms: u64, now_ms: u64) -> bool {
+    if !matches!(state, "working" | "tool_running" | "thinking" | "waiting_user") {
+        return true;
+    }
+    if ts_ms > 0 && now_ms.saturating_sub(ts_ms) < 5_000 {
+        return true;
+    }
+    if payload
+        .get("host")
+        .and_then(|v| v.as_str())
+        .is_some_and(|h| !h.trim().is_empty())
+    {
+        return true;
+    }
+    let pid = ["agentPid", "agent_pid", "sourcePid", "source_pid"]
+        .into_iter()
+        .find_map(|key| payload.get(key).and_then(|v| v.as_u64()))
+        .filter(|pid| *pid > 1 && *pid <= i32::MAX as u64);
+    let Some(pid) = pid else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error();
+        err == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -12270,6 +12850,7 @@ fn score_usb_source(source: &str) -> i32 {
         "claude-code" => 20,
         "cursor-agent" => 18,
         "kiro" => 16,
+        "opencode" => 14,
         "mimocode" => 15,
         "workbuddy" => 15,
         "openclaw" => 10,
@@ -12300,6 +12881,7 @@ fn first_non_empty_string_field(payload: &serde_json::Value, keys: &[&str]) -> O
         .map(|value| value.to_string())
 }
 
+#[allow(dead_code)]
 fn usb_source_display_name(source: &str) -> String {
     match source.trim().to_ascii_lowercase().as_str() {
         "codex" => "ChatGPT（Codex）".to_string(),
@@ -12313,8 +12895,13 @@ fn usb_source_display_name(source: &str) -> String {
         "antigravity" => "Antigravity".to_string(),
         "cursor" | "cursor-agent" | "cursor agent" => "Cursor".to_string(),
         "doubao-work" => "豆包工作".into(),
+        "qianwen-work" | "qianwen" | "qwenwork" | "qwenworkcn" | "qwen-work" => "千问办公".into(),
         "trae" => "TRAE".into(),
+        "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "Qoder".into(),
         "kiro" | "kiro-ide" | "kiro-cli" => "Kiro".to_string(),
+        "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
+            "OpenCode".to_string()
+        }
         other if !other.is_empty() => other.to_string(),
         _ => "桌宠".to_string(),
     }
@@ -12437,7 +13024,11 @@ fn pick_best_bridge_state(exclude_speaking:bool, allows:impl Fn(&str,&serde_json
             .get("tsMs")
             .and_then(|value| value.as_u64())
             .unwrap_or(0);
-        let current_state_score = score_usb_state(&state);
+        if !usb_state_owner_process_alive(&payload, &state, ts_ms, now_ms) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let current_state_score = score_usb_state_with_age(&state, ts_ms, now_ms);
         let current_source_score = score_usb_source(&source);
 
         let is_better = current_state_score > best_state_score
@@ -12675,6 +13266,7 @@ fn start_usb_host_heartbeat(usb_manager: usb_serial::UsbSerialManager) {
             thread::sleep(Duration::from_secs(2));
             retire_changed_device_voice_transport(&usb_manager);
             let status = usb_manager.link_status();
+            ble_transport::set_macos_app_nap_suppressed(status.connected || lan_agent::paired());
             let is_usb = status.transport == "usb";
             if status.connection_id != generation {
                 generation = status.connection_id;
@@ -12763,33 +13355,35 @@ fn start_usb_state_forwarder(usb_manager: usb_serial::UsbSerialManager) {
                     last_ssh_fallback_attempt_ms = 0;
                     last_connection_id.clear();
                 }
-                if let Some((source, payload)) = pick_best_usb_bridge_state(true, "")
-                    .or_else(|| pick_best_usb_bridge_state(false, ""))
-                {
-                    let signature = format!(
-                        "{}|{}",
-                        source,
-                        serde_json::to_string(&payload).unwrap_or_default()
-                    );
-                    let retry_due = now_ms.saturating_sub(last_ssh_fallback_attempt_ms)
-                        >= SSH_STATE_FALLBACK_RETRY_MS;
-                    if signature != last_ssh_fallback_signature || retry_due {
-                        last_ssh_fallback_signature = signature;
-                        last_ssh_fallback_attempt_ms = now_ms;
-                        match send_state_via_ssh_fallback(&source, &payload) {
-                            Ok(()) => {
-                                eprintln!(
-                                    "[state-forwarder] ssh fallback sent source={} -> {:?}",
-                                    source,
-                                    payload.get("state")
-                                );
-                            }
-                            Err(error) => {
-                                if now_ms.saturating_sub(last_ssh_fallback_error_ms)
-                                    > SSH_STATE_FALLBACK_ERROR_LOG_MS
-                                {
-                                    eprintln!("[state-forwarder] ssh fallback skipped: {}", error);
-                                    last_ssh_fallback_error_ms = now_ms;
+                if resolve_ssh_state_fallback_target().is_some() {
+                    if let Some((source, payload)) = pick_best_usb_bridge_state(true, "")
+                        .or_else(|| pick_best_usb_bridge_state(false, ""))
+                    {
+                        let signature = format!(
+                            "{}|{}",
+                            source,
+                            serde_json::to_string(&payload).unwrap_or_default()
+                        );
+                        let retry_due = now_ms.saturating_sub(last_ssh_fallback_attempt_ms)
+                            >= SSH_STATE_FALLBACK_RETRY_MS;
+                        if signature != last_ssh_fallback_signature || retry_due {
+                            last_ssh_fallback_signature = signature;
+                            last_ssh_fallback_attempt_ms = now_ms;
+                            match send_state_via_ssh_fallback(&source, &payload) {
+                                Ok(()) => {
+                                    eprintln!(
+                                        "[state-forwarder] ssh fallback sent source={} -> {:?}",
+                                        source,
+                                        payload.get("state")
+                                    );
+                                }
+                                Err(error) => {
+                                    if now_ms.saturating_sub(last_ssh_fallback_error_ms)
+                                        > SSH_STATE_FALLBACK_ERROR_LOG_MS
+                                    {
+                                        eprintln!("[state-forwarder] ssh fallback skipped: {}", error);
+                                        last_ssh_fallback_error_ms = now_ms;
+                                    }
                                 }
                             }
                         }
@@ -13244,6 +13838,11 @@ fn frontend_startup_ready(window: tauri::WebviewWindow, supervisor: tauri::State
     Ok(supervisor.ready(generation,&token))
 }
 
+#[tauri::command]
+fn set_keep_awake_mode(block_sleep: bool) -> Result<(), String> {
+    keep_awake::set_mode(block_sleep)
+}
+
 pub fn run() {
     #[cfg(target_os = "macos")]
     if !cfg!(feature = "composer-diagnostic") && !desktop_takeover_macos::prepare_launch() {
@@ -13310,6 +13909,10 @@ pub fn run() {
             if let Err(error) = sync_usb_desktop_device_id(&usb_for_auto) {
                 eprintln!("[usb-identity] desktop id unavailable: {error}");
             }
+            let disconnect_emitter = app.handle().clone();
+            usb_for_auto.set_disconnect_listener(Arc::new(move |board_id| {
+                notify_usb_board_disconnected(&disconnect_emitter, &board_id);
+            }));
             lan_agent::start(app.handle().clone(), usb_for_auto.clone());
             start_usb_host_heartbeat(usb_for_auto.clone());
             start_usb_state_forwarder(usb_for_auto.clone());
@@ -13504,6 +14107,7 @@ pub fn run() {
             dsh_pair_session,
             request_codex_accessibility_permission,
             set_p4_session_binding,
+            set_keep_awake_mode,
             dispatch_remote_cli_binding,
             load_bridge_profile,
             save_bridge_profile,
@@ -13545,6 +14149,9 @@ pub fn run() {
             usb_get_status,
             usb_device_volume,
             usb_set_screen_page,
+            usb_set_bubble_opacity,
+            wasm_component_config_read,
+            wasm_component_config_save,
             usb_activate_installed_widget,
             usb_get_background_programs,
             usb_start_background_program,
@@ -13565,6 +14172,7 @@ pub fn run() {
             frontend_startup_ready,
             usb_get_button_config,
             desktop_ble_setting,
+            open_system_bluetooth_settings,
             usb_bluetooth_keyboard_config,
             usb_reset_input_config,
             usb_reboot_device,
@@ -13669,6 +14277,7 @@ fn stop_background_runtimes_on_exit() {
     }
     devin_cloud::stop_polling();
     pc_fetch::host::shutdown();
+    keep_awake::stop_on_exit();
 
     #[cfg(windows)]
     {
@@ -13900,8 +14509,12 @@ fn selected_agent_to_channel_id(value: &str) -> String {
         "hermes" => "hermes".to_string(),
         "antigravity" => "antigravity".to_string(),
         "cursor-agent" => "cursor-agent".to_string(),
-        id @ ("doubao-work" | "trae") => id.to_string(),
+        id @ ("doubao-work" | "qianwen-work" | "trae") => id.to_string(),
+        "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "qoder".to_string(),
         "kiro" | "kiro-ide" | "kiro-cli" => "kiro".to_string(),
+        "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
+            "opencode".to_string()
+        }
         _ => DEFAULT_PET_CHANNEL_ID.to_string(),
     }
 }
@@ -13919,7 +14532,14 @@ fn normalize_pet_channel_id(value: String) -> String {
         "antigravity" => "antigravity".to_string(),
         "cursor" | "cursor-agent" | "cursor agent" => "cursor-agent".to_string(),
         id @ ("doubao-work" | "trae") => id.to_string(),
+        "qianwen-work" | "qianwen" | "qwenwork" | "qwenworkcn" | "qwen-work" => {
+            "qianwen-work".to_string()
+        }
+        "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "qoder".to_string(),
         "kiro" | "kiro-ide" | "kiro-cli" => "kiro".to_string(),
+        "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
+            "opencode".to_string()
+        }
         _ => DEFAULT_PET_CHANNEL_ID.to_string(),
     }
 }
@@ -14108,6 +14728,9 @@ fn resolve_node_path(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
     Err("未找到可用的 Node.js（安装包 bridge/runtime 或用户 PATH）。".to_string())
 }
 
+const VOICE_SERVICE_ALLOWED_CORS_ORIGINS: &str =
+    "tauri://localhost,http://tauri.localhost,https://tauri.localhost,http://localhost:1420,http://127.0.0.1:1420";
+
 fn write_voice_launch_script(
     script_path: &Path,
     log_path: &Path,
@@ -14118,7 +14741,7 @@ fn write_voice_launch_script(
     let env_exports = build_voice_agent_env_exports(profile);
     let node_modules = voice_assets.resource_root.join("node_modules");
     let script = format!(
-        "#!/bin/sh\nset -eu\nunset NODE_OPTIONS\nmkdir -p {logs_dir}\ncd {resource_root}\nexport NODE_PATH={node_modules}${{NODE_PATH:+:$NODE_PATH}}\nexport VOICE_SERVICE_HOST={host}\nexport VOICE_SERVICE_PORT={port}\nexport VOICE_SERVICE_CORS_ORIGINS='*'\n{env_exports}\nexec {node_path} {entry_path} >> {log_path} 2>&1\n",
+        "#!/bin/sh\nset -eu\nunset NODE_OPTIONS\nmkdir -p {logs_dir}\ncd {resource_root}\nexport NODE_PATH={node_modules}${{NODE_PATH:+:$NODE_PATH}}\nexport VOICE_SERVICE_HOST={host}\nexport VOICE_SERVICE_PORT={port}\nexport VOICE_SERVICE_CORS_ORIGINS={cors}\n{env_exports}\nexec {node_path} {entry_path} >> {log_path} 2>&1\n",
         logs_dir = shell_quote(
             log_path
                 .parent()
@@ -14129,6 +14752,7 @@ fn write_voice_launch_script(
         node_modules = shell_quote(node_modules.to_string_lossy().as_ref()),
         host = shell_quote(DEFAULT_VOICE_SERVICE_HOST),
         port = shell_quote(&DEFAULT_VOICE_SERVICE_PORT.to_string()),
+        cors = shell_quote(VOICE_SERVICE_ALLOWED_CORS_ORIGINS),
         env_exports = env_exports,
         node_path = shell_quote(node_path.to_string_lossy().as_ref()),
         entry_path = shell_quote(voice_assets.executable_path.to_string_lossy().as_ref()),
@@ -14570,7 +15194,7 @@ fn start_voice_service_direct(
     command.env("NODE_PATH", node_path_env);
     command.env("VOICE_SERVICE_HOST", DEFAULT_VOICE_SERVICE_HOST);
     command.env("VOICE_SERVICE_PORT", DEFAULT_VOICE_SERVICE_PORT.to_string());
-    command.env("VOICE_SERVICE_CORS_ORIGINS", "*");
+    command.env("VOICE_SERVICE_CORS_ORIGINS", VOICE_SERVICE_ALLOWED_CORS_ORIGINS);
     for (key, value) in build_voice_agent_env_pairs(profile) {
         command.env(key, value);
     }
@@ -15252,7 +15876,7 @@ fn probe_bridge_running(port: u16) -> bool {
     let mut buffer = [0u8; 4096];
     let mut response = String::new();
 
-    loop {
+    while response.len() < 8192 {
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
@@ -15340,7 +15964,7 @@ fn probe_voice_service_running(port: u16) -> bool {
 
     let mut buffer = [0u8; 2048];
     let mut response = String::new();
-    loop {
+    while response.len() < 8192 {
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
@@ -15707,6 +16331,35 @@ mod tests {
     }
 
     #[test]
+    fn bubble_opacity_validation_enforces_firmware_bounds() {
+        for invalid in [0u8, 10, 39, 101, 255] {
+            assert!(validate_bubble_opacity(invalid).is_err());
+        }
+        for valid in [40u8, 55, 70, 85, 100] {
+            assert_eq!(validate_bubble_opacity(valid).unwrap(), valid);
+        }
+    }
+
+    #[test]
+    fn opencode_channel_stays_state_only_and_is_registered() {
+        assert_eq!(normalize_agent_id("OpenCode").as_deref(), Some("opencode"));
+        assert_eq!(normalize_agent_id("open-code").as_deref(), Some("opencode"));
+        assert_eq!(normalize_agent_id("opencode-cli").as_deref(), Some("opencode"));
+        assert_eq!(selected_agent_to_channel_id("opencode"), "opencode");
+        assert_eq!(normalize_pet_channel_id("OpenCode".into()), "opencode");
+        assert_eq!(usb_source_display_name("opencode"), "OpenCode");
+        assert_eq!(usb_state_source_from_file_stem("opencode--session-abc"), "opencode");
+        assert!(KNOWN_USB_STATE_SOURCES.contains(&"opencode"));
+        assert!(!agent_uses_visible_composer("opencode"));
+        for macos in [false, true] {
+            assert!(device_voice_platform_block_reason("opencode", macos).is_some());
+        }
+        let detected = detect_opencode();
+        assert_eq!(detected.id, "opencode");
+        assert_eq!(detected.label, "OpenCode");
+    }
+
+    #[test]
     fn cursor_agent_uses_the_hook_id_and_cli_inject_path() {
         assert_eq!(normalize_agent_id("Cursor").as_deref(), Some("cursor-agent"));
         assert_eq!(normalize_agent_id("cursor-agent").as_deref(), Some("cursor-agent"));
@@ -15799,6 +16452,32 @@ mod tests {
         assert!(!should_locate_desktop_session(true, "deepseek-harness"));
         assert!(device_voice_platform_block_reason("deepseek-harness", false).is_none());
         assert!(device_voice_platform_block_reason("deepseek-harness", true).is_none());
+    }
+
+    #[test]
+    fn qianwen_work_channel_uses_current_visible_composer_and_aliases() {
+        assert_eq!(normalize_agent_id("qianwen-work").as_deref(), Some("qianwen-work"));
+        assert_eq!(normalize_agent_id("QwenWorkCN").as_deref(), Some("qianwen-work"));
+        assert_eq!(normalize_agent_id("qwen-work").as_deref(), Some("qianwen-work"));
+        assert_eq!(selected_agent_to_channel_id("qianwen-work"), "qianwen-work");
+        assert_eq!(normalize_pet_channel_id("QwenWorkCN".into()), "qianwen-work");
+        assert_eq!(usb_source_display_name("qianwen-work"), "千问办公");
+        assert_eq!(visible_composer_agent_label("qianwen-work"), "千问办公");
+        assert!(KNOWN_USB_STATE_SOURCES.contains(&"qianwen-work"));
+        assert!(agent_uses_visible_composer("qianwen-work"));
+        assert!(!agent_streams_voice_draft("qianwen-work"));
+        assert!(should_use_current_visible_session(false, false, "qianwen-work"));
+        assert!(!should_locate_desktop_session(true, "qianwen-work"));
+        assert!(!device_voice_bound_target_is_addressable(false, &P4SessionBinding {
+            agent_id: "qianwen-work".into(), session_id: "id".into(), session_title: "title".into(),
+            session_title_unique: true, ..P4SessionBinding::default()
+        }));
+        assert!(device_voice_platform_block_reason("qianwen-work", false).is_none());
+        assert!(device_voice_platform_block_reason("qianwen-work", true).is_none());
+        let detected = detect_desktop_work_agent("qianwen-work", "千问办公", &["QwenWorkCN", "QwenWork"]);
+        assert_eq!(detected.id, "qianwen-work");
+        assert_eq!(detected.label, "千问办公");
+        assert!(!detected.can_sync_hook);
     }
 
     #[test]
@@ -16148,6 +16827,29 @@ mod tests {
         assert!(!voice_needs_current_composer(&target, false, false, true));
         assert!(voice_needs_current_composer(&target, true, true, true));
         assert!(voice_needs_current_composer(&target, true, false, false));
+
+        let claude = P4SessionBinding {
+            agent_id: "claude-code".into(), session_id: "device-card".into(), ..Default::default()
+        };
+        assert!(!voice_needs_current_composer(&claude, true, false, true));
+        assert!(!voice_needs_current_composer(&claude, false, false, true));
+
+        for agent in [
+            "workbuddy", "devin", "deepseek-harness", "antigravity",
+            "doubao-work", "qianwen-work", "trae", "qoder",
+        ] {
+            let desktop = P4SessionBinding {
+                agent_id: agent.into(), session_id: "device-card".into(), ..Default::default()
+            };
+            assert!(
+                voice_needs_current_composer(&desktop, true, false, true),
+                "{agent} must use current visible composer over Wi-Fi even when cards exist",
+            );
+            assert!(
+                voice_needs_current_composer(&desktop, false, false, true),
+                "{agent} must wake current visible composer over Wi-Fi even when cards exist",
+            );
+        }
     }
 
     #[test]
@@ -17226,10 +17928,28 @@ mod tests {
                 "kiro".to_string(),
                 "mimocode".to_string(),
                 "openclaw".to_string(),
+                "opencode".to_string(),
+                "qianwen-work".to_string(),
+                "qoder".to_string(),
                 "trae".to_string(),
                 "workbuddy".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn qoder_routing_labels_and_composer_capabilities_are_consistent() {
+        assert!(agent_uses_visible_composer("qoder"));
+        assert!(!agent_streams_voice_draft("qoder"));
+        assert_eq!(device_voice_platform_block_reason("qoder", true), None);
+        assert_eq!(device_voice_platform_block_reason("qoder", false), None);
+        assert_eq!(visible_composer_agent_label("qoder"), "Qoder");
+        assert!(should_use_current_visible_session(false, false, "qoder"));
+        assert_eq!(normalize_agent_id("qoder-cn").as_deref(), Some("qoder"));
+        assert_eq!(normalize_agent_id("Qoder CN").as_deref(), Some("qoder"));
+        assert_eq!(usb_source_display_name("qoder"), "Qoder");
+        assert_eq!(selected_agent_to_channel_id("qoder"), "qoder");
+        assert_eq!(normalize_pet_channel_id("qoder-cn".to_string()), "qoder");
     }
 
     #[test]
@@ -17632,6 +18352,18 @@ mod tests {
 
         assert_eq!(read_live_managed_pid(&pid_path), None);
         assert!(!pid_path.exists());
+    }
+
+    #[test]
+    fn build_windows_wlan_profile_xml_escapes_xml_and_encodes_hex_ssid() {
+        let xml = build_windows_wlan_profile_xml("Cafe & <WiFi>", "p@ss<1>&\"2\"'3'").unwrap();
+        assert!(xml.contains("<name>Cafe &amp; &lt;WiFi&gt;</name>"));
+        assert!(xml.contains("<hex>436166652026203C576946693E</hex>"));
+        assert!(xml.contains("<keyMaterial>p@ss&lt;1&gt;&amp;&quot;2&quot;&apos;3&apos;</keyMaterial>"));
+        assert!(build_windows_wlan_profile_xml("", "secret").is_err());
+        assert!(build_windows_wlan_profile_xml(&"a".repeat(33), "secret").is_err());
+        assert!(build_windows_wlan_profile_xml("bad\nssid", "secret").is_err());
+        assert!(build_windows_wlan_profile_xml("Cafe", "bad\0pass").is_err());
     }
 }
 

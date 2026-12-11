@@ -42,6 +42,7 @@ pub fn validate(runtime: &Value) -> Result<(), String> {
     if rules(runtime).iter().any(|r| r.get("notify").is_some_and(|v| v != true)) { return Err(bad()); }
     Ok(())
 }
+#[allow(dead_code)]
 pub fn require_capability(runtime: &Value, capabilities: &Value) -> Result<(), String> {
     if declared(runtime) && capabilities[CAPABILITY] != ENGINE { return Err("需要组件通知能力 p4-notify-v1，请先升级固件；未安装不兼容资源".into()); }
     Ok(())
@@ -59,6 +60,7 @@ impl Limiter {
 }
 fn limiter() -> &'static Mutex<Limiter> { static L: OnceLock<Mutex<Limiter>> = OnceLock::new(); L.get_or_init(Default::default) }
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
+#[allow(dead_code)]
 pub struct Delivery { pub toast: bool, pub device: Result<(), String> }
 /// Post one notification from a PC service or a device event: toast for the client,
 /// `widget/notify` to a device that advertises the capability. Rate limited per component.

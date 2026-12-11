@@ -1,9 +1,3 @@
-<#
- [Input] Pet Manager installation directory supplied by the Windows installer.
- [Output] Stops only Pet Manager executables rooted in that exact directory and
-          fails when an owned release file remains locked.
- [Pos] Shared pre-install/pre-uninstall runtime cleanup for Windows packages.
-#>
 param(
     [Parameter(Mandatory = $true)]
     [string]$InstallDir

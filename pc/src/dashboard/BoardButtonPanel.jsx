@@ -1,12 +1,4 @@
-/**
- * [Input] Connected runtime plus persisted button actions/values, OTA state, and update/apply callbacks.
- * [Output] Runtime-aware hardware-control workspace with the device map above
- *          physical-order SVG control cards, inline button/joystick gesture editors,
- *          repeatable actions across gestures, per-gesture Code Agent prompts,
- *          multi-trigger voice-input row hints, current-key usage instructions, and USB sync feedback.
- * [Pos] component node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import React, { useState } from "react";
 import { UploadCloud, Mic, Usb } from "lucide-react";
@@ -20,7 +12,15 @@ import {
 } from "../DeviceDashboard.jsx";
 import Button from "../shell/Button";
 import P4BoardInputMap, { ControlGlyph } from "./P4BoardInputMap.jsx";
-import { decodeBluetoothShortcut } from "../lib/bluetooth-shortcut.js";
+import {
+  BLUETOOTH_SHORTCUT_KEYS,
+  BLUETOOTH_SHORTCUT_MODIFIERS,
+  DEFAULT_CUSTOM_VOICE_SHORTCUT,
+  decodeBluetoothShortcut,
+  encodeBluetoothShortcut,
+  formatBluetoothShortcut,
+  isDangerousVoiceShortcutChord,
+} from "../lib/bluetooth-shortcut.js";
 import { buildUsageHelp, friendlyControlLabel } from "../lib/usage-help.js";
 
 const CONTROL_GROUP_META = {
@@ -112,12 +112,14 @@ export default function BoardButtonPanel({
   systemSettingsSupported = false,
   doublePressSupported = false,
   voiceKeySupported = false,
+  voiceKeyCustomSupported = false,
   selectedTrigger,
   onVoiceConfigChange,
   onAdoptDeviceButtons,
   onApplyVoiceConfig,
 }) {
   const [hoveredButtonId, setHoveredButton] = useState("");
+  const [blockedShortcutRow, setBlockedShortcutRow] = useState("");
   const triggerId = selectedTrigger?.id || DEFAULT_VOICE_CONFIG.trigger;
   const controlRows = buttonControlRowsForRuntime(runtime)
     .filter(row => doublePressSupported || !row.event.endsWith(".double_press"));
@@ -378,16 +380,97 @@ export default function BoardButtonPanel({
                             </Button>
                           </div>
                         )}
-                        {currentActionId === "voice_key_forward" && (
-                          <label className="board-button-control-field__prompt">
-                            <span>电脑语音快捷键</span>
-                            <select className="ui-control" value={(VOICE_KEY_PRESETS.some(preset => preset.id === buttonValues[row.id]) || decodeBluetoothShortcut(buttonValues[row.id])) ? buttonValues[row.id] : defaultVoiceKeyPreset()}
-                              onChange={event => onButtonValueChange(row, event.target.value)}>
-                              {decodeBluetoothShortcut(buttonValues[row.id]) && <option value={buttonValues[row.id]}>旧版自定义组合键</option>}
-                              {VOICE_KEY_PRESETS.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
-                            </select>
-                          </label>
-                        )}
+                        {currentActionId === "voice_key_forward" && (() => {
+                          const savedValue = buttonValues[row.id];
+                          const presetMatch = VOICE_KEY_PRESETS.some(preset => preset.id === savedValue);
+                          const decodedCustom = decodeBluetoothShortcut(savedValue);
+                          const selectValue = presetMatch
+                            ? savedValue
+                            : decodedCustom
+                              ? "__custom__"
+                              : defaultVoiceKeyPreset();
+                          const applyCustomChord = (nextMask, nextUsage) => {
+                            if (!nextMask || !nextUsage) return;
+                            if (isDangerousVoiceShortcutChord(nextMask, nextUsage)) {
+                              setBlockedShortcutRow(row.id);
+                              return;
+                            }
+                            const encoded = encodeBluetoothShortcut(nextMask, nextUsage);
+                            if (!encoded) return;
+                            setBlockedShortcutRow("");
+                            onButtonValueChange(row, encoded);
+                          };
+                          return (
+                            <div className="board-button-control-field__prompt">
+                              <label>
+                                <span>电脑语音快捷键</span>
+                                <select
+                                  className="ui-control"
+                                  value={selectValue}
+                                  onChange={event => {
+                                    setBlockedShortcutRow("");
+                                    const nextVal = event.target.value;
+                                    if (nextVal === "__custom__") {
+                                      onButtonValueChange(row, decodedCustom ? savedValue : DEFAULT_CUSTOM_VOICE_SHORTCUT);
+                                    } else {
+                                      onButtonValueChange(row, nextVal);
+                                    }
+                                  }}
+                                >
+                                  {VOICE_KEY_PRESETS.map(preset => (
+                                    <option key={preset.id} value={preset.id}>{preset.label}</option>
+                                  ))}
+                                  {(voiceKeyCustomSupported || decodedCustom) && (
+                                    <option value="__custom__">
+                                      {decodedCustom
+                                        ? `自定义组合键（${formatBluetoothShortcut(savedValue)}）`
+                                        : "自定义组合键…"}
+                                    </option>
+                                  )}
+                                </select>
+                              </label>
+                              {voiceKeyCustomSupported && decodedCustom && (
+                                <fieldset className="bluetooth-shortcut-chord voice-shortcut-editor">
+                                  <legend>自定义组合键（至少 1 个修饰键 + 1 个主键）</legend>
+                                  <div className="bluetooth-shortcut-chord__modifiers">
+                                    {BLUETOOTH_SHORTCUT_MODIFIERS.map(modifier => (
+                                      <label key={modifier.mask}>
+                                        <input
+                                          type="checkbox"
+                                          checked={Boolean(decodedCustom.mask & modifier.mask)}
+                                          onChange={() => {
+                                            const nextMask = decodedCustom.mask ^ modifier.mask;
+                                            if (!nextMask) return;
+                                            applyCustomChord(nextMask, decodedCustom.usage);
+                                          }}
+                                        />
+                                        {modifier.label}
+                                      </label>
+                                    ))}
+                                  </div>
+                                  <label>
+                                    <span>主键</span>
+                                    <select
+                                      className="ui-control"
+                                      aria-label={`${row.label} 自定义组合键主键`}
+                                      value={decodedCustom.usage}
+                                      onChange={event => applyCustomChord(decodedCustom.mask, Number(event.target.value))}
+                                    >
+                                      {BLUETOOTH_SHORTCUT_KEYS.map(key => (
+                                        <option key={key.usage} value={key.usage}>{key.label}</option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                  {blockedShortcutRow === row.id && (
+                                    <small className="voice-shortcut-editor__warn" role="alert">
+                                      为避免误触退出或系统中断，已屏蔽 Cmd+Q、Alt+F4、Ctrl+Alt+Del、Cmd+Option+Esc。
+                                    </small>
+                                  )}
+                                </fieldset>
+                              )}
+                            </div>
+                          );
+                        })()}
                         {currentActionId === "agent_prompt" && (
                           <label className="board-button-control-field__prompt" htmlFor={promptId}>
                             <span>

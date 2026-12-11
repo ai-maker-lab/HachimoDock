@@ -1,9 +1,4 @@
-/*
- * [Input] Serial port names/baud rates plus verified connection metadata.
- * [Output] Paired reader/writer handles (overlapped on Windows), retry-safe opens, and owned live connection state.
- * [Pos] OS handle and connection-ownership boundary beneath usb_serial.rs.
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 use super::SerialMessage;
 use serde_json::Value;

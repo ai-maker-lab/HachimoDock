@@ -17,9 +17,9 @@ def build(source,out):
  pieces=[function(text,n) for n in names]
  a=text.index('typedef struct {\n  char manifest[PET_P4_ASSET_MANIFEST_MAX]');b=text.index('} asset_activation_snapshot_t;',a)+len('} asset_activation_snapshot_t;')
  x=text.index('typedef struct {\n  bool asset_transfer,raw_receiving,appearance_owner,file_open,slot_pending;');z=text.index('} appearance_io_observation_t;',x)+len('} appearance_io_observation_t;')
- entry=function(text,'pet_p4_handle_line_with_reply');entry=entry[:entry.index('  root = cJSON_ParseWithOpts')].replace('pet_p4_handle_line_with_reply','entry_probe',1)
+ entry=function(text,'pet_p4_handle_line_with_reply');entry=entry[:entry.index('  if (!strncmp(topic, "state/", 6)')].replace('pet_p4_handle_line_with_reply','entry_probe',1)
  tag='  } else if (strcmp(topic, "control/screen-page") == 0) {';a1=text.index(tag)+len(tag);b1=text.index('  } else if (strcmp(topic, "stats/update")',a1)
- entry+='  root=cJSON_ParseWithOpts(line,NULL,true);payload=cJSON_GetObjectItemCaseSensitive(root,"payload");topic=json_string(root,"topic");\n  if(!strcmp(topic,"control/screen-page")){'+text[a1:b1]+'  }\n  cJSON_Delete(root);return true;\n}\n'
+ entry+='  if(!strcmp(topic,"control/screen-page")){'+text[a1:b1]+'  }\n  cJSON_Delete(root);return true;\n}\n'
  main=source.with_name('pet_p4_main.c').read_text();start='    /* Retired ordinary native JSON must not reach debug/trace/state dispatch. */'
  guard=main[main.index(start):main.index('#if PET_P4_QUERY_REPLY_TRACE\n    uint64_t query_begin',main.index(start))] if start in main else ''
  native=source.with_name('pet_p4_usb_native.c').read_text();frame=function(native,'handle_complete_frame');frame=frame[:frame.index('  if(kind==PET_P4_NATIVE_KIND_COMMIT)')]+'}\n'

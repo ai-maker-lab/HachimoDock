@@ -88,6 +88,7 @@ const DEFAULT_COMM_EDITOR_HINTS = [
 
 let _hasWmic = null;
 let _windowsProcessSnapshot = null;
+let _unixProcessSnapshot = null;
 
 function hasWmic() {
   if (_hasWmic !== null) return _hasWmic;
@@ -176,18 +177,47 @@ function readProcessInfo(pid, isWin) {
     return { name, parentPid, commandPath: "" };
   }
 
-  const ppidOut = execSync(`ps -o ppid= -p ${pid}`, {
+  const snapshot = loadUnixProcessSnapshot();
+  const entry = snapshot.get(pid);
+  if (entry) {
+    return { name: entry.name, parentPid: entry.parentPid, commandPath: entry.commandPath };
+  }
+  const out = execSync(`ps -o ppid=,comm= -p ${pid}`, {
     encoding: "utf8",
     timeout: 1000,
   }).trim();
-  const commOut = execSync(`ps -o comm= -p ${pid}`, {
-    encoding: "utf8",
-    timeout: 1000,
-  }).trim();
+  const match = out.match(/^(\d+)\s+(.+)$/);
+  if (!match) return null;
+  const parentPid = parseInt(match[1], 10);
+  const commOut = match[2].trim();
   const name = path.basename(commOut).toLowerCase();
-  const parentPid = parseInt(ppidOut, 10);
   if (!name || Number.isNaN(parentPid)) return null;
   return { name, parentPid, commandPath: commOut };
+}
+
+function loadUnixProcessSnapshot() {
+  if (_unixProcessSnapshot) return _unixProcessSnapshot;
+  const snapshot = new Map();
+  try {
+    const out = execSync("ps -A -o pid=,ppid=,comm=", {
+      encoding: "utf8",
+      timeout: 1000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    for (const rawLine of out.split(/\r?\n/)) {
+      const match = rawLine.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+      if (!match) continue;
+      const pid = parseInt(match[1], 10);
+      const parentPid = parseInt(match[2], 10);
+      const commandPath = match[3].trim();
+      const name = path.basename(commandPath).toLowerCase();
+      if (!Number.isNaN(pid) && !Number.isNaN(parentPid) && name) {
+        snapshot.set(pid, { pid, parentPid, name, commandPath });
+      }
+    }
+  } catch {}
+  _unixProcessSnapshot = snapshot;
+  return snapshot;
 }
 
 function readProcessCommandLine(pid, isWin) {
@@ -209,6 +239,8 @@ function readProcessCommandLine(pid, isWin) {
 }
 
 function resolveStableProcessContext(options = {}) {
+  _windowsProcessSnapshot = null;
+  _unixProcessSnapshot = null;
   const platform = options.platform || process.platform;
   const isWin = platform === "win32";
   const basePlatform = platform === "linux" ? "linux" : (isWin ? "win32" : "darwin");

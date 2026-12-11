@@ -291,17 +291,22 @@ function postStateToRunningServer(body, options, callback) {
  * @param {Function} [options.accessSync]
  * @param {string} [options.execPath]
  * @param {boolean} [options.isElectron]
- * @returns {string|null} absolute path, "node" (Windows), or null (detection failed)
+ * @returns {string|null} absolute path, or null (detection failed)
  */
 function resolveNodeBin(options = {}) {
   const platform = options.platform || process.platform;
 
-  // Windows: bare `node` works fine (PATH is inherited properly)
-  if (platform === "win32") return "node";
-
   const isElectron = options.isElectron !== undefined
     ? options.isElectron
     : !!process.versions.electron;
+
+  // Windows: Pet Manager runs the bridge with its bundled node.exe, and users
+  // may have no global Node on PATH, so embed that absolute path. Inside
+  // Electron there is no reliable node.exe to point at; return null so callers
+  // keep an existing absolute path before falling back to bare "node".
+  if (platform === "win32") {
+    return isElectron ? null : (options.execPath || process.execPath);
+  }
 
   // Non-Electron Node.js: process.execPath IS the node binary
   if (!isElectron) {
@@ -354,6 +359,18 @@ function resolveNodeBin(options = {}) {
   return null;
 }
 
+/**
+ * True for absolute node paths worth preserving from an existing hook config:
+ * POSIX (/usr/local/bin/node), Windows drive (C:\...\node.exe, C:/...) and
+ * UNC (\\server\share\node.exe, //server/share/node.exe) paths.
+ */
+function isAbsoluteNodeBinPath(value) {
+  if (typeof value !== "string" || !value) return false;
+  return value.startsWith("/")
+    || /^[A-Za-z]:[\\/]/.test(value)
+    || /^\\\\[^\\/]+[\\/]/.test(value);
+}
+
 module.exports = {
   CLAWD_SERVER_HEADER,
   CLAWD_SERVER_ID,
@@ -371,6 +388,7 @@ module.exports = {
   readHostPrefix,
   readRuntimePort,
   resolveNodeBin,
+  isAbsoluteNodeBinPath,
   splitPortCandidates,
   postStateToPort,
   writeRuntimeConfig,

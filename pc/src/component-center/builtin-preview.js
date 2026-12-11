@@ -29,6 +29,7 @@ export function latestBuiltinPreview(component){
     }:null,
     coverDataUrl:covers[`${root}/pc/cover.png`]||null,
     pcApplication:applications[`${root}/pc/application.json`]||null,
+    wasmConfig:runtime.wasmConfig||null,
     pcExtension:extensions[`${root}/pc/extension.json`]||null,
     name:manifest.name,version:manifest.version,kind:manifest.kind,goal:manifest.description,
     runtimeEngine:runtime.engine,gameType:runtime.game?.type||'',scene:runtime.scene||null,

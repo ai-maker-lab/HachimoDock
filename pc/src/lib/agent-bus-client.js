@@ -1,9 +1,4 @@
-/**
- * [Input] Local Agent Bus HTTP endpoints plus an optional caller AbortSignal.
- * [Output] Bounded status, Session snapshot, and ordered Session-event requests.
- * [Pos] Transport-only Agent Bus client shared by dashboard orchestration hooks.
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import { invoke } from "@tauri-apps/api/core";
 

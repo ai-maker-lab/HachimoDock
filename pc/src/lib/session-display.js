@@ -1,9 +1,4 @@
-/**
- * [Input] Ordered Agent lifecycle events plus periodic snapshots.
- * [Output] Explicit-transition active/terminal device-card visibility that tolerates incomplete snapshots and collapses duplicate ids by the title/content actually rendered on-device.
- * [Pos] shared dashboard configuration helper in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 export const DEVICE_SESSION_TERMINAL_HOLD_MS = 60_000;
 export const DEVICE_SESSION_SNAPSHOT_MISSING_GRACE_MS = 15_000;

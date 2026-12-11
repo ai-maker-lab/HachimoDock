@@ -572,6 +572,7 @@ pub(crate) async fn repair_component_thumbnail(
         match expected_boot_id {
             None => usb.repair_center_thumb(&expected_board_device_id,&id,&files),
             Some(boot) => {
+                let _foreground = super::widget_data::foreground()?;
                 let require_lan=||super::require_no_usb(&usb);
                 require_lan()?;
                 let (peer,status)=read_with_recovery(query_status,"设备不可达，封面未发送")?;
@@ -623,6 +624,7 @@ pub(crate) async fn lan_component_install(
 ) -> Result<serde_json::Value, String> {
     let usb = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _foreground = super::widget_data::foreground()?;
         let require_lan = || super::require_no_usb(&usb);
         require_lan()?;
         let package = Package::read(Path::new(&path))?;
@@ -647,7 +649,12 @@ pub(crate) async fn lan_component_install(
         }
         let files = package.files_for_device(&status, &binding_overrides.unwrap_or_default(), center_title.as_ref())?;
         let boot = &status.boot_id;
-        let result = serde_json::json!({"ok": true, "manifest": {"name": package.name}});
+        let bytes: usize = files.iter().map(|(_, data)| data.len()).sum();
+        let result = serde_json::json!({
+            "ok": true,
+            "manifest": {"name": package.name},
+            "transferredBytes": bytes,
+        });
         if expected_installed_version.is_some() && (!status.component_bundle || !status.panel_control) {
             return Err("当前固件未开放 Wi-Fi 组件更新。".into());
         }
@@ -661,7 +668,11 @@ pub(crate) async fn lan_component_install(
         let body = legacy_body(&id, boot, &files)?;
         require_lan()?;
         install_legacy(&peer, &id, &body)?;
-        Ok(result)
+        Ok(serde_json::json!({
+            "ok": true,
+            "manifest": {"name": package.name},
+            "transferredBytes": body.len(),
+        }))
     })
     .await
     .map_err(|_| "无线安装任务未完成，请查看设备组件列表。")?

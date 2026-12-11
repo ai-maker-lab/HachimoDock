@@ -1,0 +1,236 @@
+// Read the current chat state on QwenWorkCN's accessibility surface.
+ObjC.import('AppKit');
+ObjC.import('ApplicationServices');
+ObjC.bindFunction('AXUIElementCopyAttributeValue', ['int', ['id', 'id', 'id*']]);
+ObjC.bindFunction('AXUIElementSetAttributeValue', ['int', ['id', 'id', 'id']]);
+ObjC.bindFunction('AXUIElementCreateApplication', ['id', ['int']]);
+
+const BUNDLE_IDS = ['cn.qwenwork.desktop.mac', 'ai.qwenwork.desktop.mac'];
+const STOP_LABELS = ['停止生成', '停止', '停止执行', 'stop generating', 'stop', 'stop execution'];
+const SUBMITTING_LABELS = ['正在提交', '正在停止', 'submitting', 'stopping'];
+const SEND_LABELS = ['发送消息', '傳送訊息', 'メッセージを送信', '发送', 'send message', 'send'];
+const ALLOW_LABELS = ['允许一次', '允许本次', '始终允许', '批准计划', '确认执行', 'allow once', 'always allow', 'approve', 'approve plan'];
+const DENY_LABELS = ['拒绝', 'deny', 'reject'];
+const CONFIRM_TEXTS = ['需要你的确认', '等待确认计划', 'waiting for permission response', 'waiting for askuser answer'];
+const THINKING_TEXTS = ['正在准备', '正在理解需求', '正在思考', '仍在思考中，请稍候', '正在处理…', '正在处理...', '思考中', 'thinking', 'working on it…', 'working on it...'];
+const IGNORE_ACTION_TEXTS = ['复制', 'copy', '重新生成', 'regenerate', '赞', '踩', '分享', 'share', '编辑', 'edit'];
+const GENERIC_TITLES = ['千问办公', 'qwenworkcn', 'qwenwork', '新任务', 'new task', ''];
+
+function attr(node, key) {
+  const ref = Ref();
+  return $.AXUIElementCopyAttributeValue(node, $(key), ref) === 0 ? ref[0] : null;
+}
+function word(node, key) {
+  const value = attr(node, key);
+  return value ? String(ObjC.unwrap(value)) : '';
+}
+function classes(node) {
+  return ObjC.deepUnwrap(attr(node, 'AXDOMClassList') || $([]));
+}
+function children(node) {
+  const values = attr(node, 'AXChildren');
+  const result = [];
+  if (values) for (let i = 0; i < Math.min(values.count, 96); i++) result.push(values.objectAtIndex(i));
+  return result;
+}
+function find(root, predicate, limit) {
+  const queue = [root];
+  for (let i = 0; i < queue.length && i < limit; i++) {
+    const node = queue[i];
+    if (predicate(node)) return node;
+    queue.push(...children(node));
+  }
+  return null;
+}
+function buttonLabels(node) {
+  return [word(node, 'AXDescription'), word(node, 'AXTitle')]
+    .map(v => v.trim().toLowerCase())
+    .filter(Boolean);
+}
+function fnv1aHex(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+function cleanWindowTitle(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const stripped = trimmed
+    .replace(/\s*[-—–]\s*(千问办公|QwenWorkCN|QwenWork)\s*$/i, '')
+    .trim();
+  return GENERIC_TITLES.includes(stripped.toLowerCase()) ? '' : stripped.slice(0, 120);
+}
+function extractTexts(root, limit) {
+  const texts = [];
+  const queue = [root];
+  for (let i = 0; i < queue.length && i < limit; i++) {
+    const node = queue[i];
+    const role = word(node, 'AXRole');
+    if (role === 'AXButton') continue;
+    if (role === 'AXStaticText') {
+      const value = word(node, 'AXValue').trim();
+      if (value && !IGNORE_ACTION_TEXTS.includes(value.toLowerCase())) {
+        texts.push(value.slice(0, 240));
+        if (texts.join(' ').length >= 240) break;
+      }
+      continue;
+    }
+    queue.push(...children(node));
+  }
+  return texts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+function standardWindow(app) {
+  for (const key of ['AXFocusedWindow', 'AXMainWindow']) {
+    const win = attr(app, key);
+    if (win && word(win, 'AXSubrole') === 'AXStandardWindow') return win;
+  }
+  const windows = attr(app, 'AXWindows');
+  if (windows) {
+    for (let i = 0; i < Math.min(Number(windows.count), 16); i++) {
+      const win = windows.objectAtIndex(i);
+      if (word(win, 'AXSubrole') === 'AXStandardWindow') return win;
+    }
+  }
+  return null;
+}
+function runningQwenWorkApp() {
+  for (const bundleId of BUNDLE_IDS) {
+    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundleId);
+    if (Number(apps.count) === 1) return apps.objectAtIndex(0);
+    if (Number(apps.count) > 1) return null;
+  }
+  return null;
+}
+function anyQwenWorkRunning() {
+  for (const bundleId of BUNDLE_IDS) {
+    if (Number($.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundleId).count) > 0) return true;
+  }
+  return false;
+}
+function run() {
+  const running = runningQwenWorkApp();
+  if (!running) return anyQwenWorkRunning() ? JSON.stringify({ appRunning: true }) : 'null';
+  const pid = Number(running.processIdentifier);
+  // App is running but no chat is readable: report it so the monitor can
+  // distinguish "chat closed" from "app exited".
+  const closed = () => JSON.stringify({ appRunning: true, pid });
+  const app = $.AXUIElementCreateApplication(running.processIdentifier);
+  // Electron/Chromium QwenWorkCN requires AXEnhancedUserInterface to materialize
+  // the AXWebArea DOM tree. Pass $(true) rather than $.kCFBooleanTrue in JXA.
+  $.AXUIElementSetAttributeValue(app, $('AXManualAccessibility'), $(true));
+  $.AXUIElementSetAttributeValue(app, $('AXEnhancedUserInterface'), $(true));
+  let window = standardWindow(app);
+  if (!window) return closed();
+  let web = find(window, n => word(n, 'AXRole') === 'AXWebArea', 80);
+  if (!web) {
+    delay(0.15);
+    window = standardWindow(app);
+    web = window && find(window, n => word(n, 'AXRole') === 'AXWebArea', 80);
+  }
+  if (!web) return closed();
+
+  let composer = null;
+  let hasStopButton = false;
+  let hasSubmittingButton = false;
+  let hasSendButton = false;
+  let hasAllowButton = false;
+  let hasDenyButton = false;
+  let confirmText = '';
+  let statusText = '';
+  let lastAssistant = null;
+  let lastAssistantOrder = -1;
+  let lastUser = null;
+  let lastUserOrder = -1;
+  let order = 0;
+
+  const queue = [web];
+  for (let i = 0; i < queue.length && i < 2600; i++) {
+    const node = queue[i];
+    const cls = classes(node);
+    const role = word(node, 'AXRole');
+
+    if (!composer && cls.includes('group/composer')) {
+      composer = node;
+    }
+    if (cls.includes('@container/assistant-message') || (cls.includes('qw-im-message') && !cls.includes('qw-im-message-own'))) {
+      lastAssistant = node;
+      lastAssistantOrder = order++;
+    } else if (cls.includes('qw-im-message-own') || (cls.includes('justify-end') && cls.includes('max-w-[752px]'))) {
+      lastUser = node;
+      lastUserOrder = order++;
+    }
+
+    if (role === 'AXButton') {
+      const labels = buttonLabels(node);
+      if (labels.some(l => ALLOW_LABELS.includes(l))) hasAllowButton = true;
+      if (labels.some(l => DENY_LABELS.includes(l))) hasDenyButton = true;
+    } else if (role === 'AXStaticText') {
+      const text = word(node, 'AXValue').trim();
+      const lower = text.toLowerCase();
+      if (text && CONFIRM_TEXTS.some(t => lower.includes(t))) {
+        confirmText = text.slice(0, 240);
+      } else if (text && THINKING_TEXTS.includes(lower)) {
+        statusText = text.slice(0, 240);
+      }
+    }
+
+    queue.push(...children(node));
+  }
+
+  if (composer) {
+    const cQueue = [composer];
+    for (let i = 0; i < cQueue.length && i < 200; i++) {
+      const node = cQueue[i];
+      if (word(node, 'AXRole') === 'AXButton') {
+        const labels = buttonLabels(node);
+        if (labels.some(l => STOP_LABELS.includes(l))) hasStopButton = true;
+        if (labels.some(l => SUBMITTING_LABELS.includes(l))) hasSubmittingButton = true;
+        if (labels.some(l => SEND_LABELS.includes(l))) hasSendButton = true;
+      }
+      cQueue.push(...children(node));
+    }
+  }
+
+  const sessionTitle = cleanWindowTitle(word(window, 'AXTitle'));
+  const sessionId = sessionTitle ? `qw_${fnv1aHex(sessionTitle)}` : 'qianwen-work-active';
+  const assistantText = lastAssistant ? extractTexts(lastAssistant, 180) : '';
+  const userText = lastUser ? extractTexts(lastUser, 120) : '';
+  const userAfterAssistant = lastUserOrder > lastAssistantOrder;
+  const isGenerating = hasStopButton || hasSubmittingButton;
+  const waitingUser = (hasAllowButton && hasDenyButton) || (Boolean(confirmText) && (hasAllowButton || isGenerating || hasSendButton));
+  const pureThinking = Boolean(assistantText) && THINKING_TEXTS.includes(assistantText.toLowerCase());
+
+  let state = '';
+  let content = '';
+  if (waitingUser) {
+    state = 'waiting_user';
+    content = confirmText || assistantText || '等待确认';
+  } else if (isGenerating) {
+    if (lastAssistant && !userAfterAssistant && assistantText && !pureThinking) {
+      state = 'speaking';
+      content = assistantText;
+    } else {
+      state = 'working';
+      content = statusText || userText || assistantText || '';
+    }
+  } else if (hasSendButton && lastAssistant) {
+    state = 'done';
+    content = assistantText;
+  } else if (hasSendButton) {
+    state = 'idle';
+    content = '';
+  } else {
+    return closed();
+  }
+
+  return JSON.stringify({
+    sessionId,
+    sessionTitle: sessionTitle || undefined,
+    state,
+    content,
+    pid,
+  });
+}

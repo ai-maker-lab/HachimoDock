@@ -163,7 +163,7 @@ def smoke(runtime,buttons):
         node=shutil.which('node')
         if not node:return {'ok':False,'errors':['Component programs require the shared native Node.js verification']}
         try:
-            result=subprocess.run([node,str(Path(__file__).with_name('component-program-host.mjs'))],input=json.dumps({'runtime':runtime,'buttons':buttons}),text=True,capture_output=True,timeout=30)
+            result=subprocess.run([node,str(Path(__file__).with_name('component-program-host.mjs'))],input=json.dumps({'runtime':runtime,'buttons':buttons}),text=True,encoding='utf-8',capture_output=True,timeout=30)
             return json.loads(result.stdout) if result.returncode==0 else {'ok':False,'errors':['Shared native component program verification failed; no services were called']}
         except (ValueError,subprocess.TimeoutExpired):
             return {'ok':False,'errors':['Shared native component program verification unavailable; no services were called']}
@@ -172,7 +172,7 @@ def smoke(runtime,buttons):
         from pathlib import Path
         node=shutil.which('node')
         if not node:return {'ok':False,'errors':['Mixed form requires Node.js shared native verification']}
-        result=subprocess.run([node,str(Path(__file__).with_name('form-v2-host.mjs'))],input=json.dumps({'mode':'smoke','runtime':runtime,'buttons':buttons}),text=True,capture_output=True,timeout=30)
+        result=subprocess.run([node,str(Path(__file__).with_name('form-v2-host.mjs'))],input=json.dumps({'mode':'smoke','runtime':runtime,'buttons':buttons}),text=True,encoding='utf-8',capture_output=True,timeout=30)
         return json.loads(result.stdout) if result.returncode==0 else {'ok':False,'errors':['Shared native form verification failed; no services were called']}
     if runtime.get('host') and not runtime.get('ownership'):
         actions={b['action'] for b in buttons}

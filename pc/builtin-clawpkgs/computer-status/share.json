@@ -1,5 +1,6 @@
 {
   "title": "电脑状态",
   "description": "两页查看本机资源占用与采样峰值，断连后保留最后一次采样并标记过期。",
-  "summary": "首页查看 CPU、内存、收发速率与开机时长。翻页查看可用内存、交换空间与本次采样的 CPU 峰值。运行 Pet Manager，通过 USB 或受信 Wi-Fi 同步。"
+  "summary": "首页查看 CPU、内存、收发速率与开机时长。翻页查看可用内存、交换空间与本次采样的 CPU 峰值。运行 Pet Manager，通过 USB 或受信 Wi-Fi 同步。",
+  "category": "效率工具"
 }

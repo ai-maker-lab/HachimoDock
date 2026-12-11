@@ -1,9 +1,4 @@
-/**
- * [Input] Read ToastStack.jsx source + invoke useToast in a runtime check.
- * [Output] Static + runtime Node coverage that ToastProvider exposes useToast with push/dismiss, queues multiple toasts, auto-dismisses after ttl, and ToastStack renders from context.
- * [Pos] test node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

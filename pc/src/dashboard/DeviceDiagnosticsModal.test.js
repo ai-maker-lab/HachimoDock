@@ -1,10 +1,4 @@
-/**
- * [Input] DeviceDiagnosticsModal.jsx and shared styles.
- * [Output] Static coverage for ACK-gated diagnostics, crash/reset metrics,
- *          explicit confirmations, and asset-preserving recovery copy.
- * [Pos] test node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

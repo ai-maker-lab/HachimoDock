@@ -411,70 +411,214 @@ pub(crate) async fn component_python_request(
     .map_err(|_| "Python 授权服务暂不可用")?
 }
 
+const SAFE_INT_LIMIT: f64 = 9_007_199_254_740_991.0;
+
+fn normalize_python_output(v: &mut Value) {
+    match v {
+        Value::Number(num) => {
+            if num.as_i64().is_none() {
+                if let Some(f) = num.as_f64() {
+                    if f.is_finite() && f.fract() == 0.0 && (-SAFE_INT_LIMIT..=SAFE_INT_LIMIT).contains(&f) {
+                        *v = json!(f as i64);
+                    }
+                }
+            }
+        }
+        Value::String(s) => {
+            if s.chars().any(|c| matches!(c, '\r' | '\n' | '\t')) {
+                let cleaned = s
+                    .replace("\r\n", " ")
+                    .chars()
+                    .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+                    .collect::<String>();
+                *s = cleaned;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_python_output(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                normalize_python_output(val);
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
+}
+
+struct WarmRunner {
+    resources: PathBuf,
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+}
+
+impl WarmRunner {
+    fn spawn(resources: &Path) -> Result<Self, String> {
+        let node = resources
+            .join("bridge/runtime")
+            .join(if cfg!(windows) { "node.exe" } else { "node" });
+        let runner = resources.join("skills/petui/runtime/python/runner.mjs");
+        let mut command = Command::new(node);
+        command
+            .arg("--max-old-space-size=48")
+            .arg(runner)
+            .arg("--daemon")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let mut child = command.spawn().map_err(|_| "未找到随包 Python 运行时")?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("petui-python-rx".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                let mut reader = std::io::BufReader::new(stdout);
+                loop {
+                    let mut line = Vec::new();
+                    match (&mut reader)
+                        .take((MAX_OUTPUT + 256) as u64)
+                        .read_until(b'\n', &mut line)
+                    {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|_| ERROR)?;
+        Ok(Self {
+            resources: resources.to_path_buf(),
+            child,
+            stdin,
+            lines: rx,
+        })
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static WARM_RUNNER: OnceLock<Mutex<Option<WarmRunner>>> = OnceLock::new();
+
+fn parse_warm_runner_envelope(raw_line: &[u8]) -> Result<Value, String> {
+    if raw_line.len() > MAX_OUTPUT + 128 || !raw_line.ends_with(b"\n") {
+        return Err(ERROR.into());
+    }
+    serde_json::from_slice(raw_line).map_err(|_| ERROR.into())
+}
+
 pub(crate) fn run(
     resources: &Path,
     code: &str,
     input: Value,
     cancelled: impl Fn() -> bool,
 ) -> Result<Value, String> {
-    let node =
-        resources
-            .join("bridge/runtime")
-            .join(if cfg!(windows) { "node.exe" } else { "node" });
-    let runner = resources.join("skills/petui/runtime/python/runner.mjs");
-    let request = serde_json::to_vec(&json!({"source":code,"input":input})).map_err(|_| ERROR)?;
+    let mut request = serde_json::to_vec(&json!({"source":code,"input":input})).map_err(|_| ERROR)?;
     if request.len() > 112 * 1024 || cancelled() {
         return Err(ERROR.into());
     }
+    request.push(b'\n');
 
-    let mut command = Command::new(node);
-    command
-        .arg("--max-old-space-size=48")
-        .arg(runner)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.spawn().map_err(|_| "未找到随包 Python 运行时")?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let writer = thread::spawn(move || stdin.write_all(&request));
-    let reader = thread::spawn(move || {
-        let mut output = Vec::new();
-        stdout
-            .take((MAX_OUTPUT + 1) as u64)
-            .read_to_end(&mut output)
-            .map(|_| output)
+    let slot = WARM_RUNNER.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().map_err(|_| ERROR)?;
+    let needs_spawn = guard.as_mut().map_or(true, |w| {
+        w.resources != resources || !matches!(w.child.try_wait(), Ok(None))
     });
-    let completed = loop {
-        if cancelled() || Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break false;
+    if needs_spawn {
+        if let Some(mut old) = guard.take() {
+            old.kill();
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
+        *guard = Some(WarmRunner::spawn(resources)?);
+    }
+    let daemon = guard.as_mut().expect("warm runner initialized");
+    if daemon.stdin.write_all(&request).and_then(|_| daemon.stdin.flush()).is_err() {
+        if let Some(mut broken) = guard.take() {
+            broken.kill();
+        }
+        *guard = Some(WarmRunner::spawn(resources)?);
+        let retry = guard.as_mut().expect("warm runner respawned");
+        if retry
+            .stdin
+            .write_all(&request)
+            .and_then(|_| retry.stdin.flush())
+            .is_err()
+        {
+            if let Some(mut broken) = guard.take() {
+                broken.kill();
             }
+            return Err(ERROR.into());
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let raw_line = loop {
+        if cancelled() || Instant::now() >= deadline {
+            if let Some(mut hung) = guard.take() {
+                hung.kill();
+            }
+            return Err(ERROR.into());
+        }
+        let daemon = guard.as_ref().expect("warm runner active");
+        match daemon.lines.recv_timeout(Duration::from_millis(20)) {
+            Ok(Ok(line)) => break line,
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(mut dead) = guard.take() {
+                    dead.kill();
+                }
+                return Err(ERROR.into());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
         }
     };
-    let written = matches!(writer.join(), Ok(Ok(())));
-    let output = reader.join().map_err(|_| ERROR)?.map_err(|_| ERROR)?;
-    if !completed || !written || cancelled() || output.len() > MAX_OUTPUT {
+
+    let envelope = match parse_warm_runner_envelope(&raw_line) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            if let Some(mut desynced) = guard.take() {
+                desynced.kill();
+            }
+            return Err(error);
+        }
+    };
+    if cancelled() {
         return Err(ERROR.into());
     }
-    let value: Value = serde_json::from_slice(&output).map_err(|_| ERROR)?;
-    if !value.is_object() || !crate::component_expr::bounded(&value) {
+    if envelope.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(ERROR.into());
+    }
+    let mut value = envelope.get("data").cloned().unwrap_or(Value::Null);
+    if !value.is_object() {
+        return Err("Python 插件返回值必须为 JSON 对象".into());
+    }
+    normalize_python_output(&mut value);
+    let encoded_len = serde_json::to_vec(&value).map(|b| b.len()).unwrap_or(usize::MAX);
+    if encoded_len > MAX_OUTPUT {
+        return Err(ERROR.into());
+    }
+    if !crate::component_expr::bounded(&value) {
+        if let Some(detail) = crate::component_expr::describe_unbounded(&value) {
+            return Err(format!("Python 插件输出超出类型或限额（{detail}）"));
+        }
         return Err(ERROR.into());
     }
     Ok(value)
@@ -488,6 +632,7 @@ struct Job {
     code: String,
     input: Input,
     file: Option<SelectedFile>,
+    prefetched: Option<Value>,
 }
 struct Cache {
     owner: ResourceOwner,
@@ -520,7 +665,10 @@ fn execute(job: &Job) -> Result<Value, String> {
     if cancelled() {
         return Err(ERROR.into());
     }
-    let data = match &job.input {
+    let data = if let Some(ready) = job.prefetched.clone() {
+        ready
+    } else {
+        match &job.input {
         Input::None => Value::Null,
         Input::TextFile => {
             static READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -559,8 +707,77 @@ fn execute(job: &Job) -> Result<Value, String> {
                 .cloned()
                 .ok_or("响应中缺少所声明的 JSON 字段")?
         }
+        }
     };
     run(&paths()?.resources, &job.code, data, cancelled)
+}
+
+async fn resolve_input_async(
+    input: Input,
+    file: Option<SelectedFile>,
+    owner: ResourceOwner,
+    cancelled_flag: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let is_cancelled = || {
+        Instant::now() >= deadline
+            || cancelled_flag.load(Ordering::Acquire)
+            || !owner.is_current()
+    };
+    if is_cancelled() {
+        return Err(ERROR.into());
+    }
+    match input {
+        Input::None => Ok(Value::Null),
+        Input::TextFile => {
+            static READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let file = file.ok_or("请先选择只读文件")?;
+            let task_owner = owner.clone();
+            let stop = cancelled_flag.clone();
+            wait_input(
+                async move {
+                    let slot = READ.acquire().await.map_err(|_| "文件读取繁忙")?;
+                    tokio::task::spawn_blocking(move || {
+                        let _slot = slot;
+                        if !task_owner.is_current()
+                            || stop.load(Ordering::Acquire)
+                            || Instant::now() >= deadline
+                        {
+                            return Err(ERROR.into());
+                        }
+                        read_text(&file)
+                    })
+                    .await
+                    .map_err(|_| "文件读取失败")?
+                },
+                is_cancelled,
+            )
+            .await
+        }
+        Input::HttpsJson {
+            endpoint,
+            hosts,
+            pointer,
+        } => {
+            let permit = Arc::new(owner.acquire(Resource::PublicNetwork)?);
+            let stop = cancelled_flag.clone();
+            let check = move || {
+                if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(ERROR.into());
+                }
+                permit.ensure_current()
+            };
+            let response = wait_input(
+                crate::media_network::python_json(&endpoint, &hosts, 32 * 1024, check),
+                is_cancelled,
+            )
+            .await?;
+            response
+                .pointer(&pointer)
+                .cloned()
+                .ok_or("响应中缺少所声明的 JSON 字段".into())
+        }
+    }
 }
 
 fn pool() -> &'static Pool {
@@ -676,22 +893,83 @@ pub(crate) fn snapshot(id: &str, spec: Spec, refresh: bool) -> (Value, &'static 
             .last_run
             .is_none_or(|last| last.elapsed().as_secs() >= delay)
     {
-        let job = Job {
-            deadline: Instant::now() + Duration::from_secs(18),
-            id: id.into(),
-            owner: owner.clone(),
-            cancelled: entry.cancelled.clone(),
-            code: program.code,
-            input: spec.input,
-            file: grant.file,
-        };
-        entry.status = if pool.jobs.try_send(job).is_ok() {
-            entry.owner = owner;
-            entry.last_run = Some(Instant::now());
-            "preparing"
+        let deadline = Instant::now() + Duration::from_secs(18);
+        let job_id: String = id.into();
+        let job_cancelled = entry.cancelled.clone();
+        let job_code = program.code;
+        let job_input = spec.input;
+        let job_file = grant.file;
+        if matches!(job_input, Input::None) {
+            let job = Job {
+                deadline,
+                id: job_id,
+                owner: owner.clone(),
+                cancelled: job_cancelled,
+                code: job_code,
+                input: job_input,
+                file: job_file,
+                prefetched: Some(Value::Null),
+            };
+            entry.status = if pool.jobs.try_send(job).is_ok() {
+                entry.owner = owner;
+                entry.last_run = Some(Instant::now());
+                "preparing"
+            } else {
+                "busy"
+            };
         } else {
-            "busy"
-        };
+            entry.owner = owner.clone();
+            entry.last_run = Some(Instant::now());
+            entry.status = "preparing";
+            let jobs_tx = pool.jobs.clone();
+            let cache_ref = pool.cache.clone();
+            tauri::async_runtime::spawn(async move {
+                match resolve_input_async(
+                    job_input.clone(),
+                    job_file,
+                    owner.clone(),
+                    job_cancelled.clone(),
+                    deadline,
+                )
+                .await
+                {
+                    Ok(prefetched) => {
+                        let job = Job {
+                            deadline,
+                            id: job_id.clone(),
+                            owner: owner.clone(),
+                            cancelled: job_cancelled.clone(),
+                            code: job_code,
+                            input: job_input,
+                            file: None,
+                            prefetched: Some(prefetched),
+                        };
+                        if jobs_tx.try_send(job).is_err() {
+                            let mut cache = cache_ref.lock().unwrap();
+                            if let Some(e) = cache
+                                .get_mut(&job_id)
+                                .filter(|e| Arc::ptr_eq(&e.cancelled, &job_cancelled))
+                            {
+                                e.status = "busy";
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let mut cache = cache_ref.lock().unwrap();
+                        if let Some(e) = cache
+                            .get_mut(&job_id)
+                            .filter(|e| Arc::ptr_eq(&e.cancelled, &job_cancelled))
+                        {
+                            e.value = Value::Null;
+                            e.status = if owner.is_current() { "error" } else { "idle" };
+                            if !owner.is_current() {
+                                e.last_run = None;
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
     (entry.value.clone(), entry.status)
 }
@@ -705,7 +983,7 @@ mod tests {
         let job = Job {
             deadline: Instant::now(), id: "expired".into(), owner: ResourceOwner::fresh(),
             cancelled: Arc::new(AtomicBool::new(false)), code: String::new(),
-            input: Input::TextFile, file: None,
+            input: Input::TextFile, file: None, prefetched: None,
         };
         assert_eq!(execute(&job), Err(ERROR.into()));
     }
@@ -789,5 +1067,70 @@ mod tests {
         assert!(load_grant(&paths, "sample", &program).is_some());
         program.fingerprint = "updated".into();
         assert!(load_grant(&paths, "sample", &program).is_none());
+    }
+
+    #[test]
+    fn warm_runner_envelope_rejects_oversized_unterminated_and_malformed_lines() {
+        let valid = b"{\"ok\":true,\"data\":{\"v\":1}}\n";
+        assert_eq!(parse_warm_runner_envelope(valid).unwrap()["ok"], true);
+        assert!(parse_warm_runner_envelope(b"{\"ok\":true,\"data\":{\"v\":1}}").is_err());
+        assert!(parse_warm_runner_envelope(b"not-json\n").is_err());
+        let mut oversized = vec![b' '; MAX_OUTPUT + 129];
+        oversized.push(b'\n');
+        assert!(parse_warm_runner_envelope(&oversized).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_runner_kills_daemon_on_oversized_or_malformed_stdout_without_leaking_tail() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node_path = dir.path().join("bridge/runtime/node");
+        fs::create_dir_all(node_path.parent().unwrap()).unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             pad=\"{}\"\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"source\":\"oversized\"'*)\n\
+                   printf '{{\"ok\":true,\"data\":{{\"p\":\"%s\"}}}}{{\"ok\":true,\"data\":{{\"stale\":1}}}}\\n' \"$pad\"\n\
+                   ;;\n\
+                 *'\"source\":\"malformed\"'*)\n\
+                   printf 'not-valid-json\\n{{\"ok\":true,\"data\":{{\"stale\":2}}}}\\n'\n\
+                   ;;\n\
+                 *)\n\
+                   printf '{{\"ok\":true,\"data\":{{\"fresh\":1}}}}\\n'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            "x".repeat(MAX_OUTPUT + 512)
+        );
+        fs::write(&node_path, script).unwrap();
+        let mut perms = fs::metadata(&node_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&node_path, perms).unwrap();
+
+        let oversized_err = run(dir.path(), "oversized", Value::Null, || false);
+        assert!(oversized_err.is_err());
+        assert!(WARM_RUNNER.get().unwrap().lock().unwrap().is_none());
+
+        let after_oversized = run(dir.path(), "ok", Value::Null, || false).unwrap();
+        assert_eq!(after_oversized, json!({"fresh": 1}));
+
+        let malformed_err = run(dir.path(), "malformed", Value::Null, || false);
+        assert!(malformed_err.is_err());
+        assert!(WARM_RUNNER.get().unwrap().lock().unwrap().is_none());
+
+        let after_malformed = run(dir.path(), "ok", Value::Null, || false).unwrap();
+        assert_eq!(after_malformed, json!({"fresh": 1}));
+
+        if let Some(slot) = WARM_RUNNER.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(mut runner) = guard.take() {
+                    runner.kill();
+                }
+            }
+        }
     }
 }

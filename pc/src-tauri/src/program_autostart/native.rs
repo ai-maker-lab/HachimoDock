@@ -53,9 +53,23 @@ pub(crate) fn configure(directory:&Path,home:PathBuf,usb:UsbSerialManager)->Prog
         NOTES_WORKER.store(true,Ordering::Release);
         loop{
             crate::component_notes::drain_control();
-            let event=match receiver.recv_timeout(std::time::Duration::from_millis(25)){
-                Ok(event)=>event,Err(mpsc::RecvTimeoutError::Timeout)=>continue,
-                Err(mpsc::RecvTimeoutError::Disconnected)=>{NOTES_WORKER.store(false,Ordering::Release);break;}
+            let event = if crate::component_notes::has_pending_control() {
+                match receiver.recv_timeout(std::time::Duration::from_millis(25)) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        NOTES_WORKER.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            } else {
+                match receiver.recv() {
+                    Ok(event) => event,
+                    Err(mpsc::RecvError) => {
+                        NOTES_WORKER.store(false, Ordering::Release);
+                        break;
+                    }
+                }
             };
             if matches!(event,Event::NotesControl){continue;}
             let Some(service)=weak.upgrade() else{continue;};
@@ -96,6 +110,7 @@ pub(crate) fn connected_status(status:&UsbConnectionStatus,generation:u64) {
     // disables admission rather than discarding a switch-away-and-back event.
     invalidate();*last=Some(key);enqueue(Event::Connected(status.board_device_id.clone(),generation,hint));
 }
+#[allow(dead_code)]
 pub(crate) fn preempt(usb:&UsbSerialManager) {
     if RUNTIME.get().is_none(){return;}
     invalidate();

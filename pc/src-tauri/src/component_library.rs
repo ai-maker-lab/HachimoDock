@@ -1,11 +1,4 @@
-/*
- * [Input] Content-addressed petui publications plus ~/.claw-pet legacy draft roots.
- * [Output] Content-addressed formal local component library with one-time lossless
- *          legacy migration, atomic staging/publish, latest-version discovery,
- *          strict deletion guards, bounded ZIP extraction, and scene/sprite preview metadata.
- * [Pos] Local component-library ownership node in pc/src-tauri/src
- * [Sync] If this file changes, update pc/.folder.md.
- */
+
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -64,6 +57,8 @@ pub struct ComponentLibraryEntry {
     pub app_runtime: Option<serde_json::Value>,
     pub input_policy: Option<serde_json::Value>,
     pub pc_application: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wasm_config: Option<serde_json::Value>,
     pub instrument_source: Option<String>,
     pub scene_engine: Option<String>,
     pub game_preset: Option<String>,
@@ -676,6 +671,11 @@ fn entry_from_directory(path: &Path) -> Result<ComponentLibraryEntry, String> {
         app_runtime: if validation.ok {runtime.as_ref().filter(|v|v["surface"]["engine"]=="p4-app-surface-v1").cloned()}else{None},
         input_policy: if validation.ok {runtime.as_ref().and_then(|v|v.get("input")).cloned()}else{None},
         pc_application,
+        wasm_config: if validation.ok {
+            read_json_from_dir(path, crate::wasm_config::PATH)
+        } else {
+            None
+        },
         instrument_source: runtime.as_ref().and_then(|v| v.get("instrument")).and_then(|v| v.get("source")).and_then(|v| v.as_str()).map(str::to_string),
         scene_engine,
         game_preset,
@@ -898,7 +898,7 @@ fn preview_entry(path:&Path)->Result<ComponentLibraryEntry,String>{
     type Cache=Vec<(PathBuf,Vec<u8>,std::time::Instant,ComponentLibraryEntry)>;
     static CACHE:std::sync::OnceLock<std::sync::Mutex<Cache>>=std::sync::OnceLock::new();
     let fingerprint=preview_fingerprint(path)?;
-    let mut cache=CACHE.get_or_init(Default::default).lock().map_err(|_|"组件预览繁忙")?;
+    let cache=CACHE.get_or_init(Default::default).lock().map_err(|_|"组件预览繁忙")?;
     if let Some((_,_,_,entry))=cache.iter().find(|(p,fp,at,_)|p==path&&fp==&fingerprint&&at.elapsed()<std::time::Duration::from_secs(300)){return Ok(entry.clone());}
     drop(cache);
     let mut entry=entry_from_directory(path)?;
@@ -1007,6 +1007,7 @@ fn compare_component_versions(left: &ComponentLibraryEntry, right: &ComponentLib
         .then_with(|| right.version_hash.cmp(&left.version_hash))
 }
 
+#[cfg(test)]
 fn scan_latest_versions(home: &Path) -> Result<Vec<ComponentLibraryEntry>, String> {
     scan_versions(home, &mut Vec::new())
 }

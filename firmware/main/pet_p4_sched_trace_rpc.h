@@ -3,8 +3,11 @@
 #pragma once
 #include <stdbool.h>
 #include "pet_p4_sched_trace.h"
+#ifndef PET_P4_HIL_PROBES
+#define PET_P4_HIL_PROBES 1
+#endif
 typedef void (*pet_sched_probe_send_fn)(const char *line,void *context);
-#if PET_P4_SCHED_TRACE_ENABLE
+#if PET_P4_SCHED_TRACE_ENABLE && PET_P4_HIL_PROBES
 bool pet_p4_sched_trace_rpc_handle(const char *line,pet_sched_probe_send_fn send,void *context);
 #else
 static inline bool pet_p4_sched_trace_rpc_handle(const char *line,pet_sched_probe_send_fn send,void *context){

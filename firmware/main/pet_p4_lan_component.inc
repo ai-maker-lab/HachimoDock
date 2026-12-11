@@ -38,6 +38,7 @@ static struct {
 } delivery;
 
 static uint32_t next_component_token;
+static SemaphoreHandle_t control_done_sem;
 static const char *const component_paths[] = {"buttons.json", "runtime/widget.json"};
 
 static bool component_socket_live(void *unused) {
@@ -308,7 +309,7 @@ static bool maintenance_start(const char *id,const uint32_t *content,uint64_t *r
 }
 #endif
 
-void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool admitted) {
+void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool admitted, bool audio_idle) {
   if (!lock) return;
   xSemaphoreTake(lock, portMAX_DELAY);
   if (delivery.phase != COMPONENT_QUEUED || delivery.token != token) {
@@ -326,7 +327,7 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
   if (delivery.operation == PET_LAN_CONTROL_APPEARANCE && !delivery.bundle) {
     void *route = (void *)(uintptr_t)delivery.paired_generation;
     if (pet_p4_lan_appearance_current(route)) {
-      if (admitted) {
+      if (admitted && audio_idle) {
         pet_p4_handle_lan_appearance(state, delivery.action, delivery.keyboard_request, route);
       } else {
         // Authenticated proof this particular request never reached the storage handler.
@@ -336,19 +337,19 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
     }
     installed = delivery.appearance_reply[0] != 0;
   } else if (delivery.bundle) {
-    installed = bundle_step(delivery.bundle, admitted);
+    installed = bundle_step(delivery.bundle, admitted && audio_idle);
     published = installed && delivery.publication_started;
 #ifdef LAN_MAINTENANCE_MODE
   } else if (delivery.operation == LAN_MAINTENANCE_MODE) {
     const uint8_t *target = delivery.target_prefix;
     const uint32_t association = bundle_u32(target + 31);
-    if (admitted && association && strlen(state->board_device_id) == 15 &&
+    const unsigned op = target[35];
+    if (admitted && (op != 3 || audio_idle) && association && strlen(state->board_device_id) == 15 &&
         !memcmp(target + 16, state->board_device_id, 15) &&
         !pet_p4_state_usb_client_connected(state, clock_ms()) && maintenance_pin()) {
       const cJSON *q = delivery.keyboard_request;
       static const char *const topics[] = {NULL, "widget/program-query", "widget/program-inspect",
                                             "widget/program-start", "widget/program-stop"};
-      unsigned op = target[35];
       if (op == 3) maintenance_unpin();  /* Start can release the model lock for cold storage I/O. */
       cJSON *reply = op == 0 ? pet_p4_widget_inventory(state, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q,"requestId"))) :
         op < 5 ? pet_p4_background_program_reply(state, topics[op], q, maintenance_start) : NULL;
@@ -364,7 +365,15 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
     }
 #endif
   } else if (delivery.operation == PET_LAN_CONTROL_KEYBOARD) {
-    if (admitted && !atomic_load(&usb_client_active) && component_socket_live(NULL)) {
+    const cJSON *req = delivery.keyboard_request;
+    const bool write = cJSON_GetObjectItemCaseSensitive(req, "enabled") ||
+      cJSON_GetObjectItemCaseSensitive(req, "slot") ||
+      cJSON_GetObjectItemCaseSensitive(req, "chord") ||
+      cJSON_GetObjectItemCaseSensitive(req, "setEnabled") ||
+      cJSON_GetObjectItemCaseSensitive(req, "setChord") ||
+      cJSON_GetObjectItemCaseSensitive(req, "confirmPairAttempt") ||
+      cJSON_GetObjectItemCaseSensitive(req, "pairAction");
+    if (admitted && !atomic_load(&usb_client_active) && component_socket_live(NULL) && (!write || audio_idle)) {
       *delivery.keyboard_reply = pet_p4_keyboard_config(delivery.keyboard_request, state->board_device_id);
       installed = *delivery.keyboard_reply != NULL;
     }
@@ -377,7 +386,7 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
     if ((!pin_pairing || (delivery.paired_generation == generation && volume_available() && atomic_load(&control_trusted)
           && !pet_p4_state_usb_client_connected(state, clock_ms())))
         && !atomic_load(&usb_client_active) && component_socket_live(NULL)) {
-      *delivery.keyboard_reply = lan_panel_run(delivery.action, delivery.keyboard_request, state, admitted);
+      *delivery.keyboard_reply = lan_panel_run(delivery.action, delivery.keyboard_request, state, admitted, audio_idle);
       installed = *delivery.keyboard_reply != NULL;
     }
     if (pin_pairing) xSemaphoreGive(lock);
@@ -418,7 +427,7 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
   } else if (admitted && delivery.operation == PET_LAN_CONTROL_REBOOT) {
     installed = pet_p4_miniapp_lan_install_idle() && component_socket_live(NULL) &&
       pet_p4_diagnostics_schedule_reboot(state);
-  } else if (admitted && component_socket_live(NULL) && pet_p4_miniapp_lan_new_id(delivery.id) &&
+  } else if (admitted && audio_idle && component_socket_live(NULL) && pet_p4_miniapp_lan_new_id(delivery.id) &&
       pet_p4_miniapp_catalog_count() < pet_p4_miniapp_catalog_capacity()) {
     char transfer[32], error[160] = {0};
     snprintf(transfer, sizeof(transfer), "lan-%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
@@ -452,7 +461,9 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
   xSemaphoreTake(lock, portMAX_DELAY);
   delivery.result = installed ? 1 : delivery.publication_started ? 2 : 0;
   delivery.phase = COMPONENT_DONE;
+  SemaphoreHandle_t done = control_done_sem;
   xSemaphoreGive(lock);
+  if (done) xSemaphoreGive(done);
 }
 
 static bool component_declarative(const char *widget, size_t size) {
@@ -501,6 +512,8 @@ static uint8_t queue_delivery(bool cleanup) {
   delivery.publication_started = false;
   if (++next_component_token == 0) ++next_component_token;
   delivery.token = next_component_token;
+  if (!control_done_sem) control_done_sem = xSemaphoreCreateBinary();
+  if (control_done_sem) (void)xSemaphoreTake(control_done_sem, 0);
   if ((!cleanup && !component_socket_live(NULL)) || !pet_p4_lan_schedule_control(delivery.token)) {
     xSemaphoreGive(lock);
     return 0;
@@ -523,8 +536,13 @@ static uint8_t queue_delivery(bool cleanup) {
         return 0;
       }
     }
+    SemaphoreHandle_t done = control_done_sem;
     xSemaphoreGive(lock);
-    vTaskDelay(delivery.bundle || delivery.operation == PET_LAN_CONTROL_APP_HOST || delivery.operation == PET_LAN_CONTROL_APPEARANCE ? 1 : pdMS_TO_TICKS(50));
+    if (done) {
+      (void)xSemaphoreTake(done, pdMS_TO_TICKS(50));
+    } else {
+      vTaskDelay(delivery.bundle || delivery.operation == PET_LAN_CONTROL_APP_HOST || delivery.operation == PET_LAN_CONTROL_APPEARANCE ? 1 : pdMS_TO_TICKS(50));
+    }
   }
 }
 

@@ -1,6 +1,5 @@
 {
  "schemaVersion": 1,
- "notes": "Complete package recipes: packages contains the five JSON files (plus pc/application.json for HOST), assets/.keep is empty. Clone packages[base], apply path patches only to runtime/widget.json. Form masks preserve v1 transition committed writes; all form roles protected in tick. count_var rejects exactly form/PROGRAM/HOST/duplicate derived writers. Longtext-v1.flow fixes 120 UTF-8 byte rows.",
  "bases": {
   "app-form-v1": {
    "schema_version": 1,

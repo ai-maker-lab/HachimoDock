@@ -1,8 +1,7 @@
-/** [Input] API configuration and video overrides. [Output] Refreshable catalog, latest Fast default for empty selection, and editable generation parameters.
- * [Sync] Keep pc/src/.folder.md and catalog regression tests aligned. */
+
 import { formatModelIssue } from "./lib/model-issue.js";
 import { useModelCatalog } from "./lib/use-model-catalog.js";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { listVideoModels, selectDefaultVideoModel } from "./lib/avatar-pipeline/video-models.js";
 import { resolveGenerationSpeedConfig } from "./lib/avatar-pipeline/pipeline-defaults.js";
@@ -12,14 +11,24 @@ export function VideoModelSelect({ apiKey, baseUrl, model, onModel, onReady, aut
   const { requested, revision, refresh } = useModelCatalog(autoLoad, "video", baseUrl, apiKey);
   const [manual, setManual] = useState(false);
   const [state, setState] = useState({ models: [], loading: true, error: "" });
+  const rowRef = useRef(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   useEffect(() => {
     if (!autoLoad) return;
     const onRefresh = () => refresh();
+    // Window focus only revalidates a selector the user can actually see; a
+    // wizard kept mounted behind API settings stays quiet.
+    const onFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!rowRef.current?.getClientRects().length) return;
+      refresh();
+    };
     window.addEventListener(VIDEO_MODEL_ACCESS_CHANGED, onRefresh);
-    window.addEventListener("focus", onRefresh);
+    window.addEventListener("focus", onFocus);
     return () => {
       window.removeEventListener(VIDEO_MODEL_ACCESS_CHANGED, onRefresh);
-      window.removeEventListener("focus", onRefresh);
+      window.removeEventListener("focus", onFocus);
     };
   }, [autoLoad, refresh]);
   useEffect(() => {
@@ -28,12 +37,21 @@ export function VideoModelSelect({ apiKey, baseUrl, model, onModel, onReady, aut
       setState({ models: [], loading: false, error: "" });
       return;
     }
-    setState({ models: [], loading: true, error: "" });
+    // Revalidating the same key and endpoint keeps the current list usable;
+    // only a new catalog scope clears and locks the selector.
+    const previous = stateRef.current;
+    const background = previous.apiKey === apiKey && previous.baseUrl === baseUrl
+      && !previous.loading && previous.models.length > 0;
+    setState(background ? { ...previous, refreshing: true } : { models: [], loading: true, error: "" });
     listVideoModels({ apiKey, baseUrl, signal: controller.signal }).then((models) => {
       if (controller.signal.aborted) return;
       setState({ models, apiKey, baseUrl, loading: false, error: models.length ? "" : "当前 Key 未返回可用的视频模型。" });
     }).catch((error) => {
-      if (!controller.signal.aborted) setState({ models: [], loading: false, error: formatModelIssue("catalog", "火山方舟", error) });
+      if (controller.signal.aborted) return;
+      const issue = formatModelIssue("catalog", "火山方舟", error);
+      setState((current) => background && current.apiKey === apiKey && current.baseUrl === baseUrl
+        ? { ...current, refreshing: false, error: issue }
+        : { models: [], loading: false, error: issue });
     });
     return () => controller.abort();
   }, [apiKey, baseUrl, revision, requested]);
@@ -47,7 +65,7 @@ export function VideoModelSelect({ apiKey, baseUrl, model, onModel, onReady, aut
       && !state.loading && state.models.some((item) => item.id === model);
   useEffect(() => { onReady?.(valid); }, [valid, onReady]);
   return <>
-    <div className="video-model-row">
+    <div className="video-model-row" ref={rowRef}>
       <select aria-label="视频生成模型" className="field-input" value={!manual && (valid || (!autoSelectDefault && model)) ? model : ""}
         disabled={state.loading} onChange={(event) => onModel(event.target.value)}>
         <option value="" disabled={autoSelectDefault}>{state.loading ? "正在获取模型…"
@@ -57,7 +75,7 @@ export function VideoModelSelect({ apiKey, baseUrl, model, onModel, onReady, aut
         {state.models.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
       </select>
       <button type="button" className="btn-ghost" title="刷新可用模型" aria-label="刷新可用模型"
-        disabled={state.loading} onClick={() => {
+        disabled={state.loading || state.refreshing} onClick={() => {
           clearVolcanoModelRejections(apiKey);
           refresh();
         }}><RefreshCw size={18} /></button>

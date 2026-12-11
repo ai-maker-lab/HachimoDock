@@ -1,10 +1,6 @@
 "use strict";
 
-/*
- * [Input] Normalized Agent events with session, display, path, and cumulative/per-turn token metadata.
- * [Output] Per-session live metrics, retained token usage, and a bounded ordered lifecycle-event stream for device consumers.
- * [Pos] In-memory session enrichment store for the managed bridge.
- */
+
 
 const crypto = require("crypto");
 

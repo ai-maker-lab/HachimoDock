@@ -42,7 +42,7 @@ static void viewport_offset_changed(miniapp_runtime_t*r,const char*n,int a,int b
     la=code.index('  for (int i = 0; i < g_runtime.transition_count;',code.index('static bool dispatch_action_observed('))
     lb=code.index('#if PET_P4_CELLS_V1',la)
     execution='static bool execute(const char*action){bool handled=false;uint64_t now_ms=0;\n'+code[la:lb]+'handled=true;break;}return handled;}\n'
-    cases=json.loads((ROOT/'pc/skills/petui/contracts/pc-contract-regressions-v1.json').read_text())['navigation']
+    cases=json.loads((ROOT/'pc/test-fixtures/petui/component-navigation-cases.json').read_text())['navigation']
     tests=[]
     ops={'push':'PET_NAV_PUSH','replace':'PET_NAV_REPLACE','reset':'PET_NAV_RESET','back':'PET_NAV_BACK'}
     for item in cases:

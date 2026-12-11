@@ -1,10 +1,5 @@
 import {SUBJECT_MOTION_POLICY_ZH} from '../motion-semantics.js';
-/**
- * [Input] source image data URL + Volcengine Ark API-key/base-url/model config.
- * [Output] Seedream-edited image bytes, or stage-specific errors; only confirmed retryable rate rejections are retried, without model substitution.
- * [Pos] image-edit provider node in pc/src/lib/avatar-pipeline/providers
- * [Sync] If this file changes, update image-processing.js, run.js, provider-config.js, and pc/src/.folder.md.
- */
+
 
 import { pipelineFetch, readJsonOrThrow } from "../http.js";
 import { safeRequestId } from "../diagnostics.js";

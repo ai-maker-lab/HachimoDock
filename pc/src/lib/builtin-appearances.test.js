@@ -1,9 +1,4 @@
-/**
- * [Input] Built-in appearance descriptors.
- * [Output] Node test coverage for prepending the built-in Westie/Terrier clip set before user records and mapping default state-specific WAV cues.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

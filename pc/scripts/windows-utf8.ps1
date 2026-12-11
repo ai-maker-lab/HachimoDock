@@ -1,9 +1,3 @@
-<#
- [Input] Repository root plus optional PlatformIO core override.
- [Output] UTF-8 process environment plus short ASCII sibling tool/temp paths for Windows build scripts.
- [Pos] Shared Windows environment helper for desktop and ESP32-P4 tooling.
- [Sync] If this file changes, update scripts/.folder.md.
-#>
 
 function Test-HachimoAsciiPath {
     param([Parameter(Mandatory = $true)][string]$Path)

@@ -1,9 +1,4 @@
-/**
- * [Input] library-order.js component creation-time helpers.
- * [Output] Node regression coverage for mixed builtin/custom newest-first ordering and stable ties.
- * [Pos] test node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

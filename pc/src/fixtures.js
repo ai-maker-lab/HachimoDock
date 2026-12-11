@@ -1,25 +1,4 @@
-/**
- * [Input] Product skeleton requirements defined by `pc/.folder.md`.
- * [Output] Two things the React app reads as seed/scenario data, NOT mocks
- *          (the prior MOCK_ prefix misled readers into thinking these would
- *          be replaced by a real API — they will not; they're the real source
- *          of truth for builtin widgets + Agent discovery scenarios):
- *            • `AGENT_DISCOVERY_FIXTURES` — scenarios for the agent-detection
- *              flow, consumed by `agent-discovery-contract.js`.
- *            • `BUILTIN_COMPONENT_CENTER` — seed metadata for the bundled
- *              component catalog; the factory configuration supplies its order.
- *              The catalog loads 想法与待办 from its bundled package metadata.
- *              Includes global SW3 exit, SW1 primary action and joystick directions.
- *              Also provides the
- *              component-generator prompt + replacement preview metadata,
- *              consumed by `ComponentCenter.jsx`.
- * [Pos] shared-data node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- *        Renamed from `mock-data.js` on 2026-06-01; the 10 unused PRD-era
- *        exports (MOCK_USER, MOCK_PACKS, MOCK_THEMES, MOCK_PET_STATS,
- *        MOCK_POSTCARDS, MOCK_SOUVENIRS, MOCK_TRAVEL_LOGS, INITIAL_PET_DRAFT,
- *        VIEW_IDS, LOGIN_SCENARIOS) were dropped in the same pass.
- */
+
 
 import woodenFishManifest from "../builtin-clawpkgs/wooden-fish/component.json";
 import woodenFishWidget from "../builtin-clawpkgs/wooden-fish/runtime/widget.json";

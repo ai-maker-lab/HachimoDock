@@ -14,10 +14,22 @@
 #include "freertos/task.h"
 
 #if defined(CONFIG_ESP32P4_REV_MIN_FULL) && CONFIG_ESP32P4_REV_MIN_FULL >= 300
-/* ESP-SR's P4 vector copy can fault on its initial 128-bit load of an
- * AEC FFT buffer. Use the IDF libc copy for these buffers on revision 3. */
+/* ESP-SR's P4 PIE vector copy/zero routines can fault on 128-bit load/store of
+ * PSRAM-backed AEC FFT buffers on revision 3. Route them through IDF libc. */
 void *__wrap_dl_esp32p4_sr_memcpy(void *dst, const void *src, size_t bytes) {
   return memcpy(dst, src, bytes);
+}
+
+void __wrap_memcpy_int16_riscv(const int16_t *src, int16_t *dst, int len) {
+  if (len > 0 && dst && src) {
+    memmove(dst, src, (size_t)len * sizeof(int16_t));
+  }
+}
+
+void __wrap_memzero_int16_riscv(int16_t *dst, int len) {
+  if (len > 0 && dst) {
+    memset(dst, 0, (size_t)len * sizeof(int16_t));
+  }
 }
 #endif
 

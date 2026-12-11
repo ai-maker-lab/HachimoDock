@@ -36,7 +36,10 @@ typedef struct {
 } pet_widget_trace_lane_snapshot_t;
 typedef struct { pet_widget_trace_lane_snapshot_t lanes[2]; } pet_widget_trace_snapshot_t;
 
-#if defined(ESP_PLATFORM) || defined(PET_WIDGET_TRACE_TEST)
+#ifndef PET_P4_HIL_PROBES
+#define PET_P4_HIL_PROBES 1
+#endif
+#if (defined(ESP_PLATFORM) && PET_P4_HIL_PROBES) || defined(PET_WIDGET_TRACE_TEST)
 pet_widget_trace_operation_t pet_widget_trace_begin(pet_widget_trace_kind_t kind);
 void pet_widget_trace_end(pet_widget_trace_operation_t *operation, bool ok);
 void pet_widget_trace_operation_cleanup(pet_widget_trace_operation_t *operation);

@@ -370,7 +370,7 @@ static int32_t scene_draw(wasm_exec_env_t env, uint32_t offset, uint32_t width, 
     region_t box;
     if (!region(rt, env, 0, 0, HACHI_NATIVE_W, HACHI_NATIVE_H, &box)) return -1;
     uint32_t timing[3];
-    int result = pet_scene_render(rt->terrain_context, &scene, &assets, objects, rt->screen, timing, HACHI_NATIVE_W);
+    int result = pet_scene_render(rt->terrain_context, &scene, &assets, objects, rt->screen, timing, width);
 #if defined(ESP_PLATFORM)
     if (result == 0) {
         for (size_t i = 0; i < 3; ++i) atomic_store_explicit(&world_us[i], timing[i], memory_order_relaxed);

@@ -1,12 +1,4 @@
-/**
- * [Input] `useDeviceContext()` realtime chat status, the current on-device appearance (with its
- *         `personaVoice`), Wi-Fi or USB connectivity, and the start/stop helpers.
- * [Output] The 实时对话 card on the device dashboard: which persona will talk, whether the board
- *          key is bound, live state (listening / thinking / speaking), the last transcript and
- *          reply, public search sources, errors, prerequisite checks and actionable setup links, plus PC-side 开始/结束聊天 buttons.
- * [Pos] dashboard node in ref/src/dashboard, rendered by DeviceDashboard.jsx.
- * [Sync] If this file changes, update this header and `ref/src/.folder.md`.
- */
+
 
 import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";

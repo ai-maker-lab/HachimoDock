@@ -1,4 +1,4 @@
-# Cross-platform parser and mocked policy tests; never accesses desktop UI.
+﻿# Cross-platform parser and mocked policy tests; never accesses desktop UI.
 # Run with PowerShell 7+. Native UIA/Windows 5.1 integration still needs Windows.
 $ErrorActionPreference = 'Stop'
 $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../src-tauri/src/codex_composer.rs'))
@@ -383,7 +383,7 @@ $exact = "  user indentation`n    preserved`n`nnew request"
 Set-ComposerText $SubmitState $exact $true $true
 Assert ([CodexVoiceNative]::ReplacedText -ceq $exact -and $SubmitState.LastValue -ceq $exact) 'task dispatch preserves leading indentation and line breaks exactly'
 
-foreach ($id in @('deepseek-harness','doubao-work','antigravity','trae','mimocode')) {
+foreach ($id in @('deepseek-harness','doubao-work','qianwen-work','antigravity','trae','qoder','mimocode')) {
   Reset-SubmitFixture
   $SubmitState.Agent = $id
   [WorkBuddyUia]::Buttons = @($SubmitButton)
@@ -396,11 +396,11 @@ foreach ($id in @('deepseek-harness','doubao-work','antigravity','trae','mimocod
   try { Assert-TaskDraftSnapshot $SubmitState ([pscustomobject]$snapshot) } catch { $failure = $_.Exception.Message }
   Assert ($failure.Contains('DESKTOP_TASK_TARGET_CHANGED')) "$id cannot reuse a snapshot after switching"
 }
-foreach ($id in @('trae','mimocode')) {
+foreach ($id in @('trae','mimocode','qianwen-work')) {
   Reset-SubmitFixture
   $SubmitState.Agent = $id
   $SubmitButton.Current.Name = ''
-  $SubmitButton.Current.ClassName = if ($id -eq 'trae') { 'chat-input-v2-send-button' } else { 'send-btn' }
+  $SubmitButton.Current.ClassName = if ($id -eq 'trae') { 'chat-input-v2-send-button' } elseif ($id -eq 'qianwen-work') { 'SendButton-send' } else { 'send-btn' }
   [WorkBuddyUia]::Buttons = @($SubmitButton)
   [WorkBuddyUia]::SharedComposer = $false
   Assert-SubmitRejected 'DESKTOP_TASK_SEND_UNAVAILABLE' "$id rejects an unlabeled button outside the pinned editor"

@@ -11,7 +11,9 @@ use std::path::Path;
 
 pub(crate) const SEQUENCE_ENGINE: &str = "p4-sequence-v1";
 pub(crate) const SAMPLES_ENGINE: &str = "p4-samples-v1";
+#[allow(dead_code)]
 pub(crate) const CLIP_ENGINE: &str = "p4-clip-v1";
+#[allow(dead_code)]
 pub(crate) const BIG_IMAGE_ENGINE: &str = "p4-big-image-v1";
 pub(crate) const EVENTS_ENGINE: &str = "p4-events-v1";
 const WAVES: [&str; 3] = ["square", "triangle", "noise"];
@@ -234,6 +236,7 @@ pub(crate) fn media_assets(w: &Value) -> Vec<(String, MediaKind)> {
 }
 
 /// Install gate: the connected device must advertise every capability the package uses.
+#[allow(dead_code)]
 pub(crate) fn require_capability(w: &Value, caps: &Value) -> Result<(), String> {
     let uses_clip = w["surface"]["elements"].as_array().is_some_and(|a| a.iter().any(|n| n["type"] == "clip"));
     let checks = [
@@ -601,7 +604,7 @@ mod tests {
 
     #[test]
     fn internal_action_scope_vectors_validate_complete_packages() {
-        let suite = suite("internal-actions-v1");
+        let suite: Value = serde_json::from_str(include_str!("../../test-fixtures/petui/component-event-cases.json")).unwrap();
         for vector in suite["vectors"].as_array().unwrap() {
             let runtime = &vector["runtime"];
             let expected: HashSet<String> = vector["internal"].as_array().unwrap().iter().map(|v|v.as_str().unwrap().to_string()).collect();

@@ -1,10 +1,4 @@
-/**
- * [Input] Semantic variant/size, native button props, optional loading label, and button content.
- * [Output] Shared Pet Manager button primitive with consistent hierarchy, loading state,
- *          focus behavior, icon sizing, and disabled semantics.
- * [Pos] Cross-page control primitive in pc/src/shell.
- * [Sync] If this file changes, update `pc/design.md`, `pc/src/styles.css`, and `pc/src/shell/.folder.md`.
- */
+
 
 import React from "react";
 

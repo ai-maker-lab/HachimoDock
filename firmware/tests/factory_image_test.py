@@ -1,10 +1,3 @@
-"""
-[Input] Factory image sources, built-in Terrier media, and built-in P4 component packages.
-[Output] Contract checks for hashing, H.264, sprite-complete component preload/control
-mappings, layout, and export settings.
-[Pos] Unit coverage for ESP32-P4 factory provisioning.
-[Sync] If this file changes, update firmware/.folder.md.
-"""
 
 import importlib.util
 import hashlib

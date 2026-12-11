@@ -10,11 +10,21 @@ def test_shipping_v3_boards_route_esp_sr_fft_copy_through_libc():
     config = configparser.ConfigParser(interpolation=None)
     config.read(Path(__file__).resolve().parents[1] / "platformio.ini")
     parent = "env:esp32_p4_program_public_candidate_v3"
-    flag = "-Wl,--wrap=dl_esp32p4_sr_memcpy"
-    assert flag in config[parent]["build_flags"].split()
+    v3_flags = config[parent]["build_flags"].split()
+    v1_flags = config["env:esp32_p4_program_public_candidate"]["build_flags"].split()
+    for flag in (
+        "-Wl,--wrap=dl_esp32p4_sr_memcpy",
+        "-Wl,--wrap=memcpy_int16_riscv",
+        "-Wl,--wrap=memzero_int16_riscv",
+    ):
+        assert flag in v3_flags
+        assert flag not in v1_flags
     for board in ("esp32_p4_wifi6_system_settings_v3", "esp32_p4_pico_v3"):
         assert "${" + parent + ".build_flags}" in config["env:" + board]["build_flags"].split()
-    assert flag not in config["env:esp32_p4_program_public_candidate"]["build_flags"].split()
+    assert "__wrap_memcpy_int16_riscv(const int16_t *src, int16_t *dst, int len)" in SOURCE
+    assert "memmove(dst, src, (size_t)len * sizeof(int16_t))" in SOURCE
+    assert "__wrap_memzero_int16_riscv(int16_t *dst, int len)" in SOURCE
+    assert "memset(dst, 0, (size_t)len * sizeof(int16_t))" in SOURCE
 
 
 def test_fd_benchmark_is_explicitly_isolated_from_shipping_firmware():

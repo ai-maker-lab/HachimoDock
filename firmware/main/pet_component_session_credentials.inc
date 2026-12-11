@@ -1,10 +1,15 @@
 /* RAM only. The caller holds credential_lock, including during erase. */
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#elif !defined(EXT_RAM_BSS_ATTR)
+#define EXT_RAM_BSS_ATTR
+#endif
 typedef struct {
   char owner[48], key[33], target[104];
   char *value;
   size_t bytes;
 } session_secret_t;
-static session_secret_t session_secrets[16];
+static EXT_RAM_BSS_ATTR session_secret_t session_secrets[16];
 
 static void session_clear(session_secret_t *s) {
   pet_net_zero_free(s->value, s->bytes + 1);

@@ -1,10 +1,4 @@
-/**
- * [Input] Frontend .clawpkg structure, dashboard-slot, and per-component button constraints.
- * [Output] Node coverage for required package files, optional safe slots, binding count,
- *          UTF-8 label size, vars object shape, allowed events, and overlapping input rejection.
- * [Pos] contract test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

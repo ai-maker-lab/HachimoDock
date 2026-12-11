@@ -58,7 +58,7 @@ static bool rtc_hud_offer(const uint8_t *body) {
 }
 static atomic_uint rtc_wire_last_exit;
 static atomic_bool rtc_wire_last_suspended_power_save;
-static struct {
+static EXT_RAM_BSS_ATTR struct {
   int fd;
   uint32_t generation, ptt;
   atomic_bool ptt_overrun;
@@ -222,8 +222,14 @@ static void rtc_wire_task(void *unused) {
   (void)unused;
   const int fd = rtc_wire.fd;
   const uint32_t pair_generation = rtc_wire.generation;
+#ifdef EXT_RAM_BSS_ATTR
+  static EXT_RAM_BSS_ATTR uint8_t wire[LAN_RTC_WIRE_MAX];
+  static EXT_RAM_BSS_ATTR uint8_t outgoing[LAN_RTC_CAPTURE_BATCH * LAN_RTC_WIRE_MAX];
+  static EXT_RAM_BSS_ATTR uint8_t body[LAN_RTC_BODY_MAX];
+#else
   uint8_t wire[LAN_RTC_WIRE_MAX], outgoing[LAN_RTC_CAPTURE_BATCH * LAN_RTC_WIRE_MAX];
   uint8_t body[LAN_RTC_BODY_MAX];
+#endif
   uint32_t rx = 0, tx = 0, turn = 0;
   size_t read_at = 0, read_goal = PET_LAN_RTC_HEADER, written = 0, write_goal = 0;
   int64_t read_until = 0, write_until = 0;
@@ -474,7 +480,7 @@ static bool rtc_wire_handoff(int fd, const uint8_t *offer, size_t size, const ui
     atomic_store(&rtc_wire.ptt_overrun, false);
     rtc_wire.capture_lock = xSemaphoreCreateMutex();
     if (rtc_wire.capture_lock &&
-        xTaskCreate(rtc_wire_task, "pet_lan_rtc", 6144, NULL, tskIDLE_PRIORITY + 1, NULL) == pdPASS)
+        xTaskCreate(rtc_wire_task, "pet_lan_rtc", 6144, NULL, tskIDLE_PRIORITY + 6, NULL) == pdPASS)
       return true;
     if (rtc_wire.capture_lock) vSemaphoreDelete(rtc_wire.capture_lock);
   }

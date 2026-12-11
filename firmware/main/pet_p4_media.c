@@ -33,7 +33,7 @@ static EXT_RAM_BSS_ATTR pet_p4_media_view_t view;
 static char session[64];
 static char visible_source[PET_P4_MEDIA_SOURCE_MAX];
 static uint32_t next_seq,offset_ms;
-static uint64_t last_request;
+static uint64_t last_request,media_visibility_last;
 static uint8_t *cover;
 static size_t cover_bytes;
 static EXT_RAM_BSS_ATTR char queue_keys[PET_P4_MEDIA_QUEUE_MAX][180];
@@ -42,8 +42,15 @@ static lyric_line_t *lyrics;
 static uint32_t lyric_received,lyric_total;
 static pet_p4_send_line_fn send_line;
 static void *send_ctx;
+static bool media_usb_link_known, media_usb_connected;
+#if PET_P4_SYSTEM_WIFI
+static bool media_lan_connected;
+#endif
 void pet_p4_media_transport(pet_p4_send_line_fn send,void *ctx){
   if(!lock)return;xSemaphoreTake(lock,portMAX_DELAY);send_line=send;send_ctx=ctx;xSemaphoreGive(lock);
+}
+static bool media_usb_send_allowed(void){
+  return send_line && (!media_usb_link_known || media_usb_connected);
 }
 static const char *str(const cJSON *v,const char *k) {const cJSON *s=cJSON_GetObjectItemCaseSensitive(v,k);return cJSON_IsString(s)?s->valuestring:"";}
 static bool number(const cJSON *v,const char *k,uint32_t max,uint32_t *out) {
@@ -61,12 +68,27 @@ static void copy(char *out,size_t size,const char *s) {
 #else
 static uint32_t media_view_epoch, media_view_boot;
 #endif
+void pet_p4_media_set_links(bool usb_connected, bool lan_connected){
+#if !PET_P4_SYSTEM_WIFI
+  (void)lan_connected;
+#endif
+  if(!lock)return;
+  xSemaphoreTake(lock,portMAX_DELAY);
+  media_usb_link_known=true;
+  media_usb_connected=usb_connected;
+#if PET_P4_SYSTEM_WIFI
+  media_lan_connected=lan_connected;
+  if(!lan_connected){media_poll_us=0;media_drop_keys();}
+#endif
+  xSemaphoreGive(lock);
+}
 static void emit(const char *topic,cJSON *payload) {
 #if PET_P4_SYSTEM_WIFI
   media_record_key(topic,payload);
 #endif
+  if (!media_usb_send_allowed()) { cJSON_Delete(payload); return; }
   cJSON *root=cJSON_CreateObject();cJSON_AddStringToObject(root,"topic",topic);cJSON_AddItemToObject(root,"payload",payload);
-  char *line=cJSON_PrintUnformatted(root);if(line&&send_line)send_line(line,send_ctx);cJSON_free(line);cJSON_Delete(root);
+  char *line=cJSON_PrintUnformatted(root);if(line)send_line(line,send_ctx);cJSON_free(line);cJSON_Delete(root);
 }
 static bool library_valid(const cJSON *p) {
   const cJSON *q=cJSON_GetObjectItemCaseSensitive(p,"queue");
@@ -192,16 +214,43 @@ static const live_provider_t live_providers[] = {
     qingting_preset, qingting_lookup, qingting_submit},
 };
 static const live_provider_t *live_provider;
-static bool radio_direct, radio_remote, radio_format_rejected, radio_pc_connected;
+static bool radio_direct, radio_remote, radio_format_rejected, radio_pc_connected, radio_usb_connected;
 static bool radio_draining;
 static bool radio_reconnecting;
 static bool radio_autoplay_pending;
-/* Only this fresh entry, before any PCM ownership, may hand off a known format failure. */
-static bool radio_auto_entry, radio_fallback_pending;
+/* Only this fresh entry, before any PCM ownership, may hand off a pre-PCM failure. */
+static bool radio_auto_entry, radio_fallback_pending, radio_pc_fallback_on_toggle;
+static unsigned radio_auto_probe;
 static char radio_fallback_key[180];
+static char radio_fallback_reason[24];
 static uint32_t radio_serial, radio_generation;
 static char radio_owner[64];
 static live_item_t local_item;
+
+static void radio_clear_fallback_locked(void) {
+  radio_auto_entry = radio_fallback_pending = false;
+  radio_fallback_key[0] = 0;
+  radio_fallback_reason[0] = 0;
+}
+
+static bool radio_error_can_fallback(pet_radio_error_t error) {
+  return error == PET_RADIO_FORMAT_UNSUPPORTED ||
+    error == PET_RADIO_CONNECT_FAILED ||
+    error == PET_RADIO_REQUEST_FAILED ||
+    error == PET_RADIO_RESPONSE_FAILED ||
+    error == PET_RADIO_SOURCE_FAILED ||
+    error == PET_RADIO_CLOCK_UNAVAILABLE;
+}
+
+static bool radio_usb_route_ready(void) {
+  return radio_usb_connected && media_usb_send_allowed();
+}
+static bool radio_remote_route_ready(void) {
+  return radio_usb_route_ready() || media_listener();
+}
+static bool radio_fallback_route_ready(void) {
+  return radio_usb_route_ready() || media_lan_connected || media_listener();
+}
 
 static bool live_source(const char *source) {
   return live_provider && !strcmp(source, live_provider->source);
@@ -214,8 +263,9 @@ static void radio_reset_locked(void) {
 }
 
 static void radio_cancel_locked(const char *status, const char *message) {
-  radio_auto_entry = radio_fallback_pending = false;
-  radio_fallback_key[0] = 0;
+  radio_clear_fallback_locked();
+  radio_pc_fallback_on_toggle = false;
+  radio_auto_probe = 0;
   if (radio_owner[0]) pet_p4_audio_music_flush_if_owner(radio_owner);
   radio_reset_locked();
   copy(view.status, sizeof(view.status), status);
@@ -270,9 +320,25 @@ bool pet_p4_media_radio_current(uint32_t generation) {
   return current;
 }
 
+bool pet_p4_media_radio_has_pc_fallback(uint32_t generation) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  bool fast = radio_current_locked(generation) && radio_auto_entry && !radio_owner[0] &&
+    live_provider != &wifi_audio_provider && radio_pc_connected && radio_fallback_route_ready();
+  xSemaphoreGive(lock);
+  return fast;
+}
+
 bool pet_p4_media_radio_reconnecting(uint32_t generation) {
   xSemaphoreTake(lock, portMAX_DELAY);
   bool current = radio_current_locked(generation);
+  if (current && radio_auto_entry && !radio_owner[0] &&
+      live_provider != &wifi_audio_provider &&
+      radio_pc_connected && radio_fallback_route_ready()) {
+    /* Pre-PCM auto-entry stalled while PC is ready to take over:
+     * fail fast into PC fallback instead of looping in buffering. */
+    xSemaphoreGive(lock);
+    return false;
+  }
   if (current && radio_owner[0] && !pet_p4_audio_music_flush_if_owner(radio_owner)) {
     radio_cancel_locked("interrupted", "音频已被其他会话接管");
     current = false;
@@ -331,13 +397,31 @@ done:
   return result;
 }
 
-static bool radio_prepare_pc_fallback_locked(const char *key) {
-  if (live_provider == &wifi_audio_provider || !radio_pc_connected || (!send_line && !media_listener()) ||
-      !key || !key[0] || pet_p4_audio_music_active() || pet_p4_audio_active() ||
-      pet_p4_audio_conversation_active()) return false;
+static bool radio_prepare_pc_fallback_locked(const char *key, const char *reason) {
+  if (live_provider == &wifi_audio_provider || !radio_pc_connected || !radio_fallback_route_ready() ||
+      !key || !key[0] || !reason || !reason[0] || pet_p4_audio_music_active() ||
+      pet_p4_audio_active() || pet_p4_audio_conversation_active()) return false;
   copy(radio_fallback_key, sizeof(radio_fallback_key), key);
+  copy(radio_fallback_reason, sizeof(radio_fallback_reason), reason);
   radio_fallback_pending = true;
   return true;
+}
+
+static void radio_promote_fallback_locked(const char *source) {
+  if (!radio_fallback_pending || !live_source(source)) return;
+  radio_fallback_pending = false;
+  if (radio_pc_connected && radio_fallback_route_ready() && !pet_p4_audio_music_active() &&
+      !pet_p4_audio_active() && !pet_p4_audio_conversation_active()) {
+    /* A distinct visibility epoch makes this one handoff an entry, even
+     * if the PC already saw deviceDirect in the current component. */
+    /* Keep deviceDirect until PC begin succeeds. Legacy PCs ignore the
+     * fallback metadata and must not autoplay their stale current row. */
+    ++media_view_epoch;
+    media_visibility_last = 0;
+  } else {
+    radio_fallback_key[0] = 0;
+    radio_fallback_reason[0] = 0;
+  }
 }
 
 void pet_p4_media_radio_finished(uint32_t generation, pet_radio_error_t error) {
@@ -358,7 +442,7 @@ void pet_p4_media_radio_finished(uint32_t generation, pet_radio_error_t error) {
     if (error == PET_RADIO_WIFI_DISCONNECTED) {
       message = "Wi-Fi 已断开，请重新播放";
     } else if (live_provider == &wifi_audio_provider) {
-      message = error == PET_RADIO_FORMAT_UNSUPPORTED ? "仅支持 MP3 和 16 位 PCM WAV"
+      message = error == PET_RADIO_FORMAT_UNSUPPORTED ? "仅支持 MP3、AAC、HLS 和 16 位 PCM WAV"
         : error == PET_RADIO_OUT_OF_MEMORY ? "设备内存不足，无法播放音频"
         : error == PET_RADIO_CLOCK_UNAVAILABLE ? "设备正在校时，请稍后重试"
         : error == PET_RADIO_CONNECT_FAILED ? "无法建立音频安全连接，请重试"
@@ -366,11 +450,59 @@ void pet_p4_media_radio_finished(uint32_t generation, pet_radio_error_t error) {
         : error == PET_RADIO_RESPONSE_FAILED ? "音频服务未返回可用响应"
         : "音频播放中断，请重试";
     }
-    bool fallback = radio_auto_entry && error == PET_RADIO_FORMAT_UNSUPPORTED &&
-      !radio_owner[0] && !pet_p4_audio_music_active();
+    const bool pre_pcm = !radio_owner[0] && !pet_p4_audio_music_active();
+    const bool can_fallback = pre_pcm && live_provider != &wifi_audio_provider &&
+      radio_error_can_fallback(error);
+    const bool auto_entry = radio_auto_entry;
+    const unsigned probe = radio_auto_probe;
+    const live_item_t failed_item = local_item;
     radio_cancel_locked("error", message);
     radio_format_rejected = error == PET_RADIO_FORMAT_UNSUPPORTED;
-    if (fallback) radio_prepare_pc_fallback_locked(local_item.id);
+    radio_pc_fallback_on_toggle = can_fallback;
+    if (can_fallback && auto_entry) {
+      const char *reason = error == PET_RADIO_FORMAT_UNSUPPORTED
+        ? "format_unsupported" : "device_failed";
+      if (!radio_prepare_pc_fallback_locked(failed_item.id, reason) &&
+          error != PET_RADIO_FORMAT_UNSUPPORTED &&
+          error != PET_RADIO_CLOCK_UNAVAILABLE &&
+          pet_device_wifi_online() && probe + 1 < 3) {
+        unsigned start = 0;
+        while (start < live_provider->preset_count) {
+          live_item_t candidate;
+          if (!live_provider->preset(start, &candidate)) break;
+          if (failed_item.id && !strcmp(candidate.id, failed_item.id)) break;
+          ++start;
+        }
+        const pet_radio_station_t *failed_station = failed_item.id
+          ? pet_radio_station_find(failed_item.id) : NULL;
+        live_item_t next = {0};
+        unsigned next_idx = live_provider->preset_count
+          ? (start + 1) % live_provider->preset_count : 0;
+        /* Prefer failing over to an independent CDN before retrying the same host. */
+        if (failed_station && live_provider->preset_count > 1) {
+          for (unsigned step = 1; step < live_provider->preset_count; ++step) {
+            unsigned idx = (start + step) % live_provider->preset_count;
+            live_item_t cand = {0};
+            if (!live_provider->preset(idx, &cand) || !cand.id) continue;
+            const pet_radio_station_t *st = pet_radio_station_find(cand.id);
+            if (st && st->cdn != failed_station->cdn) {
+              next_idx = idx;
+              break;
+            }
+          }
+        }
+        if (live_provider->preset(next_idx, &next) &&
+            (!failed_item.id || strcmp(next.id, failed_item.id))) {
+          for (unsigned i = 0; i < view.count; ++i)
+            if (!strcmp(queue_keys[i], next.id)) { view.selected = i; break; }
+          radio_start_locked(next);
+          if (radio_generation) {
+            radio_auto_entry = true;
+            radio_auto_probe = probe + 1;
+          }
+        }
+      }
+    }
   }
   xSemaphoreGive(lock);
 }
@@ -388,7 +520,7 @@ static void radio_offer_local_locked(bool entering) {
   local_item = (live_item_t){0};
   if (view.selected < view.count) live_provider->lookup(queue_keys[view.selected], &local_item);
   if (entering && !local_item.id && view.selected < view.count &&
-      radio_prepare_pc_fallback_locked(queue_keys[view.selected])) {
+      radio_prepare_pc_fallback_locked(queue_keys[view.selected], "format_unsupported")) {
     copy(view.status, sizeof(view.status), "error");
     copy(view.message, sizeof(view.message), "此电台需要 PC 播放");
     view.page = 0;
@@ -430,17 +562,20 @@ void pet_p4_media_authorize_live_playlist_revision(const char *widget_id, const 
   const bool wifi_audio = provider == &wifi_audio_provider;
   const bool changed = provider != live_provider || (wifi_audio && !same_playlist);
   const bool entering = provider && changed;
-  radio_pc_connected = pc_connected || media_listener();
+  radio_usb_connected = media_usb_link_known ? (pc_connected && media_usb_connected) : pc_connected;
+  radio_pc_connected = radio_usb_connected || media_lan_connected || media_listener();
   if (!radio_pc_connected) {
     radio_fallback_pending = false;
     radio_fallback_key[0] = 0;
+    radio_fallback_reason[0] = 0;
   }
   if (changed) {
     if (radio_generation || (radio_direct && !radio_remote && live_source(view.source)))
       radio_cancel_locked("idle", "已停止播放");
     radio_direct = radio_remote = radio_format_rejected = false;
-    radio_auto_entry = radio_fallback_pending = false;
-    radio_fallback_key[0] = 0;
+    radio_pc_fallback_on_toggle = false;
+    radio_auto_probe = 0;
+    radio_clear_fallback_locked();
     local_item = (live_item_t){0};
     live_provider = provider;
     if (!strcmp(view.source, PET_P4_MEDIA_WIFI_SOURCE)) view.source[0] = 0;
@@ -458,7 +593,7 @@ void pet_p4_media_authorize_live_playlist_revision(const char *widget_id, const 
     }
   }
   if (provider) {
-    if (!pc_connected && radio_remote) {
+    if (!(radio_usb_connected || media_listener()) && radio_remote) {
       if (live_source(view.source) && session[0]) {
         pet_p4_audio_music_flush_if_owner(session);
         session[0] = 0;
@@ -500,14 +635,16 @@ static bool radio_action_locked(const char *source, const char *operation, int v
   }
   if (!strcmp(operation, "toggle") || !strcmp(operation, "select") ||
       !strcmp(operation, "next") || !strcmp(operation, "previous")) {
-    radio_auto_entry = radio_fallback_pending = radio_autoplay_pending = false;
-    radio_fallback_key[0] = 0;
+    radio_autoplay_pending = false;
+    radio_auto_probe = 0;
+    radio_clear_fallback_locked();
   }
   if (!strcmp(operation, "toggle")) {
     if (radio_generation) radio_cancel_locked("paused", "已暂停");
     else if (local_item.id) {
-      if (live_provider != &wifi_audio_provider && radio_pc_connected && (send_line || media_listener()) &&
-          (radio_format_rejected || !pet_device_wifi_online())) {
+      if (live_provider != &wifi_audio_provider && radio_pc_connected && radio_remote_route_ready() &&
+          (radio_format_rejected || radio_pc_fallback_on_toggle || !pet_device_wifi_online())) {
+        radio_pc_fallback_on_toggle = false;
         for (unsigned i = 0; i < view.count; ++i) {
           if (!strcmp(queue_keys[i], local_item.id)) {
             view.selected = i;
@@ -522,7 +659,7 @@ static bool radio_action_locked(const char *source, const char *operation, int v
       /* A selected HLS/PC-only row has no local_item. A later explicit
        * play must still reach the PC after it reconnects. Do not hand off
        * merely on reconnect, or submit this row to the local MP3 decoder. */
-      if (live_provider != &wifi_audio_provider && radio_pc_connected && (send_line || media_listener()) &&
+      if (live_provider != &wifi_audio_provider && radio_pc_connected && radio_remote_route_ready() &&
           view.selected < view.count) {
         radio_remote = true;
         return false;
@@ -550,7 +687,7 @@ static bool radio_action_locked(const char *source, const char *operation, int v
   }
   local_item = station;
   radio_cancel_locked("idle", supported ? "Wi-Fi 未连接，请连接后继续收听" : "此电台需要 PC 播放");
-  if (live_provider == &wifi_audio_provider || !radio_pc_connected || (!send_line && !media_listener())) return true;
+  if (live_provider == &wifi_audio_provider || !radio_pc_connected || !radio_remote_route_ready()) return true;
   radio_remote = true;
   return false;
 }
@@ -578,7 +715,6 @@ static void stop_visible_media_locked(void) {
 
 void pet_p4_media_visibility(const char *source,bool visible,uint64_t now_ms) {
 
-  static uint64_t last;
   if(!lock)return;
   xSemaphoreTake(lock,portMAX_DELAY);
   if(!media_view_boot)media_view_boot=esp_random()|1;
@@ -602,33 +738,23 @@ void pet_p4_media_visibility(const char *source,bool visible,uint64_t now_ms) {
   if (visible && source[0] && !visible_source[0]) {
     copy(visible_source, sizeof(visible_source), source);
     ++media_view_epoch;
-    last = 0;
+    media_visibility_last = 0;
   }
   if(visible&&source[0]&&reports_media_visibility(source)){
 #if PET_P4_SYSTEM_WIFI
-    if (radio_fallback_pending && live_source(source)) {
-      radio_fallback_pending = false;
-      if (radio_pc_connected && (send_line || media_listener()) && !pet_p4_audio_music_active() &&
-          !pet_p4_audio_active() && !pet_p4_audio_conversation_active()) {
-        /* A distinct visibility epoch makes this one handoff an entry, even
-         * if the PC already saw deviceDirect in the current component. */
-        /* Keep deviceDirect until PC begin succeeds. Legacy PCs ignore the
-         * fallback metadata and must not autoplay their stale current row. */
-        ++media_view_epoch;last=0;
-      } else radio_fallback_key[0] = 0;
-    }
+    radio_promote_fallback_locked(source);
 #endif
-    if(send_line&&(!last||now_ms-last>=2000)){
+    if(media_usb_send_allowed()&&(!media_visibility_last||now_ms-media_visibility_last>=2000)){
       cJSON *p=cJSON_CreateObject();cJSON_AddStringToObject(p,"source",source);cJSON_AddStringToObject(p,"operation","visibility");
       cJSON_AddNumberToObject(p,"boot",media_view_boot);cJSON_AddNumberToObject(p,"epoch",media_view_epoch);cJSON_AddBoolToObject(p,"visible",true);
 #if PET_P4_SYSTEM_WIFI
       if(radio_owns_controls(source))cJSON_AddBoolToObject(p,"deviceDirect",true);
       if(live_source(source) && radio_fallback_key[0]) {
-        cJSON_AddStringToObject(p,"fallback","format_unsupported");
+        cJSON_AddStringToObject(p,"fallback",radio_fallback_reason[0]?radio_fallback_reason:"format_unsupported");
         cJSON_AddStringToObject(p,"key",radio_fallback_key);
       }
 #endif
-      emit("media/event",p);last=now_ms;
+      emit("media/event",p);media_visibility_last=now_ms;
     }
   }
   xSemaphoreGive(lock);
@@ -642,6 +768,7 @@ cJSON *pet_p4_media_radio_poll(uint32_t gen,uint32_t assoc) {
   cJSON *r=cJSON_CreateObject();
   if (r) cJSON_AddBoolToObject(r,"ok",true);
   if (r && !strncmp(visible_source,"pc.",3)) {
+    radio_promote_fallback_locked(visible_source);
     char token[24];snprintf(token,sizeof(token),"%08lx-%08lx",(unsigned long)media_view_boot,(unsigned long)media_view_epoch);
     cJSON_AddStringToObject(r,"source",visible_source);
     cJSON_AddStringToObject(r,"instance",token);
@@ -656,7 +783,8 @@ cJSON *pet_p4_media_radio_poll(uint32_t gen,uint32_t assoc) {
       cJSON_AddNumberToObject(event,"boot",media_view_boot);cJSON_AddNumberToObject(event,"epoch",media_view_epoch);
       if(radio_owns_controls(visible_source))cJSON_AddBoolToObject(event,"deviceDirect",true);
       if(live_source(visible_source) && radio_fallback_key[0]) {
-        cJSON_AddStringToObject(event,"fallback","format_unsupported");cJSON_AddStringToObject(event,"key",radio_fallback_key);
+        cJSON_AddStringToObject(event,"fallback",radio_fallback_reason[0]?radio_fallback_reason:"format_unsupported");
+        cJSON_AddStringToObject(event,"key",radio_fallback_key);
       }
     }
     cJSON_AddItemToObject(r,"event",event);
@@ -717,8 +845,10 @@ static bool media_execute(const char *topic,const cJSON *p,
     bool valid_view = cleanup || (radio ? media_radio_matches_locked(source,instance) :
       (source && !strcmp(visible_source,source) && !strncmp(source,"app.",4) &&
        pet_app_host_instance_matches(source+4,instance)));
-    bool idle_query=radio && !strcmp(topic,"media/query") && !session[0] && !pet_p4_audio_music_active();
-    if(!valid_view || (!begin && !presentation && !idle_query && (!exact || strcmp(view.source,source))) ||
+    bool idle_radio=radio &&
+      (!strcmp(topic,"media/query") || !strcmp(topic,"media/chunk") || !strcmp(topic,"media/stop")) &&
+      !session[0] && !pet_p4_audio_music_active();
+    if(!valid_view || (!begin && !presentation && !idle_radio && (!exact || strcmp(view.source,source))) ||
        (begin && session[0] && pet_p4_audio_music_active() && !pet_p4_audio_music_ended()) ||
        ((begin || presentation) && strcmp(str(p,"source"),source))) {
       xSemaphoreGive(lock); return false;
@@ -753,8 +883,9 @@ static bool media_execute(const char *topic,const cJSON *p,
       if(live_source(str(p,"source"))) {
         radio_remote=true;
         radio_autoplay_pending=false;
-        radio_auto_entry=radio_fallback_pending=false;
-        radio_fallback_key[0]=0;
+        radio_pc_fallback_on_toggle=false;
+        radio_auto_probe=0;
+        radio_clear_fallback_locked();
       }
 #endif
       const uint8_t page=view.page==2?2:0;
@@ -766,7 +897,7 @@ static bool media_execute(const char *topic,const cJSON *p,
       pet_p4_audio_music_volume(volume);copy(view.status,sizeof(view.status),"buffering");
     }
   } else if(!strcmp(topic,"media/chunk")) {
-    static uint8_t encoded[1926],pcm[7680];size_t bytes=0,written=0;const char *data=str(p,"data");
+    static EXT_RAM_BSS_ATTR uint8_t encoded[1926],pcm[7680];size_t bytes=0,written=0;const char *data=str(p,"data");
     if(!exact || !pet_p4_audio_music_active()) {ok=false;message="音乐会话已结束";}
     else if(!number(p,"seq",UINT32_MAX,&n)||n!=next_seq||strlen(data)>2568
       ||mbedtls_base64_decode(encoded,sizeof(encoded),&bytes,(const unsigned char*)data,strlen(data))
@@ -788,8 +919,10 @@ static bool media_execute(const char *topic,const cJSON *p,
   } else if(!strcmp(topic,"media/stop")) {
 #if PET_P4_SYSTEM_WIFI
     if(!id[0]||exact) {
-      radio_auto_entry = radio_fallback_pending = radio_autoplay_pending = false;
-      radio_fallback_key[0] = 0;
+      radio_autoplay_pending = false;
+      radio_pc_fallback_on_toggle = false;
+      radio_auto_probe = 0;
+      radio_clear_fallback_locked();
     }
     if(!id[0]&&radio_generation)radio_cancel_locked("idle","已停止播放");
 #endif
@@ -812,7 +945,7 @@ static bool media_execute(const char *topic,const cJSON *p,
     else if(!strcmp(op,"toggle"))pet_p4_audio_music_pause(!pet_p4_audio_music_paused());
     else {ok=false;message="播放器操作无效";}
   } else if(!strcmp(topic,"media/cover")) {
-    size_t bytes=0;static uint8_t decoded[2048];const char *data=str(p,"data");
+    size_t bytes=0;static EXT_RAM_BSS_ATTR uint8_t decoded[2048];const char *data=str(p,"data");
     if(!exact || !number(p,"offset",192*192*2,&n)||n!=cover_bytes||strlen(data)>2732
        ||mbedtls_base64_decode(decoded,sizeof(decoded),&bytes,(const unsigned char*)data,strlen(data))
        ||!bytes||cover_bytes+bytes>192*192*2) {ok=false;message="封面数据无效";}
@@ -883,6 +1016,10 @@ static bool media_execute(const char *topic,const cJSON *p,
     if(id[0]&&!exact) {ok=false;message="音乐会话不匹配";}
   } else {ok=false;message="未知媒体指令";}
   if(ok && strcmp(topic,"media/library") && strcmp(topic,"media/notice"))last_request=esp_timer_get_time()/1000ULL;
+#if PET_P4_SYSTEM_WIFI
+  if(result && ok && !cleanup && media_poll_us && source && !strncmp(source,"pc.",3))
+    media_poll_us=esp_timer_get_time();
+#endif
   refresh();
   cJSON *reply=cJSON_CreateObject();
   cJSON_AddBoolToObject(reply,"ok",ok);cJSON_AddStringToObject(reply,"requestId",str(p,"requestId"));
@@ -906,7 +1043,16 @@ static bool media_execute(const char *topic,const cJSON *p,
     cJSON_Delete(root);
     xSemaphoreGive(lock);return true;
   }
-  emit("media/status",reply);xSemaphoreGive(lock);return true;
+  cJSON *root=cJSON_CreateObject();
+  if(root && reply) {
+    cJSON_AddStringToObject(root,"topic","media/status");
+    cJSON_AddItemToObject(root,"payload",reply);
+    char *line=cJSON_PrintUnformatted(root);
+    if(line && send) send(line,ctx);
+    cJSON_free(line);
+  } else cJSON_Delete(reply);
+  cJSON_Delete(root);
+  xSemaphoreGive(lock);return true;
 }
 bool pet_p4_media_handle_with_reply(const char *topic,const cJSON *p,
     pet_p4_send_line_fn send,void *ctx,pet_p4_query_reply_t *deferred) {
@@ -926,8 +1072,8 @@ void pet_p4_media_tick(uint64_t now) {
 #if PET_P4_SYSTEM_WIFI
   if ((radio_auto_entry || radio_fallback_pending) &&
       (pet_p4_audio_active() || pet_p4_audio_conversation_active())) {
-    radio_auto_entry = radio_fallback_pending = false;
-    radio_fallback_key[0] = 0;
+    radio_auto_probe = 0;
+    radio_clear_fallback_locked();
   }
   if (radio_reconnecting && (pet_p4_audio_active() || pet_p4_audio_conversation_active()))
     radio_cancel_locked("interrupted", "语音优先，音频已停止");
@@ -964,8 +1110,10 @@ void pet_p4_media_stop_background(pet_p4_send_line_fn send, void *ctx) {
   pet_p4_media_init();if(!lock)return;
   xSemaphoreTake(lock,portMAX_DELAY);
 #if PET_P4_SYSTEM_WIFI
-  radio_auto_entry = radio_fallback_pending = radio_autoplay_pending = false;
-  radio_fallback_key[0] = 0;
+  radio_autoplay_pending = false;
+  radio_pc_fallback_on_toggle = false;
+  radio_auto_probe = 0;
+  radio_clear_fallback_locked();
 #endif
 #if PET_P4_SYSTEM_WIFI
   if(radio_generation)radio_cancel_locked("idle","已停止播放");
@@ -975,7 +1123,9 @@ void pet_p4_media_stop_background(pet_p4_send_line_fn send, void *ctx) {
   session[0]=0;offset_ms=0;view.position_ms=0;view.seeking=false;
   copy(view.status,sizeof(view.status),"idle");
   copy(view.message,sizeof(view.message),"已停止播放");
-  send_line=send;send_ctx=ctx;
+  if (!media_usb_link_known || media_usb_connected) {
+    send_line=send;send_ctx=ctx;
+  }
   // Always notify PC, including when a song is still being prepared there.
   cJSON *payload=cJSON_CreateObject();
   cJSON_AddStringToObject(payload,"operation","stop");

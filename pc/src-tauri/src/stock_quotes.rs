@@ -9,14 +9,28 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 const SOURCE: &str = "stocks.watchlist";
 const INTERVAL_MS: u64 = 2_000;
+const IDLE_SLEEP_MS: u64 = 5_000;
+const UI_DEMAND_WINDOW_MS: u64 = 35_000;
 const RESPONSE_LIMIT: usize = 128 * 1024;
+static LAST_UI_DEMAND_MS: AtomicU64 = AtomicU64::new(0);
+static DEMAND_WAKE: OnceLock<Notify> = OnceLock::new();
+fn demand_wake() -> &'static Notify {
+    DEMAND_WAKE.get_or_init(Notify::new)
+}
+fn note_ui_demand() {
+    LAST_UI_DEMAND_MS.store(now_ms(), Ordering::Release);
+    demand_wake().notify_one();
+}
 fn refresh_interval_ms(background: bool, failures: u32) -> u64 {
     if background {
         INTERVAL_MS * (1u64 << failures.min(4))
@@ -282,6 +296,11 @@ pub fn configure(dir: PathBuf) -> Result<(), String> {
 }
 #[tauri::command]
 pub fn stock_watchlist_status() -> Result<StockStatus, String> {
+    note_ui_demand();
+    read_watchlist_status()
+}
+
+fn read_watchlist_status() -> Result<StockStatus, String> {
     let s = service().lock().map_err(|_| "自选股状态不可用")?;
     s.require_settings()?;
     let mut quotes = s.quotes.clone();
@@ -636,6 +655,23 @@ pub fn start(usb: crate::usb_serial::UsbSerialManager) {
     tauri::async_runtime::spawn(async move {
         let mut last = None;
         loop {
+            let probe_manager = usb.clone();
+            let has_target = tauri::async_runtime::spawn_blocking(move || {
+                Target::current(&probe_manager).is_some()
+            })
+            .await
+            .unwrap_or(false);
+            let demand_at = LAST_UI_DEMAND_MS.load(Ordering::Acquire);
+            let ui_active = demand_at != 0 && now_ms().saturating_sub(demand_at) < UI_DEMAND_WINDOW_MS;
+            if !has_target && !ui_active {
+                last = None;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(IDLE_SLEEP_MS),
+                    demand_wake().notified(),
+                )
+                .await;
+                continue;
+            }
             let _ = refresh(true).await;
             let manager = usb.clone();
             let previous = last.take();
@@ -648,14 +684,14 @@ pub fn start(usb: crate::usb_serial::UsbSerialManager) {
                 }) {
                     return previous;
                 }
-                let snapshot = stock_watchlist_status().ok()?;
+                let snapshot = read_watchlist_status().ok()?;
                 let payload = wire_snapshot(&snapshot, target.supports_device_watchlist()).ok()?;
                 target.publish(&manager, &payload).ok()?;
                 Some((target.route, generation, now_ms()))
             }).await {
                 last = result;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), demand_wake().notified()).await;
         }
     });
 }

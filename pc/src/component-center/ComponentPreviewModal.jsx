@@ -1,15 +1,4 @@
-/**
- * [Input] component metadata, exact-source current state, resolved gameplay bindings,
- *         board-authoritative global-exit control, component-scope/conflict state, live-device state, and actions.
- * [Output] Structured preview/sync confirmation with a device-preview overview and
- *          mapping-aware game instructions,
- *          dedicated button-mapping workspace, duplicate-input guard, consolidated
- *          sync-impact panel without ambiguous current-component replacement copy,
- *          dynamic global-return guidance, repeatable sync/update, and one consolidated delete entry.
- *          Stock-source components also host the full-width watchlist/typeahead editor.
- * [Pos] component node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import OfflineEditionButton from "./OfflineEditionButton.jsx";
 import React, { useEffect, useRef } from "react";
@@ -30,6 +19,7 @@ import ComponentMediaPanel from "./ComponentMediaPanel.jsx";
 import ComponentAppPanel from "./ComponentAppPanel.jsx";
 import { LOCAL_SOURCES, AUTH_SOURCES } from "./local-widget-model.js";
 import AuthProviderPanel from "./AuthProviderPanel.jsx";
+import WasmConfigPanel from "./WasmConfigPanel.jsx";
 import {ProgramBackgroundStart} from './ProgramBackground.jsx';
 
 import {componentFeatures} from "./component-features.js";
@@ -173,6 +163,7 @@ export default function ComponentPreviewModal({
           {(component.mediaSource === "audio.player" || component.id === "music-player") && <MusicPlayer />}
           {component.pcExtension && <ComponentMediaPanel key={`${component.id}:${component.versionHash}`} component={component} />}
           {component.pcApplication && <ComponentAppPanel key={`${component.id}:${component.versionHash}`} component={{...component,defaultBindings:bindings}} active={active} />}
+          {component.wasmConfig && <WasmConfigPanel key={`wasm-cfg-${component.id}:${component.versionHash}`} component={component} boardDeviceId={capabilityTarget?.boardDeviceId || usb?.boardDeviceId || ""} />}
           {(LOCAL_SOURCES.has(component.dataSource)||component.pcApplication?.service==="todos") && <LocalDataPanel key={component.id} source={component.pcApplication?.service==="todos"?"todos.upcoming":component.dataSource} deviceChecklist={component.pcApplication?.service==="todos"} />}
           {AUTH_SOURCES.has(component.dataSource) && <AuthProviderPanel key={`auth-${component.id}`} source={component.dataSource} />}
           {(component.dataSource === "stocks.watchlist" || component.id === "stock-watchlist") && (

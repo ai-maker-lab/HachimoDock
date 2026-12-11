@@ -178,14 +178,14 @@ export function AppSurface({componentId,runtime,snapshot,images=emptyImages,bind
   const [pressedNode,setPressedNode]=useState(-1);
   const [confirmation,setConfirmation]=useState(null),[toast,setToast]=useState(null);
   const visibleToast=previewOwnedValue(toast,previewOwner);
-  useEffect(()=>{if(!componentId||!window.__TAURI_INTERNALS__)return;let stopped=false,off,timer;
+  useEffect(()=>{if(!active||!componentId||!window.__TAURI_INTERNALS__)return;let stopped=false,off,timer;
     listen('component-notify',event=>{
       if(stopped||event.payload.componentId!==componentId)return;
       setToast({owner:previewOwner,value:event.payload});clearTimeout(timer);
       timer=setTimeout(()=>setToast(current=>clearPreviewOwner(current,previewOwner)),5000);
     }).then(f=>{if(stopped)f();else off=f;}).catch(()=>{});
     return()=>{stopped=true;off?.();clearTimeout(timer);};
-  },[componentId,previewOwner]);
+  },[active,componentId,previewOwner]);
   useEffect(()=>{onConfirmationChange?.(!!confirmation);return()=>onConfirmationChange?.(false);},[!!confirmation,onConfirmationChange]);
   const [face, setFace] = useState(null);
   useEffect(() => {

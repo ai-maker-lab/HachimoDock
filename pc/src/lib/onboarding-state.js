@@ -1,10 +1,4 @@
-/**
- * [Input] Page onboarding id plus optional Web Storage-compatible persistence.
- * [Output] Stable per-page storage keys and failure-safe seen/read/write helpers
- *          shared by device, appearance-gallery, and component-center guidance.
- * [Pos] onboarding state helper in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 export const ONBOARDING_PAGE_IDS = Object.freeze({
   DEVICE: "device",

@@ -1,7 +1,9 @@
 // Read the current chat on the official application's accessibility surface.
 ObjC.import('AppKit');
+ObjC.import('CoreFoundation');
 ObjC.import('ApplicationServices');
 ObjC.bindFunction('AXUIElementCopyAttributeValue', ['int', ['id','id','id*']]);
+ObjC.bindFunction('AXUIElementSetAttributeValue', ['int', ['id','id','id']]);
 ObjC.bindFunction('AXUIElementCreateApplication', ['id',['int']]);
 function attr(node, key) {
   const ref = Ref();
@@ -29,22 +31,75 @@ function find(root, predicate, limit) {
   }
   return null;
 }
+function standardWindows(app) {
+  const result = [];
+  const seen = [];
+  const push = win => {
+    if (!win || word(win, 'AXSubrole') !== 'AXStandardWindow') return;
+    for (const existing of seen) {
+      if ($.CFEqual(existing, win)) return;
+    }
+    seen.push(win);
+    result.push(win);
+  };
+  for (const key of ['AXFocusedWindow', 'AXMainWindow']) push(attr(app, key));
+  const windows = attr(app, 'AXWindows');
+  if (windows) {
+    for (let i = 0; i < Math.min(Number(windows.count), 16); i++) {
+      push(windows.objectAtIndex(i));
+    }
+  }
+  return result;
+}
+function findChatWebArea(app) {
+  let fallbackWeb = null;
+  let sawTransientLocal = false;
+  for (const win of standardWindows(app)) {
+    const web = find(win, n => word(n, 'AXRole') === 'AXWebArea', 80);
+    if (!web) continue;
+    const url = attr(web, 'AXURL');
+    const match = url && /^\/chat\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(ObjC.unwrap(url.path));
+    if (match) {
+      if (/^local_/i.test(match[1])) {
+        sawTransientLocal = true;
+        continue;
+      }
+      return { web, sessionId: match[1] };
+    }
+    if (!fallbackWeb) fallbackWeb = web;
+  }
+  if (sawTransientLocal) return { transient: true, sessionId: '' };
+  return fallbackWeb ? { web: fallbackWeb, sessionId: '' } : null;
+}
 function run() {
   const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.work.pc.doubao');
-  if (Number(apps.count) !== 1) return 'null';
+  if (Number(apps.count) === 0) return 'null';
+  // App is running but no chat is readable: report it so the monitor can
+  // distinguish "chat closed" from "app exited".
+  if (Number(apps.count) !== 1) return JSON.stringify({appRunning:true});
+  const pid = Number(apps.objectAtIndex(0).processIdentifier);
+  const closed = () => JSON.stringify({appRunning:true, pid});
   const app = $.AXUIElementCreateApplication(apps.objectAtIndex(0).processIdentifier);
-  $.AXUIElementSetAttributeValue(app, $('AXManualAccessibility'), $.kCFBooleanTrue);
-  const window = attr(app, 'AXFocusedWindow');
-  if (!window || word(window, 'AXSubrole') !== 'AXStandardWindow') return 'null';
-  const web = find(window, n => word(n, 'AXRole') === 'AXWebArea', 80);
-  const url = web && attr(web, 'AXURL');
-  const match = url && /^\/chat\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(ObjC.unwrap(url.path));
-  if (!match) return 'null';
+  // Chromium-based DoubaoWork ignores AXManualAccessibility and requires
+  // AXEnhancedUserInterface to materialize the AXWebArea DOM tree.
+  // In JXA, pass $(true) (bridged NSNumber/CFBoolean) rather than $.kCFBooleanTrue
+  // (a Ref pointer that causes AXUIElementSetAttributeValue to fail with -25200).
+  $.AXUIElementSetAttributeValue(app, $('AXManualAccessibility'), $(true));
+  $.AXUIElementSetAttributeValue(app, $('AXEnhancedUserInterface'), $(true));
+  let found = findChatWebArea(app);
+  if (!found || !found.sessionId) {
+    delay(0.15);
+    found = findChatWebArea(app);
+  }
+  if (found && found.transient) return JSON.stringify({appRunning:true, transient:true, pid});
+  if (!found || !found.sessionId) return closed();
+  const web = found.web;
+  const sessionId = found.sessionId;
   const route = find(web, n => word(n,'AXDOMIdentifier') === 'chat-route-main' || classes(n).includes('chat-route-main'), 220);
-  if (!route) return 'null';
+  if (!route) return closed();
   const list = find(route, n => classes(n).some(c => c.startsWith('message-list-')), 160);
   const items = list && find(list, n => classes(n).includes('list_items'), 45);
-  if (!items) return 'null';
+  if (!items) return closed();
   const rows = children(items).filter(n => classes(n).includes('v_list_row')).reverse();
   // The read-aloud toolbar is either inside the assistant row or in its next
   // virtual row. Never attribute an earlier turn's toolbar to a new user row.
@@ -64,8 +119,8 @@ function run() {
       }
       return texts.join(' ').length >= 240;
     }, 150);
-    return JSON.stringify({sessionId:match[1], state:assistant ? (complete ? 'done' : 'speaking') : 'working',
-      content:texts.join(' ').slice(0,240)});
+    return JSON.stringify({sessionId, state:assistant ? (complete ? 'done' : 'speaking') : 'working',
+      content:texts.join(' ').slice(0,240), pid});
   }
-  return 'null';
+  return closed();
 }

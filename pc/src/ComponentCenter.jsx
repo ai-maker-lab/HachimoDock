@@ -1,36 +1,4 @@
-/**
- * [Input] Consume component-center package fixtures from `pc/src/fixtures.js`[Pos].
- * [Output] Component manager in the shared Pet Manager visual system: one type-filtered
- *          game/tool library whose cards reflect live board truth and perform immediate
- *          per-component sync/removal. The manager chrome stays product-native while every widget
- *          preview and generated package uses the bounded clean/pixel visual contract, including
- *          modern scene silhouettes and safe animated sprite sheets. Formal local
- *          gameplay-only buttons.json is editable across screen/SW1-SW3/four-direction
- *          joystick inputs, conflict-checked against the board-authoritative global exit
- *          gesture, persisted by component/action, and stored inside the installed P4 component.
- *          Live inventory, not localStorage, is authoritative for what is on the board. The
- *          short-lived session cache is only a stale placeholder; entry/reconnect and visible
- *          polling revalidate the board. Old requests cannot refresh a new connection's cache.
- *          Formal local deletion is a device-first transaction when the package is installed,
- *          so an unconfirmed device removal never archives the local source. Generated formal-local
- *          packages lead newest-first; builtins follow in product order with stocks first.
- *          Same-id local/builtin sources share one card with an explicit source selector;
- *          newer valid resources are preferred without deleting custom revisions.
- *          Cards open a common confirmation flow. Button drafts persist only after ACK;
- *          PC deletion archives all local revisions, while device deletion remains explicit.
- *          The page subtitle explains that the top-right creation action installs the shared
- *          Skill into an Agent for iterative generation and automatic library discovery;
- *          type filters stay on a compact row below those title actions. Stock management
- *          lives only in the stock component detail modal.
- *          A first-visit quick-start modal explains browse/create and direct card sync, and
- *          remains reopenable from the page help action. Component generation stays
- *          in the user's current Agent conversation through the editable frog-pet example:
- *          petui validates and atomically publishes
- *          to the formal local library, which this page watches and refreshes without launching CLIs
- *          or exposing a separate manual package-import flow. Preview details load on demand with a cancellable loading dialog.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import React, { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
 import {
@@ -105,6 +73,9 @@ const PROMOTED_BUILTIN_SOURCE_HASHES = new Set([
   "a5a7f34add2ee500", // hope-train
   "d8d67f1550a87bd4", // answer-book
   "16c242ad4c1f982d", // decision-capsule
+  "0daae397c998dc36", // hope-train
+  "6ce3b73405401ebf", // answer-book
+  "6df79041411d8a9f", // decision-capsule
 ]);
 // View remounts reuse the last successful snapshot; refresh never clears cards.
 let lastLibrarySnapshot = null;
@@ -295,6 +266,8 @@ function inventoryFailure(error, target) {
     ],
   };
 }
+
+const USB_HANDSHAKE_PENDING_ERROR = "USB 设备尚未完成身份握手，无法安全记录组件目标。";
 
 function inventoryTargetKey(target) {
   const identity = activeComponentTargetKey(target);
@@ -499,6 +472,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
   const reservedEvents = [...globalExitEvents, ...globalRealtimeEvents];
   const previewComponentId = previewComponent?.id;
   const libraryRefreshRequestRef = useRef(0);
+  const libraryReadsPending = useRef(0);
   const inventoryRefreshRequestRef = useRef(0);
   const componentActionDialogRef = useRef(null);
   const componentActionCancelRef = useRef(null);
@@ -516,6 +490,9 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
   },[]);
   const [otaPendingPath, setOtaPendingPath] = useState(null);
   const [otaPendingOptions, setOtaPendingOptions] = useState({});
+  const otaPendingOptionsRef = useRef(otaPendingOptions);
+  const localComponentsRef = useRef([]);
+  const performOtaInstallRef = useRef(null);
   const [otaTargetName, setOtaTargetName] = useState("");
   const [otaError, setOtaError] = useState(null);
   const [otaResult, setOtaResult] = useState(null);
@@ -562,6 +539,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     const requestId = libraryRefreshRequestRef.current + 1;
     libraryRefreshRequestRef.current = requestId;
     setComponentLibraryLoading(true);
+    libraryReadsPending.current++;
     try {
       const snapshot = await invoke("list_component_library");
       if (requestId === libraryRefreshRequestRef.current) {
@@ -574,6 +552,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
       console.warn("[ComponentCenter] list_component_library failed", err);
       if(requestId===libraryRefreshRequestRef.current)setComponentLibraryError(String(err));
     } finally {
+      libraryReadsPending.current--;
       if (requestId === libraryRefreshRequestRef.current) {setComponentLibraryLoading(false);setLibraryReady(true);}
     }
   }, []);
@@ -583,7 +562,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
   useEffect(() => {
     if (!active) return;
     refreshComponentLibrary();
-    const interval = setInterval(()=>{if(document.visibilityState!=='hidden')refreshComponentLibrary();}, 30000);
+    const interval = setInterval(()=>{if(!libraryReadsPending.current && document.visibilityState!=='hidden')refreshComponentLibrary();}, 30000);
     return () => clearInterval(interval);
   }, [active, refreshComponentLibrary]);
 
@@ -717,6 +696,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
       appRuntime: entry.appRuntime || null,
       inputPolicy: entry.inputPolicy || null,
       pcApplication: entry.pcApplication || null,
+      wasmConfig: entry.wasmConfig || null,
       author: entry.author || "",
       instrumentSource: entry.instrumentSource || "",
       sceneEngine: entry.sceneEngine || "",
@@ -1388,6 +1368,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
         );
         return local ? buildLibraryComponent(local) : null;
       })();
+    setOtaProgress(null);
     setOtaPhase("installing");
 
     /* Bind installation to one explicit target. A live USB board wins over a
@@ -1400,7 +1381,10 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     const useWifi = options.target?.transport === "wifi";
     transferInFlight.current=true;
     try {
-      if(options.target&&inventoryTargetKey(options.target)!==inventoryTargetKey(targetRef.current))throw new Error('目标设备已变化，请关闭后重新确认同步目标。');
+      // A waiting-usb retry may run before DeviceContext's poll refreshes
+      // targetRef; USB targets are then checked against the live board below.
+      const reconcileUsbTarget = options.reconcileUsbTarget && options.target?.transport === "usb";
+      if(options.target&&!reconcileUsbTarget&&inventoryTargetKey(options.target)!==inventoryTargetKey(targetRef.current))throw new Error('目标设备已变化，请关闭后重新确认同步目标。');
       let result;
       let installTarget;
       let liveStatus = null;
@@ -1453,7 +1437,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
           liveStatus?.boardDeviceId || usb.boardDeviceId || "",
         ).trim();
         if (!liveStatus?.connected || !boardDeviceId) {
-          throw new Error("USB 设备尚未完成身份握手，无法安全记录组件目标。");
+          throw new Error(USB_HANDSHAKE_PENDING_ERROR);
         }
         installTarget = { transport: "usb", boardDeviceId };
         if(options.target&&activeComponentTargetKey(options.target)!==activeComponentTargetKey(installTarget))throw new Error('目标设备已变化，请重新确认同步目标。');
@@ -1511,7 +1495,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
         !componentPackageInstalled
         && !attemptedSsh
         && !useWifi
-        && (msg.includes("USB 未连接") || msg.includes("USB not connected"))
+        && (msg.includes("USB 未连接") || msg.includes("USB not connected") || msg.includes(USB_HANDSHAKE_PENDING_ERROR))
       ) {
         setOtaPhase("waiting-usb");
       } else {
@@ -1535,7 +1519,13 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     return startOtaInstall(id, clawpkgPath, { component,...options });
   }
 
-  /* poll USB status every 2s while modal is waiting; auto-retry when connected */
+  /* poll USB status every 2s while modal is waiting; auto-retry once the board
+     has connected and finished its identity handshake. Read the latest pending
+     options, local library and install function through refs so a long wait
+     never retries with stale closures. */
+  otaPendingOptionsRef.current = otaPendingOptions;
+  localComponentsRef.current = localComponents;
+  performOtaInstallRef.current = performOtaInstall;
   useEffect(() => {
     if (otaPhase !== "waiting-usb" || !otaPendingPath) return undefined;
     let cancelled = false;
@@ -1543,18 +1533,23 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     const tick = async () => {
       try {
         const status = await invoke("usb_get_status");
-        const ok = Boolean(status?.connected);
+        const liveBoardDeviceId = String(status?.boardDeviceId || "").trim();
+        const ok = Boolean(status?.connected && liveBoardDeviceId);
         if (cancelled) return;
         if (ok && !triggered) {
           triggered = true;
           clearInterval(interval);
-          const localId = localComponents.find(
+          const localId = localComponentsRef.current.find(
             (component) => matchesLibraryPath(component, otaPendingPath),
           )?.id;
           const builtinId = BUILTIN_COMPONENT_CENTER.components.find(
             (c) => otaPendingPath && otaPendingPath.includes(c.id),
           )?.id;
-          await performOtaInstall(localId || builtinId || "", otaPendingPath, otaPendingOptions);
+          const pendingOptions = otaPendingOptionsRef.current;
+          const retryOptions = pendingOptions.target?.transport === "usb"
+            ? { ...pendingOptions, reconcileUsbTarget: true }
+            : pendingOptions;
+          await performOtaInstallRef.current(localId || builtinId || "", otaPendingPath, retryOptions);
           if (cancelled) return;
         }
       } catch (err) {
@@ -1564,7 +1559,6 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     const interval = setInterval(tick, 2000);
     tick();
     return () => { cancelled = true; clearInterval(interval); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [otaPhase, otaPendingPath]);
 
   async function checkUnconfirmedInstall() {
@@ -1591,6 +1585,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
   function dismissOtaModal() {
     installEpoch.current++;
     setOtaPhase("idle");
+    setOtaProgress(null);
     setOtaPendingPath(null);
     setOtaError(null);
     setOtaResult(null);
@@ -1640,6 +1635,8 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     }
   }
 
+  const isWifiInstall = otaPendingOptions?.target?.transport === "wifi";
+
   return (
     <ProgramBackgroundProvider usb={usb} wifi={wifi} active={active}>
     <PageShell
@@ -1676,7 +1673,11 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
               const entry = await invoke("import_hachiapp", { path });
               await refreshComponentLibrary();
               const unavailable = legacyAudioInstallBlockedReason(entry) || componentInstallBlockedReason(entry, usb, wifi, liveInventoryTarget);
-              if (unavailable) push({ tone: "warning", title: `已导入「${entry.name}」，暂不可同步`, message: unavailable });
+              if (unavailable) {
+                push({ tone: "warning", title: `已导入「${entry.name}」，暂不可同步`, message: unavailable });
+              } else {
+                push({ tone: "success", title: `已导入「${entry.name}」`, message: "可在下方组件库中预览或同步到设备。" });
+              }
             } catch (error) {
               push({ tone: "error", title: "导入组件失败", message: String(error) });
             }
@@ -1898,11 +1899,19 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
         </Suspense>
       )}
 
-      {otaPhase !== "idle" && (
+      {otaPhase && otaPhase !== "idle" && otaPhase !== "audio-blocked" && (
         <InstallDialog busy={otaPhase==='installing'} onClose={dismissOtaModal}>
           <section className="ota-modal">
             <span className="ota-modal__eyebrow">
-              {otaPhase === "success" ? "✓ 安装完成" : otaPhase === "unconfirmed" ? "安装结果待核对" : otaPhase === "error" ? "× 安装失败" : "USB OTA 安装"}
+              {otaPhase === "success"
+                ? "✓ 安装完成"
+                : otaPhase === "unconfirmed"
+                  ? "安装结果待核对"
+                  : otaPhase === "error"
+                    ? "× 安装失败"
+                    : isWifiInstall
+                      ? "Wi-Fi 组件安装"
+                      : "USB OTA 安装"}
             </span>
             <h2>{otaTargetName}</h2>
             {otaPhase === "checking-usb" && <p>正在检测 USB 连接…</p>}
@@ -1920,7 +1929,13 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
             )}
             {otaPhase === "installing" && (
               <>
-                <p>{otaProgress ? `设备已接收 ${otaProgress.current}/${otaProgress.total} 个文件，等待完整校验与提交回执…` : "正在校验资源包并连接设备，请保持 USB 连接…"}</p>
+                <p>
+                  {otaProgress
+                    ? `设备已接收 ${otaProgress.current}/${otaProgress.total} 个文件，等待完整校验与提交回执…`
+                    : isWifiInstall
+                      ? "正在校验资源包并连接设备，请保持 Wi-Fi 连接…"
+                      : "正在校验资源包并连接设备，请保持 USB 连接…"}
+                </p>
                 <progress aria-label="组件同步进度" max={otaProgress?.total || 1} value={otaProgress?.current} />
                 <p>只有设备确认提交成功后才会显示安装完成。</p>
               </>
@@ -1928,7 +1943,11 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
             {otaPhase === "success" && otaResult?.verifiedVersion && <p>已从原设备的最新清单确认安装版本 {otaResult.verifiedVersion}。</p>}
             {otaPhase === "success" && otaResult && !otaResult.verifiedVersion && (
               <p>
-                已推送 <strong>{otaResult.transferredBytes}</strong> bytes 到设备负一屏。
+                {otaResult.transferredBytes != null ? (
+                  <>已推送 <strong>{otaResult.transferredBytes}</strong> bytes 到设备负一屏。</>
+                ) : (
+                  "组件已推送到设备负一屏。"
+                )}
                 {otaResult.manifest?.name && ` 屏幕应已切到 "${otaResult.manifest.name}"。`}
               </p>
             )}
@@ -2008,12 +2027,20 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
       )}
 
       {downgradeComponent&&<WorkflowConfirm title="设备版本更高" description={`继续会使用当前选择的 ${downgradeComponent.version} 覆盖设备上的「${downgradeComponent.name}」资源。请确认是否需要降级。`} confirmLabel="确认降级并同步" onCancel={()=>setDowngradeComponent(null)} onConfirm={()=>{const component=downgradeComponent;setDowngradeComponent(null);syncSelectedComponent(component,true);}}/>}
-      {audioSyncPending&&<div className="modal-backdrop"><section className="modal-card component-action-confirm" role="dialog" aria-modal="true" aria-label="停止播放后同步">
-        <h2>停止播放后同步</h2><p role="status">{audioSyncPending.message}</p>
-        <p>请在电台/播放器中停止播放；若正在录音或实时语音，请先结束。这里不会自动停止语音，也尚未发送组件安装事务。</p>
-        <button type="button" onClick={()=>{setAudioSyncPending(null);setOtaPhase(null);}}>取消</button>
-        <button type="button" onClick={()=>{const pending=audioSyncPending;setAudioSyncPending(null);startOtaInstall(pending.componentId,pending.clawpkgPath,pending.options);}}>已停止，重新检查并同步</button>
-      </section></div>}
+      {audioSyncPending && (
+        <AudioSyncPendingModal
+          pending={audioSyncPending}
+          onCancel={() => {
+            setAudioSyncPending(null);
+            setOtaPhase("idle");
+          }}
+          onRetry={() => {
+            const pending = audioSyncPending;
+            setAudioSyncPending(null);
+            startOtaInstall(pending.componentId, pending.clawpkgPath, pending.options);
+          }}
+        />
+      )}
       {pendingComponentAction && clearSaveConfirmationMode && <WorkflowConfirm
         title="清除设备端应用存档"
         description="确认清除此组件的设备端应用存档？此操作不可撤销。PC 记录不受影响；独立后台 program 快照不保证被清除。"
@@ -2149,6 +2176,31 @@ function CreateNewCard({ onClick }) {
 function InstallDialog({busy,onClose,children}){
   const ref=useDialogFocus(onClose,busy);
   return <div ref={ref} tabIndex={-1} className="component-replace-modal" role="dialog" aria-modal="true" aria-label="同步到设备">{children}</div>;
+}
+
+function AudioSyncPendingModal({ pending, onCancel, onRetry }) {
+  const ref = useDialogFocus(onCancel, false, Boolean(pending));
+  return (
+    <div className="modal-backdrop" onClick={onCancel}>
+      <section
+        ref={ref}
+        tabIndex={-1}
+        className="modal-card component-action-confirm"
+        role="dialog"
+        aria-modal="true"
+        aria-label="停止播放后同步"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <h2>停止播放后同步</h2>
+        <p role="status">{pending.message}</p>
+        <p>请在电台/播放器中停止播放；若正在录音或实时语音，请先结束。这里不会自动停止语音，也尚未发送组件安装事务。</p>
+        <div className="modal-actions">
+          <button className="btn-secondary" type="button" onClick={onCancel}>取消</button>
+          <button className="btn-primary" type="button" onClick={onRetry}>已停止，重新检查并同步</button>
+        </div>
+      </section>
+    </div>
+  );
 }
 
 function CreateComponentDrawer({

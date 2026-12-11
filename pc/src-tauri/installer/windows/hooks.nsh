@@ -1,6 +1,3 @@
-; [Input] Tauri NSIS install/uninstall lifecycle and the owned-runtime helper.
-; [Output] Stops exact-path Pet Manager desktop/Node processes before file changes.
-; [Pos] Windows-only Tauri installer hooks; macOS packaging never reads this file.
 
 !include "LogicLib.nsh"
 !define PET_MANAGER_INSTALLER_HOOK_DIR "${__FILEDIR__}"

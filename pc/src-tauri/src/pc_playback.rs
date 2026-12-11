@@ -1,11 +1,4 @@
-/*
- * [Input] 16 kHz mono signed 16-bit PCM produced by the TTS client.
- * [Output] Blocking playback through the PC's default output device (cpal), with nearest-sample
- *          resampling to the device rate and channel duplication.
- * [Pos] Tauri-side speaker output used by the 人设与声音 preview (the realtime chat itself plays
- *       on the board, not on the PC).
- * [Sync] If this file changes, update `ref/.folder.md`.
- */
+
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};

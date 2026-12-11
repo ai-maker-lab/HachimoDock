@@ -231,7 +231,7 @@ struct Repairs {
 static REPAIRS: std::sync::LazyLock<Mutex<Repairs>> = std::sync::LazyLock::new(Default::default);
 
 fn quiet(usb: &UsbSerialManager) -> bool {
-    !usb.status().connected
+    require_no_usb(usb).is_ok()
         && !usb.transfer_in_progress()
         && !crate::realtime_chat::status().active
         && !crate::component_audio::voice_busy()

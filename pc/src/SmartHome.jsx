@@ -20,6 +20,22 @@ function ValueInput({ property, value, onChange }) {
 }
 
 import { navigateTabs } from "./lib/tab-navigation.js";
+
+function displayValue(property, value) {
+  if (value === "" || value === null || value === undefined) return "暂无";
+  const listed = property.values?.find(v => String(v.value) === String(value));
+  if (listed?.description) return listed.description;
+  if (property.format === "bool") return value ? "开启" : "关闭";
+  return `${String(value)}${property.unit && property.unit !== "none" ? " " + property.unit : ""}`;
+}
+
+function readFailureLabel(code, online) {
+  if (code === undefined) return online ? "状态未获取" : "设备离线，暂无数据";
+  if (code === -704042011 || !online) return "设备离线，暂无数据";
+  if (code === -704053036 || code === -704083036) return "设备响应超时，可重新读取";
+  if (code === -704040003 || code === -704040005 || code === -704030023) return "设备不提供这项状态";
+  return `暂未读取到（代码 ${code}）`;
+}
 export default function SmartHome() {
   const [data, setData] = useState(empty), [tab, setTab] = useState("devices");
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
@@ -27,6 +43,7 @@ export default function SmartHome() {
   const [home, setHome] = useState(""), [room, setRoom] = useState(""), [query, setQuery] = useState("");
   const [selected, setSelected] = useState(null), [spec, setSpec] = useState(null), [props, setProps] = useState([]), [values, setValues] = useState({});
   const [propertiesStale, setPropertiesStale] = useState(false);
+  const [readFailures, setReadFailures] = useState({});
   const [steps, setSteps] = useState([]), [title, setTitle] = useState("我的家居任务");
   const [text, setText] = useState(""), [messages, setMessages] = useState([]);
   const lock = useRef(false), alive = useRef(true);
@@ -72,9 +89,11 @@ export default function SmartHome() {
       return [...fresh, ...missing.map(row => ({ ...row, stale: true }))];
     });
     setPropertiesStale(false);
-    if (fresh.length < rows.length) setError("部分设备状态读取失败，可重新读取。");
+    // Per-property failures are shown next to each property. An offline device
+    // is explained once by the offline note, not by a red error banner.
+    setReadFailures(Object.fromEntries(rows.filter(row => row && row.code !== 0).map(row => [`${row.siid}.${row.piid}`, row.code])));
   }
-  async function openDevice(d) { if (lock.current) return; setSelected(d); setSpec(null); setValues({}); setProps([]); await run(async () => { const s = await request("describe", { did: d.did }); setSpec(s); await readProperties(d.did); }); }
+  async function openDevice(d) { if (lock.current) return; setSelected(d); setSpec(null); setValues({}); setProps([]); setReadFailures({}); await run(async () => { const s = await request("describe", { did: d.did }); setSpec(s); await readProperties(d.did); }); }
   const label = step => stepLabel(step, data.devices, data.scenes);
   function execute(step) {
     run(async () => {
@@ -94,12 +113,12 @@ export default function SmartHome() {
   const deviceDialog = useDialogFocus(() => setSelected(null), busy, Boolean(selected));
   const matchingDevices = visibleDevices(data.devices, home, room, query);
   return <div className="smart-home"><PageShell title="智能家居" subtitle="智能家居能力来自 Xiaomi MiLoCo，可用语音查看状态、控制设备或执行任务。">
-    {error && <div className="home-message is-error" role="alert">
+    {!selected && error && <div className="home-message is-error" role="alert">
       {/^(TypeError|Error):/.test(error)
         ? <details><summary>家居服务请求失败 · 查看详情</summary>{error}</details>
         : error}
     </div>}
-    {notice && <div className="home-message" role="status">{notice}</div>}
+    {!selected && notice && <div className="home-message" role="status">{notice}</div>}
     {!data.connected ? <Card><div className="home-welcome"><span className="home-mark"><Home size={30} /></span><h2>连接米家设备</h2><p>连接账号后，即可通过实时对话或任务页面使用账号已授权的设备与场景。</p>
       <button className="btn btn-primary" disabled={busy} onClick={() => run(async () => { const r = await request("login"); setLogin(r.url); await invoke("open_external_url", { url: r.url }); })}>连接米家账号</button>
       {login && <div className="home-auth"><p>在浏览器完成米家授权，然后将授权结果粘贴到下方。</p><button className="btn" onClick={() => invoke("open_external_url", { url: login }).catch(e => setError(String(e)))}>重新打开授权页</button><label htmlFor="home-authorization-result">授权结果或回调链接</label><input {...secretInputProps} id="home-authorization-result" aria-label="授权结果" value={payload} onChange={e => setPayload(e.target.value)} placeholder="粘贴授权结果或回调链接（仅用于本次连接）" /><button className="btn btn-primary" disabled={busy || !payload.trim()} onClick={() => run(async () => { await request("authorize", { payload }); setPayload(""); setLogin(""); await refresh(); await request("sync"); })}>完成连接</button></div>}
@@ -154,16 +173,17 @@ export default function SmartHome() {
            data.devices.some(d => d.did === row.step.did) &&
            <button className="btn" disabled={busy} onClick={() => openDevice(data.devices.find(d => d.did === row.step.did))}>查看设备当前状态</button>}</li>)}</ol></div>)}{!data.records.length && <div className="home-empty"><ShieldCheck size={28} /><p>还没有执行记录。任务确认后，结果会显示在这里。</p></div>}</Card>}
     </>}
-    {selected && <div className="home-overlay" onClick={() => !busy && setSelected(null)}><section ref={deviceDialog} tabIndex={-1} className="home-detail" role="dialog" aria-modal="true" aria-label={`${selected.name}的设备控制`} onClick={e => e.stopPropagation()}><header><div><h2>{selected.name}</h2><p>{selected.room} · {selected.model}</p></div><button className="icon-btn" aria-label="关闭设备详情" onClick={() => setSelected(null)}><X size={20} /></button></header>
-      <p>控制项来自设备实际能力。轻量操作可直接执行，也可加入任务统一编排。离线设备可能无法取得最新状态。</p>
+    {selected && <div className="home-overlay" onClick={() => !busy && setSelected(null)}><section ref={deviceDialog} tabIndex={-1} className="home-detail" role="dialog" aria-modal="true" aria-label={`${selected.name}的设备控制`} onClick={e => e.stopPropagation()}><header><div><h2>{selected.name}</h2><p><span className={selected.online ? "home-online" : "home-offline"}>{selected.online ? "在线" : "离线"}</span> · {selected.room} · {selected.model}</p></div><button className="icon-btn" aria-label="关闭设备详情" disabled={busy} onClick={() => { if (!busy) { setSelected(null); setError(""); setNotice(""); } }}><X size={20} /></button></header>
+      <p>控制项来自设备实际能力。轻量操作可直接执行，也可加入任务统一编排。</p>
+      {!selected.online && <div className="home-message" role="status">米家显示这台设备离线：下面只能显示米家缓存的信息，「执行本次」暂不可用。设备恢复联网后点「重新读取状态」。</div>}
       {error && <div className="home-message is-error" role="alert">
       {/^(TypeError|Error):/.test(error)
         ? <details><summary>家居服务请求失败 · 查看详情</summary>{error}</details>
         : error}
     </div>}{notice && <div className="home-message" role="status">{notice}</div>}{spec ? <>
         <button className="btn" disabled={busy} onClick={() => run(() => readProperties(selected.did), true)}>重新读取状态</button>
-        {spec.properties.map(p => { const key = `${p.siid}.${p.piid}`; const current = props.find(v => v.siid === p.siid && v.piid === p.piid); return <div className="home-control" key={key}><label>{p.service} · {p.name}</label><small>{current?.code === 0 ? `${propertiesStale || current.stale ? "上次读取" : "当前"}：${String(current.value)} ${p.unit || ""}` : "状态未获取或不可读"}</small>{p.access?.includes("write") && <div className="home-actions"><ValueInput property={p} value={values[key] ?? ""} onChange={value => setValues(v => ({ ...v, [key]: value }))} /><button className="btn btn-primary" disabled={busy || values[key] === undefined || values[key] === ""} onClick={() => { try { execute({ kind: "set", did: selected.did, siid: p.siid, piid: p.piid, value: parsePropertyValue(p, values[key]) }); } catch (e) { setError(e.message); } }}>执行本次</button><button className="btn" disabled={busy || values[key] === undefined || values[key] === ""} onClick={() => { try { add({ kind: "set", did: selected.did, siid: p.siid, piid: p.piid, value: parsePropertyValue(p, values[key]), label: p.name }); } catch (e) { setError(e.message); } }}>加入任务</button></div>}</div>; })}
-        {spec.actions.map(a => { const key = `a${a.siid}.${a.aiid}`; const inputs = (a.in || []).map(id => spec.properties.find(p => p.siid === a.siid && p.piid === id)); return <div className="home-control" key={key}><label>{a.service} · {a.name}</label>{inputs.map((p, i) => p ? <ValueInput key={i} property={p} value={values[`${key}.${i}`] ?? ""} onChange={value => setValues(v => ({ ...v, [`${key}.${i}`]: value }))} /> : <p key={i}>此动作参数暂无法解析</p>)}<button className="btn btn-primary" disabled={busy || inputs.some((p, i) => !p || values[`${key}.${i}`] === undefined || values[`${key}.${i}`] === "")} onClick={() => { try { execute({ kind: "action", did: selected.did, siid: a.siid, aiid: a.aiid, args: inputs.map((p, i) => parsePropertyValue(p, values[`${key}.${i}`])) }); } catch (e) { setError(e.message); } }}>执行本次</button><button className="btn" disabled={busy || inputs.some((p, i) => !p || values[`${key}.${i}`] === undefined || values[`${key}.${i}`] === "")} onClick={() => { try { add({ kind: "action", did: selected.did, siid: a.siid, aiid: a.aiid, args: inputs.map((p, i) => parsePropertyValue(p, values[`${key}.${i}`])), label: a.name }); } catch (e) { setError(e.message); } }}>加入任务</button></div>; })}<button className="btn btn-primary" onClick={() => { setSelected(null); setTab("tasks"); }}>查看任务草稿</button></> : <p>{busy ? "正在获取设备能力……" : "暂时无法获取设备能力，请关闭后重试。"}</p>}
+        {spec.properties.map(p => { const key = `${p.siid}.${p.piid}`; const current = props.find(v => v.siid === p.siid && v.piid === p.piid); return <div className="home-control" key={key}><label>{p.service} · {p.name}</label><small>{current?.code === 0 ? `${propertiesStale || current.stale ? "上次读取" : "当前"}：${displayValue(p, current.value)}` : !p.access?.includes("read") ? (p.access?.includes("write") ? "仅可设置，不可读取" : "仅由设备主动上报，无法读取") : readFailureLabel(readFailures[key], selected.online)}</small>{p.access?.includes("write") && <div className="home-actions"><ValueInput property={p} value={values[key] ?? ""} onChange={value => setValues(v => ({ ...v, [key]: value }))} /><button className="btn btn-primary" disabled={busy || !selected.online || values[key] === undefined || values[key] === ""} onClick={() => { try { execute({ kind: "set", did: selected.did, siid: p.siid, piid: p.piid, value: parsePropertyValue(p, values[key]) }); } catch (e) { setError(e.message); } }}>执行本次</button><button className="btn" disabled={busy || values[key] === undefined || values[key] === ""} onClick={() => { try { add({ kind: "set", did: selected.did, siid: p.siid, piid: p.piid, value: parsePropertyValue(p, values[key]), label: p.name }); } catch (e) { setError(e.message); } }}>加入任务</button></div>}</div>; })}
+        {spec.actions.map(a => { const key = `a${a.siid}.${a.aiid}`; const inputs = (a.in || []).map(id => spec.properties.find(p => p.siid === a.siid && p.piid === id)); return <div className="home-control" key={key}><label>{a.service} · {a.name}</label>{inputs.map((p, i) => p ? <ValueInput key={i} property={p} value={values[`${key}.${i}`] ?? ""} onChange={value => setValues(v => ({ ...v, [`${key}.${i}`]: value }))} /> : <p key={i}>此动作参数暂无法解析</p>)}<button className="btn btn-primary" disabled={busy || !selected.online || inputs.some((p, i) => !p || values[`${key}.${i}`] === undefined || values[`${key}.${i}`] === "")} onClick={() => { try { execute({ kind: "action", did: selected.did, siid: a.siid, aiid: a.aiid, args: inputs.map((p, i) => parsePropertyValue(p, values[`${key}.${i}`])) }); } catch (e) { setError(e.message); } }}>执行本次</button><button className="btn" disabled={busy || inputs.some((p, i) => !p || values[`${key}.${i}`] === undefined || values[`${key}.${i}`] === "")} onClick={() => { try { add({ kind: "action", did: selected.did, siid: a.siid, aiid: a.aiid, args: inputs.map((p, i) => parsePropertyValue(p, values[`${key}.${i}`])), label: a.name }); } catch (e) { setError(e.message); } }}>加入任务</button></div>; })}<button className="btn btn-primary" onClick={() => { setSelected(null); setTab("tasks"); }}>查看任务草稿</button></> : <p>{busy ? "正在获取设备能力……" : "暂时无法获取设备能力，请关闭后重试。"}</p>}
     </section></div>}
   </PageShell></div>;
 }

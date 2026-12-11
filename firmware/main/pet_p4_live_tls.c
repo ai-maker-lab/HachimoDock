@@ -19,41 +19,54 @@ static pet_wifi_https_stage_t pet_live_tls_failure(esp_tls_t *tls, int result,
   return result == 0 ? PET_WIFI_HTTPS_IO : PET_WIFI_HTTPS_TLS;
 }
 
+/* One connection attempt. *retry reports whether a fresh connection may
+ * recover from the failure. */
+static esp_tls_t *pet_live_tls_connect_once(const char *host, uint16_t port,
+                                            const esp_tls_cfg_t *config, int64_t limit,
+                                            pet_live_tls_current_fn current, void *context,
+                                            bool *retry) {
+  *retry = false;
+  const int64_t start = esp_timer_get_time() / 1000;
+  if (start >= limit) return NULL;
+  esp_tls_t *tls = esp_tls_init();
+  if (!tls) return NULL;
+  int64_t deadline = start + config->timeout_ms;
+  if (deadline > limit) deadline = limit;
+  esp_tls_cfg_t step = *config;
+  // Allow domestic TLS handshakes while still failing promptly when a live
+  // endpoint stalls, without extending the caller's total request budget.
+  step.timeout_ms = deadline - start > 4500 ? 4500 : (int)(deadline - start);
+  int result = 0;
+  while (esp_timer_get_time() / 1000 < deadline && current(context)) {
+    result = esp_tls_conn_new_async(host, (int)strlen(host), port, &step, tls);
+    if (result != 0) break;
+#ifdef ESP_PLATFORM
+    // ESP-TLS 5.5 retains the fd sets that select() clears on a TCP timeout.
+    // A fresh attempt can make progress; polling that socket again cannot.
+    esp_tls_conn_state_t state;
+    if (esp_tls_get_conn_state(tls, &state) == ESP_OK && state == ESP_TLS_CONNECTING) break;
+#endif
+    vTaskDelay(pdMS_TO_TICKS(10) + 1);
+  }
+  if (result == 1 && current(context) && esp_timer_get_time() / 1000 < limit) return tls;
+  int error;
+  const pet_wifi_https_stage_t stage = pet_live_tls_failure(tls, result, &error);
+  *retry = stage == PET_WIFI_HTTPS_TCP || stage == PET_WIFI_HTTPS_DNS ||
+    (result == 0 && stage == PET_WIFI_HTTPS_IO);
+  esp_tls_conn_destroy(tls);
+  if (result != 1 && current(context)) pet_device_wifi_note_https(stage, error);
+  return NULL;
+}
+
 /* One fresh connection after a transient failure. The caller hasn't sent
  * a request yet. Certificate errors and cancelled playback are terminal. */
 esp_tls_t *pet_live_tls_connect_port(const char *host, uint16_t port, const esp_tls_cfg_t *config,
                                               int64_t limit, pet_live_tls_current_fn current,
                                               void *context) {
   for (unsigned attempt = 0; attempt < 2 && current(context); ++attempt) {
-    const int64_t start = esp_timer_get_time() / 1000;
-    if (start >= limit) break;
-    esp_tls_t *tls = esp_tls_init();
-    if (!tls) return NULL;
-    int64_t deadline = start + config->timeout_ms;
-    if (deadline > limit) deadline = limit;
-    esp_tls_cfg_t step = *config;
-    // Include the first TCP retransmission on a lossy connection, without
-    // extending the caller's total request budget.
-    step.timeout_ms = deadline - start > 3500 ? 3500 : (int)(deadline - start);
-    int result = 0;
-    while (esp_timer_get_time() / 1000 < deadline && current(context)) {
-      result = esp_tls_conn_new_async(host, (int)strlen(host), port, &step, tls);
-      if (result != 0) break;
-#ifdef ESP_PLATFORM
-      // ESP-TLS 5.5 retains the fd sets that select() clears on a TCP timeout.
-      // A fresh attempt can make progress; polling that socket again cannot.
-      esp_tls_conn_state_t state;
-      if (esp_tls_get_conn_state(tls, &state) == ESP_OK && state == ESP_TLS_CONNECTING) break;
-#endif
-      vTaskDelay(pdMS_TO_TICKS(10) + 1);
-    }
-    if (result == 1 && current(context) && esp_timer_get_time() / 1000 < limit) return tls;
-    int error;
-    const pet_wifi_https_stage_t stage = pet_live_tls_failure(tls, result, &error);
-    const bool retry = stage == PET_WIFI_HTTPS_TCP || stage == PET_WIFI_HTTPS_DNS ||
-      (result == 0 && stage == PET_WIFI_HTTPS_IO);
-    esp_tls_conn_destroy(tls);
-    if (result != 1 && current(context)) pet_device_wifi_note_https(stage, error);
+    bool retry;
+    esp_tls_t *tls = pet_live_tls_connect_once(host, port, config, limit, current, context, &retry);
+    if (tls) return tls;
     if (!retry) break;
     if (attempt == 0 && current(context)) vTaskDelay(pdMS_TO_TICKS(250) + 1);
   }
@@ -172,11 +185,21 @@ esp_tls_t *pet_live_tls_connect_public_port(const char *host, uint16_t port,
   if (!pet_device_wifi_online()) {
     if (!current(context) || !pet_tunnel_available()) return NULL;
     /* The SDK client owns the accepted socket. Closing it at cancellation
-     * releases the pump without retaining the caller's stack context. */
-    int listener = pet_tunnel_listen(host, port, NULL, 0, feed_usb_current);
-    if (listener <= 0) return NULL;
-    return pet_live_tls_connect_port("127.0.0.1", (uint16_t)listener, &public_config,
-                                     deadline, current, context);
+     * releases the pump without retaining the caller's stack context.
+     * Each tunnel listener accepts once, so a retry needs a fresh one. */
+    for (unsigned attempt = 0; attempt < 2 && current(context); ++attempt) {
+      if (!pet_tunnel_available() || esp_timer_get_time() / 1000 >= deadline) break;
+      int listener = pet_tunnel_listen(host, port, NULL, 0, feed_usb_current);
+      if (listener <= 0) break;
+      bool retry;
+      esp_tls_t *tls = pet_live_tls_connect_once("127.0.0.1", (uint16_t)listener, &public_config,
+                                                 deadline, current, context, &retry);
+      if (tls) return tls;
+      if (!retry) break;
+      if (attempt == 0 && current(context) && esp_timer_get_time() / 1000 < deadline)
+        vTaskDelay(pdMS_TO_TICKS(250) + 1);
+    }
+    return NULL;
   }
 #endif
   char ip[INET_ADDRSTRLEN] = {0};

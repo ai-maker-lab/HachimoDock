@@ -1,38 +1,4 @@
-/**
- * [Input] Bound device, useDeviceContext for state, Tauri voice/USB events, API-settings navigation, and useToast for notices.
- * [Output] Priority-ordered four-region device dashboard with runtime-aware Linux/P4 control maps,
- *          twelve exposed P4 button/joystick gestures (SW1-SW3 short/long plus
- *          joystick center short/long and four directions), an internal hold transport for PTT,
- *          shared draft-then-confirm voice enablement with ordered background microphone signals,
- *          fully repeatable hardware actions with optional exit plus versioned default migration,
- *          context-local previous/next selection and SW2 top-level page toggling,
- *          bounded Agent prompt bindings, ACK-gated USB config,
- *          exact-board identity on emergency appearance downlinks,
- *          client-authoritative button reconciliation after serialized board reads,
- *          deduplicated managed-bridge recovery/input injection, device-side Session title sync,
- *          Agent-owned Session state that cannot leak across follow changes,
- *          with polling/reduction and device synchronization delegated to focused hooks,
- *          plus pure routing/merge/terminal-TTL policy in the P4 Session service,
- *          always-on current-Agent conversation visibility with active-only admission,
- *          explicit-transition 60-second done/error retention, serialized P4 downlinks,
- *          empty-queue clearing and full active-ID signals,
- *          exact visible-card encoder selection isolated from background routing,
- *          manual and focus-refreshed local Agent discovery with visible scan feedback,
- *          a default-open status-first voice console,
- *          default-enabled first-run voice input that preserves an explicit user opt-out,
- *          model-v9 P4 defaults that map joystick up/down to Previous/Next,
- *          immediate P4 voice rearming after saved ASR configuration changes,
- *          exact-session-only Codex/Claude Desktop task navigation and voice input for selected P4 conversations,
- *          MiMoCode-only macOS final-text delivery plus Return at the captured current caret,
- *          app-shell/native-operation-owned macOS Accessibility consent,
- *          shared first-visit onboarding state with a reopenable page guide,
- *          an ESP32-P4 A/B firmware update entry, bound USB capability diagnostics,
- *          shared current-key instructions,
- *          a persona editor preserved while visiting API settings,
- *          and compact volume/city controls below voice input with retained city drafts.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import React, { useLayoutEffect, useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -54,6 +20,7 @@ import PersonaVoiceModal from "./PersonaVoiceModal.jsx";
 import { useToast } from "./shell/ToastStack.jsx";
 import DeviceStatusBar from "./dashboard/DeviceStatusBar.jsx";
 import { useExitProtection } from "./lib/exit-protection.js";
+import { isMacPlatform, loadKeepAwake, saveKeepAwake } from "./lib/keep-awake.js";
 import ChannelMatrixCard from "./dashboard/ChannelMatrixCard.jsx";
 import KeyboardConfiguration from "./dashboard/KeyboardConfiguration.jsx";
 import BoardButtonPanel from "./dashboard/BoardButtonPanel.jsx";
@@ -901,13 +868,27 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const { deviceVoiceFlow } = useDeviceVoiceRouter({
     onAudioActivity: onDeviceVoiceAudioActivity,
   });
+  const macPlatform = useMemo(() => isMacPlatform(), []);
+  const [keepAwake, setKeepAwake] = useState(() => (macPlatform ? loadKeepAwake() : false));
+  const toggleKeepAwake = useCallback(() => {
+    setKeepAwake((current) => saveKeepAwake(!current));
+  }, []);
+  useEffect(() => {
+    if (!macPlatform) return;
+    invoke("set_keep_awake_mode", { blockSleep: keepAwake }).catch((error) => {
+      console.warn("Failed to update keep-awake mode", error);
+    });
+  }, [keepAwake, macPlatform]);
   const [voiceConfig, setVoiceConfig] = useState(loadVoiceConfigFromStorage);
   const voiceConfigRef = useRef(voiceConfig);
   // 实时对话键是否已绑到某个按键（提示文案用；真正的按键事件由 Rust 处理）
   const realtimeChatKeyBound = Object.values(voiceConfig?.buttonActions || {}).includes("realtime_chat");
   voiceConfigRef.current = voiceConfig;
   const [voiceConfigDirty, setVoiceConfigDirty] = useState(false);
-  const usageHelp = useMemo(() => buildUsageHelp(buttonControlRowsForRuntime(usb.runtime), voiceConfig.buttonActions, voiceConfig.enabled, voiceConfigDirty), [usb.runtime, voiceConfig, voiceConfigDirty]);
+  const isP4Runtime = String(usb.runtime || "").toLowerCase() === P4_RUNTIME_ID;
+  const buttonPanelRuntime = !usb.connected && wifi ? P4_RUNTIME_ID : usb.runtime;
+  const hasKnownRuntime = buttonControlRowsForRuntime(buttonPanelRuntime).length > 0;
+  const usageHelp = useMemo(() => buildUsageHelp(buttonControlRowsForRuntime(buttonPanelRuntime), voiceConfig.buttonActions, voiceConfig.enabled, voiceConfigDirty), [buttonPanelRuntime, voiceConfig, voiceConfigDirty]);
   useEffect(() => { setUsageHelp(usageHelp); }, [usageHelp, setUsageHelp]);
   const [voiceConfigOtaState, setVoiceConfigOtaState] = useState({ pending: false, tone: "", message: "" });
   const [buttonConfigHydratedFor, setButtonConfigHydratedFor] = useState("");
@@ -923,9 +904,6 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const clearedP4SessionsAt = dismissedBySource[dismissScope] || 0;
   const buttonConfigRevisionRef = useRef(0);
   const buttonConfigQueryTokenRef = useRef(0);
-  const isP4Runtime = String(usb.runtime || "").toLowerCase() === P4_RUNTIME_ID;
-  const hasKnownRuntime = buttonControlRowsForRuntime(usb.runtime).length > 0;
-  const buttonPanelRuntime = !usb.connected && wifi ? P4_RUNTIME_ID : usb.runtime;
   const buttonPanelCapabilities = usb.connected ? usb.capabilities : wifi;
   const buttonPanelOnWifi = !usb.connected && Boolean(wifi);
   const usbIsBle = usb.connected && usb.transport === "ble";
@@ -940,6 +918,18 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   wifiInputScopeRef.current = wifiInputScope;
   const voiceTarget = voiceRuntimeTarget(usb, selectedAgentId, wifi);
   const voiceOnWifi = voiceTarget.kind === "wifi";
+  // Status polls can change selection counters or clocks without changing the Wi-Fi voice target.
+  const wifiVoiceTarget = useMemo(() => (
+    voiceOnWifi && wifi?.wifiConnected && wifi.controlTrusted && wifi.panelControl && wifi.boardDeviceId && wifi.bootId
+      ? {
+          boardDeviceId: wifi.boardDeviceId,
+          bootId: wifi.bootId,
+          wifiConnected: wifi.wifiConnected,
+          controlTrusted: wifi.controlTrusted,
+          panelControl: wifi.panelControl,
+        }
+      : null
+  ), [voiceOnWifi, wifi?.boardDeviceId, wifi?.bootId, wifi?.wifiConnected, wifi?.controlTrusted, wifi?.panelControl]);
   const [voicePanelOpen, setVoicePanelOpen] = useState(true);
   const [chatPanelOpen, setChatPanelOpen] = useState(true);
   const voicePanelVisible = active && voicePanelOpen;
@@ -1026,7 +1016,8 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     });
     const clientConfig = buttonConfigForDevice(normalizeVoiceConfig(voiceConfigRef.current),
       usb.capabilities?.nativeUsbHid === "p4-hid-keyboard-v1",
-      usb.capabilities?.bluetoothShortcutKeys === "hid-usage-v1");
+      usb.capabilities?.bluetoothShortcutKeys === "hid-usage-v1"
+        || usb.capabilities?.nativeUsbHidChords === "hid-usage-v1");
     const settingsPending = usb.capabilities?.systemSettings !== true
       && isP4Runtime && Object.values(clientConfig.buttonActions).includes("system_settings");
     try {
@@ -1068,6 +1059,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     isP4Runtime,
     usb.capabilities?.inputDoublePress,
     usb.capabilities?.bluetoothShortcutKeys,
+    usb.capabilities?.nativeUsbHidChords,
     usb.capabilities?.systemSettings,
     usb.capabilities?.nativeUsbHid,
     usb.connected,
@@ -1114,7 +1106,9 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     clearedAt: clearedP4SessionsAt,
   });
   const p4SessionSync = useP4SessionSync({
-    enabled: isP4Runtime,
+    // Wi-Fi-only P4 boards still need voice-transcript lease resets; the
+    // USB-only session binding stays gated by usbConnected inside the hook.
+    enabled: isP4Runtime || Boolean(!usb.connected && wifi?.boardDeviceId),
     boardDeviceId: usb.connected ? p4TargetBoardDeviceId : wifi?.boardDeviceId,
     lanTarget: usb.connected ? null : wifi,
     agentId: selectedAgentId,
@@ -1254,12 +1248,33 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
       if (!boardButtonConfigMatchesClient(requested.config, readback, P4_RUNTIME_ID, wifi)) {
         throw new Error("设备回读的按键配置与本次下发不一致");
       }
+      // Mirror the USB path: disabling button voice must also disarm a
+      // microphone bridge that is still listening on the board.
+      let voiceStopWarning = "";
+      if (!requested.voiceEnabled && voiceState.audioBridgeEnabled) {
+        try {
+          await sendAudioBridgeSignal({
+            wifiTarget: wifi,
+            boardDeviceId: wifi.boardDeviceId,
+            action: "stop",
+            voiceButton: requested.voiceButton,
+          });
+          if (!current()) return;
+          voiceDispatch({ type: "set_audio_bridge_state", enabled: false, ok: true, message: "设备麦克风监听已停止" });
+        } catch (voiceError) {
+          if (!current()) return;
+          voiceStopWarning = String(voiceError);
+          voiceDispatch({ type: "set_audio_bridge_state", enabled: true, ok: false, message: `设备麦克风监听未能停止: ${voiceStopWarning}` });
+        }
+      }
       setVoiceConfigDirty(false);
-      setVoiceConfigOtaState({ pending: false, tone: "success", message: "已通过 Wi-Fi 同步并核对设备按钮配置。" });
+      setVoiceConfigOtaState(voiceStopWarning
+        ? { pending: false, tone: "warning", message: `按钮配置已通过 Wi-Fi 写入；设备麦克风监听未能停止：${voiceStopWarning}` }
+        : { pending: false, tone: "success", message: "已通过 Wi-Fi 同步并核对设备按钮配置。" });
     } catch (error) {
       if (current()) setVoiceConfigOtaState({ pending: false, tone: "error", message: `按钮配置结果未确认：${error}` });
     }
-  }, [wifi, wifiInputScope]);
+  }, [sendAudioBridgeSignal, voiceState.audioBridgeEnabled, wifi, wifiInputScope]);
 
   const applyVoiceConfigOverUsb = useCallback(async (configOverride = null) => {
     const requestedRevision = buttonConfigRevisionRef.current;
@@ -1272,7 +1287,8 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     const requestedConfig = normalizeVoiceConfig(requestedConfigInput);
     const requested = resolveButtonConfigForRuntime(buttonConfigForDevice(requestedConfig,
       usb.capabilities?.nativeUsbHid === "p4-hid-keyboard-v1",
-      usb.capabilities?.bluetoothShortcutKeys === "hid-usage-v1"), usb.runtime);
+      usb.capabilities?.bluetoothShortcutKeys === "hid-usage-v1"
+        || usb.capabilities?.nativeUsbHidChords === "hid-usage-v1"), usb.runtime);
     const requestedRuntimeVoiceEnabled = requested.voiceEnabled;
     const requestedVoiceTriggerId = requested.voiceButton;
     if (!usb.connected) {
@@ -1408,11 +1424,12 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   useEffect(() => {
     if (
       !runtimeVoiceEnabled
+      || (voiceOnWifi && !wifiVoiceTarget)
       || (!voiceOnWifi && (usbIsBle || !isP4Runtime || !usb.connected || !p4TargetBoardDeviceId
         || buttonConfigHydratedFor !== p4TargetBoardDeviceId))
     ) return undefined;
     let cancelled = false;
-    const wifiTarget = voiceOnWifi ? wifi : null;
+    const wifiTarget = voiceOnWifi ? wifiVoiceTarget : null;
     const runtimeKey = voiceTarget.key;
     const current = () => !cancelled && voiceTargetKeyRef.current === runtimeKey;
 
@@ -1476,7 +1493,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     usbIsBle,
     voiceOnWifi,
     voiceTarget.key,
-    wifi,
+    wifiVoiceTarget,
   ]);
 
   // ---------- Audio bridge toggle ----------
@@ -1485,7 +1502,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     const targetKey=voiceTarget.key;
     const current=()=>voiceTargetKeyRef.current===targetKey;
     if(voiceTarget.kind==="waiting")return;
-    const wifiTarget = voiceOnWifi ? wifi : null;
+    const wifiTarget = voiceOnWifi ? wifiVoiceTarget : null;
     const targetBoardDeviceId = wifiTarget?.boardDeviceId || usb.boardDeviceId;
     voiceDispatch({ type: "set_audio_bridge_pending", value: true });
     try {
@@ -1516,7 +1533,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
       if (!current()) return;
       voiceDispatch({ type: "set_audio_bridge_state", enabled: !requestedEnabled, ok: false, message: `${action === "start" ? "启动" : "关闭"}板子音频失败: ${err}` });
     }
-  }, [voiceTarget.key, activeVoiceTriggerId, p4VoiceRuntime, sendAudioBridgeSignal, usb.boardDeviceId, usb.connectionId, voiceOnWifi, wifi]);
+  }, [voiceTarget.key, activeVoiceTriggerId, p4VoiceRuntime, sendAudioBridgeSignal, usb.boardDeviceId, usb.connectionId, voiceOnWifi, wifiVoiceTarget]);
 
   const resumeDeviceVoiceAfterCredentialAccess = useCallback(() => {
     if (!runtimeVoiceEnabled || (!voiceOnWifi && (usbIsBle || !isP4Runtime || !usb.connected || !p4TargetBoardDeviceId))) {
@@ -1706,6 +1723,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
           doublePressSupported={buttonPanelCapabilities?.inputDoublePress === true}
           systemSettingsSupported={buttonPanelCapabilities?.systemSettings === true}
           voiceKeySupported={usb.connected && !usbIsBle && usb.capabilities?.nativeUsbHid === "p4-hid-keyboard-v1"}
+          voiceKeyCustomSupported={usb.connected && !usbIsBle && usb.capabilities?.nativeUsbHid === "p4-hid-keyboard-v1" && (usb.capabilities?.nativeUsbHidChords === "hid-usage-v1" || usb.capabilities?.bluetoothShortcutKeys === "hid-usage-v1")}
           selectedTrigger={selectedVoiceTrigger}
           onVoiceConfigChange={updateVoiceConfig}
           onAdoptDeviceButtons={adoptDeviceButtons}
@@ -1725,6 +1743,8 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
           onForceSyncAppearance={canDeliverAppearance && !appearanceSync?.pending ? onForceSyncAppearance : undefined}
           onReconcileAppearance={onReconcileAppearance}
           canReconcileAppearance={Boolean(observationTarget) && !appearanceSync?.pending && !appearanceObservationBusy}
+          keepAwake={macPlatform ? keepAwake : undefined}
+          onToggleKeepAwake={macPlatform ? toggleKeepAwake : undefined}
           onUpdateFirmware={(usb.connected
             ? !usbIsBle && usb.boardDeviceId && usb.connectionId && usb.runtime === P4_RUNTIME_ID
             : wifi?.controlTrusted && wifi?.wirelessOta && wifi?.boardDeviceId && wifi?.bootId)
@@ -1853,9 +1873,11 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
         wifiTarget={diagnosticsWifiTarget}
         usb={usb}
         pairedStatus={pairedStatus}
-        wasmCapabilities={usb.connected && diagnosticsTargetBoardDeviceId
+        wasmCapabilities={usb.connected && usb.runtime === P4_RUNTIME_ID
+          && diagnosticsTargetBoardDeviceId
           && usb.boardDeviceId === diagnosticsTargetBoardDeviceId
-          ? usb.capabilities : null}
+          ? usb.capabilities
+          : (diagnosticsWifiTarget?.componentTarget?.capabilities || null)}
       />
     </PageShell>}
     <FirmwareUpdateModal

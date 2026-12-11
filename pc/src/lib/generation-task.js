@@ -1,14 +1,4 @@
-/**
- * [Input] Wizard hands off `{ imageFile, providerConfig, ... }`; UI subscribes to state.
- * [Output] Module-level singleton that owns the current custom avatar-generation run so it
- *   survives navigation, snapshots reference images before cloud work, distinguishes moderation and skipped actions,
- *   identifies unavailable models by request stage and actual model ID,
- *   replaces conversion progress with a truthful terminal summary, and guards
- *   terminal-result acknowledgement by completion epoch, with retryable checkpoint reads and exclusive transitions.
- * [Pos] lib node in pc/src/lib
- * [Sync] If this file changes, update this header and any UI component subscribing
- *   via `subscribeGenerationTask` (currently App.jsx + AppearanceGallery.jsx).
- */
+
 
 import { resolveThinkingModelName, runAvatarPipeline } from "./avatar-pipeline/run.js";
 import { CUSTOM_GENERATION_FAMILIES } from "./avatar-pipeline/families.js";

@@ -1,9 +1,4 @@
-/*
- * [Input] Desktop launch, PetUI command, or debug-only macOS Accessibility probe.
- * [Output] Tauri runtime, PetUI artifact, or Accessibility probe result.
- * [Pos] Native executable entry point for pc/src-tauri.
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

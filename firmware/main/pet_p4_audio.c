@@ -78,7 +78,7 @@ static pet_p4_send_line_fn g_send_line;
 static void *g_send_ctx;
 static portMUX_TYPE g_send_lock = portMUX_INITIALIZER_UNLOCKED;
 
-#define PET_USB_CAPTURE_TX_DEPTH 8
+#define PET_USB_CAPTURE_TX_DEPTH 24
 typedef struct {
   char *line;
   pet_p4_send_line_fn send;
@@ -141,7 +141,12 @@ static portMUX_TYPE g_status_cue_mux = portMUX_INITIALIZER_UNLOCKED;
 static atomic_bool g_status_cue_deferred;
 static atomic_bool g_status_cue_recheck;
 static atomic_uint g_status_cue_generation, g_status_cue_started_generation;
-static pet_completion_cue_guard_t g_completion_cues;
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#elif !defined(EXT_RAM_BSS_ATTR)
+#define EXT_RAM_BSS_ATTR
+#endif
+static EXT_RAM_BSS_ATTR pet_completion_cue_guard_t g_completion_cues;
 static atomic_uint g_completion_cue_queued, g_completion_cue_started, g_completion_cue_suppressed;
 void pet_p4_audio_status_cues_defer(bool busy) {
   portENTER_CRITICAL(&g_status_cue_mux);
@@ -2012,7 +2017,7 @@ static esp_err_t audio_capture_start(bool session_queue_empty, const char *owner
   if (pet_resources_device_realtime_begin(&request) != PET_RESOURCE_OK) return ESP_ERR_INVALID_STATE;
   if(g_stream_lock)xSemaphoreTakeRecursive(g_stream_lock,portMAX_DELAY);
   /* Restore the voice clock before waking the microphone task. */
-  if (atomic_load(&g_music)) pet_p4_audio_stream_flush();
+  if (atomic_load(&g_music)) audio_stream_flush_locked();
   if (!pet_p4_audio_ready()) {
     if(g_stream_lock)xSemaphoreGiveRecursive(g_stream_lock);
     return ESP_ERR_INVALID_STATE;
@@ -2171,7 +2176,7 @@ static esp_err_t audio_conversation_set(bool enabled, bool half_duplex, const ch
     return ESP_ERR_INVALID_STATE;
   }
 #endif
-  if (atomic_load(&g_music)) pet_p4_audio_stream_flush();
+  if (atomic_load(&g_music)) audio_stream_flush_locked();
   if (!conversation_mic_gain(!half_duplex)) {
     if (g_stream_lock) xSemaphoreGiveRecursive(g_stream_lock);
     return ESP_FAIL;
@@ -2417,19 +2422,51 @@ void pet_p4_audio_stream_flush(void) {
 #pragma GCC push_options
 #pragma GCC optimize ("Os")
 #endif
+static bool audio_wifi_conflict_locked(void) {
+  if (atomic_load(&g_capture_requested) || pet_p4_audio_active()
+      || atomic_load(&g_conversation_starting) || pet_p4_audio_conversation_active())
+    return true;
+  if ((atomic_load(&g_stream_active) || pet_p4_audio_stream_playing())
+      && !pet_p4_audio_music_active())
+    return true;
+  portENTER_CRITICAL(&g_meter_lock);
+  const bool meter_running = g_meter.running;
+  portEXIT_CRITICAL(&g_meter_lock);
+  return meter_running;
+}
+
 static esp_err_t audio_wifi_start(pet_p4_audio_wifi_capture_fn tap, void *ctx, bool ptt,
                                   bool queue_empty, pet_p4_audio_wifi_session_t *session) {
   if (!tap || !session) return ESP_ERR_INVALID_ARG;
   *session = 0;
-  if (!g_stream_lock || (!ptt && !pet_p4_audio_playback_ready()) || !audio_wired_lock())
+  if (!g_stream_lock || !pet_p4_audio_ready()
+      || (ptt ? !pet_p4_audio_enabled() : !pet_p4_audio_playback_ready()) || !audio_wired_lock())
     return ESP_ERR_INVALID_STATE;
   esp_err_t result = ESP_ERR_INVALID_STATE;
-  if (g_wifi_audio_generation != UINT32_MAX && pet_p4_audio_master_idle()) {
+  if (g_wifi_audio_generation != UINT32_MAX && !audio_wifi_conflict_locked()) {
     if (!g_wifi_audio_tap_lock) g_wifi_audio_tap_lock = xSemaphoreCreateMutex();
     if (!g_wifi_audio_tap_lock) {
       audio_wired_unlock();
       return ESP_ERR_NO_MEM;
     }
+    /* Preempt non-voice audio cleanly, matching wired capture/conversation priority. */
+    atomic_store(&g_fruit_enabled, false);
+    atomic_store(&g_fruit_pending, 0);
+    atomic_store(&g_instrument_enabled, false);
+    atomic_store(&g_instrument_pending, 0);
+    atomic_store(&g_instrument_hit, false);
+    pet_instrument_reset(&g_instrument_core);
+    atomic_store(&g_sfx_pending, 0);
+    pet_sfx_reset(&g_sfx_core);
+    atomic_store(&g_wasm_tone, 0);
+    g_wasm_remaining = 0;
+    (void)cext_mix_step(NULL, true);
+#if PET_P4_WASM_AUDIO
+    wasm_speech_preempt_locked();
+#endif
+    atomic_fetch_add_explicit(&g_playback_generation, 1U, memory_order_acq_rel);
+    if (g_playback_queue) xQueueReset(g_playback_queue);
+    if (atomic_load(&g_music)) audio_stream_flush_locked();
     const unsigned owner = ++g_wifi_audio_generation;
     g_wifi_audio_tap = tap;
     g_wifi_audio_ptt = ptt;

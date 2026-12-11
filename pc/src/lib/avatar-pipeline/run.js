@@ -1,13 +1,4 @@
-/**
- * [Input] image + optional visual style + provider config + reusable preview checkpoint + onProgress callback + AbortSignal.
- * [Output] orchestrates Ark Seedream background editing + Responses prompt generation + low-resolution
- *          bounded parallel video tasks (Kling uses reference-based local prompts) with shared-reference rejection stopping unsubmitted actions,
- *          or a user-prompted single-family replacement; completed results remain available.
- *          Seedream input/output moderation stops preprocessing before prompt/video calls.
- *          Explicit recovery migrates old review policy; local inspection failures retain safe stage/code and downloaded bytes; prompts adapt to original morphology.
- * [Pos] orchestrator node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update this header.
- */
+
 
 import { normalizeGenerationErrorMessage } from "../generation-issue.js";
 import { CUSTOM_GENERATION_FAMILIES, FAMILIES } from "./families.js";

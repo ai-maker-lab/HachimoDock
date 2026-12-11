@@ -93,6 +93,13 @@ int main(void) {
   assert(ble_topic_allowed("{\"topic\":\"hello\",\"payload\":{}}"));
   assert(ble_topic_allowed("{\"topic\":\"audio/volume-state\",\"payload\":{}}"));
   assert(ble_topic_allowed("{\"topic\":\"resources/bubble-font/status\",\"payload\":{}}"));
+  /* Replies to BLE-accepted queries must not be dropped silently. */
+  assert(ble_topic_allowed("{\"topic\":\"wifi/status\",\"payload\":{}}"));
+  assert(ble_topic_allowed("{\"topic\":\"miniapp/state\",\"payload\":{}}"));
+  assert(ble_topic_allowed("{\"topic\":\"button-config-ack\",\"payload\":{}}"));
+  assert(ble_topic_allowed("{\"topic\":\"approval/decision\",\"payload\":{}}"));
+  assert(!ble_topic_allowed("{\"topic\":\"wifi/statusx\",\"payload\":{}}"));
+  assert(!ble_topic_allowed("{\"topic\":\"debug/identity\",\"payload\":{}}"));
   assert(!ble_topic_allowed("\n{\"topic\":\"debug/screenshot_error\",\"payload\":{}}"));
   assert(!ble_topic_allowed("{\"topic\":\"audio/chunk\",\"payload\":{\"text\":\"\\\"topic\\\":\\\"hello\\\"\"}}"));
   assert(!ble_topic_allowed("{\"topic\":\"lan/trust-status\",\"payload\":{\"x\":\"\\\"topic\\\":\\\"ui/\\\"\"}}"));
@@ -214,6 +221,120 @@ int main(void) {
     exe = tmp_path / 'line'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-fsanitize=address,undefined',
                     str(path), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+def test_desktop_link_tuning_runs_once_for_subscribe_and_persisted_cccd(tmp_path):
+    source = (ROOT / 'main/pet_p4_ble.c').read_text()
+    tuning = source[source.index('static void request_desktop_interval'):source.index('static int access_cb')]
+    begin = source.index('void pet_p4_ble_gap_event')
+    gap = source[begin:source.index('int pet_p4_ble_register', begin)]
+    code = r"""#include <assert.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define BLE_HS_CONN_HANDLE_NONE 65535
+#define BLE_GAP_LE_PHY_2M_MASK 2
+#define ESP_LOGI(...) ((void)0)
+enum { BLE_GAP_EVENT_CONNECT, BLE_GAP_EVENT_DISCONNECT, BLE_GAP_EVENT_SUBSCRIBE,
+       BLE_GAP_EVENT_PHY_UPDATE_COMPLETE, BLE_GAP_EVENT_OTHER };
+struct ble_gap_event {
+  int type;
+  struct { int status; uint16_t conn_handle; } connect;
+  struct { struct { uint16_t conn_handle; } conn; } disconnect;
+  struct { uint16_t conn_handle, attr_handle; uint8_t cur_notify, prev_notify; } subscribe;
+  struct { uint16_t conn_handle; } phy_updated;
+};
+struct ble_gap_upd_params { int itvl_min, itvl_max, latency, supervision_timeout; };
+struct os_mbuf { uint8_t data[2]; };
+#define OS_MBUF_PKTLEN(om) 2
+static uint16_t g_conn = BLE_HS_CONN_HANDLE_NONE, g_ctl_handle = 16;
+static bool g_ctl_subscribed, g_peer_authorized, g_interval_requested, g_link_tuned;
+static size_t g_linelen;
+static atomic_bool g_link_ready;
+static unsigned lengths, phys, intervals;
+static int phy_result;
+static uint8_t persisted_cccd;
+static struct os_mbuf mbuf;
+static int ble_gap_set_data_len(uint16_t conn, int octets, int time) {
+  assert(conn == g_conn && octets == 251 && time == 2120); lengths++; return 0;
+}
+static int ble_gap_set_prefered_le_phy(uint16_t conn, int tx, int rx, int options) {
+  assert(conn == g_conn && tx == 2 && rx == 2 && !options); phys++; return phy_result;
+}
+static int ble_gap_update_params(uint16_t conn, const struct ble_gap_upd_params *params) {
+  assert(conn == g_conn && params->itvl_min == 12); intervals++; return 0;
+}
+static struct os_mbuf *ble_hs_mbuf_att_pkt(void) { return &mbuf; }
+static int ble_att_svr_read_handle(uint16_t conn, uint16_t attr, uint16_t offset,
+                                   struct os_mbuf *om, uint8_t *err) {
+  (void)err; assert(conn == g_conn && attr == g_ctl_handle + 1 && !offset);
+  om->data[0] = persisted_cccd; om->data[1] = 0; return 0;
+}
+static int os_mbuf_copydata(const struct os_mbuf *om, int off, int len, void *dst) {
+  assert(!off && len == 2); memcpy(dst, om->data, 2); return 0;
+}
+static void os_mbuf_free_chain(struct os_mbuf *om) { (void)om; }
+static void ble_update_link_ready(void) {
+  atomic_store(&g_link_ready, g_conn != BLE_HS_CONN_HANDLE_NONE && g_peer_authorized && g_ctl_subscribed);
+}
+static void q_clear_all(bool keep) { (void)keep; }
+static void pet_p4_ble_reset(void) {
+  g_conn = BLE_HS_CONN_HANDLE_NONE; g_ctl_subscribed = g_peer_authorized = false;
+  g_interval_requested = g_link_tuned = false; g_linelen = 0; atomic_store(&g_link_ready, false);
+}
+""" + tuning + "void pet_p4_ble_gap_event(const struct ble_gap_event *event);\n" + gap + r"""
+static void connect(uint16_t handle) {
+  struct ble_gap_event e = { .type = BLE_GAP_EVENT_CONNECT, .connect = { 0, handle } };
+  pet_p4_ble_gap_event(&e);
+}
+static void subscribe(uint8_t now, uint8_t prev) {
+  struct ble_gap_event e = { .type = BLE_GAP_EVENT_SUBSCRIBE };
+  e.subscribe.conn_handle = g_conn; e.subscribe.attr_handle = g_ctl_handle;
+  e.subscribe.cur_notify = now; e.subscribe.prev_notify = prev;
+  pet_p4_ble_gap_event(&e);
+}
+int main(void) {
+  /* Fresh CCCD write. */
+  connect(1); subscribe(1, 0);
+  assert(lengths == 1 && phys == 1 && intervals == 0);
+  struct ble_gap_event phy = { .type = BLE_GAP_EVENT_PHY_UPDATE_COMPLETE };
+  phy.phy_updated.conn_handle = 1;
+  pet_p4_ble_gap_event(&phy);
+  assert(intervals == 1);
+  subscribe(0, 1); subscribe(1, 0); /* Re-subscribe: still once per connection. */
+  assert(lengths == 1 && phys == 1);
+
+  /* Bonded reconnect with a persisted CCCD and no SUBSCRIBE event (PHY declined). */
+  connect(2); persisted_cccd = 1; phy_result = 1;
+  reconcile_control_subscription(2);
+  assert(atomic_load(&g_link_ready) && lengths == 2 && phys == 2 && intervals == 2);
+  reconcile_control_subscription(2);
+  assert(lengths == 2 && phys == 2 && intervals == 2);
+
+  /* Bonded reconnect with a persisted CCCD where 2M PHY succeeds asynchronously. */
+  connect(3); persisted_cccd = 1; phy_result = 0;
+  reconcile_control_subscription(3);
+  assert(atomic_load(&g_link_ready) && lengths == 3 && phys == 3 && intervals == 2);
+  phy.phy_updated.conn_handle = 3;
+  pet_p4_ble_gap_event(&phy);
+  assert(intervals == 3);
+  subscribe(1, 0); /* Later SUBSCRIBE must not re-tune the same connection. */
+  assert(lengths == 3 && phys == 3 && intervals == 3);
+
+  /* No notifications enabled: do not tune the link. */
+  connect(4); persisted_cccd = 0;
+  reconcile_control_subscription(4);
+  assert(!atomic_load(&g_link_ready) && lengths == 3 && phys == 3);
+  return 0;
+}
+"""
+    path = tmp_path / 'tuning.c'
+    path.write_text(code)
+    exe = tmp_path / 'tuning'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                    '-fsanitize=address,undefined', str(path), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
 

@@ -1,8 +1,4 @@
-/*
- * [Input] ESP32-P4 microphone PCM (16 kHz mono S16LE) and a Volcengine API key from environment, user storage, without embedded credentials.
- * [Output] Platform-specific shared speech-key persistence and ASR 2.0 streaming partial/final transcripts; legacy resource selections normalize to 2.0 on read/save.
- * [Pos] Tauri-side cloud ASR provider for device push-to-talk.
- */
+
 
 use crate::model_issue::{self, ASR};
 use crate::voice_chat_settings::{buffered_speech, official_mimo_endpoint, speech_value_or_default, MIMO_ROOT, MIMO_ASR};
@@ -674,6 +670,7 @@ impl StreamingSpeechRecognizer {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn terminal(&self) -> Option<SpeechRoundTerminal> { self.round.state().terminal.clone() }
 
     pub fn push_pcm(&self, pcm: &[u8]) -> Result<(), String> {

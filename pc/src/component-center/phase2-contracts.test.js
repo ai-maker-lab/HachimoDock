@@ -7,7 +7,7 @@ import {dSnapshot,dSurface,flowLines} from './d-surface.js';
 import {initialApp as mirroredInitial} from '../../skills/petui/scripts/app-runtime.mjs';
 import {flowLines as mirroredFlow,dSnapshot as mirroredSnapshot} from '../../skills/petui/scripts/d-surface.mjs';
 const read=n=>JSON.parse(readFileSync(new URL(`../../skills/petui/contracts/${n}.json`,import.meta.url)));
-const suite=read('phase2-pc-contracts-v1');
+const suite=JSON.parse(readFileSync(new URL('../../test-fixtures/petui/component-form-cases.json',import.meta.url)));
 function runtime(c){const r=structuredClone(suite.bases[c.base]);for(const p of c.patches){let at=r;for(const k of p.path.slice(0,-1))at=at[k];at[p.path.at(-1)]=p.value;}return r;}
 function manifest(r,base){return {...structuredClone(suite.packages[base]),'runtime/widget.json':r,'assets/':[],'runtime/':[]};}
 for(const c of suite.cases)test(`complete manifest ${c.name}`,()=>{

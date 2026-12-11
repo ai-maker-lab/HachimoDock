@@ -1,10 +1,3 @@
-"""
-[Input] PetUI validator/simulator sources plus bounded game/tool fixtures and PNG assets.
-[Output] Regression coverage for structural validation, sprite contracts, playable games,
-and observable interaction across scene-based tools.
-[Pos] Host-side PetUI generation gate tests for the ESP32-P4 runtime.
-[Sync] If this file changes, update firmware/.folder.md and skills/.folder.md.
-"""
 
 from __future__ import annotations
 
@@ -482,6 +475,56 @@ class LiveDataTests(unittest.TestCase):
                         {"revalidate": 1}, {"accept": "text/html"}, {"cache": "always"}):
             data["http"] = invalid
             self.assertFalse(self.run_values(values, caps)["ok"], invalid)
+
+    def test_wifi_audio_hls_requires_capability_and_keeps_mp3_backward_compatible(self):
+        from feature_profile import feature_manifest
+        values = self.fixture()
+        runtime = values["runtime/widget.json"]
+        runtime.pop("data")
+        runtime.pop("pages", None)
+        runtime["vars"] = {}
+        media_actions = [
+            ("media.toggle", "SW1", "button.sw1.short_press", "播停"),
+            ("media.queue", "SW2", "button.sw2.short_press", "列表"),
+            ("media.previous", "摇杆左", "knob.rotate_ccw", "上一首"),
+            ("media.next", "摇杆右", "knob.rotate_cw", "下一首"),
+            ("media.up", "摇杆上", "joystick.up", "上移"),
+            ("media.down", "摇杆下", "joystick.down", "下移"),
+            ("media.select", "前方摇杆", "button.encoder.short_press", "选择"),
+        ]
+        runtime["transitions"] = [{"on": a, "from": "*"} for a, _, _, _ in media_actions]
+        values["buttons.json"] = [
+            {"action": a, "control": c, "event": e, "label": l} for a, c, e, l in media_actions
+        ]
+        runtime["surface"] = {
+            "background": 4226,
+            "elements": [{"type": "text", "x": 16, "y": 16, "w": 200, "h": 32, "color": 58896, "bind": "title"}],
+        }
+        runtime["media"] = {
+            "source": "wifi.audio",
+            "playlist": [{"title": "MP3", "url": "https://audio.example.org/song.mp3"}],
+        }
+        caps = VALIDATOR.load_capabilities(None)
+        caps["widgetMedia"] = "p4-media-v1"
+        caps["widgetMediaSurface"] = "p4-media-surface-v1"
+        caps["widgetWifiAudio"] = "p4-wifi-audio-v1"
+        caps.pop("widgetWifiAudioHls", None)
+        self.assertTrue(self.run_values(values, caps)["ok"])
+        mp3_manifest = feature_manifest("audio-demo", runtime)
+        self.assertEqual(mp3_manifest["features"][0]["requires"], {"widgetWifiAudio": "p4-wifi-audio-v1"})
+
+        for url in ("https://live.example.org/stream/64.m3u8?v=1", "https://audio.example.org/track.aac"):
+            runtime["media"]["playlist"] = [{"title": "Live", "url": url, "live": True}]
+            result = self.run_values(values, caps)
+            self.assertFalse(result["ok"], url)
+            self.assertTrue(any("p4-wifi-audio-hls-v1" in e for e in result["errors"]), result)
+            hls_manifest = feature_manifest("audio-demo", runtime)
+            self.assertEqual(
+                hls_manifest["features"][0]["requires"],
+                {"widgetWifiAudio": "p4-wifi-audio-v1", "widgetWifiAudioHls": "p4-wifi-audio-hls-v1"},
+            )
+            caps_hls = dict(caps, widgetWifiAudioHls="p4-wifi-audio-hls-v1")
+            self.assertTrue(self.run_values(values, caps_hls)["ok"], url)
 
     def test_live_list_rejects_invalid_data_contract(self):
         for data in (None, {}, {"source": "https://example.com", "page_var": "page"},

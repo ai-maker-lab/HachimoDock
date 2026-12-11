@@ -1,6 +1,4 @@
-/** [Input] Public records, local library and live device inventory.
- * [Output] Honest version states and bounded local-only favorites; no credentials.
- * [Sync] Keep component-center/.folder.md and community-model.test.js in sync. */
+
 export const COMMUNITY_TABS = [
   ["local", "我的组件"],
   ["discover", "社区广场"],
@@ -106,10 +104,80 @@ export function publicationReceiptError(receipt, id, version) {
   return "";
 }
 
+export function canUnlistPublication(work) {
+  return Boolean(work?.published?.available === true && work?.published?.official !== true);
+}
+
+export function isAuthorUnlistedPublication(work) {
+  return Boolean(
+    work?.published?.available === false &&
+      (work.published.canRepublish === true || work.published.unlistedBy === "author"),
+  );
+}
+
+export function isAdminUnlistedPublication(work) {
+  return Boolean(work?.published?.available === false && !isAuthorUnlistedPublication(work));
+}
+
 export function publicationStatus(work) {
   if (work.status === "pending") return "待审核";
+  if (work.published?.available === false) {
+    if (work.status === "rejected" && work.afterUnlist === true && isAuthorUnlistedPublication(work)) {
+      return "需修改";
+    }
+    return "已下架";
+  }
   if (work.status === "rejected") return "需修改";
+  if (work.status === "withdrawn") return "已下架";
   return work.available ? "已上架" : "已下架";
+}
+
+export function publicationStatusTone(work) {
+  const label = publicationStatus(work);
+  if (label === "已上架") return "approved";
+  if (label === "待审核") return "pending";
+  if (label === "需修改") return "rejected";
+  return "unlisted";
+}
+
+export function publicationDisplayVersion(work) {
+  if (publicationStatus(work) === "已下架" && work?.published?.version) {
+    return work.published.version;
+  }
+  return work?.version || "";
+}
+
+export function publicationSubtitle(work) {
+  if (work?.published?.available === true && work.status !== "approved") {
+    return `公开版本仍为 ${work.published.version}`;
+  }
+  if (work?.published?.available === false) {
+    if (isAuthorUnlistedPublication(work)) {
+      if (work.status === "pending") {
+        return `原版本 ${work.published.version} 已下架，新版本审核通过后将重新上架`;
+      }
+      if (work.status === "rejected" && work.afterUnlist === true) {
+        return `原版本 ${work.published.version} 已下架，修改后可重新提交审核上架`;
+      }
+      return `已下架，可提交高于 ${work.published.version} 的版本重新审核上架`;
+    }
+    return "作品已下架，如需恢复请联系开发者";
+  }
+  return work?.summary || "";
+}
+
+export function publicationReviewFeedback(work) {
+  if (!work?.reviewReason || work.status === "withdrawn") return "";
+  if (work.published?.available === false && !work.afterUnlist) return "";
+  return work.reviewReason;
+}
+
+export function unlistConfirmDescription(work) {
+  if (work?.status === "pending") {
+    const liveVersion = work.published?.version || work.version;
+    return `下架后，已公开的 ${liveVersion} 将从社区广场和设备目录移除，不再提供新下载，同时取消当前待审核的 ${work.version} 更新。其他用户已下载的本地副本不受影响。后续如需重新上架，可提交更高版本重新审核。`;
+  }
+  return "下架后，该组件将从社区广场和设备目录移除，不再提供新下载；其他用户已下载的本地副本不受影响。后续如需重新上架，可提交更高版本重新审核。";
 }
 export function readableBytes(bytes) {
   return Number(bytes) >= 1048576

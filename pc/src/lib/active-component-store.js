@@ -1,10 +1,4 @@
-/**
- * [Input] Browser storage plus an explicit device ID or SSH host target.
- * [Output] Versioned, per-device active-component records with exact formal-library
- *          identity; legacy global and draft records remain readable compatibility data.
- * [Pos] shared component lifecycle store in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 export const ACTIVE_COMPONENT_STORAGE_KEY = "pet-manager:active-component";
 export const ACTIVE_COMPONENT_STORE_VERSION = 2;

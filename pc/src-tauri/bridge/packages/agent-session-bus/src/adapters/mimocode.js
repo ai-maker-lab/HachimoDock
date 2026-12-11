@@ -7,6 +7,7 @@ const path = require("node:path");
 
 const { BaseAdapter } = require("./base");
 const { findExecutable } = require("../util/binary-resolver");
+const { resolveSpawnCommand } = require("../util/windows-cmd-spawn");
 
 const LIST_TIMEOUT_MS = 12000;
 const LIST_CACHE_MS = 30000;
@@ -169,12 +170,12 @@ function parseSessionList(stdout) {
 
 function collectProcessOutput(bin, args, options = {}) {
   return new Promise((resolve, reject) => {
-    const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const child = spawn(bin, args, {
+    // Hardened .cmd/.bat handling (quoted paths with spaces, no `shell: true`).
+    const command = resolveSpawnCommand(bin, args, options.env || process.env);
+    const child = spawn(command.file, command.args, {
+      ...command.options,
       cwd: options.cwd,
-      env: options.env,
       windowsHide: true,
-      shell: useShell,
       stdio: ["ignore", "pipe", "pipe"],
     });
     const stdout = [];

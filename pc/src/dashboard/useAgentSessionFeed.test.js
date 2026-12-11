@@ -1,9 +1,4 @@
-/**
- * [Input] Pure Agent Session feed reducer actions.
- * [Output] Behavioral coverage for Agent isolation, ordered terminal transitions, expiry, and deduplication.
- * [Pos] Test node for dashboard Session orchestration.
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -243,4 +238,50 @@ test("WorkBuddy exit clears retained bubbles and outranks a stale snapshot", () 
   assert.equal(state.routingSessions[0].sessionClosed, true);
   apply(5, { ...active, statusUpdatedAt: 5 });
   assert.equal(state.sessions.length, 1);
+});
+
+test("switching back to Codex restores unexpired completed bubbles without extending their 60s TTL", () => {
+  const completedAt = 100_000;
+  const replyComplete = {
+    id: "codex-weather",
+    name: "查询今天天气",
+    displayContent: "阴天有雨，约8–12°C",
+    state: "reply_complete",
+    lastModified: completedAt,
+    statusUpdatedAt: completedAt,
+  };
+  const expiredOld = {
+    id: "codex-old",
+    name: "历史任务",
+    displayContent: "已完成",
+    state: "done",
+    lastModified: 1_000,
+    statusUpdatedAt: 1_000,
+  };
+  const restored = reduce(AGENT_SESSION_FEED_INITIAL_STATE, {
+    type: "replace_snapshot",
+    agentId: "codex",
+    value: [replyComplete, expiredOld],
+    nowMs: completedAt + 25_000,
+  });
+  assert.deepEqual(restored.sessions.map((s) => s.id), ["codex-weather"]);
+  assert.equal(restored.sessions[0].state, "reply_complete");
+  assert.equal(deviceSessionTerminalUntilMs(restored.sessions[0]), completedAt + 60_000);
+
+  const dismissed = reduce(AGENT_SESSION_FEED_INITIAL_STATE, {
+    type: "replace_snapshot",
+    agentId: "codex",
+    value: [replyComplete],
+    nowMs: completedAt + 25_000,
+    clearedAt: completedAt + 5_000,
+  });
+  assert.deepEqual(dismissed.sessions, []);
+
+  const afterExpiry = reduce(AGENT_SESSION_FEED_INITIAL_STATE, {
+    type: "replace_snapshot",
+    agentId: "codex",
+    value: [replyComplete],
+    nowMs: completedAt + 60_000,
+  });
+  assert.deepEqual(afterExpiry.sessions, []);
 });

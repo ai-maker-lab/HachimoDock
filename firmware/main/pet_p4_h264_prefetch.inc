@@ -8,7 +8,7 @@ static uint64_t g_h264_first_presented_ms;
 static uint32_t g_h264_playback_duration_ms, g_h264_playback_frames;
 static uint32_t g_h264_playback_presented;
 static int g_h264_playback_last_frame = -1;
-#if PET_P4_SYSTEM_WIFI && PET_P4_H264_WORKER_PACK && CONFIG_ESP32P4_REV_MIN_FULL >= 300
+#if (PET_P4_SYSTEM_WIFI || PET_P4_RELEASE_PICO) && PET_P4_H264_WORKER_PACK
 #define PET_H264_OVERLAP_APPEARANCE 1
 static bool g_h264_appearance_queued_early;
 #else
@@ -342,7 +342,7 @@ bool pet_p4_renderer_appearance_frame_due(uint64_t now_ms) {
 
 static void copy_appearance_rgb565(uint16_t *to, const uint16_t *from, size_t bytes) {
 #if PET_H264_OVERLAP_APPEARANCE && PET_P4_APP_PPA_COPY
-  if (g_jpeg_output_dma_compatible && !strcmp(pet_p4_lcd_panel_name(), "ST7701S")) {
+  if (g_jpeg_output_dma_compatible) {
     app_frame_copy_ppa(to, from, bytes);
     return;
   }
@@ -460,7 +460,7 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
    * decodes and packs into the other buffer while PPA reads this one. */
   const bool worker_front = g_h264_packed_current.data == g_h264_worker_packed[0] ||
     g_h264_packed_current.data == g_h264_worker_packed[1];
-  retain_packed = overlap && worker_front && !strcmp(pet_p4_lcd_panel_name(), "ST7701S");
+  retain_packed = overlap && worker_front;
   if (retain_packed && g_h264_frame_offer.pending) {
     g_h264_appearance_queued_early = true;
     h264_frame_offer_end(true);

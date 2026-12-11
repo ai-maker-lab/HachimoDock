@@ -1,13 +1,4 @@
-/**
- * [Input] Read CandidateCard.jsx source.
- * [Output] Static Node coverage: default export, prop signature, explicit game/tool kind
- *          resolution, state-driven card variants without preview status overlays,
- *          repeatable sync/update device action and consolidated deletion,
- *          device-screen reuse, complete component copy, mapping-aware play guidance,
- *          and adaptive card geometry CSS.
- * [Pos] test node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

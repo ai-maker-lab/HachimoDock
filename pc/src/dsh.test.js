@@ -1,8 +1,4 @@
-/**
- * [Input] DeepSeek Harness production wiring in Rust discovery/allowlists and the managed bridge sidecar.
- * [Output] Static wiring checks: DSH status uses the managed bus, while voice uses the current visible composer with no bound-history fallback.
- * [Pos] test node in pc/src
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

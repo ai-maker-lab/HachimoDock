@@ -13,6 +13,7 @@ APPLICATIONS = {
     "codex": {"codex", "chatgpt"},
     "claude-code": {"claude", "claude desktop"},
     "trae": {"trae", "trae cn"},
+    "qoder": {"qoder cn", "qoder"},
     "mimocode": {"xiaomi mimo"},
     "antigravity": {"antigravity"},
     "deepseek-harness": {"deepseek harness", "deepseek"},

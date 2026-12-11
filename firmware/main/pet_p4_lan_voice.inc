@@ -51,7 +51,7 @@ void pet_p4_lan_select_session(const pet_p4_runtime_state_t *state, int directio
 
 
 bool pet_p4_lan_voice_press(const pet_p4_runtime_state_t *state, uint8_t button, uint64_t now) {
-  if (!lock || xSemaphoreTake(lock, 0) != pdTRUE) return false;
+  if (!lock || xSemaphoreTake(lock, pdMS_TO_TICKS(10)) != pdTRUE) return false;
   bool allowed = paired && !atomic_load(&forget_pending) &&
     atomic_load(&control_trusted) && !atomic_load(&usb_client_active) &&
     pet_device_wifi_online();
@@ -98,10 +98,18 @@ void pet_p4_lan_voice_cancel(void) {
   portEXIT_CRITICAL(&voice_mux);
 }
 
-bool pet_p4_lan_voice_confirm(uint64_t now) {
+static bool lan_voice_held(void) {
+  portENTER_CRITICAL(&voice_mux);
+  const bool held = lan_voice.held;
+  portEXIT_CRITICAL(&voice_mux);
+  return held;
+}
+
+bool pet_p4_lan_voice_confirm(uint64_t press_ms, uint64_t now) {
   portENTER_CRITICAL(&voice_mux);
   const bool confirm = lan_voice.released && !lan_voice.confirmed &&
-    now - lan_voice.released < LAN_VOICE_CONFIRM_MS;
+    press_ms > lan_voice.released &&
+    now >= lan_voice.released && now - lan_voice.released < LAN_VOICE_CONFIRM_MS;
   if (confirm) lan_voice.confirmed = now;
   portEXIT_CRITICAL(&voice_mux);
   return confirm;

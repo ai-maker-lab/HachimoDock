@@ -33,6 +33,79 @@ pub fn bounded(v: &Value) -> bool {
     }
     check(v, 0, &mut 0) && serde_json::to_vec(v).is_ok_and(|b| b.len() <= 8192)
 }
+
+/// Returns a privacy-safe path + reason when `v` violates `bounded(v)` without
+/// echoing any string values from untrusted/granted inputs.
+pub fn describe_unbounded(v: &Value) -> Option<String> {
+    fn inspect(v: &Value, path: &str, d: usize, n: &mut usize) -> Option<String> {
+        *n += 1;
+        let loc = if path.is_empty() { "/" } else { path };
+        if d > 8 {
+            return Some(format!("{loc}: 嵌套层级超过 8 层上限"));
+        }
+        if *n > 1024 {
+            return Some(format!("{loc}: 节点总数超过 1024 上限"));
+        }
+        match v {
+            Value::Null | Value::Bool(_) => None,
+            Value::Number(num) => {
+                if let Some(i) = num.as_i64() {
+                    if (-LIMIT..=LIMIT).contains(&i) {
+                        None
+                    } else {
+                        Some(format!("{loc}: 整数超出 ±(2^53-1) 安全范围"))
+                    }
+                } else {
+                    Some(format!(
+                        "{loc}: 非整数浮点数，请在插件内格式化为字符串或转为整数"
+                    ))
+                }
+            }
+            Value::String(s) => {
+                if s.len() > 512 {
+                    Some(format!("{loc}: 字符串超过 512 字节上限"))
+                } else if s.chars().any(char::is_control) {
+                    Some(format!("{loc}: 字符串包含控制字符"))
+                } else {
+                    None
+                }
+            }
+            Value::Array(a) => {
+                if a.len() > 128 {
+                    return Some(format!("{loc}: 数组元素超过 128 项上限"));
+                }
+                for (idx, item) in a.iter().enumerate() {
+                    if let Some(err) = inspect(item, &format!("{path}/{idx}"), d + 1, n) {
+                        return Some(err);
+                    }
+                }
+                None
+            }
+            Value::Object(o) => {
+                if o.len() > 32 {
+                    return Some(format!("{loc}: 对象字段超过 32 个上限"));
+                }
+                for (k, val) in o {
+                    if k.is_empty() || !safe_string(k) {
+                        return Some(format!("{loc}: 字段名无效或包含控制字符"));
+                    }
+                    let escaped = k.replace('~', "~0").replace('/', "~1");
+                    if let Some(err) = inspect(val, &format!("{path}/{escaped}"), d + 1, n) {
+                        return Some(err);
+                    }
+                }
+                None
+            }
+        }
+    }
+    if let Some(reason) = inspect(v, "", 0, &mut 0) {
+        return Some(reason);
+    }
+    if !serde_json::to_vec(v).is_ok_and(|b| b.len() <= 8192) {
+        return Some("/: JSON 序列化总体积超过 8192 字节上限".into());
+    }
+    None
+}
 fn pointer(s: &str) -> bool {
     if s.len() > 160 || !s.starts_with('/') || s.chars().any(char::is_control) {
         return false;

@@ -1,13 +1,4 @@
-/*
- * [Input] runtime/widget.json sections sequence/samples/events/alarms, surface big_images and
- *         clip nodes, transition/tick ops, install file paths and compiled media headers.
- * [Output] One bounded pet_cext_runtime_t per parsed component, pending audio/event bits,
- *          clip frame scheduling and big-image visible-tile selection.
- * [Pos] Track C capability-expansion parser/state core (p4-sequence-v1, p4-samples-v1,
- *       p4-clip-v1, p4-big-image-v1, p4-events-v1). Pure C + cJSON; no tasks, files or
- *       allocation. The miniapp hooks own the lock; the media store owns bytes.
- * [Sync] If this file changes, update firmware/protocol.md and the petui references.
- */
+
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>

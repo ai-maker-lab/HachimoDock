@@ -1,9 +1,4 @@
-/**
- * [Input] Current and next desktop-pet channel labels plus modal actions.
- * [Output] Confirmation dialog shown before switching the single followed device subject.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import React from "react";
 import { AlertCircle, X } from "lucide-react";

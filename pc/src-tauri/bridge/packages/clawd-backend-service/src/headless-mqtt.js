@@ -1,12 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-/*
- * [Input] Local agent state monitors, cumulative/per-turn token metadata, bridge profile env, and local Agent injection requests.
- * [Output] Parent-bound Bridge lifecycle with session-stable and current-day Agent token usage, hook/plugin-enriched Claude and MiMoCode session cards, atomically committed USB-forwarder state files, and agent-session injections with fresh-session recovery for stale Codex metadata.
- * [Pos] Headless status bridge for the Tauri Pet Manager runtime.
- * [Sync] If state-file, follow-source, or voice-injection recovery semantics change, update `pc/.folder.md`.
- */
+
 
 const crypto = require("crypto");
 const { execFile } = require("node:child_process");
@@ -123,6 +118,9 @@ function normalizeAgentId(value) {
   if (typeof value !== "string" || !value.trim()) return "claude-code";
   const normalized = normalizeTopicPart(value.trim().toLowerCase(), "claude-code");
   if (normalized === "cursor" || normalized === "cursor-agent") return "cursor-agent";
+  if (normalized === "qoder" || normalized === "qoder-cn" || normalized === "qodercli" || normalized === "qoderclicn") {
+    return "qoder";
+  }
   return normalized;
 }
 
@@ -252,8 +250,16 @@ function fsyncDirectoryBestEffort(directory) {
   }
 }
 
-function writeSnapshotAtomicSync(filePath, content) {
+function isEphemeralTempPath(targetPath) {
+  if (typeof targetPath !== "string" || !targetPath) return false;
+  const resolved = path.resolve(targetPath);
+  const tmpRoot = path.resolve(os.tmpdir());
+  return resolved === tmpRoot || resolved.startsWith(`${tmpRoot}${path.sep}`);
+}
+
+function writeSnapshotAtomicSync(filePath, content, options = {}) {
   ensureParentDir(filePath);
+  const durable = options.durable !== false;
   const tempPath = path.join(
     path.dirname(filePath),
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
@@ -262,11 +268,11 @@ function writeSnapshotAtomicSync(filePath, content) {
   try {
     descriptor = fs.openSync(tempPath, "wx", 0o600);
     fs.writeFileSync(descriptor, content, { encoding: "utf8" });
-    fs.fsyncSync(descriptor);
+    if (durable) fs.fsyncSync(descriptor);
     fs.closeSync(descriptor);
     descriptor = undefined;
     fs.renameSync(tempPath, filePath);
-    fsyncDirectoryBestEffort(path.dirname(filePath));
+    if (durable) fsyncDirectoryBestEffort(path.dirname(filePath));
   } catch (error) {
     if (descriptor !== undefined) {
       try { fs.closeSync(descriptor); } catch {}
@@ -595,7 +601,11 @@ class LocalStatePublisher {
     this.localStateDir = typeof config.localStateDir === "string" && config.localStateDir.trim()
       ? config.localStateDir.trim()
       : path.join(os.tmpdir(), "pet-manager-bridge-state");
-    this.componentUsage = new ComponentTokenUsage(this.localStateDir, writeSnapshotAtomicSync);
+    this._durableState = !isEphemeralTempPath(this.localStateDir);
+    this.componentUsage = new ComponentTokenUsage(
+      this.localStateDir,
+      (targetPath, content) => writeSnapshotAtomicSync(targetPath, content, { durable: this._durableState }),
+    );
   }
 
   start() {}
@@ -641,19 +651,19 @@ class LocalStatePublisher {
     try {
       fs.mkdirSync(this.localStateDir, { recursive: true });
       const filePath = path.join(this.localStateDir, `${source}.json`);
-      writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n");
-      if (!sourceOnly) this._writeLocalSessionPayload(source, payload, this.localStateDir);
+      writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n", { durable: this._durableState });
+      if (!sourceOnly) this._writeLocalSessionPayload(source, payload, this.localStateDir, this._durableState);
     } catch (e) {
       // Best-effort: the USB poller will use the next complete snapshot.
     }
   }
 
-  _writeLocalSessionPayload(source, payload, directory) {
+  _writeLocalSessionPayload(source, payload, directory, durable = !isEphemeralTempPath(directory)) {
     const sessionId = typeof payload?.sessionId === "string" ? payload.sessionId.trim() : "";
     if (!sessionId) return;
     const sessionKey = crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 24);
     const filePath = path.join(directory, `${source}--session-${sessionKey}.json`);
-    writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n");
+    writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n", { durable });
   }
 
   _writeLocalSpeech(source, payload, sourceOnly) {
@@ -663,8 +673,8 @@ class LocalStatePublisher {
         fs.mkdirSync(this._localSpeechDir, { recursive: true });
       }
       const filePath = path.join(this._localSpeechDir, `${source}.json`);
-      writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n");
-      if (!sourceOnly) this._writeLocalSessionPayload(source, payload, this._localSpeechDir);
+      writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n", { durable: false });
+      if (!sourceOnly) this._writeLocalSessionPayload(source, payload, this._localSpeechDir, false);
     } catch (e) {
       // Best-effort: the USB poller will use the next complete snapshot.
     }
@@ -1188,6 +1198,7 @@ class HookHttpServer {
   }
 
   sendJson(res, statusCode, body) {
+    if (!res || res.writableEnded || res.destroyed) return;
     const payload = JSON.stringify(body);
     res.writeHead(statusCode, {
       "Content-Type": "application/json",
@@ -1197,40 +1208,60 @@ class HookHttpServer {
   }
 
   readRequestJson(req, maxBytes, callback) {
-    let body = "";
+    const chunks = [];
     let bodySize = 0;
     let tooLarge = false;
+    let settled = false;
+
+    const finish = (error, data) => {
+      if (settled) return;
+      settled = true;
+      callback(error, data);
+    };
+
+    req.once("error", (error) => {
+      finish(error);
+    });
 
     req.on("data", (chunk) => {
-      if (tooLarge) return;
-      bodySize += chunk.length;
+      if (settled || tooLarge) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      bodySize += buf.length;
       if (bodySize > maxBytes) {
         tooLarge = true;
+        chunks.length = 0;
         return;
       }
-      body += chunk;
+      chunks.push(buf);
     });
 
     req.on("end", () => {
+      if (settled) return;
       if (tooLarge) {
-        callback(new Error("payload too large"));
+        finish(new Error("payload too large"));
         return;
       }
 
+      if (chunks.length === 0) {
+        finish(null, {});
+        return;
+      }
+
+      const body = Buffer.concat(chunks, bodySize).toString("utf8");
       if (!body) {
-        callback(null, {});
+        finish(null, {});
         return;
       }
 
       try {
         const data = JSON.parse(body);
         if (!data || typeof data !== "object") {
-          callback(new Error("payload must be an object"));
+          finish(new Error("payload must be an object"));
           return;
         }
-        callback(null, data);
+        finish(null, data);
       } catch (error) {
-        callback(error);
+        finish(error);
       }
     });
   }
@@ -1684,12 +1715,18 @@ function publishClawdState(config, payload) {
       ? buildCursorHookDisplay(payload, status, event)
     : source === "hermes"
       ? hermesDisplay(status, event)
-    : source === "trae" || source === "doubao-work"
-      ? { title: source === "trae" ? "TRAE" : "豆包工作", status, event,
-          content: compactHookText(payload.display_content, 240) || ({working:"正在处理", speaking:"正在回复", waiting_user:"等待确认", done:"已完成", idle:"等待任务"}[status] || ""),
+    : source === "trae" || source === "qoder" || source === "doubao-work" || source === "qianwen-work"
+      ? { title: compactHookText(payload.session_title || payload.display_title, 120)
+            || (source === "trae" ? "TRAE" : source === "qoder" ? "Qoder" : source === "doubao-work" ? "豆包工作" : "千问办公"),
+          status, event,
+          content: compactHookText(payload.display_content, 240) || ({working:"正在处理", speaking:"正在回复", waiting_user:"等待确认", done:"已完成", error:"出错了", idle:"等待任务", sleeping:"会话已结束"}[status] || ""),
           updatedAtMs: Date.now() }
     : source === "kiro"
       ? buildKiroHookDisplay(payload, status, event)
+    : source === "opencode"
+      ? { title: compactHookText(payload.session_title, 160) || "OpenCode", status, event,
+          content: compactHookText(payload.display_content, 240) || ({working:"正在处理", speaking:"正在回复", waiting_user:"等待确认", done:"已完成", error:"出错了", idle:"等待任务", sleeping:"会话已结束"}[status] || ""),
+          updatedAtMs: Date.now() }
     : source === "mimocode"
       ? buildMiMoCodeHookDisplay(payload, status, event)
       : source === "workbuddy"
@@ -1748,6 +1785,30 @@ function publishClawdState(config, payload) {
   // actual usage, and use a stable turn identity for per-message counters.
   const messageUsage = normalizeTokenUsage(payload.message?.usage);
   const turnId = messageUsage && typeof payload.message?.id === "string" ? payload.message.id : null;
+  // Forward live desktop-work bubble text alongside state snapshots so Rust's
+  // USB forwarder delivers `speech/text` (updating the on-device bubble body)
+  // in the same 150ms tick as `state/<source>` instead of waiting for a
+  // background-throttled WebView session poll after the completion chime plays.
+  if (
+    typeof config.publisher?.publishSpeech === "function"
+    && ["qianwen-work", "qoder", "doubao-work", "trae"].includes(source)
+    && enriched.display
+    && (enriched.display.title || enriched.display.content)
+    && enriched.state !== "idle"
+    && enriched.state !== "sleeping"
+  ) {
+    config.publisher.publishSpeech(source, {
+      displayTitle: enriched.display.title || "",
+      displayContent: enriched.display.content || "",
+      status: enriched.state,
+      event: enriched.event || undefined,
+      sessionId: enriched.sessionId,
+      sessionTitle: enriched.sessionTitle,
+      ts: enriched.ts,
+      tsMs: enriched.tsMs,
+      expiresAtMs: enriched.tsMs + SPEECH_EXPIRES_MS,
+    });
+  }
   config.publisher.publishSource(enriched, {usageEvent: {
     source, sessionId: out.sessionId, event,
     dailyTokenUsage: out.dailyTokenUsage, runId: turnId,
@@ -1915,6 +1976,7 @@ function syncHooks(port, autoStart, options = {}) {
       syncCursor: options.syncCursor === true,
       syncKiro: options.syncKiro === true,
       syncTrae: options.syncTrae === true,
+      syncQoder: options.syncQoder === true,
       syncMiMoCode: options.syncMiMoCode === true,
       syncWorkBuddy: options.syncWorkBuddy === true,
     },
@@ -1939,7 +2001,9 @@ function shouldPublishHookState(config, agentId) {
     || normalized === "devin"
     || normalized === "cursor-agent"
     || normalized === "trae"
+    || normalized === "qoder"
     || normalized === "kiro"
+    || normalized === "opencode"
   );
 }
 
@@ -2153,6 +2217,9 @@ function startCodexMonitor(config) {
         });
         const speechKey = sessionId || "codex:session:auto";
         if (speechSignature !== lastSpeechSignatureBySession.get(speechKey)) {
+          if (!lastSpeechSignatureBySession.has(speechKey) && lastSpeechSignatureBySession.size >= 256) {
+            lastSpeechSignatureBySession.delete(lastSpeechSignatureBySession.keys().next().value);
+          }
           lastSpeechSignatureBySession.set(speechKey, speechSignature);
           config.publisher.publishSpeech("codex", {
             displayTitle: enriched.display.title || "",
@@ -2229,6 +2296,9 @@ function startClaudeLogMonitor(config) {
         });
         const speechKey = sessionId || "claude:session:auto";
         if (speechSignature !== lastSpeechSignatureBySession.get(speechKey)) {
+          if (!lastSpeechSignatureBySession.has(speechKey) && lastSpeechSignatureBySession.size >= 256) {
+            lastSpeechSignatureBySession.delete(lastSpeechSignatureBySession.keys().next().value);
+          }
           lastSpeechSignatureBySession.set(speechKey, speechSignature);
           config.publisher.publishSpeech("claude-code", {
             displayTitle: enriched.display.title || "",
@@ -2590,16 +2660,19 @@ async function main() {
   });
 
   const syncTrae = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("trae");
+  const syncQoder = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources]
+    .some((source) => normalizeAgentId(source) === "qoder");
   const syncKiro = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources]
     .some((source) => normalizeAgentId(source) === "kiro");
   const syncCursor = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources]
     .some((source) => normalizeAgentId(source) === "cursor-agent");
-  if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled || syncCursor || syncKiro || syncTrae) {
+  if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled || syncCursor || syncKiro || syncTrae || syncQoder) {
     syncHooks(port, config.http.autoStartHook, {
       syncLegacyHooks: config.http.syncHooks,
       syncCursor,
       syncKiro,
       syncTrae,
+      syncQoder,
       syncMiMoCode: config.mimocode.enabled,
       syncWorkBuddy: config.workbuddy.enabled,
     });
@@ -2619,6 +2692,14 @@ async function main() {
   const doubaoMonitor = require("../../../agents/doubao-work-monitor").startDoubaoWorkMonitor({
     enabled: [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("doubao-work"),
     onState: payload => publishClawdState({ publisher, metricsTracker, channel:"doubao-work" }, payload),
+  });
+  const qianwenMonitor = require("../../../agents/qianwen-work-monitor").startQianwenWorkMonitor({
+    enabled: [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("qianwen-work"),
+    onState: payload => publishClawdState({ publisher, metricsTracker, channel:"qianwen-work" }, payload),
+  });
+  const qoderLogMonitor = require("../../../agents/qoder-log-monitor").startQoderLogMonitor({
+    enabled: syncQoder,
+    onState: payload => publishClawdState({ publisher, metricsTracker, channel: "qoder-log" }, payload),
   });
   let mimoDesktopMonitor = { stop() {} };
   if (config.mimocode.enabled) {
@@ -2699,28 +2780,39 @@ async function main() {
     }
     const {
       createAgentSessionBus,
+      createDefaultAdapters,
       ClaudeCodeAdapter,
       CodexAdapter,
       OpenClawAdapter,
       MiMoCodeAdapter,
       WorkBuddyAdapter,
+      DevinAdapter,
       DshAdapter,
       CursorAgentAdapter,
       DesktopComposerAdapter,
-  KiroAdapter,
+      KiroAdapter,
+      OpenCodeAdapter,
+      HermesAdapter,
     } = busModule;
     const busLog = (level, message, details) => log(level, `bus :: ${message}`, details);
-    const adapters = [
-      new ClaudeCodeAdapter({ log: busLog }),
-      new CodexAdapter({ log: busLog }),
-      new OpenClawAdapter({ log: busLog }),
-      new MiMoCodeAdapter({ log: busLog }),
-      new WorkBuddyAdapter({ log: busLog }),
-      new DshAdapter({ log: busLog }),
-      new CursorAgentAdapter({ log: busLog }),
-      new KiroAdapter({ log: busLog }),
-      ...["trae","doubao-work"].map(agentId => new DesktopComposerAdapter({agentId,log:busLog})),
-    ];
+    const adapters = typeof createDefaultAdapters === "function"
+      ? createDefaultAdapters({ log: busLog })
+      : [
+          new ClaudeCodeAdapter({ log: busLog }),
+          new CodexAdapter({ log: busLog }),
+          new OpenClawAdapter({ log: busLog }),
+          new MiMoCodeAdapter({ log: busLog }),
+          new WorkBuddyAdapter({ log: busLog }),
+          new DevinAdapter({ log: busLog }),
+          new DshAdapter({ log: busLog }),
+          new CursorAgentAdapter({ log: busLog }),
+          new KiroAdapter({ log: busLog }),
+          new OpenCodeAdapter({ log: busLog }),
+          new HermesAdapter({ log: busLog }),
+          ...["trae", "qoder", "doubao-work", "qianwen-work", "antigravity"].map(
+            (agentId) => new DesktopComposerAdapter({ agentId, log: busLog }),
+          ),
+        ];
     agentBus = createAgentSessionBus({
       capability,
       adapters,
@@ -2777,6 +2869,8 @@ async function main() {
     codexMonitor.stop();
     claudeLogMonitor.stop();
     doubaoMonitor.stop();
+    qianwenMonitor.stop();
+    qoderLogMonitor.stop();
     mimoDesktopMonitor.stop();
     antigravityMonitor.stop();
     hermesMonitor.stop();

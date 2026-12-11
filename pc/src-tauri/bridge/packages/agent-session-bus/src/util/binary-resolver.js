@@ -3,7 +3,8 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { spawnSync } = require("child_process");
+const { execFile } = require("child_process");
+const { resolveSpawnCommand } = require("./windows-cmd-spawn");
 
 /**
  * Locate an executable across the wide variety of places different package
@@ -64,23 +65,49 @@ function findExecutable(opts) {
  * @param {number} [opts.timeoutMs=4000]
  * @param {string[]} [opts.args]   defaults to ["--version"]
  * @param {NodeJS.ProcessEnv} [opts.env]   env to pass to the spawned process
- * @returns {string | null}
+ * @returns {Promise<string | null>}
  */
-function readVersion(binPath, opts = {}) {
+const VERSION_CACHE = new Map();
+const VERSION_CACHE_MAX = 128;
+
+async function readVersion(binPath, opts = {}) {
   if (!binPath || !looksExecutable(binPath)) return null;
+  let cacheKey = null;
+  if (!opts.env) {
+    try {
+      const stat = fs.statSync(binPath);
+      const argsKey = Array.isArray(opts.args) ? opts.args.join("\0") : "--version";
+      cacheKey = `${binPath}\0${argsKey}\0${stat.size}\0${stat.mtimeMs}`;
+      if (VERSION_CACHE.has(cacheKey)) {
+        return VERSION_CACHE.get(cacheKey);
+      }
+    } catch {
+      return null;
+    }
+  }
   try {
-    const useWindowsCmdShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(binPath);
-    const result = spawnSync(binPath, opts.args || ["--version"], {
-      encoding: "utf8",
-      timeout: opts.timeoutMs || 4000,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: opts.env || process.env,
-      shell: useWindowsCmdShell,
+    // .cmd/.bat launchers (often under paths with spaces) go through the
+    // hardened cmd.exe / npm cmd-shim resolver instead of `shell: true`.
+    const command = resolveSpawnCommand(binPath, opts.args || ["--version"], opts.env || process.env);
+    const output = await new Promise((resolve, reject) => {
+      const child = execFile(command.file, command.args, {
+        ...command.options, encoding: "utf8", timeout: opts.timeoutMs || 4000,
+        killSignal: "SIGKILL", windowsHide: true,
+      }, (error, stdout, stderr) => {
+        if (error) reject(error);
+        else resolve(`${stdout}\n${stderr}`);
+      });
+      child.stdin?.end();
     });
-    if (result.error || result.status !== 0) return null;
-    const match = `${result.stdout || ""}\n${result.stderr || ""}`.match(/(\d+\.\d+(?:\.\d+)?)/);
-    return match ? match[1] : null;
+    const match = output.match(/(\d+\.\d+(?:\.\d+)?)/);
+    const version = match ? match[1] : null;
+    if (cacheKey) {
+      if (VERSION_CACHE.size >= VERSION_CACHE_MAX) {
+        VERSION_CACHE.delete(VERSION_CACHE.keys().next().value);
+      }
+      VERSION_CACHE.set(cacheKey, version);
+    }
+    return version;
   } catch {
     return null;
   }

@@ -6,7 +6,7 @@ import text_flow
 from app_form import errors as form_errors
 from app_writers import derived_errors
 ROOT=Path(__file__).parent.parent/'contracts'
-SUITE=json.loads((ROOT/'phase2-pc-contracts-v1.json').read_text())
+SUITE=json.loads((Path(__file__).resolve().parents[3]/'test-fixtures/petui/component-form-cases.json').read_text(encoding='utf-8'))
 CAPS={**v.DEFAULT_CAPABILITIES,'widgetQuota':'p4-quota-v3','widgetAppFormV2':'p4-app-form-v2','widgetAppFormV3':'p4-app-form-v3','widgetLongText':'p4-longtext-v1','widgetDataRows':'p4-data-rows-v1','widgetTexts':'p4-texts-v1','widgetProgram':'p4-component-program-v1','widgetVariableOwners':'p4-variable-owners-v1'}
 def runtime(case):
     r=copy.deepcopy(SUITE['bases'][case['base']])
@@ -17,7 +17,7 @@ def runtime(case):
     return r
 
 def manifest(r,base):
-    original=ROOT/(base+'.json');fixture=json.loads(original.read_text()) if original.exists() else {}
+    original=ROOT/(base+'.json');fixture=json.loads(original.read_text(encoding='utf-8')) if original.exists() else {}
     buttons=fixture.get('buttons')
     if buttons is None:
         events=['button.sw1.short_press','button.sw2.short_press','button.encoder.short_press','button.encoder.long_press','knob.rotate_ccw','knob.rotate_cw','joystick.up','joystick.down']
@@ -30,12 +30,12 @@ def manifest(r,base):
     return result
 def write_package(root,files):
     for name,value in files.items():
-        path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(value,ensure_ascii=False,separators=(',',':')))
+        path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(value,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
     (root/'assets').mkdir(exist_ok=True);(root/'assets/.keep').write_bytes(b'')
 class Phase2Contracts(unittest.TestCase):
     def test_shared_catalog_control_boundaries(self):
         from pc_extension import catalog_errors
-        suite=json.loads((ROOT/'pc-catalog-controls-v1.json').read_text())
+        suite=json.loads((ROOT/'pc-catalog-controls-v1.json').read_text(encoding='utf-8'))
         for case in suite['cases']:
             with self.subTest(case=case['name']):
                 row={**suite['row'],**case.get('extraFields',{}),'name':case['value']}
@@ -46,7 +46,7 @@ class Phase2Contracts(unittest.TestCase):
 
     def test_shared_catalog_controls_through_complete_package(self):
         from pc_extension import catalog_errors
-        suite=json.loads((ROOT/'pc-catalog-controls-v1.json').read_text())
+        suite=json.loads((ROOT/'pc-catalog-controls-v1.json').read_text(encoding='utf-8'))
         fixture=Path(__file__).resolve().parents[3]/'builtin-clawpkgs/city-radio'
         with tempfile.TemporaryDirectory() as tmp:
             package=Path(tmp)
@@ -93,7 +93,7 @@ class Phase2Contracts(unittest.TestCase):
                     if value is not None:caps[key]=value
                     errors=v.validate_widget(root,caps);self.assertTrue(any(CAPS[key] in error for error in errors),errors)
     def test_shared_byte_flow_and_pages(self):
-        s=json.loads((ROOT/'longtext-v1.json').read_text())
+        s=json.loads((ROOT/'longtext-v1.json').read_text(encoding='utf-8'))
         for case in s['flow']:
             with self.subTest(case=case.get('name',case['text'][:15])):
                 rows,truncated=text_flow.lines(case['text'],case['width'],case['font_size'])

@@ -1,10 +1,6 @@
 "use strict";
 
-/*
- * [Input] Managed bridge parent-process environment.
- * [Output] Regression coverage for orphan Bridge shutdown after desktop exit.
- * [Pos] Lifecycle tests for the headless MQTT sidecar.
- */
+
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

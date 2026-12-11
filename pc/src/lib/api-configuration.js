@@ -1,9 +1,4 @@
-/**
- * [Input] Browser API-configuration changes plus provider/ASR status values.
- * [Output] Shared API configuration event, editable LLM defaults, provider/endpoint-specific saved models and key masks, fixed ASR/TTS 2.0 defaults, and readiness helpers.
- * [Pos] config helper in pc/src/lib
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import { DEFAULT_LITE_MODEL } from "./text-models.js";
 export const API_CONFIGURATION_UPDATED_EVENT = "pet-manager:api-configuration-updated";

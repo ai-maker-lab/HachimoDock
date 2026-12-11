@@ -1,10 +1,6 @@
 "use strict";
 
-/*
- * [Input] Claude CLI transcript roots plus optional Claude Desktop session metadata.
- * [Output] Newest Claude sessions annotated when the Desktop client can route them.
- * [Pos] Shared Claude session discovery for Agent Session Bus adapters.
- */
+
 
 const fs = require("fs");
 const os = require("os");
@@ -93,6 +89,26 @@ function listClaudeDesktopCliSessionIds({ env = process.env, platform = process.
  * @param {NodeJS.ProcessEnv} [opts.env]
  * @returns {Array<{id: string, lastModified: number, cwd?: string, name?: string, summary?: string}>}
  */
+const SESSION_META_CACHE = new Map();
+const SESSION_META_CACHE_MAX = 512;
+
+function readSessionMetaCached(filePath, stat) {
+  const cached = SESSION_META_CACHE.get(filePath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached.meta;
+  }
+  const meta = readSessionMetaFromJsonl(filePath, stat.size);
+  if (SESSION_META_CACHE.size >= SESSION_META_CACHE_MAX) {
+    SESSION_META_CACHE.delete(SESSION_META_CACHE.keys().next().value);
+  }
+  SESSION_META_CACHE.set(filePath, {
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    meta,
+  });
+  return meta;
+}
+
 function listClaudeSessions({ cwd, limit = 100, env = process.env } = {}) {
   const root = claudeProjectsRoot({ env });
   const desktopSessionIds = listClaudeDesktopCliSessionIds({ env });
@@ -104,7 +120,7 @@ function listClaudeSessions({ cwd, limit = 100, env = process.env } = {}) {
     throw error;
   }
 
-  const results = [];
+  const candidates = [];
   for (const entry of projects) {
     if (!entry.isDirectory()) continue;
     const projectDir = path.join(root, entry.name);
@@ -125,28 +141,43 @@ function listClaudeSessions({ cwd, limit = 100, env = process.env } = {}) {
       const full = path.join(projectDir, file.name);
       let stat;
       try { stat = fs.statSync(full); } catch { continue; }
-      // Reading cwd from the directory name is unreliable because Claude's
-      // encoding replaces `/` with `-` *and* leaves any literal `-` in the
-      // original path as `-` too. An absolute project directory cannot be
-      // recovered from that ambiguous directory name alone.
-      // The session jsonl, however, embeds the real cwd in a top-level
-      // `cwd` field on most lines. Read the first line and trust that.
-      const meta = readSessionMetaFromJsonl(full);
-      results.push({
+      candidates.push({
         id: file.name.replace(/\.jsonl$/, ""),
-        lastModified: stat.mtimeMs,
-        cwd: meta.cwd || decodedCwd || undefined,
-        ...(meta.name ? { name: meta.name } : {}),
-        ...(meta.summary ? { summary: meta.summary } : {}),
-        ...(desktopSessionIds.has(file.name.replace(/\.jsonl$/, ""))
-          ? { surface: "desktop" }
-          : {}),
+        full,
+        decodedCwd,
+        stat,
       });
     }
   }
 
-  results.sort((a, b) => b.lastModified - a.lastModified);
-  return results.slice(0, limit);
+  candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  const effectiveLimit = Number.isFinite(limit) && limit > 0 ? limit : candidates.length;
+  const results = [];
+  for (const item of candidates) {
+    if (!cwd && results.length >= effectiveLimit) break;
+    // Reading cwd from the directory name is unreliable because Claude's
+    // encoding replaces `/` with `-` *and* leaves any literal `-` in the
+    // original path as `-` too. An absolute project directory cannot be
+    // recovered from that ambiguous directory name alone.
+    // The session jsonl, however, embeds the real cwd in a top-level
+    // `cwd` field on most lines. Read the first line and trust that.
+    const meta = readSessionMetaCached(item.full, item.stat);
+    const resolvedCwd = meta.cwd || item.decodedCwd || undefined;
+    if (cwd && resolvedCwd && !sameCwd(cwd, resolvedCwd)) continue;
+    results.push({
+      id: item.id,
+      lastModified: item.stat.mtimeMs,
+      cwd: resolvedCwd,
+      ...(meta.name ? { name: meta.name } : {}),
+      ...(meta.summary ? { summary: meta.summary } : {}),
+      ...(desktopSessionIds.has(item.id)
+        ? { surface: "desktop" }
+        : {}),
+    });
+    if (results.length >= effectiveLimit) break;
+  }
+
+  return results;
 }
 
 /**
@@ -155,18 +186,20 @@ function listClaudeSessions({ cwd, limit = 100, env = process.env } = {}) {
  * include a client-generated title/name field. We prefer that title for the
  * UI and keep the first real user turn as a summary fallback.
  *
- * Read just the first 64 KiB; that's enough to capture the system init
+ * Read up to the first 256 KiB; that's enough to capture the system init
  * line on every Claude version we've seen, and it bounds the cost when
  * we list lots of sessions.
  *
  * @param {string} filePath
+ * @param {number} [hintSize]
  * @returns {{ cwd: string, name: string, summary: string }}
  */
-function readSessionMetaFromJsonl(filePath) {
+function readSessionMetaFromJsonl(filePath, hintSize = 256 * 1024) {
   let fd;
   try {
     fd = fs.openSync(filePath, "r");
-    const buf = Buffer.alloc(256 * 1024);
+    const cap = Math.min(256 * 1024, Math.max(4096, Number(hintSize) || 256 * 1024));
+    const buf = Buffer.allocUnsafe(cap);
     const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
     const text = buf.subarray(0, bytes).toString("utf8");
     let cwd = "";

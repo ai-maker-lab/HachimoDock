@@ -37,7 +37,7 @@ impl Default for Poller {fn default()->Self{Self{next_status:Instant::now(),peer
 impl Poller {
     pub(super) fn reset(&mut self) {invalidate();self.peer=None;self.next_status=Instant::now();}
     pub(super) fn tick(&mut self,app:&tauri::AppHandle,usb:&UsbSerialManager,peer:&Peer,pairing:u64)->bool {
-        if usb.status().connected {self.reset();return false;}
+        if super::usb_preempts_board(usb, super::known_board_for_peer(peer).as_deref()) {self.reset();return false;}
         if !self.peer.as_ref().is_some_and(|p|same_peer(p,peer)) {self.reset();self.peer=Some(peer.clone());}
         if Instant::now()>=self.next_status {
             let started = Instant::now();
@@ -64,7 +64,7 @@ impl Poller {
             Ok(None)=>{invalidate();self.next_status=Instant::now();return false;},
             Err(_)=>return false, // Peek failed: no ACK, no device dequeue.
         };
-        if usb.status().connected {self.reset();return false;}
+        if super::usb_preempts_board(usb, Some(binding.board.as_str())) {self.reset();return false;}
         let event={
             let Ok(mut i)=inbox().lock() else{return false;};
             if !current(&i,&binding){return false;}
@@ -80,7 +80,7 @@ impl Poller {
 
 fn toggle(app:&tauri::AppHandle,usb:&UsbSerialManager,token:PressToken,input:Option<RealtimeChatStartInput>)->Result<Option<RealtimeChatStatus>,String>{
     let key=token.token();
-    if usb.status().connected {return Err("USB 已接管，已忽略旧 Wi-Fi 按键".into());}
+    if super::usb_preempts_board(usb, Some(key.board.as_str())) {return Err("USB 已接管，已忽略旧 Wi-Fi 按键".into());}
     let (binding,pinned)={let i=inbox().lock().map_err(|_|"Wi-Fi 按键状态不可用")?;
         if !i.admission.ready(&key,Instant::now()){return Err("Wi-Fi 按键已过期或已处理".into());}
         (i.binding.clone().ok_or("Wi-Fi 按键连接已变化")?,i.action.as_ref().filter(|(token,_)|token==&key).map(|(_,action)|action.clone()))};
@@ -116,7 +116,7 @@ fn toggle(app:&tauri::AppHandle,usb:&UsbSerialManager,token:PressToken,input:Opt
         let valid=current(&i,&binding)&&i.admission.offer.as_ref().is_some_and(|(old,until,_)|old==&key&&Instant::now()<*until);
         i.admission.finish(&key,confirmed);valid};
     if !confirmed{return Err("Wi-Fi 按键确认未完成，请重试".into());}
-    if !valid || usb.status().connected || !load_peer().is_some_and(|p|same_peer(&p,&binding.peer)) {
+    if !valid || super::usb_preempts_board(usb, Some(key.board.as_str())) || !load_peer().is_some_and(|p|same_peer(&p,&binding.peer)) {
         return Err("连接已变化，未执行旧 Wi-Fi 按键".into());
     }
     let current=crate::realtime_chat::status();

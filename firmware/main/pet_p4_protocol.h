@@ -1,10 +1,4 @@
-/*
- * [Input] Shared ESP32-P4 protocol payload/state limits and lifecycle timing constants.
- * [Output] Runtime state structures, per-session terminal retention, and public
- *          protocol/state-processing declarations.
- * [Pos] Shared protocol contract header for the ESP32-P4 firmware.
- * [Sync] If this file changes, update firmware/protocol.md and .folder.md.
- */
+
 
 #pragma once
 
@@ -53,6 +47,9 @@ extern "C" {
 #define PET_P4_APPROVAL_TOOL_MAX 64
 #define PET_P4_APPROVAL_REASON_MAX 192
 #define PET_P4_APPROVAL_TIMEOUT_MS 30000ULL
+#define PET_P4_BUBBLE_OPACITY_MIN 40
+#define PET_P4_BUBBLE_OPACITY_MAX 100
+#define PET_P4_BUBBLE_OPACITY_DEFAULT 70
 
 typedef struct {
   char text[PET_P4_SPEECH_MAX];
@@ -158,10 +155,14 @@ typedef struct {
   bool lan_client_connected;
   int local_touch_x;
   int local_touch_y;
+  uint8_t bubble_opacity;
   unsigned long long last_update_ms;
 } pet_p4_runtime_state_t;
 
 void pet_p4_state_init(pet_p4_runtime_state_t *state, const char *board_device_id);
+uint8_t pet_p4_bubble_opacity_load(void);
+uint8_t pet_p4_bubble_opacity_get(void);
+bool pet_p4_bubble_opacity_set(pet_p4_runtime_state_t *state, uint8_t opacity);
 /* Trusted single-thread startup only. Repeated starts cannot replace a boot ID. */
 bool pet_p4_load_board_identity(const char *board_id);
 void pet_p4_finish_board_probe(bool wifi6);

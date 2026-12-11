@@ -1,10 +1,4 @@
-/**
- * [Input] Appearance records produced by `appearance-store.js`.
- * [Output] Pure media-selection helpers for gallery cards and family thumbnails with full static source previews
- *          for appearance cards, generated-video descriptors for family previews, and fallback descriptors.
- * [Pos] lib node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 const PREFERRED_PREVIEW_FAMILIES = [
   "idle.default",

@@ -1,6 +1,5 @@
 {
   "schemaVersion": 1,
-  "notes": "PC contract regressions. Array order and runtime.vars object insertion order are part of the scene ABI. App quotas do not expand its eight slots. Pure inputs; no hardware/services.",
   "sceneGuards": [
     {
       "name": "p4-quota-v2 slot-eight-left",

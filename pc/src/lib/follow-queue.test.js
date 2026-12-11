@@ -58,4 +58,13 @@ test("the first WorkBuddy switch payload carries the task or the unexpired reply
   const done = { ...row, state: "done", displayContent: "已完成" };
   assert.equal(workbuddyFollowSnapshot([done], 0, 60000).sessions[0].terminalRemainingMs, 1000);
   assert.equal(workbuddyFollowSnapshot([done], 0, 61000).count, 0);
+
+  const { agentFollowSnapshot } = await import("./follow-queue.js");
+  const codexReply = { id: "c1", name: "查询今天天气", displayContent: "阴天有雨", state: "reply_complete", statusUpdatedAt: 1000 };
+  const codexSnap = agentFollowSnapshot("codex", [codexReply], 0, 31000);
+  assert.equal(codexSnap.agentId, "codex");
+  assert.equal(codexSnap.count, 1);
+  assert.equal(codexSnap.displayEnabled, true);
+  assert.equal(codexSnap.sessions[0].terminalRemainingMs, 30000);
+  assert.equal(agentFollowSnapshot("codex", [codexReply], 0, 61000).count, 0);
 });

@@ -6,7 +6,15 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { buildPermissionUrl, DEFAULT_SERVER_PORT, PERMISSION_PATH, readRuntimePort, resolveNodeBin } = require("./server-config");
+const {
+  buildPermissionUrl,
+  DEFAULT_SERVER_PORT,
+  isAbsoluteNodeBinPath,
+  PERMISSION_PATH,
+  readRuntimePort,
+  resolveNodeBin,
+} = require("./server-config");
+const { normalizeEventHooks, readHookSettingsJson } = require("./hook-settings-json");
 
 // Hooks supported by all Claude Code versions
 const CORE_HOOKS = [
@@ -138,7 +146,7 @@ function extractNodeBinFromSettings(settings, marker) {
         // If first quoted token IS the hook script (old format), node was bare — nothing to preserve
         if (firstQuoted.includes(marker)) continue;
         // Only preserve absolute paths
-        if (firstQuoted.startsWith("/")) return firstQuoted;
+        if (isAbsoluteNodeBinPath(firstQuoted)) return firstQuoted;
       }
     }
   }
@@ -380,16 +388,8 @@ function registerHooks(options = {}) {
   hookScript = hookScript.replace("app.asar/", "app.asar.unpacked/");
 
   // Read existing settings
-  let settings = {};
-  try {
-    settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
-  } catch (err) {
-    if (err.code !== "ENOENT") {
-      throw new Error(`Failed to read settings.json: ${err.message}`);
-    }
-  }
-
-  if (!settings.hooks) settings.hooks = {};
+  // Strips a BOM and refuses (rather than wipes) non-object roots/hooks.
+  const settings = readHookSettingsJson(settingsPath, "settings.json");
 
   // Resolve absolute node path — on macOS/Linux, Claude Code runs hooks with
   // a minimal PATH that excludes Homebrew, nvm, volta, etc.
@@ -442,8 +442,7 @@ function registerHooks(options = {}) {
   for (const event of hookEvents) {
     if (!Array.isArray(settings.hooks[event])) {
       // Preserve existing non-array config by wrapping it
-      const existing = settings.hooks[event];
-      settings.hooks[event] = existing && typeof existing === "object" ? [existing] : [];
+      settings.hooks[event] = normalizeEventHooks(settings.hooks[event]);
       changed = true;  // format was normalized, need to persist
     }
 
@@ -575,7 +574,7 @@ function unregisterAutoStart() {
   const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
   let settings;
   try {
-    settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
+    settings = readHookSettingsJson(settingsPath, "settings.json");
   } catch {
     return false;
   }
@@ -613,7 +612,7 @@ function unregisterAutoStart() {
 function isAutoStartRegistered() {
   const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
   try {
-    const settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
+    const settings = readHookSettingsJson(settingsPath, "settings.json");
     const arr = settings.hooks && settings.hooks.SessionStart;
     if (!Array.isArray(arr)) return false;
     return arr.some((entry) => {

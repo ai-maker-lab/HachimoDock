@@ -28,7 +28,7 @@ if (require.main === module) {
     if (length > 1024 * 1024) return;
     try {
       const body = stateForHook(JSON.parse(Buffer.concat(chunks)));
-      if (body) postStateToRunningServer(JSON.stringify(body), {timeoutMs: 250}, () => {});
+      if (body) postStateToRunningServer(JSON.stringify(body), {timeoutMs: 750}, () => {});
     } catch { /* Status reporting must not change TRAE's tool or approval decision. */ }
   });
 }

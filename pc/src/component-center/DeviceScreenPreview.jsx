@@ -1,12 +1,4 @@
-/**
- * [Input] component { dashboard, scene?, sceneSprites?, gameType? } from builtins or a validated formal local .clawpkg.
- * [Output] Renders the shared device preview, including palette/layout-aware
- *          classic dashboards, palette-keyed pixel tool panels, static pixel
- *          presets, richer clean-scene silhouettes, safe animated PNG sprites,
- *          viewport-bounded P4 blocks/snake/flappy previews, and read-only default-stock covers.
- * [Pos] component node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {previewOwnedValue} from './preview-lifecycle.js';

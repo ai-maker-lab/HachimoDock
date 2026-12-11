@@ -1,12 +1,4 @@
-/**
- * [Input] open/onClose callbacks, expected board identity, and ACK-gated P4
- *         diagnostic Tauri commands.
- * [Output] Live reset/crash, memory, storage, runtime and USB WASM capabilities with safe reboot
- *          and input-binding reset actions that preserve appearance assets and
- *          await client cache rehydration from the board.
- * [Pos] component node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import { useDialogFocus } from "../component-center/use-dialog-focus.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";

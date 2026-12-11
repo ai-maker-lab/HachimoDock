@@ -1,10 +1,6 @@
 "use strict";
 
-/*
- * [Input] Agent adapters, session-status providers, and HTTP inject/list requests.
- * [Output] Loopback/Host/origin-validated Session snapshots, cursor events and streamed Agent injections with cleanup.
- * [Pos] HTTP boundary for Agent Session Bus.
- */
+
 
 const crypto = require("crypto");
 const { createCapability } = require("./local-capability");
@@ -288,6 +284,8 @@ class AgentSessionBus {
         sessions = await adapter.listSessions({ limit: safeLimit });
       } catch (error) {
         this.log("warn", "listSessions failed", { agentId, error: String(error?.message || error) });
+        sendJson(req, res, 503, { ok: false, code: "SESSION_SNAPSHOT_INCOMPLETE" });
+        return;
       }
     }
     if (this.sessionStatusProvider) {
@@ -328,7 +326,7 @@ class AgentSessionBus {
           }
           return session;
         });
-        if (agentId === "claude-code" || agentId === "codex" || agentId === "mimocode" || agentId === "workbuddy" || agentId === "devin" || agentId === "cursor-agent" || agentId === "kiro" || agentId === "trae" || agentId === "doubao-work") {
+        if (agentId === "claude-code" || agentId === "codex" || agentId === "mimocode" || agentId === "workbuddy" || agentId === "devin" || agentId === "cursor-agent" || agentId === "kiro" || agentId === "opencode" || agentId === "trae" || agentId === "qoder" || agentId === "doubao-work" || agentId === "qianwen-work" || agentId === "antigravity" || agentId === "hermes") {
           for (const status of Array.isArray(statuses) ? statuses : []) {
             const id = normalizeStatusId(status?.id);
             if (!id || seen.has(id)) continue;
@@ -339,7 +337,7 @@ class AgentSessionBus {
               : "";
             const title = agentId === "codex"
               ? [statusTitle, displayTitle].find((value) => value && value !== "Codex 会话") || ""
-              : statusTitle || displayTitle || (agentId === "devin" ? "Devin 会话" : agentId === "workbuddy" ? "WorkBuddy 会话" : agentId === "mimocode" ? "MiMoCode 会话" : agentId === "cursor-agent" ? "Cursor 会话" : agentId === "kiro" ? "Kiro 会话" : agentId === "trae" ? "TRAE 会话" : agentId === "doubao-work" ? "豆包工作会话" : "Claude 会话");
+              : statusTitle || displayTitle || (agentId === "devin" ? "Devin 会话" : agentId === "workbuddy" ? "WorkBuddy 会话" : agentId === "mimocode" ? "MiMoCode 会话" : agentId === "cursor-agent" ? "Cursor 会话" : agentId === "kiro" ? "Kiro 会话" : agentId === "opencode" ? "OpenCode 会话" : agentId === "trae" ? "TRAE 会话" : agentId === "qoder" ? "Qoder 会话" : agentId === "doubao-work" ? "豆包工作会话" : agentId === "qianwen-work" ? "千问办公会话" : agentId === "antigravity" ? "Antigravity 会话" : agentId === "hermes" ? "Hermes 会话" : "Claude 会话");
             const resolvedDisplayTitle = agentId === "codex" && displayTitle === "Codex 会话"
               ? title
               : displayTitle || title;
@@ -376,6 +374,8 @@ class AgentSessionBus {
         }
       } catch (error) {
         this.log("warn", "session status provider failed", { agentId, error: String(error?.message || error) });
+        sendJson(req, res, 503, { ok: false, code: "SESSION_SNAPSHOT_INCOMPLETE" });
+        return;
       }
     }
     if (agentId === "codex") {
@@ -521,7 +521,9 @@ class AgentSessionBus {
     let resolvedSessionCwd =
       typeof metadata.cwd === "string" && metadata.cwd ? metadata.cwd : "";
 
-    if (sessionIdRaw === "auto" || sessionIdRaw === "new") {
+    if (adapter.supportsDirectInject === false) {
+      resolvedSessionId = sessionIdRaw === "auto" || sessionIdRaw === "new" ? "" : sessionIdRaw;
+    } else if (sessionIdRaw === "auto" || sessionIdRaw === "new") {
       // sessionId="new" is the BusLLM voice-session sentinel: skip
       // resolveActive entirely (the user just toggled voice on, or
       // barge-in caused us to invalidate the previous sid) and mint

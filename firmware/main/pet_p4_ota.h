@@ -3,6 +3,7 @@
 /* ESP32-P4 A/B update, boot validation, and transfer/restart activity guards. */
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "cJSON.h"
 #include "esp_err.h"
@@ -19,6 +20,14 @@
 extern "C" {
 #endif
 
+typedef bool (*pet_p4_ota_io_begin_fn)(void *ctx);
+typedef void (*pet_p4_ota_io_end_fn)(void *ctx);
+
+bool pet_p4_ota_io_configure(
+  pet_p4_ota_io_begin_fn begin,
+  pet_p4_ota_io_end_fn end,
+  void *ctx
+);
 esp_err_t pet_p4_ota_init(
   pet_p4_runtime_state_t *state,
   pet_p4_send_line_fn send_line,
@@ -36,6 +45,14 @@ void pet_p4_ota_process(unsigned long long now_ms);
 void pet_p4_ota_send_status(pet_p4_send_line_fn send_line, void *ctx);
 bool pet_p4_ota_active(void);
 bool pet_p4_ota_transfer_active(void);
+/* Fallback OTA slot size when the inactive update partition is unavailable. */
+#if defined(PET_P4_SYSTEM_WIFI) && PET_P4_SYSTEM_WIFI
+#define PET_P4_OTA_FALLBACK_IMAGE_BYTES 0x300000u
+#else
+#define PET_P4_OTA_FALLBACK_IMAGE_BYTES 0x280000u
+#endif
+/* Size of the inactive OTA slot that the next image must fit in. */
+uint32_t pet_p4_ota_max_image_bytes(void);
 #if PET_P4_OTA_METADATA_CACHED
 /* Read-only observed native boot/validation result; no flash/MMU access or
  * long OTA mutex wait. An error is unavailable, never invented validity. */

@@ -1,4 +1,5 @@
 #include "pet_p4_program_probe.h"
+#if PET_P4_HIL_PROBES
 #include "pet_p4_program_vectors.h"
 #include "pet_p4_program_deadline.h"
 #include "pet_p4_resources_device.h"
@@ -366,3 +367,4 @@ void pet_p4_program_probe(pet_program_probe_send_fn send, void *context) {
   probe_active = false;
   portEXIT_CRITICAL(&probe_mux);
 }
+#endif

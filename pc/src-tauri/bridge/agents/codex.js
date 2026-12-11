@@ -1,11 +1,6 @@
 "use strict";
 
-/*
- * [Input] Codex CLI/Desktop JSONL rollout logs, optionally pinned by CLAWD_CODEX_SESSION_DIR.
- * [Output] Polling defaults consumed by codex-log-monitor.
- * [Pos] Agent-specific monitor config for the headless bridge.
- * [Sync] If Codex log discovery changes, update `pc/.folder.md`.
- */
+
 
 const os = require("os");
 const path = require("path");

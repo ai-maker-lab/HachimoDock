@@ -1,9 +1,4 @@
-/**
- * [Input] User-uploaded WAV cue files and decoded AudioBuffer-like sources.
- * [Output] Board-safe 16 kHz mono PCM WAV bytes for compact appearance OTA transfer and aplay playback.
- * [Pos] lib node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md` and appearance cue tests.
- */
+
 
 export const BOARD_AUDIO_CUE_SAMPLE_RATE = 16000;
 export const BOARD_AUDIO_CUE_CHANNELS = 1;

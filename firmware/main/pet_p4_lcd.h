@@ -1,9 +1,4 @@
-/*
- * [Input] P4 LCD panel operations, boot lifecycle, and RGB565 frame buffers.
- * [Output] Hidden-until-first-frame display initialization and bounded draws.
- * [Pos] Public LCD contract for the ESP32-P4 runtime.
- * [Sync] If this file changes, update `firmware/.folder.md`.
- */
+
 
 #pragma once
 
@@ -35,6 +30,8 @@ esp_err_t pet_p4_lcd_sleep_for_flash(void);
 bool pet_p4_lcd_no_touch_profile(void);
 unsigned pet_p4_lcd_nv3049_max_refresh_gap(void);
 esp_err_t pet_p4_lcd_save_profile(pet_lcd_profile_t profile);
+typedef esp_err_t (*pet_p4_lcd_nv3049_fill_fn)(uint8_t *dst_rgb888, size_t dst_bytes, void *ctx);
+esp_err_t pet_p4_lcd_draw_nv3049_direct(pet_p4_lcd_nv3049_fill_fn fill, void *ctx);
 #endif
 esp_err_t pet_p4_lcd_prepare_boot(void);
 esp_err_t pet_p4_lcd_init(void);

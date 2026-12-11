@@ -1,12 +1,6 @@
 #include "pet_p4_boot_memory.h"
 #include "pet_p4_protocol_budget.h"
-/*
- * [Input] diagnostics/recovery topics, runtime state, and persistent boot data.
- * [Output] bounded health/session-retention snapshots including stable queue
- *          IDs and joystick ADC travel, plus transfer-safe delayed reboot actions.
- * [Pos] ESP32-P4 diagnostics and recovery node in firmware/main.
- * [Sync] If this file changes, update firmware/protocol.md and .folder.md.
- */
+
 
 #include "pet_p4_diagnostics.h"
 #include "pet_p4_widget_data.h"
@@ -518,7 +512,8 @@ static char *prepare_status(
   cJSON_AddStringToObject(runtime, "lcdSelection", pet_p4_lcd_selection());
   cJSON_AddStringToObject(runtime, "lcdPanel", pet_p4_lcd_panel_name());
   if (nv3049) {
-    cJSON_AddStringToObject(runtime, "lcdRgb888Converter", "cpu");
+    cJSON_AddStringToObject(runtime, "lcdRgb888Converter",
+      pet_p4_renderer_nv3049_ppa_direct_active() ? "ppa-direct" : "cpu");
     cJSON_AddNumberToObject(runtime, "lcdRefreshMaxGapMs",
       pet_p4_lcd_nv3049_max_refresh_gap() * portTICK_PERIOD_MS);
   }

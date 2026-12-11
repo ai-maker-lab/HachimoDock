@@ -1,11 +1,4 @@
-/*
- * [Input] Widget package paths/JSON bytes, bounded PNG sprite sheets, device capabilities, and chunk metadata.
- * [Output] P4-safe widget payloads with legacy package-navigation bindings removed,
- *          frame-contiguous RGB565-alpha sprite compilation, capability gates, path checks,
- *          and OTA timing policy.
- * [Pos] Pure component/widget transaction contract beneath usb_serial.rs.
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 use super::UsbConnectionStatus;
 use crate::clawpkg::validate_p4_vars_object_capped;
@@ -25,7 +18,9 @@ pub(super) const WIDGET_DELETE_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const WIDGET_CHUNK_MAX_ATTEMPTS: usize = 3;
 pub(super) const P4_WIDGET_JSON_MAX_BYTES: usize = 4095;
 const P4_BUTTONS_JSON_MAX_BYTES: usize = 2047;
+#[allow(dead_code)]
 const P4_SCENE_MAX_SPRITES: usize = 4;
+#[allow(dead_code)]
 const P4_SCENE_MAX_SPRITE_PIXELS: usize = 4096;
 const P4_SCENE_MAX_SPRITE_SOURCE_BYTES: usize = 128 * 1024;
 const P4_SCENE_SPRITE_MAGIC: &[u8; 4] = b"P4S1";
@@ -514,6 +509,11 @@ pub(crate) fn prepare_p4_widget_file(
                 }
             }
         }
+        /* PC-only feature-tag marker used by offline bookshelf editions; strip
+         * before wire transmission so older device firmware never rejects it. */
+        if let Some(object) = value.as_object_mut() {
+            object.remove("offlineReading");
+        }
     }
 
     if path == "buttons.json" {
@@ -633,4 +633,30 @@ fn quota_v3_transaction_keeps_32_vars_127_utf8_bytes_and_exact_json_ceiling(){
     w["padding"].as_str().map(str::to_owned).map(|s|w["padding"]=Value::String(s+"x"));
     assert!(send(&w).is_err());
     assert!(prepare_p4_widget_file("quota-probe","buttons.json",&serde_json::to_vec(&vec!["x".repeat(2048)]).unwrap()).is_err());
+}
+
+#[test]
+fn prepare_p4_widget_file_strips_pc_only_offline_reading_marker() {
+    let source = serde_json::json!({
+        "schema_version": 1,
+        "engine": "p4-bounded-runtime-v4",
+        "vars": {},
+        "states": ["active"],
+        "initial_state": "active",
+        "transitions": [],
+        "tick": [],
+        "dashboard": {"title": "书袋 · 离线精选"},
+        "hachiWasm": "a".repeat(64),
+        "hachiCanvas": "640x480-v1",
+        "offlineReading": "embedded-shelf-v1"
+    });
+    let out = prepare_p4_widget_file(
+        "book-pocket-offline",
+        "runtime/widget.json",
+        &serde_json::to_vec(&source).unwrap(),
+    )
+    .unwrap();
+    let sent: Value = serde_json::from_slice(&out).unwrap();
+    assert!(sent.get("offlineReading").is_none());
+    assert_eq!(sent["hachiCanvas"], "640x480-v1");
 }

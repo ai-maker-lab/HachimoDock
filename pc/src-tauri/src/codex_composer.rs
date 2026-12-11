@@ -1,9 +1,4 @@
-/*
- * [Input] A bound or current-visible ChatGPT（Codex）/Claude session, a current-visible WorkBuddy/Devin/DeepSeek Harness composer, or a captured MiMoCode terminal caret, plus staged voice text and an explicit confirm action.
- * [Output] Read-only frontmost-Agent detection, exact desktop-session navigation, bounded composer lookup, per-recording appended draft updates, and explicit-confirm submission without automatic send on ASR finalization.
- * [Pos] Cross-platform foreground input bridge with session, draft, clipboard, stale-focus recovery, Windows minimized-Claude restoration, and runtime-compatible UIA pattern lookup.
- * [Sync] If this file changes, update pc/.folder.md.
- */
+
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use serde_json::json;
@@ -32,7 +27,9 @@ pub fn diagnose_current_composer(agent_id: &str) -> Result<Value, String> {
             "claude-code" => macos::MacosAgent::Claude,
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
+            "qianwen-work" => macos::MacosAgent::QianwenWork,
             "trae" => macos::MacosAgent::Trae,
+            "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
             _ => return Err("此 Agent 不支持 macOS 输入框定位检查".into()),
         };
@@ -52,6 +49,7 @@ pub fn prepare_mimo_text_target(still_current: impl Fn() -> bool) -> Result<Focu
 }
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub fn capture_focused_text_target() -> Result<FocusedTextTarget, String> {
     macos::capture_focused_text_target().map(FocusedTextTarget)
 }
@@ -77,7 +75,9 @@ fn composer_startup_timeout_message(agent: &str, stage: &str) -> String {
     let label = match agent {
         "workbuddy" => "WorkBuddy",
         "doubao-work" => "豆包工作",
+        "qianwen-work" => "千问办公",
         "trae" => "TRAE",
+        "qoder" => "Qoder",
         "devin" => "Devin",
         "deepseek-harness" => "DeepSeek Harness",
         "claude" | "claude-code" => "Claude",
@@ -588,6 +588,7 @@ pub struct CodexComposerBridge {
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 impl CodexComposerBridge {
+    #[allow(dead_code)]
     pub fn start_current_task() -> Result<Self, String> {
         Self::start_current_task_for("codex")
     }
@@ -600,8 +601,10 @@ impl CodexComposerBridge {
             Agent::Workbuddy => macos::MacosAgent::WorkBuddy,
             Agent::DeepseekHarness => macos::MacosAgent::DeepSeekHarness,
             Agent::DoubaoWork => macos::MacosAgent::DoubaoWork,
+            Agent::QianwenWork => macos::MacosAgent::QianwenWork,
             Agent::Antigravity => macos::MacosAgent::Antigravity,
             Agent::Trae => macos::MacosAgent::Trae,
+            Agent::Qoder => macos::MacosAgent::Qoder,
             Agent::Mimocode => macos::MacosAgent::MimoDesktop,
         };
         #[cfg(any(windows, target_os = "linux"))]
@@ -611,6 +614,7 @@ impl CodexComposerBridge {
 
     /// Legacy empty-draft dispatch. Both desktop adapters use the
     /// snapshot-aware path below. A lost acknowledgement never triggers a resend.
+    #[allow(dead_code)]
     pub fn dispatch_task(&self, text: &str) -> Result<String, String> {
         self.dispatch_task_command(json!({"kind":"dispatch", "text":text}))
     }
@@ -779,7 +783,9 @@ impl CodexComposerBridge {
             "claude-code" => &["claude.exe"],
             "workbuddy" => &["workbuddy.exe"],
             "doubao-work" => &["doubaowork.exe"],
+            "qianwen-work" => &["qwenworkcn.exe", "qwenwork.exe"],
             "trae" => &["trae.exe", "trae cn.exe"],
+            "qoder" => &["qoder cn.exe", "qoder.exe", "qoder cn app.exe", "qoder app.exe"],
             "devin" => &[DEVIN_DESKTOP_EXE_NAME],
             "deepseek-harness" => &["deepseek harness.exe"],
             _ => return false,
@@ -826,7 +832,9 @@ impl CodexComposerBridge {
             "claude-code" => "claude",
             "workbuddy" => "workbuddy",
             "trae" => "trae",
+            "qoder" => "qoder",
             "doubao-work" => "doubao-work",
+            "qianwen-work" => "qianwen-work",
             "devin" => "devin",
             "deepseek-harness" => "deepseek-harness",
             _ => {
@@ -843,7 +851,7 @@ impl CodexComposerBridge {
         callback: impl Fn(CodexComposerEvent) + Send + Sync + 'static,
     ) -> Result<RetainedComposerStartup, ComposerNoWriterError> {
         let agent=match agent_id.trim() {
-            "codex"=>"codex", "claude-code"=>"claude", "workbuddy"=>"workbuddy", "trae"=>"trae", "doubao-work"=>"doubao-work", "devin"=>"devin", "deepseek-harness"=>"deepseek-harness",
+            "codex"=>"codex", "claude-code"=>"claude", "workbuddy"=>"workbuddy", "trae"=>"trae", "qoder"=>"qoder", "doubao-work"=>"doubao-work", "qianwen-work"=>"qianwen-work", "devin"=>"devin", "deepseek-harness"=>"deepseek-harness",
             _=>return Err("Unsupported current visible composer".to_string().into()),
         };
         Self::start_with_purpose_retained(agent,"","","","","current_voice",callback)
@@ -999,15 +1007,17 @@ impl CodexComposerBridge {
         let session_id = session_id.trim();
         let deep_link = deep_link.trim();
         let session_title = session_title.trim();
-        if !matches!(agent, "codex" | "claude" | "workbuddy" | "devin" | "deepseek-harness" | "doubao-work" | "trae" | "antigravity" | "mimocode") {
+        if !matches!(agent, "codex" | "claude" | "workbuddy" | "devin" | "deepseek-harness" | "doubao-work" | "qianwen-work" | "trae" | "qoder" | "antigravity" | "mimocode") {
             return Err("visible composer agent is invalid".to_string().into());
         }
         let current_visible = matches!(purpose, "current_voice" | "current_task");
-        if matches!(agent, "workbuddy" | "devin" | "deepseek-harness" | "doubao-work" | "trae" | "antigravity" | "mimocode") && !current_visible {
+        if matches!(agent, "workbuddy" | "devin" | "deepseek-harness" | "doubao-work" | "qianwen-work" | "trae" | "qoder" | "antigravity" | "mimocode") && !current_visible {
             let label = match agent {
                 "workbuddy" => "WorkBuddy",
         "doubao-work" => "豆包工作",
+        "qianwen-work" => "千问办公",
         "trae" => "TRAE",
+        "qoder" => "Qoder",
                 "devin" => "Devin",
                 "antigravity" => "Antigravity",
                 "mimocode" => "MiMo Desktop",
@@ -1178,6 +1188,11 @@ public static class CodexVoiceNative {
           0x0001 | 0x0002 | 0x0020, 250, out result) != IntPtr.Zero) {
         responses |= 2;
       }
+      // Chromium 147 native UIA provider wakeup (UiaRootObjectId = -25).
+      if (SendMessageTimeout(window, 0x003D, UIntPtr.Zero, new IntPtr(-25),
+          0x0001 | 0x0002 | 0x0020, 250, out result) != IntPtr.Zero) {
+        responses |= 2;
+      }
     }
     if (!IsForeground(parent) || !IsOwnedWindow(parent, window)) { return responses; }
     var iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71"); // IID_IAccessible
@@ -1215,6 +1230,63 @@ public static class CodexVoiceNative {
       return true;
     }, IntPtr.Zero);
     return matches.ToArray();
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct RECT { public int Left, Top, Right, Bottom; }
+
+  [DllImport("user32.dll")]
+  private static extern bool EnumWindows(EnumChildProc lpEnumFunc, IntPtr lParam);
+
+  [DllImport("user32.dll")]
+  private static extern bool IsWindowVisible(IntPtr window);
+
+  [DllImport("user32.dll")]
+  private static extern bool GetWindowRect(IntPtr window, out RECT rect);
+
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  private static extern int GetWindowText(IntPtr window, StringBuilder text, int maxCount);
+
+  public static IntPtr FindBestAgentWindow(int[] expectedPids) {
+    var pidSet = new HashSet<uint>();
+    if (expectedPids != null) {
+      foreach (int p in expectedPids) { if (p > 0) pidSet.Add((uint)p); }
+    }
+    IntPtr fg = GetForegroundWindow();
+    IntPtr best = IntPtr.Zero;
+    int bestScore = int.MinValue;
+    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+      uint pid;
+      GetWindowThreadProcessId(hWnd, out pid);
+      if (!pidSet.Contains(pid) || !IsWindowVisible(hWnd)) return true;
+      var cls = new StringBuilder(128);
+      GetClassName(hWnd, cls, cls.Capacity);
+      if (cls.ToString().IndexOf("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) < 0) return true;
+      bool iconic = IsIconic(hWnd);
+      var title = new StringBuilder(256);
+      GetWindowText(hWnd, title, title.Capacity);
+      RECT rc;
+      if (!GetWindowRect(hWnd, out rc)) return true;
+      int w = rc.Right - rc.Left, h = rc.Bottom - rc.Top;
+      // Skip 52x52 floating ball and tiny helper popups; keep minimized titled main windows so ActivateWindow can restore them.
+      if (iconic) {
+        if (title.Length == 0) return true;
+      } else if (w < 300 || h < 200) {
+        return true;
+      }
+      bool hasRenderer = FindChildWindowsByClass(hWnd, "Chrome_RenderWidgetHostHWND").Length > 0;
+      int areaScore = iconic ? 0 : Math.Min((int)(Math.Max(0L, (long)w * (long)h) / 1000L), 9999);
+      int score = (hWnd == fg ? 1000000 : 0) + (!iconic ? 200000 : 0) + (hasRenderer ? 100000 : 0) + (title.Length > 0 ? 10000 : 0) + areaScore;
+      if (score > bestScore) { bestScore = score; best = hWnd; }
+      return true;
+    }, IntPtr.Zero);
+    return best;
+  }
+
+  public static int GetWindowProcessId(IntPtr window) {
+    uint pid;
+    GetWindowThreadProcessId(window, out pid);
+    return (int)pid;
   }
 
   private static INPUT Key(ushort virtualKey, bool keyUp) {
@@ -1819,6 +1891,27 @@ public static class WorkBuddyUia {
     } catch(Exception e){ProviderFailures++;LastHResult=Marshal.GetHRForException(e);return new WorkBuddyUiaElement[0];}
   }
 
+  public static WorkBuddyUiaElement[] FindByAutomationId(IntPtr window,string automationId,int budgetMs,int maxMatches) {
+    ProviderQueries++;
+    var clock=System.Diagnostics.Stopwatch.StartNew();
+    var result=new List<WorkBuddyUiaElement>();
+    try {
+      IWorkBuddyUiaElement root=Automation.ElementFromHandle(window);
+      if(root==null) return result.ToArray();
+      IWorkBuddyUiaCondition cond=Automation.CreatePropertyCondition(30011,automationId);
+      IWorkBuddyUiaElementArray found=root.FindAll(4,cond);
+      int count=found==null?0:found.GetLength();
+      ProviderMatches+=Math.Max(0,count);
+      int limit=Math.Min(Math.Max(0,count),maxMatches);
+      for(int i=0;i<limit;i++) {
+        if(clock.ElapsedMilliseconds>=budgetMs){ProviderTruncated++;break;}
+        IWorkBuddyUiaElement el=found.GetElement(i);
+        if(el!=null) result.Add(new WorkBuddyUiaElement(el));
+      }
+    } catch(Exception e){ProviderFailures++;LastHResult=Marshal.GetHRForException(e);}
+    return result.ToArray();
+  }
+
   public static WorkBuddyUiaElement[] FocusedAncestors(IntPtr window) {
     var result=new List<WorkBuddyUiaElement>();
     try {
@@ -1878,6 +1971,23 @@ public static class WorkBuddyUia {
 
   public static WorkBuddyUiaElement FocusedElement() {
     try { return Wrap(Automation.GetFocusedElement()); } catch { return null; }
+  }
+
+  public static bool IsDescendantOf(WorkBuddyUiaElement ancestor, WorkBuddyUiaElement node) {
+    if (ancestor == null || node == null) { return false; }
+    int[] targetRid = ancestor.GetRuntimeId();
+    if (targetRid == null || targetRid.Length == 0) { return false; }
+    string targetId = string.Join(".", targetRid);
+    try {
+      IWorkBuddyUiaTreeWalker walker = Automation.GetRawViewWalker();
+      IWorkBuddyUiaElement current = node.Native;
+      for (int depth = 0; depth < 32 && current != null; depth += 1) {
+        int[] rid = current.GetRuntimeId();
+        if (rid != null && rid.Length > 0 && string.Join(".", rid) == targetId) { return true; }
+        current = walker.GetParentElement(current);
+      }
+    } catch {}
+    return false;
   }
 
   public static bool IsOwnedBy(IntPtr window, WorkBuddyUiaElement element) {
@@ -3000,8 +3110,7 @@ function Read-ComposerTextPattern($element, $pattern) {
   $range = $pattern.DocumentRange
   $enclosing = $range.GetEnclosingElement()
   $editorId = @($element.GetRuntimeId()) -join '.'
-  $rangeId = @($enclosing.GetRuntimeId()) -join '.'
-  if (-not $editorId -or $rangeId -cne $editorId) {
+  if (-not $editorId -or -not (Test-ComposerSameOrDescendant $element $enclosing)) {
     throw 'Visible composer text range belongs to another container'
   }
   Assert-ComposerEditableRange $range
@@ -3193,7 +3302,7 @@ function Get-NativeVoiceValueHash([string]$value) {
   finally { $hasher.Dispose() }
 }
 
-function Read-NativeVoiceOwnedDraft($state, [int]$budgetMs = 900) {
+function Read-NativeVoiceOwnedDraft($state, [int]$budgetMs = 1400) {
   $deadline = (Get-MonotonicMilliseconds) + $budgetMs
   $previous = $null; $previousEditor = ''
   do {
@@ -3203,11 +3312,14 @@ function Read-NativeVoiceOwnedDraft($state, [int]$budgetMs = 900) {
       Assert-NativeVoiceComposer $state
       if (-not $state.Composer.Current.HasKeyboardFocus) { return $false }
       $value = [string](Get-ComposerText $state.Composer)[1]
-      # Corroborate this segment in the actual provider readback only. A
-      # provider-added terminal paragraph is allowed for comparison, not removed
-      # from the stored full snapshot. This value is NEVER pasted or rewritten.
+      # Corroborate this segment in the actual provider readback only. Strip
+      # provider-added trailing zero-width chars / paragraph newlines / spaces
+      # for suffix comparison only; keep the exact raw `$value` for hashing.
+      $comparable = $value -replace '[\u200B\u200C\u200D\uFEFF\r\n \t]+$', ''
+      $expectedComparable = $state.NativeVoiceText -replace '[\u200B\u200C\u200D\uFEFF\r\n \t]+$', ''
       $matches = $value.EndsWith($state.NativeVoiceText, [StringComparison]::Ordinal) -or
-        $value.EndsWith(($state.NativeVoiceText + "`n"), [StringComparison]::Ordinal)
+        $value.EndsWith(($state.NativeVoiceText + "`n"), [StringComparison]::Ordinal) -or
+        ($expectedComparable.Length -gt 0 -and $comparable.EndsWith($expectedComparable, [StringComparison]::Ordinal))
       $editor = Get-ElementRuntimeId $state.Composer
       if ($matches -and $null -ne $previous -and $value -ceq $previous -and $editor -ceq $previousEditor) {
         [void](Get-BoundComposerRoot $state)
@@ -3237,7 +3349,7 @@ function Assert-NativeVoiceOwnedDraft($state, [bool]$allowReacquire = $false) {
   if (-not $state.Composer.Current.HasKeyboardFocus) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
   $focused = if ($state.NativeUia) { [WorkBuddyUia]::FocusedElement() }
     else { [System.Windows.Automation.AutomationElement]::FocusedElement }
-  if ($null -eq $focused -or (Get-ElementRuntimeId $focused) -cne $state.ComposerRuntimeId -or
+  if ($null -eq $focused -or -not (Test-ComposerSameOrDescendant $state.Composer $focused) -or
       -not (Test-ComposerElementOwner $state.Root $focused)) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
   $actual = [string](Get-ComposerText $state.Composer)[1]
   if ([string]::IsNullOrEmpty($state.NativeVoiceOwnedHash) -or
@@ -3275,15 +3387,15 @@ function Append-ComposerVoiceText($state, [string]$text) {
   $state.WriteAttempted = $true
   try {
     [CodexVoiceNative]::AppendFocusedText([IntPtr]$state.WindowHandle, [int]$state.ProcessId, $text)
-    if (-not (Read-NativeVoiceOwnedDraft $state)) {
-      throw 'COMPOSER_WRITE_ACK_UNKNOWN: Native append was accepted but its owned readback could not be proven; no replay'
-    }
-    $state.NativeVoiceWritten = $true
-    $state.WriteAttempted = $false
   } catch {
     if ([CodexVoiceNative]::LastInputRejectedBeforeSend) { $state.WriteAttempted = $false; throw }
     throw 'COMPOSER_WRITE_ACK_UNKNOWN: Native append may be partial; no replay. Existing draft was not replaced.'
   }
+  if (-not (Read-NativeVoiceOwnedDraft $state)) {
+    throw 'COMPOSER_WRITE_ACK_UNKNOWN: Native append was accepted but its owned readback could not be proven; no replay'
+  }
+  $state.NativeVoiceWritten = $true
+  $state.WriteAttempted = $false
 }
 
 function Test-AllowedComposerValue([string]$value, [string[]]$allowedValues) {
@@ -3442,6 +3554,19 @@ function Test-WorkBuddyElementOwner($root, $element) {
   return [WorkBuddyUia]::IsOwnedBy([IntPtr]$root.Current.NativeWindowHandle, $element)
 }
 
+function Test-ComposerSameOrDescendant($ancestor, $node) {
+  if ($null -eq $ancestor -or $null -eq $node) { return $false }
+  $ancestorId = Get-ElementRuntimeId $ancestor
+  $nodeId = Get-ElementRuntimeId $node
+  if (-not $ancestorId -or -not $nodeId) { return $false }
+  if ($nodeId -ceq $ancestorId) { return $true }
+  if ($ancestor -is [WorkBuddyUiaElement] -and $node -is [WorkBuddyUiaElement]) {
+    return [WorkBuddyUia]::IsDescendantOf($ancestor, $node)
+  }
+  if ($ancestor -is [WorkBuddyUiaElement] -or $node -is [WorkBuddyUiaElement]) { return $false }
+  return Test-ComposerElementOwner $ancestor $node
+}
+
 function Test-ComposerElementOwner($root, $element) {
   if ($element -is [WorkBuddyUiaElement]) { return Test-WorkBuddyElementOwner $root $element }
   $rootId = Get-ElementRuntimeId $root
@@ -3485,7 +3610,9 @@ function Get-ComposerCandidates($root, $elements, [string[]]$allowedValues, [boo
     if (($script:CurrentComposerAgent -eq 'antigravity' -and $name -notmatch '^(Message input|消息输入|聊天输入框)$') -or
         ($script:CurrentComposerAgent -eq 'mimocode' -and $className -notmatch '(?i)(^|\s)composer-input(\s|$)' -and -not $classHint -and -not $nameHint) -or
         ($script:CurrentComposerAgent -eq 'trae' -and $className -notmatch 'chat-input-v[0-9]+-input-box-editable' -and $name -notmatch '^(Chat input|聊天输入框|对话输入框)$') -or
-        ($script:CurrentComposerAgent -eq 'doubao-work' -and -not $classHint -and $name -notmatch '(?i)输入消息|发消息或创建任务|message input')) {
+        ($script:CurrentComposerAgent -eq 'qoder' -and $className -notmatch '(?i)(^|\s)loop-rich-editor(\s|$)' -and -not $classHint -and -not $nameHint) -or
+        ($script:CurrentComposerAgent -eq 'doubao-work' -and -not $classHint -and $name -notmatch '(?i)输入消息|发消息或创建任务|message input') -or
+        ($script:CurrentComposerAgent -eq 'qianwen-work' -and $className -notmatch '(?i)(^|\s)chat-input-editor-text(\s|$)' -and -not $classHint -and -not $nameHint -and $name -notmatch '(?i)跟进任务|follow up|描述你的工作')) {
       Record-ComposerReject 'search'; continue
     }
     $ariaRole = ''
@@ -3718,7 +3845,7 @@ function Initialize-WorkBuddyAccessibility([IntPtr]$handle, [int]$ownerProcessId
 }
 
 function Test-CurrentElectronAgent([string]$agent) {
-  return @('workbuddy','devin','deepseek-harness','doubao-work','trae','antigravity','mimocode') -contains $agent -or ($agent -eq 'codex' -and $script:NativeVoiceAppendOnly)
+  return @('workbuddy','devin','deepseek-harness','doubao-work','qianwen-work','trae','qoder','antigravity','mimocode') -contains $agent -or ($agent -eq 'codex' -and $script:NativeVoiceAppendOnly)
 }
 
 function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbuddy') {
@@ -3728,24 +3855,38 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
     'mimocode' { 'Xiaomi MiMo' }
     'antigravity' { 'Antigravity' }
     'doubao-work' { 'DoubaoWork' }
+    'qianwen-work' { 'QwenWorkCN'; 'QwenWork' }
     'trae' { 'Trae'; 'Trae CN' }
+    'qoder' { 'Qoder CN'; 'Qoder'; 'Qoder CN App'; 'Qoder App' }
     'workbuddy' { 'WorkBuddy' }
     'codex' { 'ChatGPT'; 'Codex' }
     'devin' { 'Devin' }
     default { throw 'Unsupported desktop task adapter' }
   }
-  $windows = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
-  if ($agent -eq 'codex' -and $windows.Count -gt 1) { $windows = @($windows | Where-Object { [CodexVoiceNative]::IsForeground([IntPtr]$_.MainWindowHandle) }) }
-  if ($windows.Count -ne 1) { throw '请保留唯一目标 Agent 主窗口并打开目标对话，再重新开始语音输入' }
-  $process = $windows[0]
-  $handle = [IntPtr]$process.MainWindowHandle
+  if ($agent -eq 'doubao-work') {
+    $allProcs = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue)
+    $handle = if ($allProcs.Count -gt 0) {
+      [CodexVoiceNative]::FindBestAgentWindow(@($allProcs | ForEach-Object { [int]$_.Id }))
+    } else { [IntPtr]::Zero }
+    if ($handle -eq [IntPtr]::Zero) { throw '请打开豆包工作主窗口并进入目标对话，再重新开始语音输入' }
+    $ownerPid = [CodexVoiceNative]::GetWindowProcessId($handle)
+    $process = Get-Process -Id $ownerPid -ErrorAction Stop
+  } else {
+    $windows = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+    if ($agent -eq 'codex' -and $windows.Count -gt 1) { $windows = @($windows | Where-Object { [CodexVoiceNative]::IsForeground([IntPtr]$_.MainWindowHandle) }) }
+    if ($windows.Count -ne 1) { throw '请保留唯一目标 Agent 主窗口并打开目标对话，再重新开始语音输入' }
+    $process = $windows[0]
+    $handle = [IntPtr]$process.MainWindowHandle
+  }
   if (-not [CodexVoiceNative]::ActivateWindow($handle)) {
     # Window restoration is asynchronous. Request activation only once, then
     # observe the original HWND and PID before admitting this utterance.
     $activationDeadline = (Get-MonotonicMilliseconds) + 1500
     do {
       $process.Refresh()
-      if ($process.HasExited -or [IntPtr]$process.MainWindowHandle -ne $handle) {
+      if ($process.HasExited -or -not [CodexVoiceNative]::IsWindow($handle) -or
+          [CodexVoiceNative]::GetWindowProcessId($handle) -ne [int]$process.Id -or
+          ($agent -ne 'doubao-work' -and [IntPtr]$process.MainWindowHandle -ne $handle)) {
         throw '目标 Agent 主窗口已变化，已停止本段语音输入'
       }
       if ([CodexVoiceNative]::IsForeground($handle)) { break }
@@ -3764,7 +3905,11 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
   do {
     if (-not [CodexVoiceNative]::IsForeground($handle)) { throw '目标 Agent 已失去前台焦点，未写入文字' }
     $process.Refresh()
-    if ([IntPtr]$process.MainWindowHandle -ne $handle) { throw '目标 Agent 主窗口已变化，请重新开始录音' }
+    if ($process.HasExited -or -not [CodexVoiceNative]::IsWindow($handle) -or
+        [CodexVoiceNative]::GetWindowProcessId($handle) -ne [int]$process.Id -or
+        ($agent -ne 'doubao-work' -and [IntPtr]$process.MainWindowHandle -ne $handle)) {
+      throw '目标 Agent 主窗口已变化，请重新开始录音'
+    }
     # Native UIA only. Chromium serves this tree from the owned
     # Chrome_RenderWidgetHostHWND, which the native walkers cross from the
     # main window; managed AutomationElement would permanently hide it.
@@ -3944,7 +4089,7 @@ function Test-SpecificComposerIdentity([string]$identity) {
   if ($parts.Count -gt 1) { return $true }
   if ($parts.Count -ne 1) { return $false }
   # A process/application title alone cannot authorize a different UIA editor.
-  return @('chatgpt','codex','workbuddy','deepseek harness','claude','antigravity','xiaomi mimo','trae','trae cn','doubaowork','豆包工作') -notcontains $parts[0].Trim().ToLowerInvariant()
+  return @('chatgpt','codex','workbuddy','deepseek harness','claude','antigravity','xiaomi mimo','trae','trae cn','qoder','qoder cn','qoder canary','qoder cn canary','doubaowork','豆包工作','qwenworkcn','qwenwork','千问办公') -notcontains $parts[0].Trim().ToLowerInvariant()
 }
 
 function Get-BoundComposerRoot($state, [bool]$forReacquire = $false) {
@@ -4114,7 +4259,7 @@ function Focus-Composer($state) {
       if (-not $state.Composer.Current.HasKeyboardFocus) { throw 'Composer focus was not confirmed' }
       $focused = if ($state.NativeUia) { [WorkBuddyUia]::FocusedElement() }
         else { [System.Windows.Automation.AutomationElement]::FocusedElement }
-      if ($null -eq $focused -or (Get-ElementRuntimeId $focused) -cne $state.ComposerRuntimeId -or
+      if ($null -eq $focused -or -not (Test-ComposerSameOrDescendant $state.Composer $focused) -or
           -not (Test-ComposerElementOwner $state.Root $focused)) {
         throw 'Composer focus no longer belongs to the bound editor'
       }
@@ -4263,7 +4408,7 @@ function Get-ComposerSubmitLabelScore([string]$value, [string]$agent = '') {
       'queue', 'steer', '排队', '引导',
       '加入队列', '排入队列', '加入佇列', '排入佇列'
     ) -contains $label) { return 1 }
-  foreach ($phrase in @('send message', 'submit message', '发送消息', '提交消息')) {
+  foreach ($phrase in @('send message', 'submit message', '发送消息', '發送訊息', '提交消息')) {
     if ($label.Contains($phrase)) { return 2 }
   }
   return -1
@@ -4358,14 +4503,20 @@ function Wait-NativeVoiceSubmitClear($state, [int]$budgetMs = 1800) {
         Start-Sleep -Milliseconds 40
         continue # old draft still pending; do not mistake API ACK for delivery
       }
-      if ([string]$value[1] -cne '') { return $false } # preserve a new draft; unknown, no write
+      if (([string]$value[1] -replace '[\u200B\u200C\u200D\uFEFF\r\n]+', '') -cne '') { return $false } # preserve a new draft; unknown, no write
       $r = $state.Composer.Current.BoundingRectangle
       $all = if ($state.NativeUia) {
-        @([WorkBuddyUia]::FindBounded([IntPtr]$state.RootHandle, $false, 150, 3500))
+        if ($state.Agent -eq 'doubao-work') {
+          @([WorkBuddyUia]::FindByAutomationId([IntPtr]$state.RootHandle, 'flow-end-msg-send', 150, 8))
+        } else {
+          @([WorkBuddyUia]::FindBounded([IntPtr]$state.RootHandle, $false, 150, 3500))
+        }
       } else { @(Find-BoundedComposerElements $root $false 150) }
       $buttons = @($all | Where-Object {
         $_.Current.ControlType.Id -eq [System.Windows.Automation.ControlType]::Button.Id -and
-        -not $_.Current.IsOffscreen -and (Get-ComposerSubmitLabelScore ([string]$_.Current.Name)) -eq 0 -and
+        -not $_.Current.IsOffscreen -and
+        ((Get-ComposerSubmitLabelScore ([string]$_.Current.Name)) -eq 0 -or
+          ($state.Agent -eq 'doubao-work' -and ([string](Get-ComposerProperty $_ 30011)) -ceq 'flow-end-msg-send')) -and
         (Test-ComposerElementOwner $root $_) -and (Test-FiniteWindowRectangle $_.Current.BoundingRectangle) -and
         $_.Current.BoundingRectangle.Top -le ($r.Bottom + 80) -and $_.Current.BoundingRectangle.Bottom -ge ($r.Top - 12) -and
         $_.Current.BoundingRectangle.Left -le ($r.Right + 120) -and $_.Current.BoundingRectangle.Right -ge ($r.Left - 12)
@@ -4378,15 +4529,25 @@ function Wait-NativeVoiceSubmitClear($state, [int]$budgetMs = 1800) {
         $enabled = (Get-ComposerProperty $buttons[0] 30010)
         $offscreen = (Get-ComposerProperty $buttons[0] 30022)
         $disabled = $enabled -is [bool] -and -not $enabled -and $offscreen -is [bool] -and -not $offscreen
+      } elseif ($state.Agent -eq 'doubao-work' -and $buttons.Count -eq 0) {
+        # DoubaoWork hides `#flow-end-msg-send` when switching to the stop button after submit.
+        $disabled = $true
       }
       if ($disabled) {
         if ($stableSince -ne $null -and $stableEditor -ceq $editor -and ((Get-MonotonicMilliseconds) - $stableSince) -ge 150) {
           Assert-NativeVoiceComposer $state
           [void](Get-BoundComposerRoot $state)
-          if ([string](Get-ComposerText $state.Composer)[1] -cne '' -or
+          if (([string](Get-ComposerText $state.Composer)[1] -replace '[\u200B\u200C\u200D\uFEFF\r\n]+', '') -cne '' -or
               (Get-ElementRuntimeId $state.Composer) -cne $editor) { return $false }
-          $enabledAgain = (Get-ComposerProperty $buttons[0] 30010)
-          if ($enabledAgain -isnot [bool] -or $enabledAgain) { return $false }
+          if ($buttons.Count -eq 1) {
+            $enabledAgain = (Get-ComposerProperty $buttons[0] 30010)
+            if ($enabledAgain -isnot [bool] -or $enabledAgain) { return $false }
+          } elseif ($state.Agent -eq 'doubao-work') {
+            $recheck = @([WorkBuddyUia]::FindByAutomationId([IntPtr]$state.RootHandle, 'flow-end-msg-send', 150, 8) | Where-Object {
+              -not $_.Current.IsOffscreen -and $_.Current.IsEnabled
+            })
+            if ($recheck.Count -gt 0) { return $false }
+          } else { return $false }
           return $true
         }
         if ($stableSince -eq $null -or $stableEditor -cne $editor) { $stableSince = Get-MonotonicMilliseconds; $stableEditor = $editor }
@@ -4407,7 +4568,14 @@ function Invoke-SendButton($state, [bool]$allowQueue = $true, [bool]$strictButto
   # make an unbounded descendant Button query stall just like the old Edit
   # query did during startup; Enter remains the verified fallback.
   $all = if ((Test-CurrentElectronAgent $state.Agent)) {
-    @([WorkBuddyUia]::FindBounded([IntPtr]$state.WindowHandle, $false, 1800, 3500))
+    $found = @()
+    if ($state.Agent -eq 'doubao-work') {
+      $found = @([WorkBuddyUia]::FindByAutomationId([IntPtr]$state.WindowHandle, 'flow-end-msg-send', 600, 8))
+    }
+    if ($found.Count -eq 0) {
+      $found = @([WorkBuddyUia]::FindBounded([IntPtr]$state.WindowHandle, $false, 1800, 3500))
+    }
+    $found
   } else {
     @(Find-BoundedComposerElements $state.Root)
   }
@@ -4417,12 +4585,18 @@ function Invoke-SendButton($state, [bool]$allowQueue = $true, [bool]$strictButto
     if ($element.Current.ControlType.Id -ne [System.Windows.Automation.ControlType]::Button.Id -or
         -not $element.Current.IsEnabled -or $element.Current.IsOffscreen) { continue }
     $labelScore = Get-ComposerSubmitLabelScore ([string]$element.Current.Name) $state.Agent
+    if ($labelScore -lt 0 -and $state.Agent -eq 'doubao-work') {
+      $autoId = [string](Get-ComposerProperty $element 30011)
+      if ($autoId -ceq 'flow-end-msg-send') { $labelScore = 0 }
+    }
     if ($labelScore -lt 0 -and $state.CurrentTask -and [string]::IsNullOrWhiteSpace($element.Current.Name)) {
       $classes = ([string]$element.Current.ClassName) -split '\s+'
       $container = if ($state.Agent -eq 'trae' -and $classes -ccontains 'chat-input-v2-send-button') {
         'chat-input-v2-editor-part'
       } elseif ($state.Agent -eq 'mimocode' -and $classes -ccontains 'send-btn') {
         'composer'
+      } elseif ($state.Agent -eq 'qianwen-work' -and ($classes -ccontains 'SendButton-send' -or $classes -ccontains 'conversation-composer-compact-send')) {
+        'group/composer'
       }
       if ($container -and [WorkBuddyUia]::ShareComposer($state.Composer, $element, $container)) { $labelScore = 0 }
     }
@@ -4973,7 +5147,9 @@ impl CodexComposerBridge {
             "claude-code" => macos::MacosAgent::Claude,
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
+            "qianwen-work" => macos::MacosAgent::QianwenWork,
             "trae" => macos::MacosAgent::Trae,
+            "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
             "antigravity" => macos::MacosAgent::Antigravity,
             _ => return false,
@@ -4982,13 +5158,16 @@ impl CodexComposerBridge {
     }
 
     /// Diagnostics: how many processes of this agent are currently running.
+    #[allow(dead_code)]
     pub fn agent_diagnostics(agent_id: &str) -> Option<macos::AgentDiagnostics> {
         let agent = match agent_id.trim() {
             "codex" => macos::MacosAgent::Codex,
             "claude-code" => macos::MacosAgent::Claude,
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
+            "qianwen-work" => macos::MacosAgent::QianwenWork,
             "trae" => macos::MacosAgent::Trae,
+            "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
             "antigravity" => macos::MacosAgent::Antigravity,
             _ => return None,
@@ -5010,7 +5189,9 @@ impl CodexComposerBridge {
             "claude-code" => macos::MacosAgent::Claude,
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
+            "qianwen-work" => macos::MacosAgent::QianwenWork,
             "trae" => macos::MacosAgent::Trae,
+            "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
             "antigravity" => macos::MacosAgent::Antigravity,
             _ => return false,
@@ -5035,7 +5216,9 @@ impl CodexComposerBridge {
             "claude-code" => macos::MacosAgent::Claude,
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
+            "qianwen-work" => macos::MacosAgent::QianwenWork,
             "trae" => macos::MacosAgent::Trae,
+            "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
             "antigravity" => macos::MacosAgent::Antigravity,
             _ => {
@@ -5056,7 +5239,9 @@ impl CodexComposerBridge {
             "claude-code" => macos::MacosAgent::Claude,
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
+            "qianwen-work" => macos::MacosAgent::QianwenWork,
             "trae" => macos::MacosAgent::Trae,
+            "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
             "antigravity" => macos::MacosAgent::Antigravity,
             _ => return Err("Unsupported current visible composer".into()),
@@ -5500,6 +5685,7 @@ pub struct CodexComposerBridge;
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl CodexComposerBridge {
+    #[allow(dead_code)]
     pub fn start_current_task() -> Result<Self, String> {
         Err("当前系统不支持桌面任务派发".into())
     }
@@ -6022,6 +6208,37 @@ mod tests {
         assert!(!source.contains(&removed_document_scan));
     }
 
+    #[test]
+    fn windows_composer_accepts_editor_descendant_text_range_and_focus_nodes() {
+        let source = include_str!("codex_composer.rs");
+        assert!(source.contains("public static bool IsDescendantOf(WorkBuddyUiaElement ancestor, WorkBuddyUiaElement node)"));
+        assert!(source.contains("function Test-ComposerSameOrDescendant($ancestor, $node)"));
+        let reader = source
+            .split("function Read-ComposerTextPattern($element, $pattern) {")
+            .nth(1)
+            .unwrap()
+            .split("function Get-ComposerText")
+            .next()
+            .unwrap();
+        assert!(reader.contains("Test-ComposerSameOrDescendant $element $enclosing"));
+        let focus = source
+            .split("function Focus-Composer($state) {")
+            .nth(1)
+            .unwrap()
+            .split("function Rebind-CodexTarget")
+            .next()
+            .unwrap();
+        assert!(focus.contains("Test-ComposerSameOrDescendant $state.Composer $focused"));
+        let owned = source
+            .split("function Assert-NativeVoiceOwnedDraft($state, [bool]$allowReacquire = $false) {")
+            .nth(1)
+            .unwrap()
+            .split("function Append-ComposerVoiceText")
+            .next()
+            .unwrap();
+        assert!(owned.contains("Test-ComposerSameOrDescendant $state.Composer $focused"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_composer_locator_uses_semantics_and_fails_closed_on_ambiguity() {
@@ -6351,5 +6568,20 @@ mod tests {
             .wait(Duration::ZERO, Duration::ZERO)
             .unwrap()
             .is_ok());
+    }
+
+    #[test]
+    fn qianwen_work_composer_timeout_uses_display_label() {
+        let message = composer_startup_timeout_message("qianwen-work", "resolve_window");
+        assert!(message.contains("千问办公"));
+        assert!(message.contains("resolve_window"));
+    }
+
+    #[test]
+    fn qoder_composer_timeout_message_uses_qoder_label() {
+        assert_eq!(
+            composer_startup_timeout_message("qoder", "resolve_window"),
+            "Qoder 输入框准备超时（阶段：resolve_window）；尚未写入或发送文字"
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! r150 graphics capabilities: the p4-graphics-v2 quota profile, p4-keyframe-bg-v1
 //! backgrounds, p4-particles-v1 emitters and p4-bodies-v1 negotiation. Data only:
 //! every ceiling mirrors pc/skills/petui/scripts/app_surface.py and the firmware.
+#![allow(dead_code)]
 use serde_json::Value;
 pub const GRAPHICS_V2:&str="p4-graphics-v2";
 pub const PARTICLES_ENGINE:&str="p4-particles-v1";

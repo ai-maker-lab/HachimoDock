@@ -154,6 +154,7 @@ fn prepare_connected_news(h:&Host,board:&str)->Result<Value,&'static str>{
     }
     if unresolved{Err("library_not_ready")}else{Ok(inventory)}
 }
+#[allow(dead_code)]
 pub(crate) fn news_epoch_active(id:&str,generation:u64)->bool{
     HOST.get().is_some_and(|h|{let e=h.device_epoch.lock().unwrap();e.id==id&&e.accepts(generation)})
 }
@@ -496,7 +497,10 @@ fn request_locks_isolate_ids_and_keep_shared_resource_ownership() {
     let _other = locks.component("other").unwrap();
     assert_eq!(locks.components.lock().unwrap().len(), 1);
 }
-fn request(id:&str,mut input:Value)->Result<Value,String>{
+fn request(id:&str,input:Value)->Result<Value,String>{
+    request_for_board(id,input,None)
+}
+fn request_for_board(id:&str,mut input:Value,explicit_board:Option<&str>)->Result<Value,String>{
     let h=HOST.get().ok_or("应用服务尚未初始化")?;
     let component = h.gate.component(id)?;
     let _lock = component.lock().map_err(|_|"组件服务暂不可用")?;
@@ -540,7 +544,7 @@ fn request(id:&str,mut input:Value)->Result<Value,String>{
     if d.service=="news"&&new_entry{input["_entered"]=true.into();}
     if d.service=="calendar"&&new_entry&&input["operation"]=="status"{input["operation"]="today".into();}
     if d.service=="books"&&new_entry&&input["operation"]=="status"{input["operation"]="random".into();input["_entered"]=true.into();}
-    let mut result=request_validated(id,&dir,&d,&runtime,input,&h.usb,&|payload|h.app.emit(crate::realtime_chat::REQUEST_EVENT,payload).map_err(|_|"无法打开实时对话".into()))?;
+    let mut result=request_validated_for_board(id,&dir,&d,&runtime,input,&h.usb,explicit_board,&|payload|h.app.emit(crate::realtime_chat::REQUEST_EVENT,payload).map_err(|_|"无法打开实时对话".into()))?;
     if new_entry{let mut entered=h.entry_epoch.lock().unwrap();*entered=(*entered).max(generation);}
     // Only trusted device visibility events may auto-play. Desktop previews and
     // polling never do. Audio captures both request and physical-view authority;
@@ -622,7 +626,20 @@ fn durable_weather_state(state:&State)->State {
     if out.auto_city {out.city=Default::default();out.weather=Default::default();out.city_from_ip=false;}
     out
 }
+fn active_epoch_board(epoch:&DeviceEpoch,usb:&crate::usb_serial::UsbSerialManager)->Option<String>{
+    if !epoch.visible || epoch.board.is_empty() { return None; }
+    if epoch.target.as_ref().is_some_and(|t| !epoch.fresh(t) || !t.local(usb)) { return None; }
+    Some(epoch.board.clone())
+}
+fn resolve_board_id(explicit:Option<&str>,epoch:Option<&DeviceEpoch>,usb:&crate::usb_serial::UsbSerialManager)->String{
+    if let Some(board)=explicit.filter(|s|!s.is_empty()){return board.to_owned();}
+    if let Some(board)=epoch.and_then(|e|active_epoch_board(e,usb)){return board;}
+    usb.link_status().board_device_id
+}
 pub(crate) fn request_validated(id:&str,dir:&Path,d:&Declaration,runtime:&Value,input:Value,usb:&crate::usb_serial::UsbSerialManager,notify:&dyn Fn(Value)->Result<(),String>)->Result<Value,String>{
+    request_validated_for_board(id,dir,d,runtime,input,usb,None,notify)
+}
+fn request_validated_for_board(id:&str,dir:&Path,d:&Declaration,runtime:&Value,input:Value,usb:&crate::usb_serial::UsbSerialManager,explicit_board:Option<&str>,notify:&dyn Fn(Value)->Result<(),String>)->Result<Value,String>{
     let operation=input["operation"].as_str().ok_or("缺少组件操作")?;
     if operation=="disable"{crate::service_bridge::native::disable(id);crate::pc_fetch::host::stop(id);crate::component_news::disable(id);crate::component_composition::disable(id);crate::component_audio::stop(Some(id));crate::component_notes::cancel(Some(id));crate::component_service_settings::set_enabled(&dir,false)?;let mut result=json!({"enabled":false});if d.engine==crate::service_bridge::ENGINE{result=bridge_disabled(d,runtime,defaults(runtime));}return Ok(result);}
     if operation=="enable"{crate::component_service_settings::set_enabled(&dir,true)?;}
@@ -652,7 +669,12 @@ pub(crate) fn request_validated(id:&str,dir:&Path,d:&Declaration,runtime:&Value,
         return Ok(result);
     }
     let path=dir.join("state.json");let mut state=load(&path)?;let before=state.clone();
-    let board=usb.link_status().board_device_id;
+    let board=if let Some(b)=explicit_board.filter(|s|!s.is_empty()){
+        b.to_owned()
+    }else{
+        let epoch=HOST.get().and_then(|h|h.device_epoch.lock().ok());
+        resolve_board_id(None,epoch.as_deref(),usb)
+    };
     apply(id,&dir,&d,&mut state,action,&input,&board,notify,usb,&mut values)?;
     let durable=if d.service=="weather"{durable_weather_state(&state)}else{state.clone()};
     if durable!=before{atomic(&path,&durable)?;}
@@ -800,7 +822,7 @@ fn process_event(event:Value,lease:Lease){
     let mut input=if action=="status"{json!({"operation":"status","_deviceEpoch":event["_deviceEpoch"]})}else{json!({"operation":"action","action":action,"_deviceEpoch":event["_deviceEpoch"],"_eventId":format!("{}:{instance}:{sequence}",board),"confirm":event["confirmed"]==true,"context":event["context"]})};
     if action!="status"{if let Some(data)=event.get("data"){input["data"]=data.clone();}}
     if let Some(contract)=event.get("contract"){input["contract"]=contract.clone();}
-    let (mut values,ui,variables,collection,presentation)=match request(id,input){Ok(v)=>(v["values"].clone(),v.get("ui").cloned().unwrap_or(json!({"mode":7,"actions":[]})),v["variables"].clone(),v.get("collectionView").cloned(),v.get("presentation").cloned()),Err(e)=>(json!({"headline":"操作未完成","metricValue":"","note":e}),json!({"mode":7,"actions":[]}),Value::Null,None,None)};bounded(&mut values);
+    let (mut values,ui,variables,collection,presentation)=match request_for_board(id,input,Some(board)){Ok(v)=>(v["values"].clone(),v.get("ui").cloned().unwrap_or(json!({"mode":7,"actions":[]})),v["variables"].clone(),v.get("collectionView").cloned(),v.get("presentation").cloned()),Err(e)=>(json!({"headline":"操作未完成","metricValue":"","note":e}),json!({"mode":7,"actions":[]}),Value::Null,None,None)};bounded(&mut values);
     if !h.events.is_current(lease)||!event["_deviceEpoch"].as_u64().is_some_and(|e|h.device_epoch.lock().unwrap().accepts(e)){return;}
     let mut snapshot=json!({"componentId":id,"instance":instance,"sequence":sequence,"values":values,"ui":ui});
     if !variables.is_null(){snapshot["variables"]=variables;}
@@ -1082,6 +1104,77 @@ fn authored_host_services_complete_local_cycles(){
     assert!(!run("hachimi-weather",json!({"operation":"status"})).unwrap()["values"]["headline"].as_str().unwrap().contains("先选"));
     assert!(run("hachimi-weather",json!({"operation":"configure","city":{"city":"bad","lat":91,"lon":0}})).is_err());
     assert!(!crate::component_audio::playing("hachimi-sounds"));assert!(!crate::component_audio::playing("hachimi-learn"));
+}
+#[test]
+fn active_wifi_board_id_resolves_for_desktop_tasks_without_usb() {
+    let usb = crate::usb_serial::UsbSerialManager::new();
+    let wifi_board = "p4-001122334455";
+    let wifi_boot = "0123456789abcdef";
+
+    // Explicit target board (as forwarded from process_event) takes priority over empty USB link.
+    assert_eq!(resolve_board_id(Some(wifi_board), None, &usb), wifi_board);
+
+    // Active fresh Wi-Fi device_epoch supplies the board ID when USB is disconnected.
+    let mut epoch = DeviceEpoch::default();
+    epoch.target = Some(EventTarget::wifi_for_test(wifi_board, wifi_boot));
+    epoch.observe(wifi_board, "desktop-tasks", "inst-1", true, 1).unwrap();
+    epoch.last_event = Some(std::time::Instant::now());
+    assert_eq!(resolve_board_id(None, Some(&epoch), &usb), wifi_board);
+
+    // Stale Wi-Fi device_epoch (>= 7s) is ignored and falls back to USB link_status (empty).
+    epoch.last_event = Some(std::time::Instant::now() - std::time::Duration::from_secs(10));
+    assert_eq!(resolve_board_id(None, Some(&epoch), &usb), "");
+
+    // Hidden device_epoch is also ignored even if freshly stamped.
+    epoch.last_event = Some(std::time::Instant::now());
+    epoch.observe(wifi_board, "desktop-tasks", "inst-1", false, 2).unwrap();
+    assert_eq!(resolve_board_id(None, Some(&epoch), &usb), "");
+
+    // End-to-end desktop-tasks "voice" dispatch over pure Wi-Fi succeeds with forwarded board ID
+    // and fails without one when USB is disconnected.
+    let root = tempfile::tempdir().unwrap();
+    let d = Declaration {
+        schema_version: 1,
+        auto_read: false,
+        engine: "pc-app-services-v1".into(),
+        service: "desktop-tasks".into(),
+        location: None,
+        actions: [("host.voice".into(), "voice".into())].into(),
+        content: vec![],
+    };
+    let runtime = json!({"dashboard": {}});
+    let err = request_validated_for_board(
+        "desktop-tasks-wifi-test",
+        root.path(),
+        &d,
+        &runtime,
+        json!({"operation": "action", "action": "host.voice"}),
+        &usb,
+        None,
+        &|_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "请先连接设备");
+
+    let notified = std::sync::Mutex::new(None);
+    let ok = request_validated_for_board(
+        "desktop-tasks-wifi-test",
+        root.path(),
+        &d,
+        &runtime,
+        json!({"operation": "action", "action": "host.voice"}),
+        &usb,
+        Some(wifi_board),
+        &|payload| {
+            *notified.lock().unwrap() = Some(payload);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(ok["service"], "desktop-tasks");
+    let event = notified.lock().unwrap().clone().expect("voice notification emitted");
+    assert_eq!(event["boardDeviceId"], wifi_board);
+    assert_eq!(event["context"], "app");
 }
 }
 

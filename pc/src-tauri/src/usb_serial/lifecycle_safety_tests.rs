@@ -53,7 +53,9 @@ fn connection(manager:&UsbSerialManager,board:&str,generation:u64,mode:Mode,trac
 }
 fn manager(mode:Mode)->(UsbSerialManager,Arc<Mutex<Vec<Value>>>,Arc<AtomicUsize>){
     let manager=UsbSerialManager::new();let trace=Arc::new(Mutex::new(vec![]));let raw=Arc::new(AtomicUsize::new(0));
-    *manager.connection.lock().unwrap()=Some(connection(&manager,BOARD,1,mode,trace.clone(),raw.clone()));
+    let conn=connection(&manager,BOARD,1,mode,trace.clone(),raw.clone());
+    cache_usb_status(&manager.status_snapshot,Some(&conn));
+    *manager.connection.lock().unwrap()=Some(conn);
     {let _owner=manager.inbound_owner.lock().unwrap();manager.inbound_owner.publish(1);}(manager,trace,raw)
 }
 fn frame(topic:&str,payload:Value,guarded:bool)->Vec<u8>{

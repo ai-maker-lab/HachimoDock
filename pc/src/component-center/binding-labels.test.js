@@ -1,9 +1,4 @@
-/**
- * [Input] Component button bindings covering joystick directions and physical buttons.
- * [Output] Node coverage for mapping-aware, compact game-play guidance and legacy filtering.
- * [Pos] test node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

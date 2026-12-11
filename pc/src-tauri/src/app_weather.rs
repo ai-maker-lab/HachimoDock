@@ -230,5 +230,10 @@ fn wasm_forecast_preserves_units_and_expires() {
     let sample = scene_from_cache(profile, &cache, now).unwrap();
     assert_eq!(sample["wind"], 0);
     assert_eq!(sample["condition"], 6);
+    cache.data[0]["value"] = serde_json::json!(38.5);
+    cache.data[0]["condition"] = "clearsky_day".into();
+    let hot = scene_from_cache(profile, &cache, now).unwrap();
+    assert_eq!(hot["temp"], 3850);
+    assert_eq!(hot["condition"], 1);
     assert!(scene_from_cache(profile, &cache, now + profile.forecast.max_age_sec + 1).is_none());
 }

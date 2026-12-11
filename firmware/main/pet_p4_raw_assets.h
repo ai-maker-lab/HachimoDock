@@ -1,9 +1,4 @@
-/*
- * [Input] P4 MJPEG/H.264 logical paths and transaction chunks for the dedicated raw flash partition.
- * [Output] Bounded append-only slot-1 writes, commit-last index headers, and direct reads.
- * [Pos] High-throughput appearance storage backend for ESP32-P4.
- * [Sync] If this file changes, update protocol.md and firmware/.folder.md.
- */
+
 
 #pragma once
 

@@ -1,9 +1,4 @@
-/**
- * [Input] Async client-side loader functions and explicit refresh signals.
- * [Output] Node test coverage for TTL reuse, synchronous peeks, force refresh, invalidation, and pending-load coalescing.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

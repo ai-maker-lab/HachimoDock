@@ -1,12 +1,4 @@
-/**
- * [Input] User-uploaded image + centrally managed provider config; orchestrates `lib/avatar-pipeline/run.js`.
- * [Output] Optional visual-style description and cancellable single-image preview, reused by animation generation; on success persists via `lib/appearance-store.js`, with clear GIF first-frame copy,
- *          fixed-size reference upload preview, native macOS Photos/file-promise import with bounded local conversion, shared provider-config persistence with read-only credential readiness linked to the API configuration page,
- *          entry-page automatic Ark model discovery (including bundled-key fresh installs), scoped cancellation and retry, plus persisted video parameters and Seedream cloud background editing,
- *          fast low-resolution defaults, reusable step components, optional inline progress, and preflight generation/portrait authorization requirements with a manual MP4 upload alternative.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import { formatModelIssue } from "./lib/model-issue.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";

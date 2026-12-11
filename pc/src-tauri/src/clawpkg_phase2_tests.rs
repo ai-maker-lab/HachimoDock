@@ -3,7 +3,7 @@
 use super::*;
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::Write};
-fn suite() -> Value { serde_json::from_str(include_str!("../../skills/petui/contracts/phase2-pc-contracts-v1.json")).unwrap() }
+fn suite() -> Value { serde_json::from_str(include_str!("../../test-fixtures/petui/component-form-cases.json")).unwrap() }
 fn runtime(s: &Value, c: &Value) -> Value {
     let mut r=s["bases"][c["base"].as_str().unwrap()].clone();
     for p in c["patches"].as_array().unwrap() {

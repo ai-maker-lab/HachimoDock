@@ -357,7 +357,9 @@ fn query_status(peer: &Peer) -> io::Result<LanDeviceStatus> {
                 exchange_response(peer, DEVICE_STATUS, &[], Some(DEVICE_STATUS_MAX)),
             _ => Err(error),
         })?;
-    decode_status(&reply)
+    let status = decode_status(&reply)?;
+    remember_peer_board(peer, &status.board_device_id);
+    Ok(status)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -531,6 +533,7 @@ pub(crate) struct PairedLanStatus {
 
 #[tauri::command]
 pub(crate) async fn lan_bluetooth_keyboard_config(
+    app_handle: tauri::AppHandle,
     usb_manager: tauri::State<'_, crate::usb_serial::UsbSerialManager>,
     board_device_id: String,
     expected_boot_id: String,
@@ -570,7 +573,9 @@ pub(crate) async fn lan_bluetooth_keyboard_config(
         if reply["ok"].as_bool() != Some(true) {
             return Err(reply["message"].as_str().unwrap_or("设备未接受蓝牙配置。").into());
         }
-        crate::verify_keyboard_update(reply, guarded)
+        let mut verified = crate::verify_keyboard_update(reply, guarded)?;
+        crate::assist_bluetooth_keyboard_after_config(&app_handle, &usb, &payload, &mut verified);
+        Ok(verified)
     }).await.map_err(|_| "Wi-Fi 蓝牙配置任务未完成。")?
 }
 
@@ -587,6 +592,7 @@ pub(crate) enum LanPanelOperation {
     RemoveComponent = 8,
     EnableMicrophone = 9,
     DisableMicrophone = 10,
+    SetBubbleOpacity = 14,
 }
 
 #[derive(serde::Deserialize)]
@@ -639,18 +645,19 @@ pub(crate) async fn lan_panel_control(
     operation: LanPanelOperation,
     bindings: Option<Vec<crate::ButtonConfigBinding>>,
     removal: Option<LanComponentRemoval>,
+    opacity: Option<u8>,
 ) -> Result<Value, String> {
     if expected_boot_id.len() != 16 || !expected_boot_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("无法确认设备的启动身份，请重新连接。".into());
     }
     let mut body = expected_boot_id.clone().into_bytes();
     body.push(operation as u8);
-    match (operation, bindings, removal) {
-        (LanPanelOperation::WriteInput, Some(bindings), None) if (1..=19).contains(&bindings.len()) => {
+    match (operation, bindings, removal, opacity) {
+        (LanPanelOperation::WriteInput, Some(bindings), None, None) if (1..=19).contains(&bindings.len()) => {
             let rows = crate::normalize_button_config_bindings(bindings, true)?;
             body.extend_from_slice(json!({"bindings": rows}).to_string().as_bytes());
         }
-        (LanPanelOperation::RemoveComponent, None, Some(removal))
+        (LanPanelOperation::RemoveComponent, None, Some(removal), None)
             if component::valid_id(&removal.component_id, 47)
                 && removal.preserve_save != removal.clear_device_save_confirmed =>
         {
@@ -659,9 +666,12 @@ pub(crate) async fn lan_panel_control(
                 "preserveSave": removal.preserve_save,
             }).to_string().as_bytes());
         }
-        (LanPanelOperation::WriteInput | LanPanelOperation::RemoveComponent, _, _)
-        | (_, Some(_), _) | (_, _, Some(_)) => return Err("设备操作参数无效。".into()),
-        (_, None, None) => {}
+        (LanPanelOperation::SetBubbleOpacity, None, None, Some(value)) if (40..=100).contains(&value) => {
+            body.extend_from_slice(json!({ "opacity": value }).to_string().as_bytes());
+        }
+        (LanPanelOperation::WriteInput | LanPanelOperation::RemoveComponent | LanPanelOperation::SetBubbleOpacity, _, _, _)
+        | (_, Some(_), _, _) | (_, _, Some(_), _) | (_, _, _, Some(_)) => return Err("设备操作参数无效。".into()),
+        (_, None, None, None) => {}
     }
     if body.len() > PANEL_REQUEST_MAX {
         return Err("设备操作内容超过长度限制。".into());
@@ -786,6 +796,7 @@ fn read_before(stream: &mut TcpStream, mut buffer: &mut [u8], deadline: Instant)
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn pairing_cli() -> Option<Result<(), String>> {
     let mut args = std::env::args_os().skip(1);
     match args.next()?.to_str()? {
@@ -985,6 +996,7 @@ fn save_peer(path:&std::path::Path, peer:&Peer)->Result<String,String>{
     let mut config=Zeroizing::new(format!("{address}\n"));
     for byte in peer.key.iter(){use std::fmt::Write as _;write!(config,"{byte:02x}").expect("String");}
     crate::secure_config::write(path,PURPOSE,config.as_bytes())?;
+    invalidate_peer_cache();
     component_events::pairing_changed();
     Ok(address)
 }
@@ -1107,6 +1119,7 @@ pub(crate) async fn lan_agent_pair_confirm(
 
 fn forget() -> Result<(), String> {
     let _guard = PAIRING_MUTATION.lock().map_err(|_| "配对记录繁忙")?;
+    invalidate_peer_cache();
     match std::fs::remove_file(config_path()?) {
         Ok(()) => { component_events::pairing_changed(); Ok(()) },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1155,8 +1168,31 @@ fn read_peer() -> Result<Option<Peer>, String> {
     parse_peer(ip, code).map(Some)
 }
 
+static PEER_CACHE: Mutex<Option<(u64, Instant, Option<Peer>)>> = Mutex::new(None);
+const PEER_CACHE_TTL: Duration = Duration::from_secs(5);
+
+fn invalidate_peer_cache() {
+    if let Ok(mut guard) = PEER_CACHE.lock() {
+        *guard = None;
+    }
+}
+
 fn load_peer() -> Option<Peer> {
-    read_peer().ok().flatten()
+    let revision = component_events::pairing_revision();
+    if let Ok(guard) = PEER_CACHE.lock() {
+        if let Some((cached_rev, cached_at, cached_peer)) = guard.as_ref() {
+            if *cached_rev == revision && cached_at.elapsed() < PEER_CACHE_TTL {
+                return cached_peer.clone();
+            }
+        }
+    }
+    let loaded = read_peer().ok().flatten();
+    if let Ok(mut guard) = PEER_CACHE.lock() {
+        if component_events::pairing_revision() == revision {
+            *guard = Some((revision, Instant::now(), loaded.clone()));
+        }
+    }
+    loaded
 }
 
 pub(crate) fn paired() -> bool {
@@ -1403,8 +1439,62 @@ fn current_speech(source: &str, sessions: Option<&Value>, now_ms: u64) -> Option
         .map(|(_, payload)| status_payload(&payload))
 }
 
+static PEER_BOARD_IDENTITY: std::sync::LazyLock<Mutex<Option<(SocketAddr, [u8; 16], String)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn remember_peer_board(peer: &Peer, board_device_id: &str) {
+    let trimmed = board_device_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = PEER_BOARD_IDENTITY.lock() {
+        *slot = Some((peer.address, *peer.key, trimmed.to_owned()));
+    }
+}
+
+fn known_board_for_peer(peer: &Peer) -> Option<String> {
+    PEER_BOARD_IDENTITY.lock().ok().and_then(|slot| {
+        slot.as_ref()
+            .filter(|(addr, key, _)| *addr == peer.address && *key == *peer.key)
+            .map(|(_, _, board)| board.clone())
+    })
+}
+
+pub(crate) fn usb_preempts_board(
+    usb: &crate::usb_serial::UsbSerialManager,
+    lan_board_id: Option<&str>,
+) -> bool {
+    let status = usb.status();
+    if !status.connected {
+        return false;
+    }
+    let usb_board = status.board_device_id.trim();
+    let lan_board = lan_board_id.map(str::trim).filter(|id| !id.is_empty());
+    match (usb_board.is_empty(), lan_board) {
+        (true, _) | (_, None) => true,
+        (false, Some(lan_id)) => usb_board == lan_id,
+    }
+}
+
+pub(crate) fn link_preempts_board(
+    usb: &crate::usb_serial::UsbSerialManager,
+    lan_board_id: Option<&str>,
+) -> bool {
+    let status = usb.link_status();
+    if !status.connected {
+        return false;
+    }
+    let link_board = status.board_device_id.trim();
+    let lan_board = lan_board_id.map(str::trim).filter(|id| !id.is_empty());
+    match (link_board.is_empty(), lan_board) {
+        (true, _) | (_, None) => true,
+        (false, Some(lan_id)) => link_board == lan_id,
+    }
+}
+
 pub(crate) fn require_no_usb(usb: &crate::usb_serial::UsbSerialManager) -> Result<(), String> {
-    if usb.status().connected {
+    let peer_board = load_peer().and_then(|peer| known_board_for_peer(&peer));
+    if usb_preempts_board(usb, peer_board.as_deref()) {
         return Err("USB 已连接，请使用 USB 控制当前设备。".into());
     }
     Ok(())
@@ -1423,12 +1513,6 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
         let mut rediscover = None;
         loop {
             std::thread::sleep(Duration::from_millis(800));
-            if usb.status().connected {
-                presses.reset();
-                bubble_pixels::reset();
-                last_sent = None;
-                continue;
-            }
             let pairing = component_events::pairing_revision();
             let Some(peer) = load_peer() else {
                 presses.reset();
@@ -1437,6 +1521,20 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
                 last_sent = None;
                 continue;
             };
+            if known_board_for_peer(&peer).is_none()
+                && usb.status().connected
+                && !usb.status().board_device_id.trim().is_empty()
+                && Instant::now() >= next_probe
+            {
+                next_probe = Instant::now() + PROBE_INTERVAL;
+                let _ = query_status(&peer);
+            }
+            if usb_preempts_board(&usb, known_board_for_peer(&peer).as_deref()) {
+                presses.reset();
+                bubble_pixels::reset();
+                last_sent = None;
+                continue;
+            }
             if let Some(previous) = rediscover.take() {
                 if widget_data::same_peer(&peer, &previous) {
                     let _ = recover_pairing(&previous);
@@ -1447,7 +1545,7 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
             let Ok(_follow) = FOLLOW.try_lock() else {
                 continue;
             };
-            if usb.status().connected {
+            if usb_preempts_board(&usb, known_board_for_peer(&peer).as_deref()) {
                 bubble_pixels::reset();
                 last_sent = None;
                 continue;
@@ -1539,6 +1637,119 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
             }
         }
     });
+}
+
+const LAN_COMPONENT_NET_MODE: u8 = 23;
+const LAN_NET_VAULT_GET: u8 = 3;
+const LAN_NET_VAULT_SET: u8 = 4;
+
+fn open_vault_lan_session(
+    expected_board_device_id: Option<&str>,
+) -> Result<(Peer, String, u32), String> {
+    let peer = read_peer()?.ok_or("未配对 Wi-Fi 设备")?;
+    let status = query_component_status(&peer).map_err(|e| format!("读取 Wi-Fi 设备状态失败: {e}"))?;
+    let target = status
+        .component_target
+        .as_ref()
+        .ok_or("Wi-Fi 设备未就绪")?;
+    if !status.control_trusted
+        || !status.wifi_connected
+        || status.boot_id.len() != 16
+        || target.association == 0
+    {
+        return Err("Wi-Fi 控制会话未授权".into());
+    }
+    if let Some(board) = expected_board_device_id.filter(|b| !b.trim().is_empty()) {
+        if status.board_device_id != board {
+            return Err("Wi-Fi 设备标识不匹配".into());
+        }
+    }
+    if target.capabilities["widgetWasmConfig"] != crate::wasm_config::ENGINE {
+        return Err("当前设备固件暂不支持组件详情页配置同步".into());
+    }
+    Ok((peer, status.boot_id, target.association))
+}
+
+pub(crate) fn get_wasm_config_slots(
+    expected_board_device_id: Option<&str>,
+    widget_id: &str,
+    slots: &[u8],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    if !crate::component_extension::valid_id(widget_id) {
+        return Err("组件 ID 无效".into());
+    }
+    let (peer, boot, assoc) = open_vault_lan_session(expected_board_device_id)?;
+    let mut mask = 0u8;
+    for &s in slots {
+        if (s as usize) < crate::wasm_config::MAX_SLOTS {
+            mask |= 1u8 << s;
+        }
+    }
+    let mut body = Vec::with_capacity(21 + widget_id.len() + 2);
+    body.extend_from_slice(boot.as_bytes());
+    body.extend_from_slice(&assoc.to_be_bytes());
+    body.push(LAN_NET_VAULT_GET);
+    body.extend_from_slice(widget_id.as_bytes());
+    body.push(0);
+    body.push(mask);
+    let reply_bytes = exchange_response_with_timeout(
+        &peer,
+        LAN_COMPONENT_NET_MODE,
+        &body,
+        Some(4608),
+        Duration::from_secs(5),
+    )
+    .map_err(|e| format!("Wi-Fi 读取组件配置失败: {e}"))?;
+    let reply: Value = serde_json::from_slice(&reply_bytes).map_err(|_| "设备返回格式无效")?;
+    if reply["ok"] != true {
+        return Err("Wi-Fi 读取组件配置失败".into());
+    }
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(map) = reply["slots"].as_object() {
+        for (k, v) in map {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn set_wasm_config_slots(
+    expected_board_device_id: Option<&str>,
+    widget_id: &str,
+    slots: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    if !crate::component_extension::valid_id(widget_id) {
+        return Err("组件 ID 无效".into());
+    }
+    let entries = crate::wasm_config::validate_slot_map(slots)?;
+    let (peer, boot, assoc) = open_vault_lan_session(expected_board_device_id)?;
+    for (slot, val) in entries {
+        let mut body = Vec::with_capacity(21 + widget_id.len() + 2 + val.len() + 1);
+        body.extend_from_slice(boot.as_bytes());
+        body.extend_from_slice(&assoc.to_be_bytes());
+        body.push(LAN_NET_VAULT_SET);
+        body.extend_from_slice(widget_id.as_bytes());
+        body.push(0);
+        body.push(slot);
+        body.extend_from_slice(val.as_bytes());
+        body.push(0);
+        let reply_bytes = exchange_response_with_timeout(
+            &peer,
+            LAN_COMPONENT_NET_MODE,
+            &body,
+            Some(512),
+            Duration::from_secs(5),
+        )
+        .map_err(|e| format!("Wi-Fi 写入组件配置失败: {e}"))?;
+        let reply: Value =
+            serde_json::from_slice(&reply_bytes).map_err(|_| "设备返回格式无效")?;
+        if reply["ok"] != true {
+            return Err("Wi-Fi 写入组件配置失败".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

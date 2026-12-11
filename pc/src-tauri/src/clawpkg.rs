@@ -1,11 +1,4 @@
-/*
- * [Input] .clawpkg zip/directory files, dashboard safe content/visual slots, bounded PNG sprite sheets, and per-component buttons.json records.
- * [Output] Shared package validation/preview plus game/tool kind and COMPONENT_DASHBOARD_V1 payload rendering,
- *          including v3/v4 runtimes, modern scene shapes, animated sprites, P4 vars compatibility,
- *          four-effect rules, button count, label-byte, allowed-event, and overlap guards.
- * [Pos] .clawpkg contract node in pc/src-tauri/src
- * [Sync] If this file changes, update `pc/.folder.md` and the mirrored frontend contract.
- */
+
 
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -105,6 +98,9 @@ impl ComponentSyncRequirements {
         }
         if runtime["media"]["source"] == "wifi.audio" {
             result.usb_capabilities.insert("widgetWifiAudio", "p4-wifi-audio-v1");
+            if wifi_audio_manifest::playlist_uses_hls_or_aac(&runtime["media"]["playlist"]) {
+                result.usb_capabilities.insert("widgetWifiAudioHls", "p4-wifi-audio-hls-v1");
+            }
         }
         let surface = &runtime["surface"];
         if surface["services"] == crate::service_bridge::surface::DEVICE_ENGINE {
@@ -211,8 +207,10 @@ const P4_SCENE_SHAPES: &[&str] = &[
     "coin",
     "character",
 ];
+#[allow(dead_code)]
 const P4_SCENE_MAX_SPRITES: usize = 4;
 const P4_SCENE_MAX_SPRITE_FRAMES: i64 = 8;
+#[allow(dead_code)]
 const P4_SCENE_MAX_SPRITE_PIXELS: i64 = 4096;
 const P4_SCENE_SPRITE_MIN_DIMENSION: i64 = 8;
 const P4_SCENE_SPRITE_MAX_DIMENSION: i64 = 64;
@@ -2060,6 +2058,10 @@ pub fn validate_clawpkg_bytes(bytes: &[u8]) -> Result<ValidateClawpkgResult, Str
             .to_str()
             .ok_or_else(|| "clawpkg 路径必须是 UTF-8".to_string())?
             .replace('\\', "/");
+        let base_name = name.rsplit('/').next().unwrap_or(name.as_str());
+        if name.starts_with("__MACOSX/") || matches!(base_name, ".DS_Store" | "Thumbs.db") {
+            continue;
+        }
         if entry
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
@@ -2184,7 +2186,7 @@ fn build_manifest_preview(
             let mut images:HashSet<String>=runtime["surface"]["images"].as_array().into_iter().flatten().filter_map(|v|v["asset"].as_str().map(str::to_owned)).collect();
             if let (Some((frames,_)),Some(asset))=(crate::app_graphics::keyframes(&runtime["surface"]),runtime["surface"]["images"][0]["asset"].as_str()){for k in 2..=frames{images.insert(crate::app_graphics::keyframe_asset(asset,k));}}
             for path in files.keys(){
-                let notice=path=="LICENSE.txt"||path=="THIRD_PARTY_NOTICES.txt"||path.starts_with("licenses/");
+                let notice=path=="LICENSE.txt"||path=="THIRD_PARTY_NOTICES.txt"||path.eq_ignore_ascii_case("README.md")||path.eq_ignore_ascii_case("README.txt")||path.starts_with("licenses/");
                 let media=crate::component_capability_ext::media_assets(&source_runtime).iter().any(|(p,_)|p==path);
                 if !REQUIRED_FILES.contains(&path.as_str())&&!matches!(path.as_str(),"hachiapp.json"|HACHI_COVER_PATH|"pc/application.json"|"assets/.keep")&&!(python_declared&&path==crate::component_python::PATH)&&!images.contains(path.as_str())&&!media&&!notice{errors.push("PC 应用包含额外文件".into());}
             }
@@ -2239,7 +2241,7 @@ fn build_manifest_preview(
         // or general-purpose files under the licenses directory.
         let license_path=regex::Regex::new(r"^licenses/[A-Za-z0-9_.-]+\.(?:txt|md)$").expect("static license path");
         let catalog_path=crate::component_extension::CATALOG_PATH;
-        if files.keys().any(|p|!REQUIRED_FILES.contains(&p.as_str())&&!matches!(p.as_str(),"hachiapp.json"|"runtime/app.wasm"|"pc/cover.png"|"pc/extension.json")&&p!=catalog_path&&p!="assets/.keep"&&p!="LICENSE.txt"&&p!="THIRD_PARTY_NOTICES.txt"&&!license_path.is_match(p)&&!allowed.contains(p.as_str())){errors.push("声明式媒体包不能携带用户数据、凭据或额外文件".into());}
+        if files.keys().any(|p|!REQUIRED_FILES.contains(&p.as_str())&&!matches!(p.as_str(),"hachiapp.json"|"runtime/app.wasm"|"pc/cover.png"|"pc/extension.json")&&p!=catalog_path&&p!="assets/.keep"&&p!="LICENSE.txt"&&p!="THIRD_PARTY_NOTICES.txt"&&!p.eq_ignore_ascii_case("README.md")&&!p.eq_ignore_ascii_case("README.txt")&&!license_path.is_match(p)&&!allowed.contains(p.as_str())){errors.push("声明式媒体包不能携带用户数据、凭据或额外文件".into());}
         // A bundled catalog must be declared, present, and bounded; never one without the other.
         let declared=files.get("pc/extension.json").and_then(|b|serde_json::from_slice::<serde_json::Value>(b).ok()).and_then(|v|v["search"]["catalog"].as_str().map(str::to_owned));
         match (declared.as_deref(),files.get(catalog_path)) {
@@ -2649,7 +2651,11 @@ pub(crate) fn validate_wasm_render_declarations(widget: &serde_json::Value, modu
 }
 
 pub(crate) fn validate_component_services(widget: &serde_json::Value, module: Option<&[u8]>) -> Result<(), String> {
-    crate::component_vault::validate(widget, module.is_some() || widget.get("hachiWasm").is_some())?;
+    let has_wasm = module.is_some() || widget.get("hachiWasm").is_some();
+    crate::component_vault::validate(widget, has_wasm)?;
+    if widget.get("wasmConfig").is_some() {
+        return Err("wasmConfig 请放在 pc/wasm-config.json，不要写入 runtime/widget.json（设备固件会拒收未知顶层字段）".into());
+    }
     let declared = widget.get("hachiCredentials");
     if declared.is_some_and(|profile| profile != HACHI_CREDENTIAL_STORE) {
         return Err("hachiCredentials 必须是 component-vault-v1".into());
@@ -2738,6 +2744,9 @@ fn validate_hachiapp_files(files: &HashMap<String, Vec<u8>>, errors: &mut Vec<St
         },
     }
     if let Err(error) = validate_component_services(&widget, files.get("runtime/app.wasm").map(Vec::as_slice)) {
+        errors.push(error);
+    }
+    if let Err(error) = crate::wasm_config::validate_package(files, &widget, files.contains_key("runtime/app.wasm") || widget.get("hachiWasm").is_some()) {
         errors.push(error);
     }
     if let Err(error) = validate_wasm_render_declarations(&widget, files.get("runtime/app.wasm").map(Vec::as_slice)) {
@@ -2948,6 +2957,36 @@ mod tests {
     }
 
     #[test]
+    fn wifi_audio_hls_requires_explicit_capability_without_breaking_mp3_packages() {
+        use serde_json::json;
+        let mp3_runtime = json!({
+            "engine": "p4-bounded-runtime-v4",
+            "media": {"source": "wifi.audio", "playlist": [
+                {"title": "Song", "url": "https://audio.example.org/song.mp3"}
+            ]}
+        });
+        let base_caps = json!({"widgetWifiAudio": "p4-wifi-audio-v1"});
+        assert!(ComponentSyncRequirements::from_runtime(&mp3_runtime).check_usb(&base_caps).is_ok());
+
+        for url in [
+            "https://live.example.org/radio/64.m3u8?v=1",
+            "https://audio.example.org/clip.aac",
+        ] {
+            let hls_runtime = json!({
+                "engine": "p4-bounded-runtime-v4",
+                "media": {"source": "wifi.audio", "playlist": [
+                    {"title": "Stream", "url": url, "live": true}
+                ]}
+            });
+            let req = ComponentSyncRequirements::from_runtime(&hls_runtime);
+            assert!(req.check_usb(&base_caps).unwrap_err().contains("widgetWifiAudioHls=p4-wifi-audio-hls-v1"));
+            let mut full_caps = base_caps.clone();
+            full_caps["widgetWifiAudioHls"] = json!("p4-wifi-audio-hls-v1");
+            assert!(req.check_usb(&full_caps).is_ok());
+        }
+    }
+
+    #[test]
     fn media_sync_requires_only_declared_live_capabilities() {
         use serde_json::json;
         let legacy = ComponentSyncRequirements::from_runtime(&json!({"media":{"source":"audio.player"}}));
@@ -2972,7 +3011,7 @@ mod tests {
 
     #[test]
     fn scene_guards_respect_first_eight_declared_slots() {
-        let suite: serde_json::Value = serde_json::from_str(include_str!("../../skills/petui/contracts/pc-contract-regressions-v1.json")).unwrap();
+        let suite: serde_json::Value = serde_json::from_str(include_str!("../../test-fixtures/petui/component-navigation-cases.json")).unwrap();
         for case in suite["sceneGuards"].as_array().unwrap() {
             let runtime = &case["runtime"];
             let names = runtime["vars"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();

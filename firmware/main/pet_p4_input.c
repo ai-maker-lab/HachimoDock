@@ -1,24 +1,5 @@
 #include "pet_p4_protocol.h"
-/*
- * [Input] Debounced SW1-SW3/shared center-key/legacy encoder GPIO events,
- *         calibrated four-direction joystick ADC samples, and validated
- *         desktop bindings.
- * [Output] Persisted configurable input actions, context-local previous/next
- *          selection plus SW2 top-level page toggling, center-aware joystick
- *          decoding and ADC diagnostics with legacy encoder-event aliases, and component-local
- *          button routing that is active only while the component page is
- *          open, while the persisted global page-back gesture always wins and
- *          every other unmapped system-navigation gesture is suppressed, and
- *          package-authored navigation actions are ignored, plus correlated snapshots of the authoritative NVS-backed
- *          input configuration with versioned SW1-confirm/SW3-back and
- *          joystick-up/down Previous/Next defaults, and cached telemetry replay
- *          immediately after a mini-app is activated; conversation clearing
- *          preserves ongoing physical voice-hold feedback; a DSH approval modal
- *          turns SW1/SW3 short presses into one allow/deny decision and swallows
- *          all other gestures until that decision is sent.
- * [Pos] ESP32-P4 physical-input runtime.
- * [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
- */
+
 
 #include "pet_p4_input.h"
 #include "pet_component_network_device.h"
@@ -141,9 +122,15 @@ typedef struct {
   pet_p4_button_decoder_t decoder;
 } pet_p4_input_button_t;
 
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#elif !defined(EXT_RAM_BSS_ATTR)
+#define EXT_RAM_BSS_ATTR
+#endif
 static const char *TAG = "pet-p4-input";
 static QueueHandle_t g_event_queue;
-static pet_p4_input_config_t g_config;
+static EXT_RAM_BSS_ATTR pet_p4_input_config_t g_config;
+static atomic_bool g_recalibrate_joystick;
 static atomic_uint g_dropped_events;
 static unsigned int g_event_sequence;
 static unsigned int g_input_config_epoch;
@@ -586,11 +573,7 @@ static bool apply_binding_json(pet_p4_input_config_t *config, const cJSON *item,
   }
   if (strcmp(action, "voice_key_forward") == 0 &&
       (strncmp(event, "button.", 7) != 0 || strstr(event, ".hold") != NULL ||
-       (!pet_p4_native_voice_key_profile_valid(value)
-#if PET_P4_SYSTEM_WIFI
-        && !(pet_ble_shortcut_available() > 0 && pet_p4_bluetooth_chord(value))
-#endif
-        ))) {
+       !pet_p4_native_voice_key_profile_valid(value))) {
     snprintf(error, error_size, "unsupported voice shortcut binding");
     return false;
   }
@@ -897,7 +880,7 @@ static void input_task(void *arg) {
     gpio_get_level(PET_P4_INPUT_ENCODER_B_GPIO),
     4
   );
-  const bool joystick_calibrated = calibrate_joystick_center(&joystick_center_x, &joystick_center_y);
+  bool joystick_calibrated = calibrate_joystick_center(&joystick_center_x, &joystick_center_y);
   joystick_observation_begin(joystick_calibrated,joystick_center_x,joystick_center_y);
   pet_p4_joystick_decoder_init(
     &joystick,
@@ -912,6 +895,20 @@ static void input_task(void *arg) {
 
   while (true) {
     pet_p4_wdt_deadlock_feed(PET_DEADLOCK_INPUT);
+    if (atomic_exchange(&g_recalibrate_joystick, false)) {
+      joystick_calibrated = calibrate_joystick_center(&joystick_center_x, &joystick_center_y);
+      joystick_observation_begin(joystick_calibrated, joystick_center_x, joystick_center_y);
+      pet_p4_joystick_decoder_init(
+        &joystick,
+        joystick_center_x,
+        joystick_center_y,
+        PET_P4_INPUT_JOYSTICK_ACTIVATION_DELTA,
+        PET_P4_INPUT_JOYSTICK_RELEASE_DELTA,
+        PET_P4_INPUT_JOYSTICK_REPEAT_DELAY_MS,
+        PET_P4_INPUT_JOYSTICK_REPEAT_INTERVAL_MS
+      );
+      last_wake = xTaskGetTickCount();
+    }
     for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i += 1) {
       uint8_t flags = pet_p4_button_decoder_update(
         &buttons[i].decoder,
@@ -1034,7 +1031,10 @@ esp_err_t pet_p4_input_reset_config(void) {
   pet_p4_input_config_t defaults;
   load_default_config(&defaults);
   esp_err_t err = persist_config(&defaults);
-  if (err == ESP_OK) g_config = defaults;
+  if (err == ESP_OK) {
+    g_config = defaults;
+    atomic_store(&g_recalibrate_joystick, true);
+  }
   return err;
 }
 
@@ -1055,9 +1055,16 @@ static void send_input_event(
   char *line;
 #if PET_P4_SYSTEM_WIFI
   if (state && !handled_locally && !strcmp(resolved_action, "page_enter") &&
-      !pet_p4_state_usb_client_connected(state, (uint64_t)(esp_timer_get_time() / 1000)) &&
-      pet_p4_lan_voice_confirm((uint64_t)(esp_timer_get_time() / 1000))) {
-    return;
+      gesture && !strcmp(gesture, "short_press") &&
+      !strcmp(state->screen_page, "main") && !state->session_voice_active &&
+      !state->approval_active && !state->asset_transfer_active && !pet_p4_ota_transfer_active() &&
+      !pet_p4_conversation_active(state) && !pet_p4_audio_conversation_active() &&
+      state->lan_client_connected) {
+    const uint64_t lan_now = (uint64_t)(esp_timer_get_time() / 1000);
+    if (!pet_p4_state_usb_client_connected(state, lan_now) &&
+        pet_p4_lan_voice_confirm(event->ts_ms, lan_now)) {
+      return;
+    }
   }
   if (state && !strcmp(resolved_action, "realtime_chat") &&
       pet_p4_lan_realtime_press(state, event->ts_ms, (uint64_t)(esp_timer_get_time() / 1000))) {

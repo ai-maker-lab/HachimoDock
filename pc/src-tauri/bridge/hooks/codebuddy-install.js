@@ -5,7 +5,8 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { resolveNodeBin, buildPermissionUrl, DEFAULT_SERVER_PORT, readRuntimePort } = require("./server-config");
+const { resolveNodeBin, buildPermissionUrl, DEFAULT_SERVER_PORT, readRuntimePort, isAbsoluteNodeBinPath } = require("./server-config");
+const { normalizeEventHooks, readHookSettingsJson } = require("./hook-settings-json");
 const MARKER = "codebuddy-hook.js";
 const HTTP_MARKER = "/permission";
 
@@ -27,7 +28,7 @@ function extractExistingNodeBin(settings, marker) {
           const qe = h.command.indexOf('"', qi + 1);
           if (qe === -1) continue;
           const first = h.command.substring(qi + 1, qe);
-          if (!first.includes(marker) && first.startsWith("/")) return first;
+          if (!first.includes(marker) && isAbsoluteNodeBinPath(first)) return first;
         }
       }
       // Also check flat format for migration
@@ -38,7 +39,7 @@ function extractExistingNodeBin(settings, marker) {
         const qe = cmd.indexOf('"', qi + 1);
         if (qe === -1) continue;
         const first = cmd.substring(qi + 1, qe);
-        if (!first.includes(marker) && first.startsWith("/")) return first;
+        if (!first.includes(marker) && isAbsoluteNodeBinPath(first)) return first;
       }
     }
   }
@@ -92,14 +93,8 @@ function registerCodeBuddyHooks(options = {}) {
   let hookScript = path.resolve(__dirname, "codebuddy-hook.js").replace(/\\/g, "/");
   hookScript = hookScript.replace("app.asar/", "app.asar.unpacked/");
 
-  let settings = {};
-  try {
-    settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
-  } catch (err) {
-    if (err.code !== "ENOENT") {
-      throw new Error(`Failed to read settings.json: ${err.message}`);
-    }
-  }
+  // Strips a BOM and refuses (rather than wipes) non-object roots/hooks.
+  const settings = readHookSettingsJson(settingsPath, "settings.json");
 
   // Resolve node path; if detection fails, preserve existing absolute path
   const resolved = options.nodeBin !== undefined ? options.nodeBin : resolveNodeBin();
@@ -108,7 +103,6 @@ function registerCodeBuddyHooks(options = {}) {
     || "node";
   const desiredCommand = `"${nodeBin}" "${hookScript}"`;
 
-  if (!settings.hooks || typeof settings.hooks !== "object") settings.hooks = {};
 
   let added = 0;
   let skipped = 0;
@@ -117,7 +111,8 @@ function registerCodeBuddyHooks(options = {}) {
 
   for (const event of CODEBUDDY_HOOK_EVENTS) {
     if (!Array.isArray(settings.hooks[event])) {
-      settings.hooks[event] = [];
+      // Preserve an existing single-object hook by wrapping it.
+      settings.hooks[event] = normalizeEventHooks(settings.hooks[event]);
       changed = true;
     }
 

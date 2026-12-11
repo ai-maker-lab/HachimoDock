@@ -1,8 +1,4 @@
-/*
- * [Input] ESP32-P4 audio/begin, audio/chunk, audio/end, audio/error, and audio/status messages.
- * [Output] Validated 16 kHz mono PCM for local recognition, optional legacy UDP relay, and UI diagnostics.
- * [Pos] Tauri-side P4 USB microphone transport.
- */
+
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};

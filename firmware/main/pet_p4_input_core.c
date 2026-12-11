@@ -1,13 +1,4 @@
-/*
- * [Input] Debounced button levels, rotary quadrature states, and calibrated
- *         two-axis joystick ADC samples.
- * [Output] Heap-free logical button, legacy rotary, and four-direction
- *          joystick events with center-aware per-direction hysteresis and
- *          held-direction repeat.
- * [Pos] Platform-independent physical-input decoder core.
- * [Sync] If this file changes, update `pet_p4_input_core.h`, host tests, and
- *        `firmware/.folder.md`.
- */
+
 
 #include "pet_p4_input_core.h"
 

@@ -3,9 +3,8 @@
 // Zero dependencies, fast cold start, 1s timeout
 // Usage: node clawd-hook.js <event_name>
 // Reads Claude Code hook JSON and forwards session/status/display metadata.
-// [Pos] Shared Claude Code CLI/Desktop observer hook for the managed bridge.
 
-const { postStateToRunningServer, readHostPrefix } = require("./server-config");
+const { postStateToRunningServer, readHostPrefix } = require("./remote-bridge-config");
 const { resolveStableProcessContext } = require("./process-tree");
 
 const EVENT_TO_STATE = {
@@ -133,7 +132,7 @@ function send(sessionId, cwd, source, payload = {}) {
   const data = JSON.stringify(body);
   postStateToRunningServer(
     data,
-    { timeoutMs: 100 }, // runtime port first, then a small local fallback range
+    { timeoutMs: process.env.CLAWD_REMOTE ? 1000 : 750 }, // remote SSH tunnel needs slightly wider RTT budget
     () => process.exit(0)
   );
 }

@@ -17,6 +17,7 @@ fn add(a: Point, b: Point) -> Point {
     array::from_fn(|i| a[i] + b[i])
 }
 
+#[inline(never)]
 fn pixel_axis(camera: &Projection, [right, depth, up]: [Fixed; 3]) -> Point {
     [
         ((camera.scale * right).to_f32() * 256.0) as i32,
@@ -61,6 +62,7 @@ struct Face {
 }
 
 impl Face {
+    #[inline(never)]
     fn new(axis: usize, steps: [Point; 3]) -> Option<Self> {
         let normal = steps[axis];
         let mut a = steps[(axis + 1) % 3];
@@ -114,6 +116,7 @@ impl Face {
 
 // Bound the closed-face pass before drawing anything. If a model would exceed
 // the scene budget, the caller can still render its original sparse stack.
+#[inline(never)]
 pub(super) fn reserve_perspective_faces(
     model: &Model<'_>, camera: &Projection, transform: &mirui_sprite_stack::raster::sprites::StackTransform,
     clip: [i32; 4], remaining: &mut usize,
@@ -121,12 +124,20 @@ pub(super) fn reserve_perspective_faces(
     let [right, forward, up] = transform.axes.map(|axis| axis.map(|v| v * transform.scale));
     let steps = [right, forward.map(|v| -v), up.map(|v| v * transform.layer_spacing)];
     let pivot = model.pivot.map(|p| -q8(p) - Fixed::HALF);
-    let origin: [Fixed; 3] = array::from_fn(|i| transform.origin[i]
-        + steps[0][i] * pivot[0] + steps[1][i] * pivot[1] + steps[2][i] * pivot[2]);
-    let corners: [[Fixed; 3]; 8] = array::from_fn(|mask| array::from_fn(|i| {
-        (0..3).filter(|axis| mask & (1 << axis) != 0)
-            .fold(Fixed::ZERO, |sum, axis| sum + steps[axis][i])
-    }));
+    let mut origin = transform.origin;
+    for i in 0..3 {
+        origin[i] = origin[i] + steps[0][i] * pivot[0] + steps[1][i] * pivot[1] + steps[2][i] * pivot[2];
+    }
+    let mut corners = [[Fixed::ZERO; 3]; 8];
+    for mask in 1..8usize {
+        for axis in 0..3 {
+            if mask & (1 << axis) != 0 {
+                for i in 0..3 {
+                    corners[mask][i] = corners[mask][i] + steps[axis][i];
+                }
+            }
+        }
+    }
     let mut budget = *remaining;
     for (z, bounds) in model.offsets[..=usize::from(model.extent[2])].windows(2).enumerate() {
         for &[x, y, _] in &model.samples[bounds[0]..bounds[1]] {
@@ -157,6 +168,7 @@ pub(super) fn reserve_perspective_faces(
     true
 }
 
+#[inline(never)]
 pub(super) fn draw(
     tile: &mut SceneCanvas<'_, '_>, rows: &mut Vec<u64>, model: &Model<'_>,
     object: &Object, camera: &Projection, fog: Option<scene::Fog>, budget: &mut usize,
@@ -194,7 +206,8 @@ pub(super) fn draw(
     let vectors = [basis[0], basis[1].map(|v| -v), basis[2].map(|v| v * q8(model.spacing))];
     let steps = vectors.map(|v| pixel_axis(camera, v));
     let anchor = voxel_anchor(camera, origin, vectors, steps, model.pivot);
-    let faces = [0, 1, 2].map(|i| Face::new(i, steps));
+    let mut faces = [None, None, None];
+    for i in 0..3 { faces[i] = Face::new(i, steps); }
     for (z, bounds) in layers.windows(2).enumerate() {
         for &[x, y, index] in &model.samples[bounds[0]..bounds[1]] {
             let color = palette[usize::from(index)];
@@ -202,7 +215,11 @@ pub(super) fn draw(
                 continue;
             }
             let cell = [usize::from(x), usize::from(y), z];
-            let base = array::from_fn(|i| anchor[i] + (0..3).map(|j| steps[j][i] * cell[j] as i32).sum::<i32>());
+            let base = [
+                anchor[0] + steps[0][0] * cell[0] as i32 + steps[1][0] * cell[1] as i32 + steps[2][0] * cell[2] as i32,
+                anchor[1] + steps[0][1] * cell[0] as i32 + steps[1][1] * cell[1] as i32 + steps[2][1] * cell[2] as i32,
+                anchor[2] + steps[0][2] * cell[0] as i32 + steps[1][2] * cell[1] as i32 + steps[2][2] * cell[2] as i32,
+            ];
             for face in faces.iter().flatten() {
                 let axis = face.axis;
                 let mut neighbor = cell;

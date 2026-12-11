@@ -1,9 +1,4 @@
-/*
- * [Input] Runtime/view state and bulk-transfer activity supplied by main.
- * [Output] Normal pet frames plus asset-independent transfer-status frames.
- * [Pos] Public renderer contract for the ESP32-P4 runtime.
- * [Sync] If this file changes, update `firmware/.folder.md` and tests.
- */
+
 
 #pragma once
 
@@ -103,6 +98,9 @@ void pet_p4_renderer_note_wait_holder(uint32_t wait_us,const char *holder,uint32
 static inline void pet_p4_renderer_note_wait_holder(uint32_t wait_us,const char *holder,uint32_t topic_hash){(void)wait_us;(void)holder;(void)topic_hash;}
 #endif
 const uint16_t *pet_p4_renderer_logical_framebuffer(int *width, int *height);
+#if BSP_LCD_PANEL_AUTO
+bool pet_p4_renderer_nv3049_ppa_direct_active(void);
+#endif
 #if PET_P4_PARTICLES
 /* Any task: accepted transition plus its exact native component revision. */
 void pet_p4_renderer_note_action(const char *action,uint32_t revision);

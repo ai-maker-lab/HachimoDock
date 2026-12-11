@@ -86,7 +86,7 @@ function finishOnce(payload) {
 
   const outLine = stdoutForEvent(hookName);
   const data = JSON.stringify(body);
-  postStateToRunningServer(data, { timeoutMs: 100 }, () => {
+  postStateToRunningServer(data, { timeoutMs: 750 }, () => {
     process.stdout.write(outLine + "\n");
     process.exit(0);
   });

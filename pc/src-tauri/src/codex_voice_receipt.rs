@@ -1,5 +1,6 @@
 //! Read-only confirmation of a human-triggered native Codex submission.
 //! Reuses Pet Manager's existing local session event bus. Never posts a prompt.
+#![allow(dead_code)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Read, time::Duration};

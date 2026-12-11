@@ -1,9 +1,4 @@
-/**
- * [Input] A cargo-xwin-built Hachimodock x64 executable and prepared firmware, Node, audited LGPL FFmpeg, notice/source, bridge, and WebView resource sources.
- * [Output] A current-user NSIS installer (explicit DEVELOPMENT filename when requested) with exact validated Windows P4 firmware, install-relative Node and LGPL FFmpeg resources, complete corresponding source/notices, and embedded WebView2 bootstrapper.
- * [Pos] Reproducible macOS-to-Windows installer bundler used after `build:win:portable`.
- * [Sync] If this file changes, update `scripts/.folder.md` and `docs/runtime-dependencies.md`.
- */
+
 
 import {
   constants,

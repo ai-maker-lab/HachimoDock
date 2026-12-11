@@ -70,9 +70,8 @@ static bool page_read(io_ticket_t t,spiffs *fs,uint32_t address,uint32_t size,ui
 }
 static void page_fill(io_ticket_t t,spiffs *fs,uint32_t address,uint32_t size,const uint8_t *buffer){
   if(!page_eligible(t,fs,address,size,buffer))return;
-  uint8_t copy[PAGE_CACHE_BYTES];memcpy(copy,buffer,sizeof(copy));
 #if PET_P4_STORAGE_PAGE_CACHE_SPARSE
-  bool sparse=pet_sparse_page_eligible(copy);
+  bool sparse=pet_sparse_page_eligible(buffer);
 #endif
   unsigned set=page_set(address),way=PAGE_CACHE_WAYS;
   int64_t now=esp_timer_get_time();portENTER_CRITICAL(&io_mux);expire_locked(now);
@@ -103,10 +102,10 @@ static void page_fill(io_ticket_t t,spiffs *fs,uint32_t address,uint32_t size,co
   portEXIT_CRITICAL(&io_mux);if(way==PAGE_CACHE_WAYS)return;
   unsigned slot=set*PAGE_CACHE_WAYS+way;
 #if PET_P4_STORAGE_PAGE_CACHE_SPARSE
-  if(sparse)pet_sparse_page_store(page_bytes[slot],copy);
+  if(sparse)pet_sparse_page_store(page_bytes[slot],buffer);
   else
 #endif
-  memcpy(page_bytes[slot],copy,sizeof(copy));
+  memcpy(page_bytes[slot],buffer,PAGE_CACHE_BYTES);
   now=esp_timer_get_time();portENTER_CRITICAL(&io_mux);expire_locked(now);
   page_cache_entry_t *e=&page_entries[set][way];
   if(page_current_locked(t,fs)&&page_mutation==t.mutation){

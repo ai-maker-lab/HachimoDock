@@ -1,9 +1,4 @@
-/**
- * [Input] Agent-to-appearance assignment helper.
- * [Output] Node regression coverage for stable ChatGPT（Codex）/Claude labels, default ordering/selection, per-channel appearance binding, and single active desktop-channel behavior.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -44,19 +39,22 @@ test("the fixed Agent order lists WorkBuddy first and puts Antigravity after MiM
       "antigravity",
       "claude-code",
       "doubao-work",
+      "qianwen-work",
       "trae",
+      "qoder",
       "cursor-agent",
       "openclaw",
       "hermes",
       "devin",
       "kiro",
+      "opencode",
     ],
   );
   assert.deepEqual(
     FIXED_AGENT_OPTIONS.map((agent) => agent.label),
     [
       "WorkBuddy", "ChatGPT（Codex）", "DeepSeek Harness", "MiMo Desktop / MiMoCode",
-      "Antigravity", "Claude", "豆包工作", "TRAE", "Cursor", "OpenClaw", "Hermes Agent", "Devin", "Kiro",
+      "Antigravity", "Claude", "豆包工作", "千问办公", "TRAE", "Qoder", "Cursor", "OpenClaw", "Hermes Agent", "Devin", "Kiro", "OpenCode",
     ],
   );
   assert.equal(
@@ -220,6 +218,9 @@ test("Antigravity is available for explicit follow after detection", () => {
 test("Linux excludes unavailable desktop agents and keeps native CLI channels", async () => {
   const { agentAvailableOnPlatform } = await import("./agent-appearance-config.js");
   assert.equal(agentAvailableOnPlatform("workbuddy", "Linux x86_64"), false);
+  assert.equal(agentAvailableOnPlatform("qianwen-work", "Linux x86_64"), false);
+  assert.equal(agentAvailableOnPlatform("qianwen-work", "MacIntel"), true);
+  assert.equal(agentAvailableOnPlatform("qianwen-work", "Win32"), true);
   assert.equal(agentAvailableOnPlatform("workbuddy", "MacIntel"), true);
   assert.equal(agentAvailableOnPlatform("workbuddy", "Win32"), true);
   assert.equal(agentAvailableOnPlatform("mimocode", "Linux x86_64"), true);

@@ -12,17 +12,8 @@
 
 const {
   createAgentSessionBus,
+  createDefaultAdapters,
   MockAdapter,
-  ClaudeCodeAdapter,
-  CodexAdapter,
-  OpenClawAdapter,
-  MiMoCodeAdapter,
-  WorkBuddyAdapter,
-  DevinAdapter,
-  DshAdapter,
-  CursorAgentAdapter,
-  DesktopComposerAdapter,
-  KiroAdapter,
 } = require("./index");
 const { defaultLog, withScope } = require("./log");
 const { readBool } = require("./env");
@@ -39,16 +30,7 @@ async function main() {
   // cleanly so this is safe on machines that don't have any agent installed.
   // The pet-manager UI uses /agent/status to decide which voice button to
   // enable.
-  adapters.push(new ClaudeCodeAdapter({ log: withScope(defaultLog, "claude") }));
-  adapters.push(new CodexAdapter({ log: withScope(defaultLog, "codex") }));
-  adapters.push(new OpenClawAdapter({ log: withScope(defaultLog, "openclaw") }));
-  adapters.push(new MiMoCodeAdapter({ log: withScope(defaultLog, "mimocode") }));
-  adapters.push(new WorkBuddyAdapter({ log: withScope(defaultLog, "workbuddy") }));
-  adapters.push(new DevinAdapter({ log: withScope(defaultLog, "devin") }));
-  adapters.push(new DshAdapter({ log: withScope(defaultLog, "dsh") }));
-  adapters.push(new CursorAgentAdapter({ log: withScope(defaultLog, "cursor-agent") }));
-  for (const agentId of ["trae","doubao-work"]) adapters.push(new DesktopComposerAdapter({agentId,log:withScope(defaultLog,agentId)}));
-  adapters.push(new KiroAdapter({ log: withScope(defaultLog, "kiro") }));
+  adapters.push(...createDefaultAdapters({ scopeLog: (name) => withScope(defaultLog, name) }));
 
   const bus = createAgentSessionBus({ adapters, log: withScope(defaultLog, "bus") });
   const port = await bus.start();

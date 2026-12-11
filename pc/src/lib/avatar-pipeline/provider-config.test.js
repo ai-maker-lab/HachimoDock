@@ -1,9 +1,4 @@
-/**
- * [Input] Avatar provider-config persistence helper source, Ark image-model default, and API-key precedence resolver.
- * [Output] Node regression coverage for the shared localStorage contract, Seedream default, and user-config-only credentials.
- * [Pos] test node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

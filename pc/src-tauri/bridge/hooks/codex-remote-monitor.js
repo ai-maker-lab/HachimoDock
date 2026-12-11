@@ -23,6 +23,12 @@ const { postStateToRunningServer, readHostPrefix } = require("./server-config");
 
 const SESSION_DIR = path.join(os.homedir(), ".codex", "sessions");
 const POLL_INTERVAL_MS = 1500;
+const STALE_TIMEOUT_MS = 300000;
+const CHUNK_BYTES = 64 * 1024;
+const MAX_READ_BYTES = 512 * 1024;
+const INITIAL_TAIL_BYTES = 512 * 1024;
+const MAX_LINE_BYTES = 2 * 1024 * 1024;
+const HEADER_PEEK_BYTES = 8 * 1024;
 
 // JSONL record type[:subtype] → pet state
 // ⚠️ Duplicated from agents/codex.js logEventMap (zero-dep requirement) — keep in sync
@@ -39,32 +45,18 @@ const LOG_EVENT_MAP = {
   "event_msg:turn_aborted": "idle",
 };
 
-// ── CLI args ──
-
-const args = process.argv.slice(2);
-const onceMode = args.includes("--once");
-const portIndex = args.indexOf("--port");
-const preferredPort = portIndex >= 0 ? parseInt(args[portIndex + 1], 10) : undefined;
-
-const hostPrefix = readHostPrefix();
-
-// ── State tracking ──
-
-// Map<filePath, { offset, sessionId, cwd, lastEventTime, lastState, partial }>
-const tracked = new Map();
-
 // ── Core polling logic (mirrors agents/codex-log-monitor.js) ──
 
-function getSessionDirs() {
+function getSessionDirs(sessionDir = SESSION_DIR, nowMs = Date.now()) {
   const dirs = [];
-  const now = new Date();
+  const now = new Date(nowMs);
   for (let daysAgo = 0; daysAgo <= 1; daysAgo++) {
     const d = new Date(now);
     d.setDate(d.getDate() - daysAgo);
     const yyyy = d.getFullYear();
     const mm = String(d.getMonth() + 1).padStart(2, "0");
     const dd = String(d.getDate()).padStart(2, "0");
-    dirs.push(path.join(SESSION_DIR, String(yyyy), mm, dd));
+    dirs.push(path.join(sessionDir, String(yyyy), mm, dd));
   }
   return dirs;
 }
@@ -107,165 +99,303 @@ function extractTokenUsage(payload) {
   return hasAny ? out : null;
 }
 
-function postState(sessionId, state, event, cwd, tokenUsage) {
-  const body = JSON.stringify({
-    state,
-    session_id: sessionId,
-    event,
-    agent_id: "codex",
-    cwd: cwd || "",
-    token_usage: tokenUsage || undefined,
-    host: hostPrefix,
-  });
-  postStateToRunningServer(
-    body,
-    { timeoutMs: 100, preferredPort },
-    () => {} // fire and forget — tunnel may be down
-  );
-}
+function createCodexRemoteMonitor(options = {}) {
+  const sessionDir = options.sessionDir || SESSION_DIR;
+  const preferredPort = options.preferredPort;
+  const hostPrefix = options.hostPrefix !== undefined ? options.hostPrefix : readHostPrefix();
+  const now = typeof options.now === "function" ? options.now : () => Date.now();
+  const staleTimeoutMs = Number.isFinite(options.staleTimeoutMs) ? options.staleTimeoutMs : STALE_TIMEOUT_MS;
+  const initialTailBytes = Number.isFinite(options.initialTailBytes) ? options.initialTailBytes : INITIAL_TAIL_BYTES;
+  const maxReadBytes = Number.isFinite(options.maxReadBytes) ? options.maxReadBytes : MAX_READ_BYTES;
+  const maxLineBytes = Number.isFinite(options.maxLineBytes) ? options.maxLineBytes : MAX_LINE_BYTES;
+  const fsImpl = options.fs || fs;
 
-function processLine(line, entry) {
-  let obj;
-  try {
-    obj = JSON.parse(line);
-  } catch {
-    return;
-  }
+  const postState = typeof options.postState === "function"
+    ? options.postState
+    : (sessionId, state, event, cwd, tokenUsage) => {
+        const body = JSON.stringify({
+          state,
+          session_id: sessionId,
+          event,
+          agent_id: "codex",
+          cwd: cwd || "",
+          token_usage: tokenUsage || undefined,
+          host: hostPrefix,
+        });
+        postStateToRunningServer(
+          body,
+          { timeoutMs: 750, preferredPort },
+          () => {} // fire and forget — tunnel may be down
+        );
+      };
 
-  const type = obj.type;
-  const payload = obj.payload;
-  const subtype =
-    payload && typeof payload === "object" ? payload.type || "" : "";
-  const key = subtype ? type + ":" + subtype : type;
+  // Map<filePath, { offset, fileId, sessionId, cwd, lastEventTime, lastState, partial, dropFirstLine, isNew, staleNotified, tokenUsage }>
+  const tracked = new Map();
 
-  // Extract CWD from session_meta
-  if (type === "session_meta" && payload) {
-    entry.cwd = payload.cwd || "";
-  }
-
-  if (key === "event_msg:token_count") {
-    const tokenUsage = extractTokenUsage(payload);
-    if (!tokenUsage) return;
-    entry.tokenUsage = tokenUsage;
-    entry.lastEventTime = Date.now();
-    postState(entry.sessionId, entry.lastState || "idle", key, entry.cwd, entry.tokenUsage);
-    return;
-  }
-
-  const state = LOG_EVENT_MAP[key];
-  if (state === undefined || state === null) return;
-
-  // Avoid spamming same state
-  if (state === entry.lastState && (state === "working" || state === "speaking")) return;
-  entry.lastState = state;
-  entry.lastEventTime = Date.now();
-
-  postState(entry.sessionId, state, key, entry.cwd, entry.tokenUsage);
-}
-
-function pollFile(filePath, fileName) {
-  let stat;
-  try {
-    stat = fs.statSync(filePath);
-  } catch {
-    return;
-  }
-
-  let entry = tracked.get(filePath);
-  if (!entry) {
-    const sessionId = extractSessionId(fileName);
-    if (!sessionId) return;
-    entry = {
-      offset: 0,
-      sessionId: "codex:" + sessionId,
-      cwd: "",
-      lastEventTime: Date.now(),
-      lastState: null,
-      partial: "",
-      tokenUsage: null,
-    };
-    tracked.set(filePath, entry);
-  }
-
-  if (stat.size <= entry.offset) return;
-
-  let buf;
-  try {
-    const fd = fs.openSync(filePath, "r");
-    const readLen = stat.size - entry.offset;
-    buf = Buffer.alloc(readLen);
-    fs.readSync(fd, buf, 0, readLen, entry.offset);
-    fs.closeSync(fd);
-  } catch {
-    return;
-  }
-  entry.offset = stat.size;
-
-  const text = entry.partial + buf.toString("utf8");
-  const lines = text.split("\n");
-  entry.partial = lines.pop() || "";
-
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    processLine(line, entry);
-  }
-}
-
-function cleanStaleFiles() {
-  const now = Date.now();
-  for (const [filePath, entry] of tracked) {
-    if (now - entry.lastEventTime > 300000) {
-      postState(entry.sessionId, "sleeping", "stale-cleanup", entry.cwd, entry.tokenUsage);
-      tracked.delete(filePath);
-    }
-  }
-}
-
-function poll() {
-  const dirs = getSessionDirs();
-  for (const dir of dirs) {
-    let files;
+  function peekInitialCwd(fd) {
     try {
-      files = fs.readdirSync(dir);
-    } catch {
-      continue;
-    }
-    const now = Date.now();
-    for (const file of files) {
-      if (!file.startsWith("rollout-") || !file.endsWith(".jsonl")) continue;
-      const filePath = path.join(dir, file);
-      if (!tracked.has(filePath)) {
-        try {
-          const mtime = fs.statSync(filePath).mtimeMs;
-          if (now - mtime > 120000) continue;
-        } catch { continue; }
+      const header = Buffer.allocUnsafe(HEADER_PEEK_BYTES);
+      const n = fsImpl.readSync(fd, header, 0, header.length, 0);
+      if (!n) return "";
+      const slice = header.subarray(0, n);
+      const nl = slice.indexOf(0x0a);
+      const firstLine = (nl >= 0 ? slice.subarray(0, nl) : slice).toString("utf8").trim();
+      if (!firstLine) return "";
+      const obj = JSON.parse(firstLine);
+      if (obj && obj.type === "session_meta" && obj.payload && typeof obj.payload.cwd === "string") {
+        return obj.payload.cwd;
       }
-      pollFile(filePath, file);
+    } catch {}
+    return "";
+  }
+
+  function processLine(line, entry) {
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      return;
+    }
+
+    const type = obj.type;
+    const payload = obj.payload;
+    const subtype =
+      payload && typeof payload === "object" ? payload.type || "" : "";
+    const key = subtype ? type + ":" + subtype : type;
+
+    // Extract CWD from session_meta
+    if (type === "session_meta" && payload) {
+      entry.cwd = payload.cwd || "";
+    }
+
+    if (key === "event_msg:token_count") {
+      const tokenUsage = extractTokenUsage(payload);
+      if (!tokenUsage) return;
+      entry.tokenUsage = tokenUsage;
+      entry.lastEventTime = now();
+      entry.staleNotified = false;
+      postState(entry.sessionId, entry.lastState || "idle", key, entry.cwd, entry.tokenUsage);
+      return;
+    }
+
+    const state = LOG_EVENT_MAP[key];
+    if (state === undefined || state === null) return;
+
+    // Avoid spamming same state
+    if (state === entry.lastState && (state === "working" || state === "speaking")) return;
+    entry.lastState = state;
+    entry.lastEventTime = now();
+    entry.staleNotified = false;
+
+    postState(entry.sessionId, state, key, entry.cwd, entry.tokenUsage);
+  }
+
+  function pollFile(filePath, fileName) {
+    let stat;
+    try {
+      stat = fsImpl.statSync(filePath);
+    } catch {
+      return;
+    }
+
+    let entry = tracked.get(filePath);
+    if (!entry) {
+      const sessionId = extractSessionId(fileName);
+      if (!sessionId) return;
+      entry = {
+        offset: 0,
+        fileId: "",
+        sessionId: "codex:" + sessionId,
+        cwd: "",
+        lastEventTime: now(),
+        lastState: null,
+        partial: null,
+        dropFirstLine: false,
+        isNew: true,
+        staleNotified: false,
+        tokenUsage: null,
+      };
+      tracked.set(filePath, entry);
+    }
+
+    const fileId = `${stat.dev}:${stat.ino}`;
+    const replaced = Boolean(entry.fileId && (entry.fileId !== fileId || stat.size < entry.offset));
+    if (!entry.isNew && !replaced && stat.size <= entry.offset) return;
+
+    const lines = [];
+    let fd;
+    try {
+      fd = fsImpl.openSync(filePath, "r");
+      const liveStat = typeof fsImpl.fstatSync === "function" ? fsImpl.fstatSync(fd) : stat;
+      const liveId = `${liveStat.dev}:${liveStat.ino}`;
+      if (entry.fileId && (entry.fileId !== liveId || liveStat.size < entry.offset)) {
+        entry.offset = 0;
+        entry.partial = null;
+        entry.dropFirstLine = false;
+        entry.staleNotified = false;
+      }
+      entry.fileId = liveId;
+
+      if (entry.isNew) {
+        entry.isNew = false;
+        if (liveStat.size > initialTailBytes) {
+          if (!entry.cwd) entry.cwd = peekInitialCwd(fd);
+          entry.offset = liveStat.size - initialTailBytes;
+          entry.dropFirstLine = true;
+          entry.partial = null;
+        }
+      }
+
+      if (liveStat.size <= entry.offset) return;
+
+      const endOffset = Math.min(liveStat.size, entry.offset + maxReadBytes);
+      const scratch = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, endOffset - entry.offset));
+      while (entry.offset < endOffset) {
+        const toRead = Math.min(scratch.length, endOffset - entry.offset);
+        const bytesRead = fsImpl.readSync(fd, scratch, 0, toRead, entry.offset);
+        if (!bytesRead) break;
+        entry.offset += bytesRead;
+        const chunk = scratch.subarray(0, bytesRead);
+        let start = 0;
+        while (start < bytesRead) {
+          const nl = chunk.indexOf(0x0a, start);
+          const stop = nl < 0 ? bytesRead : nl;
+          const part = chunk.subarray(start, stop);
+          const prevLen = entry.partial ? entry.partial.length : 0;
+          if (!entry.dropFirstLine && prevLen + part.length > maxLineBytes) {
+            entry.dropFirstLine = true;
+            entry.partial = null;
+          }
+          if (nl < 0) {
+            if (!entry.dropFirstLine && part.length > 0) {
+              entry.partial = entry.partial
+                ? Buffer.concat([entry.partial, Buffer.from(part)])
+                : Buffer.from(part);
+            }
+            break;
+          }
+          if (!entry.dropFirstLine) {
+            const full = entry.partial ? Buffer.concat([entry.partial, part]) : part;
+            const text = full.toString("utf8").trim();
+            if (text) lines.push(text);
+          }
+          entry.dropFirstLine = false;
+          entry.partial = null;
+          start = nl + 1;
+        }
+      }
+    } catch {
+      return;
+    } finally {
+      if (fd !== undefined) {
+        try { fsImpl.closeSync(fd); } catch {}
+      }
+    }
+
+    for (const line of lines) {
+      processLine(line, entry);
     }
   }
-  cleanStaleFiles();
+
+  function cleanStaleFiles() {
+    const currentNow = now();
+    for (const [filePath, entry] of tracked) {
+      let exists = true;
+      try {
+        fsImpl.statSync(filePath);
+      } catch (err) {
+        if (err && err.code === "ENOENT") exists = false;
+      }
+      if (!exists) {
+        if (!entry.staleNotified) {
+          postState(entry.sessionId, "sleeping", "stale-cleanup", entry.cwd, entry.tokenUsage);
+        }
+        tracked.delete(filePath);
+        continue;
+      }
+      if (!entry.staleNotified && currentNow - entry.lastEventTime > staleTimeoutMs) {
+        // Emit "sleeping" once without deleting the tracked offset so resumed
+        // sessions never re-read 100 MB+ rollout history from byte 0.
+        postState(entry.sessionId, "sleeping", "stale-cleanup", entry.cwd, entry.tokenUsage);
+        entry.staleNotified = true;
+        entry.lastState = "sleeping";
+      }
+    }
+  }
+
+  function poll() {
+    const currentNow = now();
+    const dirs = getSessionDirs(sessionDir, currentNow);
+    for (const dir of dirs) {
+      let files;
+      try {
+        files = fsImpl.readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        if (!file.startsWith("rollout-") || !file.endsWith(".jsonl")) continue;
+        const filePath = path.join(dir, file);
+        if (!tracked.has(filePath)) {
+          try {
+            const mtime = fsImpl.statSync(filePath).mtimeMs;
+            if (currentNow - mtime > 120000) continue;
+          } catch { continue; }
+        }
+        pollFile(filePath, file);
+      }
+    }
+    cleanStaleFiles();
+  }
+
+  return {
+    tracked,
+    poll,
+    pollFile,
+    cleanStaleFiles,
+  };
 }
 
 // ── Main ──
 
-console.log(`Clawd Codex remote monitor started`);
-console.log(`  Session dir: ${SESSION_DIR}`);
-console.log(`  Poll interval: ${POLL_INTERVAL_MS}ms`);
-if (preferredPort) console.log(`  Preferred port: ${preferredPort}`);
-console.log(`  Press Ctrl+C to stop\n`);
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  const onceMode = args.includes("--once");
+  const portIndex = args.indexOf("--port");
+  const preferredPort = portIndex >= 0 ? parseInt(args[portIndex + 1], 10) : undefined;
+  const monitor = createCodexRemoteMonitor({ preferredPort });
 
-poll();
+  console.log(`Clawd Codex remote monitor started`);
+  console.log(`  Session dir: ${SESSION_DIR}`);
+  console.log(`  Poll interval: ${POLL_INTERVAL_MS}ms`);
+  if (preferredPort) console.log(`  Preferred port: ${preferredPort}`);
+  console.log(`  Press Ctrl+C to stop\n`);
 
-if (!onceMode) {
-  const interval = setInterval(poll, POLL_INTERVAL_MS);
+  monitor.poll();
 
-  process.on("SIGINT", () => {
-    clearInterval(interval);
-    console.log("\nStopped.");
-    process.exit(0);
-  });
-  process.on("SIGTERM", () => {
-    clearInterval(interval);
-    process.exit(0);
-  });
+  if (!onceMode) {
+    const interval = setInterval(() => monitor.poll(), POLL_INTERVAL_MS);
+
+    process.on("SIGINT", () => {
+      clearInterval(interval);
+      console.log("\nStopped.");
+      process.exit(0);
+    });
+    process.on("SIGTERM", () => {
+      clearInterval(interval);
+      process.exit(0);
+    });
+  }
 }
+
+module.exports = {
+  CHUNK_BYTES,
+  INITIAL_TAIL_BYTES,
+  MAX_LINE_BYTES,
+  MAX_READ_BYTES,
+  STALE_TIMEOUT_MS,
+  createCodexRemoteMonitor,
+  extractSessionId,
+  extractTokenUsage,
+  getSessionDirs,
+};

@@ -63,3 +63,13 @@ int main(void) {
                     '-fsanitize=address,undefined', '-I', str(ROOT/'main'),
                     str(ROOT/'main/pet_p4_touch_core.c'), str(path), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_component_touch_handoff_and_app_stroke_reset():
+    touch = (ROOT / 'main/pet_p4_touch.c').read_text()
+    wasm = (ROOT / 'main/pet_p4_wasm_trial.c').read_text()
+    assert 'finger_switched = pointer.down && track_id != frame.track_id;' in touch
+    assert 'if (finger_switched && !contact_ambiguous)' in touch
+    assert 'if (event.kind == PET_P4_POINTER_UP || event.kind == PET_P4_POINTER_CANCEL)\n          g_app_stroke = false;' in touch
+    assert 'for (int i = 0; i < INPUT_QUEUE_SIZE && xQueueReceive(inputs, &input, 0); ++i)' in wasm
+    assert 'xQueuePeek(inputs, &pending_input, wait_ticks - 1)' in wasm

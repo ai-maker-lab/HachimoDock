@@ -599,7 +599,7 @@ static void *worker(void *arg) {
 #if PET_P4_WASM_AUDIO
       int sample_index = HACHI_SAMPLE_NONE, music_index = HACHI_SAMPLE_NONE;
 #endif
-      for (int i = 0; i < 12 && xQueueReceive(inputs, &input, 0); ++i) {
+      for (int i = 0; i < INPUT_QUEUE_SIZE && xQueueReceive(inputs, &input, 0); ++i) {
         if (input.session != session) continue;
         if (!(ok = hachi_event_run(&active->runtime, input.type, input.a, input.b))) break;
         apply_effects(&active->runtime, session);
@@ -673,7 +673,15 @@ static void *worker(void *arg) {
       }
     }
     const TickType_t wait_ticks = pdMS_TO_TICKS(wait_ms);
-    vTaskDelay(wait_ticks ? wait_ticks : 1);
+    if (active->runtime.instance && loaded_revision == revision &&
+        !active->runtime.frame_pending && !active->runtime.frame_continuation &&
+        wait_ticks > 1) {
+      vTaskDelay(1);
+      input_t pending_input;
+      (void)xQueuePeek(inputs, &pending_input, wait_ticks - 1);
+    } else {
+      vTaskDelay(wait_ticks ? wait_ticks : 1);
+    }
   }
 }
 
@@ -734,11 +742,9 @@ static bool prepare_worker(bool needed, bool wake) {
 }
 
 void pet_p4_wasm_reserve_worker(void) {
-#if HACHI_STACK_ENABLED
-  // Reserve the large native stack before networking fragments internal RAM.
-  // Keep the interpreter pool and framebuffers lazy until a component needs them.
+  // Reserve the native worker stack before LCD, catalog and networking fragment
+  // internal RAM. Keep the interpreter pool and framebuffers lazy until needed.
   (void)prepare_worker(true, false);
-#endif
 }
 
 static bool ensure_started(bool needed) { return prepare_worker(needed, needed); }
@@ -838,9 +844,22 @@ static bool submit(unsigned session, int type, int a, int b) {
 }
 
 bool pet_p4_wasm_trial_pointer(const pet_p4_pointer_event_t *event) {
+  static unsigned last_move_session;
+  static int last_move_x = -1, last_move_y = -1;
   unsigned session = canvas_session();
   if (!session) return false;
   int type = event->kind == PET_P4_POINTER_CANCEL ? 6 : 1 + event->kind;
+  if (type == 2) {
+    if (last_move_session == session && last_move_x == event->x && last_move_y == event->y) {
+      return true;
+    }
+    last_move_session = session;
+    last_move_x = event->x;
+    last_move_y = event->y;
+  } else {
+    last_move_session = 0;
+    last_move_x = last_move_y = -1;
+  }
   (void)submit(session, type, event->x, event->y);
   return true;
 }

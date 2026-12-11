@@ -33,6 +33,7 @@ void pet_p4_media_authorize_live_playlist_revision(const char *widget_id, const 
 void pet_p4_media_authorize_live(const char *widget_id, const char *source, bool visible, bool pc_connected);
 #endif
 void pet_p4_media_transport(pet_p4_send_line_fn send,void *ctx);
+void pet_p4_media_set_links(bool usb_connected, bool lan_connected);
 /* Empty request-owned slot receives one immutable chunk status. Caller sends
  * and frees it on the original route after releasing its state lock. */
 bool pet_p4_media_handle_with_reply(const char *topic,const cJSON *payload,

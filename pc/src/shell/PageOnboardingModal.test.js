@@ -1,10 +1,4 @@
-/**
- * [Input] PageOnboardingModal.jsx source and shared stylesheet.
- * [Output] Static coverage for first-visit modal persistence, optional reminders,
- *          direct actions, accessible close behavior, and responsive layout.
- * [Pos] test node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

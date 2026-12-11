@@ -26,7 +26,7 @@
     {"id": "refresh-todos.upcoming", "group": "refresh", "when": {"/runtime/data/source": "todos.upcoming", "/runtime/data/refresh_action": "data.refresh"}, "label": "设备请求 PC 刷新", "paths": ["pc-usb"]},
     {"id": "refresh-fetch", "group": "refresh", "when": {"/fetchRows": true, "/runtime/data/refresh_action": "data.refresh"}, "label": "设备请求 PC Fetch 刷新", "paths": ["pc-usb"]},
     {"id": "refresh-unknown", "group": "refresh", "when": {"/runtime/data/refresh_action": "data.refresh"}, "label": "手动刷新提供器待确认", "paths": ["unknown"]},
-    {"id": "wifi-audio", "group": "media", "when": {"/runtime/media/source": "wifi.audio"}, "label": "播放设备网络音频", "paths": ["device-wifi"], "requires": {"widgetWifiAudio": "p4-wifi-audio-v1"}},
+    {"id": "wifi-audio", "group": "media", "when": {"/runtime/media/source": "wifi.audio"}, "label": "播放设备网络音频", "paths": ["device-wifi"], "requires": {"widgetWifiAudio": "p4-wifi-audio-v1"}, "capsGroup": "wifi-audio"},
     {"id": "radio", "group": "media", "when": {"/id": "city-radio", "/runtime/media/source": "pc.city-radio"}, "label": "收听城市电台", "paths": ["device-wifi", "pc-usb"], "requires": {"widgetWifiAudio": "p4-wifi-audio-v1"}},
     {"id": "media", "group": "media", "when": {"/runtime/media/source": "*"}, "label": "电脑媒体播放", "paths": ["pc-usb"]},
     {"id": "stats", "group": "stats", "when": {"/id": "token-usage"}, "label": "读取 Agent 用量", "paths": ["pc-usb"]},
@@ -56,6 +56,7 @@
   "capabilities": [
     {"when": "/runtime/data/response_map", "requires": {"widgetWifiFeedMap": "p4-wifi-feed-map-v1"}, "group": "feed"},
     {"when": "/runtime/data/http", "requires": {"widgetWifiFeedHttp": "p4-wifi-feed-http-v1"}, "group": "feed"},
+    {"when": "/wifiAudioHls", "requires": {"widgetWifiAudioHls": "p4-wifi-audio-hls-v1"}, "group": "wifi-audio"},
     {"when": "/runtime/hachiNetwork/localCredentials", "requires": {"widgetLocalCredentials": "component-credentials-local-v1"}, "group": "wasm"},
     {"when": "/runtime/hachiNetwork/sessionCredentials", "requires": {"widgetSessionCredentials": "component-credentials-boot-v1"}, "group": "wasm"},
     {"when": "/runtime/hachiNetwork/backgroundInbox", "requires": {"widgetBackgroundInbox": "component-inbox-v1"}, "group": "wasm"},

@@ -109,13 +109,6 @@ C/C++ 数据布局和 SSK1 资源配额。打包与测试使用链接了同一�
 场景。用原生 640×480 绘制。把昂贵的一次性工作限制在多个帧预算内；静态资源
 优先用宿主已有接口。模块字节数、线性内存、绘图配额和执行预算分别检查。
 
-在产品仓库使用目标固件的同一 WAMR 源码构建检查器：
-
-```sh
-WAMR_ROOT=/path/to/wamr cmake -S firmware/tools/wasm-host-check -B /tmp/petui-wasm-check
-cmake --build /tmp/petui-wasm-check --config Release
-```
-
 客户端自带同源检查器。用 `petui verify-wasm game.hachiapp --trace game.trace` 检查最终包。
 打包、导入和同步前检查初始化和连续 120 帧。构建时还会执行项目的交互回放。
 项目根目录中的 `game.trace` 由构建自动读取，也可用 `--trace` 指定文件。
@@ -247,3 +240,27 @@ WASM 的动作名由设备 ABI 定义。`buttons.json.action` 使用 `lab.left`�
 回放中用 `clock <UTC 毫秒> <时区偏移分钟>` 注入校时数据，用
 `uv <状态 0/1/2> <UV 指数×100> <样本年龄毫秒>` 覆盖不可用、有效和过期样本。
 桌面试玩可切换到未校时状态。WASM 音效为单声部，同次调用提交多个音符时播放最后一个。
+
+## WASM 组件详情页通用配置（pc/wasm-config.json）
+
+**核心原则：设备端独立运行仍是基础，PC 组件详情页配置是可选增强能力。**
+组件必须自带默认值与设备端操作流程（如预设选项、设备端开关），即使完全不连电脑或旧固件未开启配置同步也能独立工作；对于小屏不方便编辑的详细参数（如自由输入中文昵称、多选短语、长文案、批量选项），可在 `runtime/widget.json` 声明 `"hachiCredentials": "component-vault-v1"`，并在包内新增独立文件 **`pc/wasm-config.json`**（**切勿写入 `runtime/widget.json`**，设备固件对 `widget.json` 顶层字段有严格白名单，且 `pc/*` 文件仅在 PC 端使用、安装时自动跳过，不占用设备 4KB 配置预算，完全兼容所有旧固件）：
+
+```json
+{
+  "engine": "p4-wasm-config-v1",
+  "title": "快捷配置（可选）",
+  "note": "设备可独立运行；在此填写后保存将实时同步到设备。",
+  "fields": [
+    {"id": "nickname", "slot": 0, "type": "text", "label": "我的昵称", "maxBytes": 30},
+    {"id": "phrases", "slot": 1, "type": "multi_select", "label": "常用语", "minSelect": 6, "maxSelect": 6,
+     "options": [{"value": "0", "label": "想你了！"}]},
+    {"id": "quiet", "slot": 2, "type": "toggle", "label": "勿扰模式", "default": false}
+  ]
+}
+```
+
+- 最多声明 8 个配置项，分别绑定组件专属 `component-vault-v1` 的 `slot`（`0–7`，每槽最多 512 字节 UTF-8）。
+- 支持字段类型：`text`（明文 UTF-8，空字符串擦除槽位回退设备默认）、`select`（选项 `value`）、`multi_select`（逗号分隔 `value` 列表）、`toggle`（`"1"` / `"0"`）。
+- PC 客户端在「组件详情页」自动按 `pc/wasm-config.json` 渲染通用表单，不按组件 ID 写特例；保存时先写本机缓存，并在设备通过 USB 或已配对 Wi-Fi 连接且宣告 `widgetWasmConfig="p4-wasm-config-v1"` 时实时下发到设备。
+- WASM 在 `hachi_init` 与周期轮询中调用 `hachi_credential_read(slot, buf, cap)` 读取配置；设备端修改对应项时也可调用 `hachi_credential_write` 回写，保持双端同步。`pc/wasm-config.json` 不发送至设备，绝不阻断旧固件安装组件。

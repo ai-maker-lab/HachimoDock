@@ -2,7 +2,7 @@
 //! The legacy settings filename is retained for upgrade compatibility; LAN stays separate.
 //! System mode honors reqwest's OS/environment proxy discovery and native TLS trust.
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{Read, Write}, path::{Path, PathBuf}, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{fs, io::{Read, Write}, net::IpAddr, path::{Path, PathBuf}, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 const FILE_NAME: &str = "llm-network.json";
@@ -137,6 +137,65 @@ fn build_client(settings: &Settings, timeout: Duration) -> Result<reqwest::Clien
 #[derive(Clone, Copy)]
 enum CloudTransport { Api, Download, WebSocket }
 
+fn is_non_public_download_host(url: &reqwest::Url) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return true;
+    };
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return !crate::pc_fetch::public_ip(ip);
+    }
+    false
+}
+
+fn download_redirect_crosses_to_private_host(
+    target: &reqwest::Url,
+    previous: &[reqwest::Url],
+) -> bool {
+    if !is_non_public_download_host(target) {
+        return false;
+    }
+    // Preserve same-origin relative redirects in local loopback tests while
+    // blocking any cross-origin redirect from external URLs to private/local hosts.
+    let Some(origin) = previous.first() else {
+        return true;
+    };
+    origin.scheme() != target.scheme()
+        || origin.host_str() != target.host_str()
+        || origin.port_or_known_default() != target.port_or_known_default()
+}
+
+pub fn validate_http_url(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| "请求地址格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("仅支持不含内嵌凭据的 HTTP/HTTPS 请求地址".to_string());
+    }
+    Ok(parsed)
+}
+
+pub fn validate_public_download_url(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = validate_http_url(raw)?;
+    if is_non_public_download_host(&parsed) {
+        return Err("拒绝下载本地或内网地址资源".to_string());
+    }
+    Ok(parsed)
+}
+
 fn build_cloud_client(settings: &Settings, timeout: Option<Duration>, transport: CloudTransport) -> Result<reqwest::Client, String> {
     validate(settings)?;
     let mut builder = reqwest::Client::builder()
@@ -152,7 +211,8 @@ fn build_cloud_client(settings: &Settings, timeout: Option<Duration>, transport:
                 attempt.error("下载重定向次数过多")
             } else if !matches!(attempt.url().scheme(), "http" | "https")
                 || !attempt.url().username().is_empty() || attempt.url().password().is_some()
-                || (attempt.url().scheme() == "http" && attempt.previous().iter().any(|url| url.scheme() == "https")) {
+                || (attempt.url().scheme() == "http" && attempt.previous().iter().any(|url| url.scheme() == "https"))
+                || download_redirect_crosses_to_private_host(attempt.url(), attempt.previous()) {
                 attempt.error("拒绝不安全的下载重定向")
             } else { attempt.follow() }
         })),

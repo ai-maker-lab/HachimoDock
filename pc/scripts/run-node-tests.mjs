@@ -1,9 +1,4 @@
-/**
- * [Input] Optional test root relative to the caller's current directory.
- * [Output] Recursively discovers *.test.js and *.test.mjs files with Node's test runner.
- * [Pos] Cross-platform repository test launcher used by pc/package.json.
- * [Sync] If this file changes, update scripts/.folder.md.
- */
+
 
 import { readdir } from "node:fs/promises";
 import { resolve } from "node:path";

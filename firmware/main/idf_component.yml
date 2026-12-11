@@ -16,3 +16,7 @@ dependencies:
     version: "1.6.3"
     rules:
       - if: '${PET_P4_SYSTEM_WIFI} == 1'
+  espressif/esp_audio_codec:
+    version: "2.5.0"
+    rules:
+      - if: '${PET_P4_SYSTEM_WIFI} == 1'

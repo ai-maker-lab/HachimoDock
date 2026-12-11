@@ -32,6 +32,7 @@ typedef enum {
   PET_LAN_PANEL_TEXT_PIXELS = 11,
   PET_LAN_PANEL_BUBBLE_FONT = 12,
   PET_LAN_PANEL_TEST_MESSAGE = 13,
+  PET_LAN_PANEL_BUBBLE_OPACITY = 14,
 } pet_lan_panel_op_t;
 #include "pet_p4_font_delivery.h"
 cJSON *pet_p4_keyboard_config(const cJSON *request, const char *board);
@@ -54,7 +55,7 @@ bool pet_p4_lan_voice_press(const pet_p4_runtime_state_t *state, uint8_t button,
 void pet_p4_lan_voice_button(uint8_t button, bool held);
 void pet_p4_lan_voice_cancel(void);
 bool pet_p4_lan_voice_mic_allowed(void);
-bool pet_p4_lan_voice_confirm(uint64_t now_ms);
+bool pet_p4_lan_voice_confirm(uint64_t press_ms, uint64_t now_ms);
 void pet_p4_lan_process(pet_p4_runtime_state_t *state, uint64_t now_ms);
 void pet_p4_lan_pair_view(pet_lan_pair_view_t *view);
 void pet_p4_lan_forget(void);
@@ -65,7 +66,7 @@ bool pet_p4_lan_appearance_current(void *route);
 void pet_p4_lan_appearance_reply(const char *line, void *route);
 void pet_p4_handle_lan_appearance(pet_p4_runtime_state_t *state, unsigned phase,
                                   const cJSON *payload, void *route);
-void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool admitted);
+void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool admitted, bool audio_idle);
 bool pet_p4_lan_volume_claim(uint8_t *volume);
 void pet_p4_lan_volume_finish(bool applied);
 

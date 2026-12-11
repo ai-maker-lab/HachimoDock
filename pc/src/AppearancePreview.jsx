@@ -1,10 +1,4 @@
-/**
- * [Input] Preview media descriptors produced by `lib/appearance-preview.js`.
- * [Output] Resilient image/video preview element with local-image blob loading, viewport-aware video playback,
- *          asset URL fallback, source-image fallback, and controlled media cleanup.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import React, { useEffect, useRef, useState } from "react";
 import { readAppearanceFileAsBlobUrl } from "./lib/appearance-store.js";
@@ -13,17 +7,12 @@ function useResolvedPreviewUrl(media) {
   const [assetFailed, setAssetFailed] = useState(false);
   const [blobUrl, setBlobUrl] = useState("");
   const [blobFailed, setBlobFailed] = useState(false);
-  const key = `${media?.kind || ""}:${media?.src || ""}:${media?.path || ""}`;
-  const preferLocalBlob = Boolean(media?.kind === "image" && media?.path);
+  const tryBlob = Boolean(media?.path && !blobFailed &&
+    (media.kind === "image" || !media.src || assetFailed));
+  const url = tryBlob ? blobUrl : !assetFailed ? media?.src || "" : "";
 
   useEffect(() => {
-    setAssetFailed(false);
-    setBlobUrl("");
-    setBlobFailed(false);
-  }, [key]);
-
-  useEffect(() => {
-    if (!media?.path || (media.src && !assetFailed && !preferLocalBlob)) return undefined;
+    if (!tryBlob) return undefined;
     let cancelled = false;
     let created = "";
 
@@ -44,16 +33,14 @@ function useResolvedPreviewUrl(media) {
       cancelled = true;
       if (created) URL.revokeObjectURL(created);
     };
-  }, [assetFailed, media?.mime, media?.path, media?.src, preferLocalBlob]);
+  }, [tryBlob, media?.mime, media?.path]);
 
   return {
-    url: preferLocalBlob && !blobFailed ? blobUrl : assetFailed ? blobUrl : media?.src || blobUrl,
-    preferLocalBlob,
-    assetFailed,
-    blobFailed,
-    markAssetFailed: () => {
-      if (media?.path && !assetFailed) setAssetFailed(true);
-      else if (!media?.path) setAssetFailed(true);
+    url,
+    exhausted: !tryBlob && !url,
+    onError: () => {
+      if (tryBlob) setBlobFailed(true);
+      else setAssetFailed(true);
     },
   };
 }
@@ -106,15 +93,20 @@ function usePreviewPlaybackAllowed(videoRef, requested, mediaKey) {
   return requested && documentVisible && nearViewport;
 }
 
-export default function AppearancePreview({ media, className, emptyClassName, playing = false }) {
+export default function AppearancePreview(props) {
+  const media = props.media;
+  const key = JSON.stringify([media?.kind, media?.src, media?.path, media?.mime]);
+  return <ResolvedPreview key={key} {...props} />;
+}
+
+function ResolvedPreview({ media, className, emptyClassName, playing = false }) {
   const videoRef = useRef(null);
-  const { url, assetFailed, blobFailed, preferLocalBlob, markAssetFailed } = useResolvedPreviewUrl(media);
+  const { url, exhausted, onError } = useResolvedPreviewUrl(media);
   const fallbackMedia = media?.fallback;
-  const mediaKey = `${media?.kind || ""}:${media?.src || ""}:${media?.path || ""}`;
   const shouldPlay = usePreviewPlaybackAllowed(
     videoRef,
     playing && media?.kind === "video" && Boolean(url),
-    mediaKey,
+    url,
   );
 
   useEffect(() => {
@@ -133,7 +125,7 @@ export default function AppearancePreview({ media, className, emptyClassName, pl
     if (!shouldPlay) seekToPosterFrame(videoRef.current);
   };
 
-  if ((assetFailed || (preferLocalBlob && blobFailed)) && fallbackMedia && (!media?.path || blobFailed)) {
+  if (exhausted && fallbackMedia) {
     return (
       <AppearancePreview
         media={fallbackMedia}
@@ -155,7 +147,7 @@ export default function AppearancePreview({ media, className, emptyClassName, pl
         playsInline
         preload={shouldPlay ? "auto" : "metadata"}
         onLoadedData={handleLoadedData}
-        onError={markAssetFailed}
+        onError={onError}
       />
     );
   }
@@ -168,7 +160,7 @@ export default function AppearancePreview({ media, className, emptyClassName, pl
         alt={media.label}
         loading="lazy"
         decoding="async"
-        onError={markAssetFailed}
+        onError={onError}
       />
     );
   }

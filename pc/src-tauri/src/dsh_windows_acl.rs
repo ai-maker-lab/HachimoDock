@@ -1,4 +1,5 @@
 //! Launch the bundled Win32 ACL verifier with a path and operation.
+#![cfg_attr(not(windows), allow(dead_code))]
 use serde_json::Value;
 
 fn valid_path(path: &str) -> bool {

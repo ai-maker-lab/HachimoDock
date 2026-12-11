@@ -1,9 +1,4 @@
-/**
- * [Input] Followed Agent id, conversation visibility, the scoped clear time, and local Agent Bus responses.
- * [Output] Agent-isolated routing Sessions plus the device-visible active/terminal queue.
- * [Pos] Persistent dashboard Session polling and reducer boundary.
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md` and `pc/src/.folder.md`.
- */
+
 
 import { useEffect, useMemo, useReducer, useRef } from "react";
 import { isActiveDeviceSession, isImplicitTerminalDeviceSession, isTerminalDeviceSession } from "../lib/session-display.js";
@@ -116,7 +111,7 @@ function nextSessionFeedState(state, action, routingSessions, authoritativeSnaps
       visibleRoutingSessions,
       previousQueue,
       action.nowMs,
-      { authoritativeSnapshot, restoreRecentTerminal: agentId === "workbuddy" },
+      { authoritativeSnapshot, restoreRecentTerminal: true },
     )
     : [];
   const fingerprint = JSON.stringify([sessions, routingSessions]);

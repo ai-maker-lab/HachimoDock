@@ -8,7 +8,7 @@
   "initial_state": "ready",
   "instrument": {
     "source": "percussion.wooden-fish",
-    "effect_volume": 70,
+    "effect_volume": 80,
     "ambience_volume": 18
   },
   "transitions": [

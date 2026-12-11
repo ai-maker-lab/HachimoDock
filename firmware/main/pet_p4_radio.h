@@ -9,10 +9,17 @@
 #define PET_RADIO_SOURCE "pc.city-radio"
 #define PET_RADIO_OFFLINE_COUNT 12
 
+typedef enum {
+  PET_RADIO_CDN_XMCDN,
+  PET_RADIO_CDN_LS_QT,
+  PET_RADIO_CDN_LHTTP_QT,
+} pet_radio_cdn_t;
+
 typedef struct {
   const char *id;
   const char *title;
   const char *channel;
+  pet_radio_cdn_t cdn;
 } pet_radio_station_t;
 
 typedef enum {
@@ -50,6 +57,7 @@ bool pet_radio_submit(const pet_radio_station_t *station, uint32_t generation);
 
 /* Media owns authorization, generation, view and the audio session. */
 bool pet_p4_media_radio_current(uint32_t generation);
+bool pet_p4_media_radio_has_pc_fallback(uint32_t generation);
 bool pet_p4_media_radio_reconnecting(uint32_t generation);
 pet_radio_write_t pet_p4_media_radio_write(uint32_t generation, const int16_t *pcm, size_t samples);
 void pet_p4_media_radio_finished(uint32_t generation, pet_radio_error_t result);

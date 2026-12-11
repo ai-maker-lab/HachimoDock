@@ -6,7 +6,7 @@ def invoke(runtime,state,operation,argument=None):
     from pathlib import Path
     node=shutil.which('node')
     if not node:raise RuntimeError('Mixed form verification requires Node.js shared native core')
-    result=subprocess.run([node,str(Path(__file__).with_name('form-v2-host.mjs'))],input=json.dumps({'mode':'operation','runtime':runtime,'state':state,'operation':operation,'argument':argument}),text=True,capture_output=True,timeout=10)
+    result=subprocess.run([node,str(Path(__file__).with_name('form-v2-host.mjs'))],input=json.dumps({'mode':'operation','runtime':runtime,'state':state,'operation':operation,'argument':argument}),text=True,encoding='utf-8',capture_output=True,timeout=10)
     if result.returncode:raise ValueError('Shared native mixed form rejected the declaration or snapshot')
     response=json.loads(result.stdout);state.clear();state.update(response['state']);return response['result']
 ENGINE='p4-app-form-v2'

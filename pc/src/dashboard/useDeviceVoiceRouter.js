@@ -1,9 +1,4 @@
-/**
- * [Input] Tauri audio, transcript, and Agent-delivery events for USB and Wi-Fi PTT utterances.
- * [Output] One monotonic, utterance-scoped draft-then-confirm voice flow with current-to-exact guarded route resolution plus audio relay activity callbacks.
- * [Pos] Dashboard device-voice routing state machine and event-listener boundary.
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md` and `pc/src/.folder.md`.
- */
+
 
 import { speechModelMessage } from "../lib/realtime-feedback.js";
 import { useEffect, useReducer, useRef } from "react";
@@ -306,10 +301,21 @@ export function transcriptMessage(payload, phase, composerMode) {
   const visibleAgentLabel = agentId === "deepseek-harness" ? "DeepSeek Harness"
     : agentId === "workbuddy" ? "WorkBuddy"
       : agentId === "devin" ? "Devin"
-        : agentId === "claude-code" ? "Claude"
-          : "ChatGPT（Codex）";
+        : agentId === "trae" ? "TRAE"
+          : agentId === "qoder" ? "Qoder"
+            : agentId === "doubao-work" ? "豆包工作"
+              : agentId === "qianwen-work" ? "千问办公"
+                : agentId === "antigravity" ? "Antigravity"
+                  : agentId === "cursor-agent" ? "Cursor"
+                    : agentId === "openclaw" ? "OpenClaw"
+                      : agentId === "kiro" ? "Kiro"
+                        : agentId === "opencode" ? "OpenCode"
+                          : agentId === "hermes" ? "Hermes"
+                            : agentId === "mimocode" ? "MiMoCode"
+                              : agentId === "claude-code" ? "Claude"
+                                : "ChatGPT（Codex）";
   if (phase === "listening") {
-    if (["WorkBuddy", "DeepSeek Harness", "Devin"].includes(visibleAgentLabel)) {
+    if (["WorkBuddy", "DeepSeek Harness", "Devin", "千问办公", "Qoder"].includes(visibleAgentLabel)) {
       return `正在聆听；松开后将完整识别结果一次追加到 ${visibleAgentLabel} 输入框，不自动发送。`;
     }
     if (composerMode === "visible") {
@@ -321,7 +327,7 @@ export function transcriptMessage(payload, phase, composerMode) {
     return "正在聆听并实时识别。";
   }
   if (phase === "partial") {
-    if (["WorkBuddy", "DeepSeek Harness", "Devin"].includes(visibleAgentLabel)) {
+    if (["WorkBuddy", "DeepSeek Harness", "Devin", "千问办公", "Qoder"].includes(visibleAgentLabel)) {
       return `正在实时识别；松开后一次写入 ${visibleAgentLabel}，写入确认前请保持目标对话在前台。`;
     }
     if (composerMode === "visible") {
@@ -445,129 +451,128 @@ export function useDeviceVoiceRouter({ onAudioActivity } = {}) {
 
   useEffect(() => {
     let disposed = false;
-    let unlistenUsbMessage = null;
-    let unlistenUsbResult = null;
-    let unlistenUsbAudio = null;
-    let unlistenVoiceTranscript = null;
-
-    const setupListeners = async () => {
-      unlistenUsbMessage = await listen("usb-message", (event) => {
-        const envelope = event?.payload && typeof event.payload === "object" ? event.payload : {};
-        if (envelope.topic !== "input/action") return;
-        const payload = envelope.payload && typeof envelope.payload === "object"
-          ? envelope.payload
-          : {};
-        if (normalizeText(payload.view).toLowerCase() !== "voice_input") return;
-        const text = normalizeText(payload.state);
-        if (!text) return;
-        dispatch({
-          ...captureMeta(payload),
-          type: "progress",
-          phase: "injecting",
-          utteranceId: normalizeText(payload.voiceUtteranceId || payload.utteranceId),
-          text,
-          message: "已收到确认键，正在发送语音草稿...",
-        });
-      });
-
-      unlistenUsbResult = await listen("usb-input-action-result", (event) => {
-        const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
-        const view = normalizeText(payload.view).toLowerCase();
-        if (view && view !== "voice_input") return;
-        const ok = payload.ok === true;
-        const transient = payload.transient === true;
-        const pending = payload.pending === true;
-        const agentId = normalizeText(payload.agentId);
-        const sessionId = normalizeText(payload.sessionId);
-        const composerMode = normalizeText(payload.composerMode).toLowerCase();
-        const reply = normalizeText(
-          payload.tokenPreview
-          || payload.replyPreview
-          || payload.response?.tokenPreview,
-        );
-        const defaultSuccessMessage = `已发送到 ${agentId || "当前工具"} · 会话 ${sessionId || "auto"}`;
-        const baseMessage = normalizeText(payload.message)
-          || (!ok ? normalizeText(payload.error) : "")
-          || (ok ? defaultSuccessMessage : "发送失败");
-        dispatch({
-          ...captureMeta(payload),
-          type: "delivery",
-          utteranceId: normalizeText(payload.utteranceId || payload.voiceUtteranceId),
-          ok,
-          transient,
-          pending,
-          code: normalizeText(payload.code),
-          text: normalizeText(payload.text),
-          message: !ok && transient
-            ? `桥接连接瞬时抖动，正在确认是否已送达...\n${baseMessage}`
-            : baseMessage,
-          reply,
-          agentId,
-          sessionId,
-          composerMode,
-          composerError: typeof payload.composerError === "string"
-            ? normalizeText(payload.composerError)
-            : !ok && typeof payload.error === "string" ? normalizeText(payload.error) : undefined,
-        });
-      });
-
-      unlistenUsbAudio = await listen("usb-audio-stream", (event) => {
-        const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
-        if (payload.failureDomain === "delivery") return;
-        const meta = captureMeta(payload, true);
-        if (payload.phase === "begin" && payload.ok !== false) {
-          dispatch({ ...meta, type: "capture", phase: "listening", ok: true,
-            staleCapture: payload.staleCapture === true, terminalAlreadyReported: payload.terminalAlreadyReported === true });
-        } else if (payload.ok === false || payload.phase === "cancelled") {
-          dispatch({ ...meta, type: "transcript", phase: payload.phase === "cancelled" ? "cancelled" : "error",
-            ok: false, message: speechModelMessage(payload.error) || "音频流处理失败",
-            staleCapture: payload.staleCapture === true, terminalAlreadyReported: payload.terminalAlreadyReported === true });
-        }
-        const activity = audioActivityGateRef.current(payload);
-        if (activity) onAudioActivity?.(activity);
-      });
-
-      unlistenVoiceTranscript = await listen("voice-transcript", (event) => {
-        const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
-        const phase = normalizeText(payload.phase).toLowerCase() || "listening";
-        const composerMode = normalizeText(payload.composerMode).toLowerCase();
-        dispatch({
-          ...captureMeta(payload),
-          type: "transcript",
-          phase,
-          utteranceId: normalizeText(payload.utteranceId),
-          revision: Number(payload.revision || 0),
-          text: normalizeText(payload.text),
-          message: transcriptMessage(payload, phase, composerMode),
-          ok: payload.ok !== false,
-          agentId: normalizeText(payload.agentId),
-          sessionId: normalizeText(payload.sessionId),
-          isFinal: payload.isFinal === true,
-          composerMode,
-          composerError: typeof payload.composerError === "string"
-            ? normalizeText(payload.composerError) : undefined,
-          staleCapture: payload.staleCapture === true,
-          terminalAlreadyReported: payload.terminalAlreadyReported === true,
-        });
-      });
-
-      if (disposed) {
-        unlistenUsbMessage?.();
-        unlistenUsbResult?.();
-        unlistenUsbAudio?.();
-        unlistenVoiceTranscript?.();
+    const subscriptions = new Set();
+    const retries = new Set();
+    const subscribe = async (name, handler, delay = 500) => {
+      try {
+        const stop = await listen(name, event => { if (!disposed) handler(event); });
+        if (disposed) stop();
+        else subscriptions.add(stop);
+      } catch (error) {
+        if (disposed) return;
+        console.warn("[voice] event subscription failed", name, error);
+        const timer = setTimeout(() => {
+          retries.delete(timer);
+          if (!disposed) void subscribe(name, handler, Math.min(delay * 2, 10000));
+        }, delay);
+        retries.add(timer);
       }
     };
 
-    setupListeners().catch((error) => {
-      console.warn("[voice] failed to listen for USB voice action events", error);
+    void subscribe("usb-message", (event) => {
+      const envelope = event?.payload && typeof event.payload === "object" ? event.payload : {};
+      if (envelope.topic !== "input/action") return;
+      const payload = envelope.payload && typeof envelope.payload === "object"
+        ? envelope.payload
+        : {};
+      if (normalizeText(payload.view).toLowerCase() !== "voice_input") return;
+      const text = normalizeText(payload.state);
+      if (!text) return;
+      dispatch({
+        ...captureMeta(payload),
+        type: "progress",
+        phase: "injecting",
+        utteranceId: normalizeText(payload.voiceUtteranceId || payload.utteranceId),
+        text,
+        message: "已收到确认键，正在发送语音草稿...",
+      });
     });
+
+    void subscribe("usb-input-action-result", (event) => {
+      const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
+      const view = normalizeText(payload.view).toLowerCase();
+      if (view && view !== "voice_input") return;
+      const ok = payload.ok === true;
+      const transient = payload.transient === true;
+      const pending = payload.pending === true;
+      const agentId = normalizeText(payload.agentId);
+      const sessionId = normalizeText(payload.sessionId);
+      const composerMode = normalizeText(payload.composerMode).toLowerCase();
+      const reply = normalizeText(
+        payload.tokenPreview
+        || payload.replyPreview
+        || payload.response?.tokenPreview,
+      );
+      const defaultSuccessMessage = `已发送到 ${agentId || "当前工具"} · 会话 ${sessionId || "auto"}`;
+      const baseMessage = normalizeText(payload.message)
+        || (!ok ? normalizeText(payload.error) : "")
+        || (ok ? defaultSuccessMessage : "发送失败");
+      dispatch({
+        ...captureMeta(payload),
+        type: "delivery",
+        utteranceId: normalizeText(payload.utteranceId || payload.voiceUtteranceId),
+        ok,
+        transient,
+        pending,
+        code: normalizeText(payload.code),
+        text: normalizeText(payload.text),
+        message: !ok && transient
+          ? `桥接连接瞬时抖动，正在确认是否已送达...\n${baseMessage}`
+          : baseMessage,
+        reply,
+        agentId,
+        sessionId,
+        composerMode,
+        composerError: typeof payload.composerError === "string"
+          ? normalizeText(payload.composerError)
+          : !ok && typeof payload.error === "string" ? normalizeText(payload.error) : undefined,
+      });
+    });
+
+    void subscribe("usb-audio-stream", (event) => {
+      const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
+      if (payload.failureDomain === "delivery") return;
+      const meta = captureMeta(payload, true);
+      if (payload.phase === "begin" && payload.ok !== false) {
+        dispatch({ ...meta, type: "capture", phase: "listening", ok: true,
+          staleCapture: payload.staleCapture === true, terminalAlreadyReported: payload.terminalAlreadyReported === true });
+      } else if (payload.ok === false || payload.phase === "cancelled") {
+        dispatch({ ...meta, type: "transcript", phase: payload.phase === "cancelled" ? "cancelled" : "error",
+          ok: false, message: speechModelMessage(payload.error) || "音频流处理失败",
+          staleCapture: payload.staleCapture === true, terminalAlreadyReported: payload.terminalAlreadyReported === true });
+      }
+      const activity = audioActivityGateRef.current(payload);
+      if (activity) onAudioActivity?.(activity);
+    });
+
+    void subscribe("voice-transcript", (event) => {
+      const payload = event?.payload && typeof event.payload === "object" ? event.payload : {};
+      const phase = normalizeText(payload.phase).toLowerCase() || "listening";
+      const composerMode = normalizeText(payload.composerMode).toLowerCase();
+      dispatch({
+        ...captureMeta(payload),
+        type: "transcript",
+        phase,
+        utteranceId: normalizeText(payload.utteranceId),
+        revision: Number(payload.revision || 0),
+        text: normalizeText(payload.text),
+        message: transcriptMessage(payload, phase, composerMode),
+        ok: payload.ok !== false,
+        agentId: normalizeText(payload.agentId),
+        sessionId: normalizeText(payload.sessionId),
+        isFinal: payload.isFinal === true,
+        composerMode,
+        composerError: typeof payload.composerError === "string"
+          ? normalizeText(payload.composerError) : undefined,
+        staleCapture: payload.staleCapture === true,
+        terminalAlreadyReported: payload.terminalAlreadyReported === true,
+      });
+    });
+
     return () => {
       disposed = true;
-      unlistenUsbMessage?.();
-      unlistenUsbResult?.();
-      unlistenUsbAudio?.();
-      unlistenVoiceTranscript?.();
+      for (const timer of retries) clearTimeout(timer);
+      for (const stop of subscriptions) stop();
     };
   }, [onAudioActivity]);
 

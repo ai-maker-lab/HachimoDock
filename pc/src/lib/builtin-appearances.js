@@ -1,9 +1,4 @@
-/**
- * [Input] Static appearance assets bundled under `pc/public`.
- * [Output] Built-in Westie/Terrier clip records, including default state-specific WAV cues, that can be prepended to app-local records.
- * [Pos] lib node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 export const BUILTIN_TERRIER_APPEARANCE_ID = "builtin-terrier";
 

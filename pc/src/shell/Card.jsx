@@ -1,9 +1,4 @@
-/**
- * [Input] title/subtitle/actions/children props plus an opt-in Collapsible with summary.
- * [Output] Unified section card. The frame is RegionCard: a label above a gray functional surface.
- * [Pos] component node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import React, { useState } from "react";
 import { ChevronDown } from "lucide-react";

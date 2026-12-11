@@ -1,12 +1,4 @@
-/**
- * [Input] children tree consuming useDeviceContext; Tauri invoke/listen for verified P4 USB status, appearance sync progress, manual serial rescan, bindings, and agents; lib helpers for appearance/agent storage.
- * [Output] Shared device state with verified USB priority and authenticated Wi-Fi reachability, current Agent selection and appearance, and explicit Agent follow over the active transport. Appearance transfers use the active supported transport.
- *          Wi-Fi appearance changes use authenticated device-side pack verification.
- *          Saved-persona events refresh the current target immediately; every conversation start reads fresh disk settings.
- *          Current-key usage help is published by the dashboard and consumed across setup surfaces.
- * [Pos] component node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import React, {
   createContext,
@@ -43,7 +35,7 @@ import {
 } from "../lib/desktop-pet-assignment.js";
 import { APPEARANCE_RETRY_STALE_MESSAGE, appearanceRetryMatches } from "../lib/appearance-switch-retry.js";
 import { fetchAgentBusStatus, fetchAgentSessions } from "../lib/agent-bus-client.js";
-import { ensureFollowQueueRuntime, updateFollowQueue, usbNavigationOrigin, workbuddyFollowSnapshot } from "../lib/follow-queue.js";
+import { agentFollowSnapshot, ensureFollowQueueRuntime, updateFollowQueue, usbNavigationOrigin, workbuddyFollowSnapshot } from "../lib/follow-queue.js";
 import { wifiAppearanceProgress } from "../lib/appearance-delivery.js";
 import { getAppearance, listAppearances } from "../lib/appearance-store.js";
 import { BUILTIN_TERRIER_APPEARANCE_ID } from "../lib/builtin-appearances.js";
@@ -78,6 +70,8 @@ const EMPTY_APPEARANCE_SYNC = {
 
 const AGENT_SCAN_FOCUS_STALE_MS = 5 * 60_000;
 const WIFI_STATUS_POLL_MS = 5_000;
+const WIFI_STATUS_HIDDEN_POLL_TICKS = 3;
+const WIFI_STATUS_HIDDEN_POLL_MS = WIFI_STATUS_HIDDEN_POLL_TICKS * WIFI_STATUS_POLL_MS;
 const WIFI_STATUS_STALE_MS = 3 * WIFI_STATUS_POLL_MS;
 const USB_STATUS_POLL_MS = 3_000;
 const USB_STATUS_SLOW_WARNING_MS = 10_000;
@@ -178,6 +172,13 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const appearanceSettledSeqRef = useRef(0);
   const publishAppearanceSettled = useCallback((result) => {
     setAppearanceSettled({ ...result, seq: ++appearanceSettledSeqRef.current });
+  }, []);
+  const acknowledgeAppearanceSettled = useCallback((seq) => {
+    setAppearanceSettled((current) => {
+      if (!current) return null;
+      if (seq === undefined || current.seq === seq) return null;
+      return current;
+    });
   }, []);
   const [appearanceRecovery, setAppearanceRecovery] = useState(null);
   const appearanceSyncTokenRef = useRef(0);
@@ -326,7 +327,10 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       document.addEventListener("visibilitychange", onVisibilityRefresh);
     }
     check();
-    const id = setInterval(check, USB_STATUS_POLL_MS);
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      check();
+    }, USB_STATUS_POLL_MS);
     return () => {
       cancelled = true;
       revision += 1;
@@ -351,14 +355,18 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     }
     const reconciler = createStatusReconciler();
     let verifiedAt = null;
+    let lastPollAt = null;
+    let hiddenTicks = 0;
     const refreshWifi = async (fresh = false) => {
       // Also runs on focus after system sleep, when interval callbacks may have paused.
-      if (verifiedAt !== null && Date.now() - verifiedAt >= WIFI_STATUS_STALE_MS) {
-        verifiedAt = null;
-        setWifiStatus(null);
-        setWifiReadError("正在重新验证 Wi-Fi 设备状态。");
-      }
-      if (fresh === true) reconciler.invalidate({ replaceTarget: true });
+      // Keep the existing wifiStatus while the fresh snapshot is in flight so returning
+      // from background/sleep never triggers a synthetic disconnect wipe mid-TTS.
+      const stale = (verifiedAt !== null && Date.now() - verifiedAt >= WIFI_STATUS_STALE_MS)
+        || (lastPollAt !== null && Date.now() - lastPollAt >= WIFI_STATUS_STALE_MS);
+      if (stale) verifiedAt = null;
+      if (fresh === true || stale) reconciler.invalidate({ replaceTarget: true });
+      lastPollAt = Date.now();
+      hiddenTicks = 0;
       const snapshot = await reconciler.poll(
         () => boundedLanRead(invoke("lan_connection_snapshot"), "Wi-Fi 状态读取超时，请刷新重试。")
           .catch(error => ({ address: false, status: null, error: error?.message || String(error) })),
@@ -382,15 +390,29 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       setWifiStatus(null);
       void refreshWifi();
     };
+    const onVisibilityRefresh = () => {
+      if (typeof document !== "undefined" && !document.hidden) void refreshWifi();
+    };
     wifiRefresh.current = refreshWifi;
     void refreshWifi();
     let disposeNavigation;
     let disposed = false;
     listen("lan-navigation-changed", () => { if (!disposed) void refreshWifi(true); })
       .then(stop => { if (disposed) stop(); else disposeNavigation = stop; }).catch(() => {});
-    const timer = setInterval(refreshWifi, WIFI_STATUS_POLL_MS);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) {
+        hiddenTicks += 1;
+        const elapsed = lastPollAt === null ? WIFI_STATUS_HIDDEN_POLL_MS : Date.now() - lastPollAt;
+        if (hiddenTicks < WIFI_STATUS_HIDDEN_POLL_TICKS && elapsed < WIFI_STATUS_HIDDEN_POLL_MS) return;
+      }
+      hiddenTicks = 0;
+      void refreshWifi();
+    }, WIFI_STATUS_POLL_MS);
     window.addEventListener(LAN_AGENT_PAIRING_UPDATED, onPairingChange);
     window.addEventListener("focus", refreshWifi);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVisibilityRefresh);
+    }
     return () => {
       reconciler.dispose();
       disposed = true;
@@ -399,6 +421,9 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       clearInterval(timer);
       window.removeEventListener(LAN_AGENT_PAIRING_UPDATED, onPairingChange);
       window.removeEventListener("focus", refreshWifi);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onVisibilityRefresh);
+      }
     };
   }, [watchWifi, wifiRoute]);
 
@@ -606,6 +631,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     }
     // Any other explicit switch is a new intent and invalidates a leftover retry entry.
     if (intentOptions.requireRetryIntent !== true) appearanceRetryIntentRef.current = null;
+    appearanceRetryIntentRef.current = null;
     const owner = { boardDeviceId: wifi.boardDeviceId, bootId: wifi.bootId,
       requestId: createDesktopPetIntentId(), cancelRequested: false };
     appearanceAssignmentOwnerRef.current = owner;
@@ -646,6 +672,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       } else if (error?.message === FOLLOW_ASSIGNMENT_BUSY_MESSAGE) {
         error.superseded = true;
       } else {
+        appearanceRetryIntentRef.current = retryScope;
         error.appearanceName = appearance.name;
         publishAppearanceSettled({
           ok: false,
@@ -685,7 +712,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       if (requireRetryIntent && !appearanceRetryMatches(appearanceRetryIntentRef.current, retryScope)) {
         throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
       }
-      appearanceRetryIntentRef.current = retryScope;
+      appearanceRetryIntentRef.current = null;
       const syncToken = appearanceSyncTokenRef.current + 1;
       appearanceSyncTokenRef.current = syncToken;
       const owner = {
@@ -776,6 +803,12 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         } else if (error?.message === FOLLOW_ASSIGNMENT_BUSY_MESSAGE) {
           error.superseded = true;
         } else {
+          appearanceRetryIntentRef.current = {
+            transport: "usb",
+            boardDeviceId: owner.boardDeviceId || "",
+            connectionId: owner.connectionId || "",
+            bootId: owner.bootId || "",
+          };
           // Only an unconfirmed device result is published; invalid-target guards above
           // still reach the caller inline without claiming a device outcome.
           if (error && typeof error === "object") error.appearanceName = appearance.name;
@@ -820,9 +853,14 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     if (appearanceAssignmentOwnerRef.current) throw new Error(FOLLOW_ASSIGNMENT_BUSY_MESSAGE);
     const appearance = appearances.find((row) => row?.id === appearanceId);
     if (!appearance) throw new Error("形象已不存在，请重新选择形象后再试。");
-    // Consume the entry before re-entering; a second click cannot replay a stale failure.
-    appearanceRetryIntentRef.current = null;
-    return applyDesktopPet(appearance, { requireRetryIntent: true });
+    // Consume the entry around re-entry; a second click cannot replay a stale failure.
+    try {
+      return await applyDesktopPet(appearance, { requireRetryIntent: true });
+    } finally {
+      if (appearanceRetryIntentRef.current === intent) {
+        appearanceRetryIntentRef.current = null;
+      }
+    }
   }, [appearances, applyDesktopPet, usb.boardDeviceId, usb.connectionId, usb.bootId, wifi]);
 
   const pushToast = useOptionalToast()?.push;
@@ -845,13 +883,22 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       if (realtimeActive) throw new Error("请先结束实时对话，再调整跟随。");
       if (active !== current.activeAgentId) {
         const dismissScope = JSON.stringify([route?.boardDeviceId, active]);
-        const initialSessions = active === "workbuddy" && route
-          ? workbuddyFollowSnapshot(await fetchAgentSessions(active).catch(async () => {
+        const dismissedAt = sourceRoute.current.dismissedBySource[dismissScope];
+        let initialSessions = null;
+        if (route) {
+          if (active === "workbuddy") {
+            initialSessions = workbuddyFollowSnapshot(await fetchAgentSessions(active).catch(async () => {
               const bridge = await invoke("ensure_bridge_runtime", { input: { forceRestart: false } });
               if (!bridge?.running) throw new Error("会话服务尚未就绪，请稍后再切换。");
               return fetchAgentSessions(active).catch(() => { throw new Error("暂时读不到 WorkBuddy 会话，请重试。"); });
-            }), sourceRoute.current.dismissedBySource[dismissScope])
-          : null;
+            }), dismissedAt);
+          } else if (active !== "deepseek-harness") {
+            const rows = await fetchAgentSessions(active).catch(() => null);
+            if (Array.isArray(rows)) {
+              initialSessions = agentFollowSnapshot(active, rows, dismissedAt);
+            }
+          }
+        }
         if (usb.connected) {
           const targetDeviceId = await invoke("get_or_create_desktop_device_id");
           const profile = await invoke("load_bridge_profile");
@@ -963,7 +1010,9 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     const sync = () => componentVoiceSync.current(input);
     void sync();
     if (!input) return;
-    const timer = setInterval(sync, 5000);
+    const timer = setInterval(() => {
+      void sync();
+    }, 5000);
     return () => { clearInterval(timer); void componentVoiceSync.current(null); };
   }, [currentDisplay.appearance, usb.connected, usb.boardDeviceId, usb.connectionId, usb.bootId,
     wifi?.wifiConnected, wifi?.controlTrusted, wifi?.boardDeviceId, wifi?.bootId]);
@@ -1117,6 +1166,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       stopRealtimeChat,
       applyDesktopPet,
       retryAppearanceSwitch,
+      acknowledgeAppearanceSettled,
       rememberAgent,
       enableQueuedAgent,
       removeQueuedAgent,
@@ -1161,6 +1211,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       stopRealtimeChat,
       applyDesktopPet,
       retryAppearanceSwitch,
+      acknowledgeAppearanceSettled,
       rememberAgent,
       enableQueuedAgent,
       removeQueuedAgent,

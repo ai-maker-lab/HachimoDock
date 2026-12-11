@@ -1,9 +1,4 @@
-/*
- * [Input] Validated legacy presets or declarative v1/v2 scene configuration.
- * [Output] Heap-free fixed-grid game state with semantic shapes and sprite references.
- * [Pos] Shared bounded gameplay model for mini-app parsing and rendering.
- * [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
- */
+
 
 #pragma once
 

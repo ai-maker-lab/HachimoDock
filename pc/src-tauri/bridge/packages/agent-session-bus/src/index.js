@@ -14,8 +14,30 @@ const { DshAdapter } = require("./adapters/dsh");
 const { CursorAgentAdapter } = require("./adapters/cursor-agent");
 const { DesktopComposerAdapter } = require("./adapters/desktop-composer");
 const { KiroAdapter } = require("./adapters/kiro");
+const { OpenCodeAdapter } = require("./adapters/opencode");
+const { HermesAdapter } = require("./adapters/hermes");
 const { defaultLog } = require("./log");
 const { readPort } = require("./env");
+
+function createDefaultAdapters({ log, scopeLog } = {}) {
+  const loggerFor = (name) => (typeof scopeLog === "function" ? scopeLog(name) : (log || defaultLog));
+  return [
+    new ClaudeCodeAdapter({ log: loggerFor("claude") }),
+    new CodexAdapter({ log: loggerFor("codex") }),
+    new OpenClawAdapter({ log: loggerFor("openclaw") }),
+    new MiMoCodeAdapter({ log: loggerFor("mimocode") }),
+    new WorkBuddyAdapter({ log: loggerFor("workbuddy") }),
+    new DevinAdapter({ log: loggerFor("devin") }),
+    new DshAdapter({ log: loggerFor("dsh") }),
+    new CursorAgentAdapter({ log: loggerFor("cursor-agent") }),
+    new KiroAdapter({ log: loggerFor("kiro") }),
+    new OpenCodeAdapter({ log: loggerFor("opencode") }),
+    new HermesAdapter({ log: loggerFor("hermes") }),
+    ...["trae", "qoder", "doubao-work", "qianwen-work", "antigravity"].map(
+      (agentId) => new DesktopComposerAdapter({ agentId, log: loggerFor(agentId) }),
+    ),
+  ];
+}
 
 /**
  * Factory used by callers (the bridge sidecar's main()) to embed the bus.
@@ -68,4 +90,7 @@ module.exports = {
   CursorAgentAdapter,
   DesktopComposerAdapter,
   KiroAdapter,
+  OpenCodeAdapter,
+  HermesAdapter,
+  createDefaultAdapters,
 };

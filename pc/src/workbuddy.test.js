@@ -160,7 +160,7 @@ test("Windows WorkBuddy reads Chromium only through the native UIA COM client", 
     assert.doesNotMatch(path, /Automation\.AutomationElement|Automation\.TreeWalker|Find-BoundedComposerElements|Find-PointComposerElements/);
   }
   assert.match(workbuddyPaths[3], /Test-CurrentElectronAgent \$state.Agent[\s\S]*\[WorkBuddyUia\]::FindBounded/);
-  assert.match(source, /return @\('workbuddy','devin','deepseek-harness','doubao-work','trae','antigravity','mimocode'\) -contains \$agent/);
+  assert.match(source, /return @\('workbuddy','devin','deepseek-harness','doubao-work','qianwen-work','trae','qoder','antigravity','mimocode'\) -contains \$agent/);
   const native = between("public static class WorkBuddyUia {", '"@');
   assert.match(native, /e22ad333-b25f-460c-83d0-0581107395c9/);
   assert.match(native, /GetRawViewWalker\(\)/);

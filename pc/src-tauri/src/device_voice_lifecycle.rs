@@ -32,6 +32,7 @@ impl WriterTermination {
     pub(crate) fn new(handle: std::thread::JoinHandle<()>) -> Self {
         Self { state: Mutex::new(NativeWorkerState::Running(handle)), process: None }
     }
+    #[allow(dead_code)]
     pub(crate) fn owned_process(handle: Option<std::thread::JoinHandle<()>>, process: Arc<dyn OwnedProcessTree>) -> Self {
         Self { state: Mutex::new(match handle { Some(h) => NativeWorkerState::Running(h), None => NativeWorkerState::Joined }), process: Some(process) }
     }

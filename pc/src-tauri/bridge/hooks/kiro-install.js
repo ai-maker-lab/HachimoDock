@@ -1,14 +1,5 @@
 #!/usr/bin/env node
-/**
- * [Input] The bundled hooks/kiro-hook.js path, the bridge Node binary, and the user's `~/.kiro` directory.
- * [Output] A HachimiDock-owned global hook file `~/.kiro/hooks/hachimodock-status.json` (Kiro hooks v1 format), written atomically and idempotently.
- * [Pos] Kiro hook installer used by hooks/sync-all.js when the Kiro channel is followed.
- * [Sync] If kiro-hook.js gains or drops triggers, update KIRO_HOOK_TRIGGERS here.
- *
- * Kiro IDE (1.0+) and Kiro CLI V3 both load every `*.json` file under
- * `~/.kiro/hooks/`. HachimiDock owns exactly one file there and never edits
- * other hook files, so the user's own hooks stay untouched.
- */
+
 "use strict";
 const fs = require("fs");
 const os = require("os");

@@ -12,6 +12,10 @@ typedef enum {
   PET_NETWORK_AUDIO_UNKNOWN,
   PET_NETWORK_AUDIO_MP3,
   PET_NETWORK_AUDIO_WAV,
+  PET_NETWORK_AUDIO_AAC,
+  PET_NETWORK_AUDIO_HLS,
+  PET_NETWORK_AUDIO_TS,
+  PET_NETWORK_AUDIO_OCTET,
 } pet_network_audio_format_t;
 
 /* The caller bounds the header and supplies one terminated line at a time. */
@@ -38,10 +42,26 @@ static inline void pet_radio_http_header(pet_radio_http_t *http, char *line) {
   char *end = value + strlen(value);
   while (end > value && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
   if (!strcasecmp(line, "Content-Type")) {
+    char *param = strchr(value, ';');
+    if (param) {
+      *param = 0;
+      while (param > value && (param[-1] == ' ' || param[-1] == '\t')) *--param = 0;
+    }
     if (http->format) http->invalid = true;
     else if (!strcasecmp(value, "audio/mpeg")) http->format = PET_NETWORK_AUDIO_MP3;
     else if (!strcasecmp(value, "audio/wav") || !strcasecmp(value, "audio/x-wav"))
       http->format = PET_NETWORK_AUDIO_WAV;
+    else if (!strcasecmp(value, "audio/aac") || !strcasecmp(value, "audio/x-aac") ||
+             !strcasecmp(value, "audio/aacp") || !strcasecmp(value, "audio/mp4a-latm"))
+      http->format = PET_NETWORK_AUDIO_AAC;
+    else if (!strcasecmp(value, "application/vnd.apple.mpegurl") ||
+             !strcasecmp(value, "application/x-mpegurl") ||
+             !strcasecmp(value, "audio/mpegurl") || !strcasecmp(value, "audio/x-mpegurl"))
+      http->format = PET_NETWORK_AUDIO_HLS;
+    else if (!strcasecmp(value, "video/mp2t") || !strcasecmp(value, "video/mpeg2"))
+      http->format = PET_NETWORK_AUDIO_TS;
+    else if (!strcasecmp(value, "application/octet-stream"))
+      http->format = PET_NETWORK_AUDIO_OCTET;
     else http->invalid = true;
   } else if (!strcasecmp(line, "Transfer-Encoding")) {
     if (http->chunked || strcasecmp(value, "chunked")) http->invalid = true;

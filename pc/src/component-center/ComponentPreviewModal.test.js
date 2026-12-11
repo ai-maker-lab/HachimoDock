@@ -1,12 +1,4 @@
-/**
- * [Input] Read ComponentPreviewModal.jsx source.
- * [Output] Static Node coverage: default export, explicit game/tool type, button editor,
- *          component-scope/conflict guidance, single-slot replacement warning, consolidated deletion,
- *          dynamic global-return guidance, mapping-aware game instructions,
- *          and install-button disabled states.
- * [Pos] test node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

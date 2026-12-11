@@ -9,9 +9,21 @@ use std::{
     time::{Duration, Instant},
 };
 static COMPUTER: OnceLock<Mutex<Option<(Instant, DataSnapshot)>>> = OnceLock::new();
+static COMPUTER_DEMAND: Mutex<Option<Instant>> = Mutex::new(None);
 const COMPUTER_STATUS_TTL_MS: u32 = 30_000;
 fn cache() -> &'static Mutex<Option<(Instant, DataSnapshot)>> {
     COMPUTER.get_or_init(Default::default)
+}
+fn note_computer_demand() {
+    if let Ok(mut guard) = COMPUTER_DEMAND.lock() {
+        *guard = Some(Instant::now());
+    }
+}
+fn computer_demand_active() -> bool {
+    COMPUTER_DEMAND
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some_and(|at| at.elapsed() < Duration::from_secs(35)))
 }
 static WEATHER_DEMAND: Mutex<Option<(Route, Instant)>> = Mutex::new(None);
 pub(crate) fn weather_requested(route: Route) {
@@ -22,6 +34,7 @@ fn weather_active(route: &Route) -> bool {
         .is_some_and(|(owner, at)| owner == route && at.elapsed() < Duration::from_secs(8)))
 }
 pub fn computer_status() -> DataSnapshot {
+    note_computer_demand();
     match cache().lock().ok().and_then(|s| s.clone()) {
         Some((at, mut data)) => {
             if at.elapsed() > Duration::from_millis(COMPUTER_STATUS_TTL_MS.into()) {
@@ -307,10 +320,21 @@ pub fn start(usb: crate::usb_serial::UsbSerialManager, data_dir: PathBuf) {
             let mut todo_sent = None;
             let mut usage_sent = None;
             let mut location_sent: Option<(Route, Instant, String)> = None;
+            let mut last_sampled: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_secs(2));
                 let target = Target::current(&usb);
+                if target.is_none()
+                    && !computer_demand_active()
+                    && last_sampled.is_some_and(|at| at.elapsed() < Duration::from_secs(24))
+                {
+                    location_sent = None;
+                    todo_sent = None;
+                    usage_sent = None;
+                    continue;
+                }
                 let sample = sampler.sample(target.as_ref().and_then(Target::wifi_address));
+                last_sampled = Some(Instant::now());
                 if let Ok(mut data) = cache().lock() {
                     *data = Some((Instant::now(), sample.clone()));
                 }

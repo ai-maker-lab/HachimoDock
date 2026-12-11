@@ -121,6 +121,7 @@ struct Model<'a> {
 }
 
 impl<'a> Model<'a> {
+    #[inline(never)]
     fn read(data: &'a [u8]) -> Option<Self> {
         if data.len() < 18 || &data[..4] != b"SSK1" {
             return None;
@@ -286,14 +287,80 @@ unsafe extern "C" fn pet_stack_render(
 
     let Ok(pixels) = context.frame.texture.read_pixels() else { return -1 };
     let output = unsafe { slice::from_raw_parts_mut(screen, screen_width * screen_height) };
-    for (i, pixel) in pixels.bytes()[..width * height * 4].chunks_exact(4).enumerate() {
-        if pixel[3] == 0 { continue; }
-        let x = scene.x + (i % width) as i32;
-        let y = scene.y + (i / width) as i32;
-        if (0..screen_width as i32).contains(&x) && (0..screen_height as i32).contains(&y) {
-            output[y as usize * screen_width + x as usize] = (u16::from(pixel[0] & 248) << 8)
-                | (u16::from(pixel[1] & 252) << 3) | (u16::from(pixel[2]) >> 3);
+    let src_x0 = (-scene.x).max(0) as usize;
+    let src_y0 = (-scene.y).max(0) as usize;
+    let src_x1 = (screen_width as i32 - scene.x).clamp(0, width as i32) as usize;
+    let src_y1 = (screen_height as i32 - scene.y).clamp(0, height as i32) as usize;
+    let source = pixels.bytes()[..width * height * 4].as_chunks::<4>().0;
+    let dst_x0 = (scene.x + src_x0 as i32) as usize;
+    let dst_y0 = (scene.y + src_y0 as i32) as usize;
+    let span = src_x1.saturating_sub(src_x0);
+    for dy in 0..src_y1.saturating_sub(src_y0) {
+        let src_off = (src_y0 + dy) * width + src_x0;
+        let dst_off = (dst_y0 + dy) * screen_width + dst_x0;
+        for dx in 0..span {
+            // Bounds clipped to [0..width)x[0..height) and [0..screen_width)x[0..screen_height).
+            let px = unsafe { *source.get_unchecked(src_off + dx) };
+            if px[3] != 0 {
+                unsafe { *output.get_unchecked_mut(dst_off + dx) = terrain::rgb565(px); }
+            }
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn stack_render_clips_partial_and_native_viewports() {
+        let context = pet_stack_create();
+        assert!(!context.is_null());
+        // Minimal valid 1x1x1 opaque red SSK1 model.
+        let mut model = alloc::vec::Vec::new();
+        model.extend_from_slice(b"SSK1");
+        model.extend_from_slice(&[1, 1, 1, 1]); // w, h, layers, colors
+        model.extend_from_slice(&0i16.to_le_bytes()); // pivot x
+        model.extend_from_slice(&0i16.to_le_bytes()); // pivot y
+        model.extend_from_slice(&0i16.to_le_bytes()); // pivot z
+        model.extend_from_slice(&256u16.to_le_bytes()); // spacing
+        model.extend_from_slice(&0u16.to_le_bytes()); // offset[0]
+        model.extend_from_slice(&1u16.to_le_bytes()); // offset[1]
+        model.extend_from_slice(&[248, 0, 0, 255]); // palette[0] = pure red
+        model.extend_from_slice(&[0, 0, 0]); // sample (0, 0, color 0)
+
+        let object = Object {
+            model: model.as_ptr(),
+            model_bytes: model.len(),
+            origin_q8: [0, 0, 0],
+            axes_q8: [[256, 0, 0], [0, 256, 0], [0, 0, 256]],
+            scale_q8: 256,
+        };
+        let mut screen = vec![0u16; WIDTH * HEIGHT];
+        // Native 640x480 draw at (0, 0).
+        let native_scene = Scene {
+            x: 0, y: 0, width: 640, height: 480, pixel_scale: 1,
+            scale_q8: 1024, perspective_q16: 0, slope_q8: 0,
+            center_x_q8: 320 * 256, center_y_q8: 240 * 256,
+            instances: 0, count: 1,
+        };
+        assert_eq!(unsafe { pet_stack_render(context, &native_scene, &object, screen.as_mut_ptr(), WIDTH, HEIGHT) }, 0);
+        assert_eq!(screen[240 * WIDTH + 320], terrain::rgb565([248, 0, 0, 255]));
+
+        // Partially off-screen negative origin clips cleanly without touching unrelated pixels.
+        screen.fill(0x1234);
+        let clipped_scene = Scene {
+            x: -32, y: -24, width: 64, height: 48, pixel_scale: 1,
+            scale_q8: 1024, perspective_q16: 0, slope_q8: 0,
+            center_x_q8: 34 * 256, center_y_q8: 26 * 256,
+            instances: 0, count: 1,
+        };
+        assert_eq!(unsafe { pet_stack_render(context, &clipped_scene, &object, screen.as_mut_ptr(), WIDTH, HEIGHT) }, 0);
+        assert_eq!(screen[2 * WIDTH + 2], terrain::rgb565([248, 0, 0, 255]));
+        assert_eq!(screen[(HEIGHT - 1) * WIDTH + (WIDTH - 1)], 0x1234);
+
+        unsafe { pet_stack_destroy(context) };
+    }
 }

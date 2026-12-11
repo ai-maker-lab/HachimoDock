@@ -1,11 +1,6 @@
 "use strict";
 
-/*
- * [Input] Codex session directory trees, metadata-bearing JSONL rows, and legacy flat session files.
- * [Output] Bounded, incrementally cached active-session candidates that skip metadata-less rollout files before resume selection.
- * [Pos] Codex session discovery helper for agent-session-bus.
- * [Sync] If Codex session filtering changes, update `pc/.folder.md`.
- */
+
 
 const fs = require("fs");
 const os = require("os");
@@ -78,6 +73,12 @@ function mergeCodexSessionRecords(existing, incoming) {
   };
 }
 
+function codexHome(env) {
+  const userHome = process.platform === "win32" ? env.USERPROFILE || env.HOME : env.HOME || env.USERPROFILE;
+  return env.CLAWD_CODEX_HOME?.trim() || env.CODEX_HOME?.trim()
+    || path.join(userHome || os.homedir(), ".codex");
+}
+
 /**
  * Where Codex CLI stores per-session JSONL files.
  *
@@ -93,20 +94,20 @@ function mergeCodexSessionRecords(existing, incoming) {
  * @returns {string}
  */
 function codexSessionsRoot({ env = process.env } = {}) {
-  const home = env.CODEX_HOME || env.HOME || env.USERPROFILE || os.homedir();
-  return path.join(home, ".codex", "sessions");
+  return env.CLAWD_CODEX_SESSION_DIR?.trim() || env.CODEX_SESSION_DIR?.trim()
+    || path.join(codexHome(env), "sessions");
 }
 
 function codexSessionIndexPath({ env = process.env } = {}) {
-  const explicit = env.CLAWD_CODEX_SESSION_INDEX_PATH || env.CODEX_SESSION_INDEX_PATH;
-  if (explicit && String(explicit).trim()) return String(explicit).trim();
-  return path.join(path.dirname(codexSessionsRoot({ env })), "session_index.jsonl");
+  const explicit = env.CLAWD_CODEX_SESSION_INDEX_PATH?.trim() || env.CODEX_SESSION_INDEX_PATH?.trim();
+  if (explicit) return explicit;
+  return path.join(codexHome(env), "session_index.jsonl");
 }
 
 function codexModelsCachePath({ env = process.env } = {}) {
-  const explicit = env.CLAWD_CODEX_MODELS_CACHE_PATH || env.CODEX_MODELS_CACHE_PATH;
-  if (explicit && String(explicit).trim()) return String(explicit).trim();
-  return path.join(path.dirname(codexSessionsRoot({ env })), "models_cache.json");
+  const explicit = env.CLAWD_CODEX_MODELS_CACHE_PATH?.trim() || env.CODEX_MODELS_CACHE_PATH?.trim();
+  if (explicit) return explicit;
+  return path.join(codexHome(env), "models_cache.json");
 }
 
 /**
@@ -142,13 +143,13 @@ function codexModelsCachePath({ env = process.env } = {}) {
  * @returns {Array<{id: string, lastModified: number, createdAt: number, clientUpdatedAt?: number, cwd?: string, name?: string, summary?: string, model?: string, modelSupport?: "supported"|"unsupported"|"unknown", modelSupported?: boolean}>}
  */
 function listCodexSessions({ cwd, limit = 100, env = process.env } = {}) {
-  const root = codexSessionsRoot({ env });
-  const index = readSessionIndex({ env });
-  const availableModels = readAvailableCodexModels({ env });
   const safeLimit = Number.isFinite(Number(limit))
     ? Math.max(0, Math.floor(Number(limit)))
     : 100;
   if (safeLimit === 0) return [];
+  const root = codexSessionsRoot({ env });
+  const index = readSessionIndex({ env });
+  const availableModels = readAvailableCodexModels({ env });
   let files;
   try {
     files = collectJsonlFiles(root, /* maxDepth */ 4);
@@ -157,22 +158,20 @@ function listCodexSessions({ cwd, limit = 100, env = process.env } = {}) {
     throw error;
   }
 
-  const candidates = [];
-  for (const fullPath of files) {
-    let stat;
-    try { stat = fs.statSync(fullPath); } catch { continue; }
+  // A dated rollout carries its creation time in the filename. Only consult
+  // file metadata when ranking actually depends on it, or before reading it.
+  const candidates = files.map((fullPath) => {
     const basename = path.basename(fullPath);
     const fallbackId = extractUuidFromBasename(basename);
-    candidates.push({
-      fullPath,
-      stat,
-      basename,
-      fallbackId,
-      canonicalId: fallbackId,
-      indexed: index.get(fallbackId) || null,
-      identity: null,
-      createdAt: sessionCreatedAt(fullPath, stat),
-    });
+    return { fullPath, basename, fallbackId, canonicalId: fallbackId,
+      indexed: index.get(fallbackId) || null, identity: null,
+      createdAt: parseRolloutTimestamp(basename), stat: undefined };
+  });
+  function loadStat(candidate) {
+    if (candidate.stat === undefined) {
+      try { candidate.stat = fs.statSync(candidate.fullPath); } catch { candidate.stat = null; }
+    }
+    return candidate.stat;
   }
 
   // Most rollout filenames end in the canonical session id, so index matching
@@ -188,6 +187,12 @@ function listCodexSessions({ cwd, limit = 100, env = process.env } = {}) {
       .filter(([id, entry]) => entry?.name && !matchedNamedIds.has(id))
       .map(([id]) => id),
   );
+  for (const candidate of candidates) {
+    if (unmatchedNamedIds.size || candidate.indexed?.name || !candidate.createdAt) {
+      const stat = loadStat(candidate);
+      if (!candidate.createdAt && stat) candidate.createdAt = sessionCreatedAt(candidate.fullPath, stat);
+    }
+  }
   if (unmatchedNamedIds.size > 0) {
     const indexUpdatedAt = [...unmatchedNamedIds]
       .map((id) => Number(index.get(id)?.updatedAt) || 0)
@@ -195,6 +200,7 @@ function listCodexSessions({ cwd, limit = 100, env = process.env } = {}) {
       .sort((a, b) => b - a)
       .slice(0, SESSION_IDENTITY_SCAN_MAX_CANDIDATES);
     const identityCandidates = candidates
+      .filter((candidate) => candidate.stat)
       .map((candidate) => {
         const candidateTime = Number(candidate.stat?.mtimeMs) || candidate.createdAt || 0;
         const indexDistance = indexUpdatedAt.reduce(
@@ -229,18 +235,19 @@ function listCodexSessions({ cwd, limit = 100, env = process.env } = {}) {
     const namedDelta = Number(Boolean(b.indexed?.name)) - Number(Boolean(a.indexed?.name));
     if (namedDelta !== 0) return namedDelta;
     if (a.indexed?.name && b.indexed?.name) {
-      const modifiedDelta = (b.stat.mtimeMs || 0) - (a.stat.mtimeMs || 0);
+      const modifiedDelta = (loadStat(b)?.mtimeMs || 0) - (loadStat(a)?.mtimeMs || 0);
       if (modifiedDelta !== 0) return modifiedDelta;
       const clientDelta = (b.indexed.updatedAt || 0) - (a.indexed.updatedAt || 0);
       if (clientDelta !== 0) return clientDelta;
     }
     const createdDelta = (b.createdAt || 0) - (a.createdAt || 0);
     if (createdDelta !== 0) return createdDelta;
-    return (b.stat.mtimeMs || 0) - (a.stat.mtimeMs || 0);
+    return (loadStat(b)?.mtimeMs || 0) - (loadStat(a)?.mtimeMs || 0);
   });
 
   const resultsById = new Map();
   for (const candidate of candidates) {
+    if (!loadStat(candidate)) continue;
     const {
       fullPath,
       stat,

@@ -1,10 +1,4 @@
-/**
- * [Input] Appearance persistence adapter source.
- * [Output] Static Node coverage that keeps manifest listing behind an explicit force-refreshable cache with synchronous cached reads,
- *          persists direct uploaded-video appearances, and persists built-in/custom per-family WAV cue configuration.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

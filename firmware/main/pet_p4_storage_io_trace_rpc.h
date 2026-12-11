@@ -1,7 +1,10 @@
 #pragma once
 #include "pet_p4_storage_io_trace.h"
+#ifndef PET_P4_HIL_PROBES
+#define PET_P4_HIL_PROBES 1
+#endif
 typedef void (*pet_storage_io_send_fn)(const char*,void*);
-#if PET_P4_STORAGE_IO_TRACE_ENABLE
+#if PET_P4_STORAGE_IO_TRACE_ENABLE && PET_P4_HIL_PROBES
 bool pet_storage_io_rpc_handle(const char *line,pet_storage_io_send_fn send,void *context);
 #else
 static inline bool pet_storage_io_rpc_handle(const char *s,pet_storage_io_send_fn f,void *c){(void)s;(void)f;(void)c;return false;}

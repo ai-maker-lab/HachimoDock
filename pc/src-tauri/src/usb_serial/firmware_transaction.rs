@@ -1,10 +1,4 @@
-/*
- * [Input] ESP-IDF application images plus post-reboot P4 diagnostics.
- * [Output] Firmware image metadata/preflight, capability-sized adaptive Base64
- *          wire chunks, OTA limits/errors, and validated reboot results.
- * [Pos] Pure firmware transaction contract beneath usb_serial.rs.
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 use serde::Serialize;
 use serde_json::Value;
@@ -27,6 +21,7 @@ pub(super) const P4_FIRMWARE_IDLE_CLOCK_BUG_SCHEMA: u32 = 5;
 pub(super) const P4_FIRMWARE_CORRUPTION_RETRIES_BEFORE_FALLBACK: usize = 3;
 pub(super) const P4_FIRMWARE_RECOVERY_SUCCESS_STREAK: usize = 32;
 pub(super) const P4_FIRMWARE_MAX_IMAGE_SIZE: usize = 0x300000;
+#[allow(dead_code)]
 pub(super) const P4_FIRMWARE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 // Leave room for a slow flash write or delayed USB delivery. Healthy chunks
 // still advance as soon as their acknowledgement arrives.
@@ -52,6 +47,7 @@ pub struct FirmwareUpdateResult {
     pub connection_id: String,
     pub image_state: String,
     pub pending_reboot: bool,
+    pub font_sync_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

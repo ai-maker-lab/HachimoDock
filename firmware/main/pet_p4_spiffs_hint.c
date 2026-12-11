@@ -107,7 +107,7 @@ static s32_t catalog_hint_visitor(spiffs *fs, spiffs_obj_id id, spiffs_block_ix 
 
     uint32_t hash;
     uint8_t length;
-    if (memcmp(header.name, "/p4", 3) == 0 && key(header.name, &hash, &length)) {
+    if (key(header.name, &hash, &length)) {
         portENTER_CRITICAL(&hint_mux);
         remember_hint((hint_t){.fs=fs, .hash=hash, .length=length, .valid=1,
             .block=block, .entry=(uint16_t)entry});
@@ -117,9 +117,8 @@ static s32_t catalog_hint_visitor(spiffs *fs, spiffs_obj_id id, spiffs_block_ix 
 }
 
 static void prime_catalog_hints(spiffs *fs, const u8_t *name, uint8_t length) {
-    static const char first_catalog[] = "/p4-miniapps-0.json";
-    if (!fs || length != sizeof(first_catalog) - 1 || memcmp(name, first_catalog, sizeof(first_catalog)))
-        return;
+    (void)name;
+    if (!fs || !length) return;
 
     portENTER_CRITICAL(&hint_mux);
     bool prime = !catalog_hints_attempted;

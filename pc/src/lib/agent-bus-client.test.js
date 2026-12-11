@@ -1,9 +1,4 @@
-/**
- * [Input] Mock local Agent Bus HTTP responses.
- * [Output] Contract coverage for status normalization and cursor request encoding.
- * [Pos] Test node for the Agent Bus transport client.
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

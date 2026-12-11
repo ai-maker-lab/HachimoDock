@@ -515,7 +515,12 @@ typedef struct {
   unsigned subscription_count;
   bool was_connected; /* Only the MQTT event task writes this while running. */
 } mqtt_session_t;
-static mqtt_session_t mqtt[LANE_COUNT];
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#elif !defined(EXT_RAM_BSS_ATTR)
+#define EXT_RAM_BSS_ATTR
+#endif
+static EXT_RAM_BSS_ATTR mqtt_session_t mqtt[LANE_COUNT];
 /* The registration cookie distinguishes reconnecting clients even within one
  * lease or if the allocator recycles the SDK handle. Retire before stop/destroy. */
 static uintptr_t next_cookie[LANE_COUNT];

@@ -1,14 +1,4 @@
-/**
- * [Input] usb_serial execution, transaction waiters, and widget policy.
- * [Output] Static regression coverage that widget install cannot report success
- *          when the board never acknowledges begin/chunk/commit, with per-file
- *          integrity checks, exact ACK identity, bounded retry, and serialized
- *          widget/appearance asset OTA before entering board staging, including
- *          host cancellation and board-side appearance staging cleanup,
- *          while board asset commit triggers a one-shot welcome replay and
- *          agent state forwarding keeps USB as primary with SSH fallback.
- * [Pos] test node in pc/src
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

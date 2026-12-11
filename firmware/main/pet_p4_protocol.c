@@ -1,21 +1,7 @@
 #include "pet_component_network_device.h"
 #include "pet_component_usb_tunnel.h"
-/*
- * [Input] JSON-line control/state envelopes from USB-UART and native USB.
- * [Output] validated runtime updates, ACK/NACK responses, persisted input
- *          configuration snapshots, transfer routing, deterministic appearance
- *          pack discovery/reactivation across both flash slots, compatible
- *          v3/v4 component capabilities with bounded sprite limits, restart-safe
- *          slot cleanup, idle-transfer recovery and legacy-pack migration, 60-second per-session
- *          terminal conversation visibility across active-queue refreshes,
- *          stable first-seen card ordering, selected-card lifecycle authority for
- *          appearance playback, and exact retained-card selection preservation
- *          after host refreshes; queue resets preserve physical voice-hold feedback;
- *          DSH R5 approval pending state with fail-closed expiry and one-decision
- *          idempotency; actual chip revision for safe firmware selection.
- * [Pos] shared ESP32-P4 protocol dispatcher.
- * [Sync] If this file changes, update firmware/protocol.md and .folder.md.
- */
+#include "pet_component_vault.h"
+
 
 #include "pet_p4_protocol.h"
 #include "pet_p4_usb_native.h"
@@ -2551,6 +2537,62 @@ size_t pet_p4_consume_raw_asset_bytes_scoped(pet_p4_runtime_state_t *state,
 }
 
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define PET_P4_BUBBLE_COLD_SIZE __attribute__((optimize("Oz"), noinline))
+#else
+#define PET_P4_BUBBLE_COLD_SIZE
+#endif
+
+static _Atomic uint8_t g_bubble_opacity = PET_P4_BUBBLE_OPACITY_DEFAULT;
+
+uint8_t pet_p4_bubble_opacity_get(void) {
+  uint8_t value = atomic_load_explicit(&g_bubble_opacity, memory_order_acquire);
+  if (value < PET_P4_BUBBLE_OPACITY_MIN || value > PET_P4_BUBBLE_OPACITY_MAX) {
+    return PET_P4_BUBBLE_OPACITY_DEFAULT;
+  }
+  return value;
+}
+
+PET_P4_BUBBLE_COLD_SIZE
+uint8_t pet_p4_bubble_opacity_load(void) {
+  uint8_t value = PET_P4_BUBBLE_OPACITY_DEFAULT;
+#ifdef ESP_PLATFORM
+  nvs_handle_t nvs;
+  if (nvs_open("pet_ui", NVS_READONLY, &nvs) == ESP_OK) {
+    uint8_t stored = PET_P4_BUBBLE_OPACITY_DEFAULT;
+    if (nvs_get_u8(nvs, "bub_op", &stored) == ESP_OK
+        && stored >= PET_P4_BUBBLE_OPACITY_MIN
+        && stored <= PET_P4_BUBBLE_OPACITY_MAX) {
+      value = stored;
+    }
+    nvs_close(nvs);
+  }
+#endif
+  atomic_store_explicit(&g_bubble_opacity, value, memory_order_release);
+  return value;
+}
+
+PET_P4_BUBBLE_COLD_SIZE
+bool pet_p4_bubble_opacity_set(pet_p4_runtime_state_t *state, uint8_t opacity) {
+  if (opacity < PET_P4_BUBBLE_OPACITY_MIN || opacity > PET_P4_BUBBLE_OPACITY_MAX) {
+    return false;
+  }
+#ifdef ESP_PLATFORM
+  nvs_handle_t nvs;
+  if (nvs_open("pet_ui", NVS_READWRITE, &nvs) != ESP_OK) return false;
+  esp_err_t err = nvs_set_u8(nvs, "bub_op", opacity);
+  if (err == ESP_OK) err = nvs_commit(nvs);
+  nvs_close(nvs);
+  if (err != ESP_OK) return false;
+#endif
+  atomic_store_explicit(&g_bubble_opacity, opacity, memory_order_release);
+  if (state) {
+    state->bubble_opacity = opacity;
+    state->last_update_ms += 1ULL;
+  }
+  return true;
+}
+
 void pet_p4_state_init(pet_p4_runtime_state_t *state, const char *board_device_id) {
   if (!state) return;
   memset(state, 0, sizeof(*state));
@@ -2562,6 +2604,7 @@ void pet_p4_state_init(pet_p4_runtime_state_t *state, const char *board_device_i
   copy_text(state->current_speech, sizeof(state->current_speech), "休息中");
   copy_text(state->current_status, sizeof(state->current_status), "idle");
   copy_text(state->screen_page, sizeof(state->screen_page), "main");
+  state->bubble_opacity = pet_p4_bubble_opacity_load();
   pet_p4_stats_init(&state->stats);
   pet_p4_asset_catalog_init(&state->asset_catalog);
 }
@@ -3267,6 +3310,7 @@ __attribute__((optimize("Oz"))) void pet_p4_add_component_capabilities(cJSON *ca
   cJSON_AddBoolToObject(capabilities, "widgetInventory", true);
   pet_p4_add_bundle_capabilities(capabilities);
   cJSON_AddStringToObject(capabilities, "widgetCredentialStore", HACHI_CREDENTIALS_PROFILE);
+  cJSON_AddStringToObject(capabilities, "widgetWasmConfig", "p4-wasm-config-v1");
 #if PET_COMPONENT_NETWORK_ENABLED
   cJSON_AddStringToObject(capabilities, "widgetLocalCredentials", "component-credentials-local-v1");
 #endif
@@ -3587,6 +3631,7 @@ __attribute__((optimize("Oz"))) void pet_p4_add_component_capabilities(cJSON *ca
     cJSON_AddBoolToObject(capabilities, "wifiStatus", true);
     cJSON_AddStringToObject(capabilities, "widgetWifiData", PET_WIFI_DATA_CAPABILITY);
     cJSON_AddStringToObject(capabilities, "widgetWifiAudio", "p4-wifi-audio-v1");
+    cJSON_AddStringToObject(capabilities, "widgetWifiAudioHls", "p4-wifi-audio-hls-v1");
   }
 #endif
 #if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
@@ -3651,6 +3696,9 @@ __attribute__((optimize("Oz"))) void pet_p4_send_hello_for_board(const char *boa
 #endif
   cJSON_AddBoolToObject(capabilities, "nativeUsb", true);
   cJSON_AddStringToObject(capabilities, "nativeUsbHid", "p4-hid-keyboard-v1");
+  cJSON_AddStringToObject(capabilities, "nativeUsbHidChords", "hid-usage-v1");
+  cJSON_AddStringToObject(capabilities, "bubbleOpacity", "p4-bubble-opacity-v1");
+  cJSON_AddNumberToObject(capabilities, "bubbleOpacityValue", pet_p4_bubble_opacity_get());
 #if PET_P4_SYSTEM_WIFI && CONFIG_BT_NIMBLE_ENABLED
   if (pet_p4_is_wifi6_hardware() && pet_ble_shortcut_available() > 0)
 {
@@ -3732,7 +3780,7 @@ __attribute__((optimize("Oz"))) void pet_p4_send_hello_for_board(const char *boa
   cJSON_AddBoolToObject(capabilities, "firmwareOta", true);
   cJSON_AddStringToObject(firmware_update, "transport", "usb-jsonl-ota-v1");
   cJSON_AddNumberToObject(firmware_update, "slots", 2);
-  cJSON_AddNumberToObject(firmware_update, "maxImageBytes", 0x280000);
+  cJSON_AddNumberToObject(firmware_update, "maxImageBytes", pet_p4_ota_max_image_bytes());
   cJSON_AddNumberToObject(firmware_update, "chunkBytes", 4 * 1024);
   cJSON_AddStringToObject(firmware_update, "checksum", "sha256");
   cJSON_AddStringToObject(firmware_update, "projectName", "pet_manager_p4_runtime");
@@ -4494,13 +4542,6 @@ bool pet_p4_handle_line_with_reply(
     send_protocol_ack(send_line,ctx,"",NULL,false,"invalid_json","device JSON text is invalid or exceeds the container depth limit");
     return false;
   }
-  pet_app_host_transport(send_line,ctx,state->board_device_id);
-#if PET_P4_HAS_BLE
-  bool ble_request = pet_p4_ble_is_transport(send_line);
-#else
-  bool ble_request = false;
-#endif
-  if (!ble_request) pet_p4_media_transport(send_line,ctx);
   root = cJSON_ParseWithOpts(line, NULL, true);
   if (!cJSON_IsObject(root)) {
     send_protocol_ack(send_line, ctx, "", NULL, false, "invalid_json", "message must be a JSON object");
@@ -4522,9 +4563,14 @@ bool pet_p4_handle_line_with_reply(
     cJSON_Delete(root);
     return false;
   }
+#if PET_P4_HAS_BLE
+  bool ble_request = pet_p4_ble_is_transport(send_line);
+#else
+  bool ble_request = false;
+#endif
   if (ble_request && (!strncmp(topic, "firmware/", 9) || !strcmp(topic, "lan/trust")
       || !strncmp(topic, "media/", 6) || !strcmp(topic, "asset/raw-chunk")
-      || !strncmp(topic, "asset/audio-", 12))) {
+      || !strncmp(topic, "asset/audio-", 12) || !strcmp(topic, "debug/identity"))) {
     send_protocol_ack(send_line, ctx, topic, payload, false, "unsupported_over_ble", "USB required");
     cJSON_Delete(root);
     return false;
@@ -4536,6 +4582,12 @@ bool pet_p4_handle_line_with_reply(
     cJSON_Delete(root);
     return false;
   }
+  if (!ble_request
+#if PET_P4_HAS_BLE
+      || !state->lan_client_connected
+#endif
+  ) pet_app_host_transport(send_line,ctx,state->board_device_id);
+  if (!ble_request) pet_p4_media_transport(send_line,ctx);
   if (!strncmp(topic, "state/", 6) || !strcmp(topic, "speech/text")
       || !strcmp(topic, "session/current") || !strcmp(topic, "ui/conversation")
       || !strcmp(topic, "audio/play_subtitle")) {
@@ -4849,7 +4901,7 @@ bool pet_p4_handle_line_with_reply(
       cJSON_Delete(root);
       return false;
     }
-    static uint8_t decoded[PET_P4_AUDIO_STREAM_CHUNK_MAX];
+    static EXT_RAM_BSS_ATTR uint8_t decoded[PET_P4_AUDIO_STREAM_CHUNK_MAX];
     size_t decoded_len = 0;
     if (mbedtls_base64_decode(decoded, sizeof(decoded), &decoded_len,
                               (const unsigned char *) data, data_len) != 0
@@ -4894,6 +4946,25 @@ bool pet_p4_handle_line_with_reply(
     }
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
 #endif
+  } else if (strcmp(topic, "ui/bubble-opacity") == 0) {
+    const cJSON *op = cJSON_GetObjectItemCaseSensitive(payload, "opacity");
+    bool valid = cJSON_IsNumber(op) && isfinite(op->valuedouble)
+      && op->valuedouble >= PET_P4_BUBBLE_OPACITY_MIN
+      && op->valuedouble <= PET_P4_BUBBLE_OPACITY_MAX
+      && op->valuedouble == (double)(int)op->valuedouble;
+    if (!valid) {
+      send_protocol_ack(send_line, ctx, topic, payload, false,
+                        "invalid_bubble_opacity", "opacity must be an integer between 40 and 100");
+      cJSON_Delete(root);
+      return false;
+    }
+    if (!pet_p4_bubble_opacity_set(state, (uint8_t)(int)op->valuedouble)) {
+      send_protocol_ack(send_line, ctx, topic, payload, false,
+                        "persist_failed", "could not persist bubble opacity");
+      cJSON_Delete(root);
+      return false;
+    }
+    send_protocol_ack_if_requested(send_line, ctx, topic, payload);
   } else if (strcmp(topic, "ui/conversation") == 0) {
     bool phase_changed = strcmp(state->conversation_state, json_string(payload, "state")) != 0;
     bool accepted = pet_p4_conversation_update(state, json_string(payload, "sessionId"),
@@ -4960,6 +5031,58 @@ bool pet_p4_handle_line_with_reply(
       send_topic_payload(send_line, ctx, setting ? "component/credential-result" : "component/network-status", result);
     }
 #endif
+  } else if ((!strcmp(topic, "component/config-set") ||
+              !strcmp(topic, "component/config-get")) &&
+             !ble_request && pet_p4_lan_trust_wired(send_line, ctx)) {
+    bool setting = !strcmp(topic, "component/config-set");
+    const char *widget_id = json_string(payload, "widgetId");
+    const char *request = json_string(payload, "requestId");
+    const cJSON *slots = cJSON_GetObjectItemCaseSensitive(payload, "slots");
+    bool ok = widget_id && widget_id[0] && strlen(widget_id) < 48 && cJSON_IsArray(slots);
+    cJSON *result = cJSON_CreateObject();
+    cJSON *out_slots = setting ? NULL : cJSON_CreateObject();
+    if (result && (setting || out_slots)) {
+      if (request && request[0]) cJSON_AddStringToObject(result, "requestId", request);
+      cJSON_AddStringToObject(result, "widgetId", widget_id ? widget_id : "");
+      if (ok) {
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, slots) {
+          if (setting) {
+            const cJSON *slot_j = cJSON_GetObjectItemCaseSensitive(item, "slot");
+            const cJSON *val_j = cJSON_GetObjectItemCaseSensitive(item, "value");
+            int slot = cJSON_IsNumber(slot_j) ? slot_j->valueint : -1;
+            if (slot < 0 || slot >= PET_VAULT_SLOTS) { ok = false; break; }
+            if (cJSON_IsNull(val_j) || (cJSON_IsString(val_j) && !val_j->valuestring[0])) {
+              if (pet_component_vault_erase(widget_id, slot) != 0) { ok = false; break; }
+            } else if (cJSON_IsString(val_j)) {
+              size_t len = strlen(val_j->valuestring);
+              if (len > PET_VAULT_BYTES ||
+                  pet_component_vault_write(widget_id, slot, val_j->valuestring, len) != 0) {
+                ok = false; break;
+              }
+            } else { ok = false; break; }
+          } else {
+            int slot = cJSON_IsNumber(item) ? item->valueint : -1;
+            if (slot < 0 || slot >= PET_VAULT_SLOTS) { ok = false; break; }
+            char buf[PET_VAULT_BYTES + 1];
+            int n = pet_component_vault_read(widget_id, slot, buf, PET_VAULT_BYTES);
+            if (n > 0 && !memchr(buf, 0, (size_t)n)) {
+              buf[n] = '\0';
+              char key[4] = {(char)('0' + slot), '\0'};
+              cJSON_AddStringToObject(out_slots, key, buf);
+            } else if (n != PET_VAULT_MISSING && n != 0) {
+              ok = false; break;
+            }
+          }
+        }
+      }
+      cJSON_AddBoolToObject(result, "ok", ok);
+      if (!setting) cJSON_AddItemToObject(result, "slots", out_slots);
+      send_topic_payload(send_line, ctx, setting ? "component/config-result" : "component/config-state", result);
+    } else {
+      cJSON_Delete(out_slots);
+      cJSON_Delete(result);
+    }
 #if PET_P4_SYSTEM_WIFI
   } else if (strcmp(topic, "keyboard/config") == 0) {
     cJSON *reply;

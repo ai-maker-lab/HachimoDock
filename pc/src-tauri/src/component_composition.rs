@@ -192,14 +192,21 @@ fn name(s: &str, n: usize) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
-fn scalar(v: &Value, kind: &str) -> bool {
+fn runtime_var_quota(r: &Value) -> (usize, usize) {
+    match r["quota"].as_str() {
+        Some("p4-quota-v3") => (32, 127),
+        Some("p4-quota-v2") => (16, 63),
+        _ => (8, 63),
+    }
+}
+fn scalar(v: &Value, kind: &str, max_string_bytes: usize) -> bool {
     match kind {
         "int" => v
             .as_i64()
             .is_some_and(|n| (-1_000_000_000..=1_000_000_000).contains(&n)),
         "string" => v
             .as_str()
-            .is_some_and(|s| s.len() <= 63 && !s.chars().any(char::is_control)),
+            .is_some_and(|s| s.len() <= max_string_bytes && !s.chars().any(char::is_control)),
         _ => false,
     }
 }
@@ -279,9 +286,10 @@ pub fn validate(d: &Declaration, r: &Value) -> Result<(), String> {
     {
         return Err("持久异步流程需要显式使用组合 v3".into());
     }
+    let (max_vars, max_string_bytes) = runtime_var_quota(r);
     let vars = r["vars"]
         .as_object()
-        .filter(|v| !v.is_empty() && v.len() <= 8)
+        .filter(|v| !v.is_empty() && v.len() <= max_vars)
         .ok_or_else(bad)?;
     if p.sources.is_empty()
         || p.sources.len() > if v2 { 8 } else { 4 }
@@ -454,6 +462,7 @@ pub fn validate(d: &Declaration, r: &Value) -> Result<(), String> {
             || !scalar(
                 &b.fallback,
                 vars.get(key).and_then(|v| v["type"].as_str()).unwrap_or(""),
+                max_string_bytes,
             )
             || !within_limits(r, key, &b.fallback)
         {
@@ -765,7 +774,8 @@ pub(crate) fn project_binding(runtime: &Value, key: &str, raw: &Value) -> Option
     } else {
         raw.clone()
     };
-    (scalar(&value, kind) && within_limits(runtime, key, &value)).then_some(value)
+    let (_, max_string_bytes) = runtime_var_quota(runtime);
+    (scalar(&value, kind, max_string_bytes) && within_limits(runtime, key, &value)).then_some(value)
 }
 fn within_limits(r: &Value, key: &str, value: &Value) -> bool {
     match r["limits"].get(key) {

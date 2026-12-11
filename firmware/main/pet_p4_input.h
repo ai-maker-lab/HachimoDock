@@ -1,10 +1,4 @@
-/*
- * [Input] Physical-input runtime lifecycle and desktop input-config commands.
- * [Output] Version-10 P4 input configuration API with editable joystick navigation
- *          plus a coherent bounded-try joystick ADC diagnostic snapshot.
- * [Pos] Public interface for the ESP32-P4 input runtime.
- * [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
- */
+
 
 #pragma once
 

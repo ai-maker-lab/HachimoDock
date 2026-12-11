@@ -1,14 +1,4 @@
-/*
- * [Input] Doubao Seed TTS 2.0 credentials (API key, resource id), a speaker id, optional speech-rate
- *         hint, and UTF-8 text sentences.
- * [Output] Streaming 16 kHz mono PCM through the Volcengine v3 bidirectional WebSocket protocol
- *          or HTTP unidirectional streaming for catalog-marked Context voices,
- *          (binary frames: 4-byte header, event, session id, payload), with connection reuse across
- *          sentences and a clean reset on provider errors.
- * [Pos] Tauri-side text-to-speech client for realtime persona chat and 人设与声音 preview.
- * [Sync] If the wire protocol or config surface changes, update `ref/.folder.md` and
- *        `pc/docs/realtime-chat.md`.
- */
+
 
 use crate::model_issue::{self, TTS};
 
@@ -132,6 +122,7 @@ impl DoubaoTtsConfig {
 #[derive(Debug, Default)]
 struct Frame {
     msg_type: u8,
+    #[allow(dead_code)]
     flag: u8,
     event: i32,
     session_id: String,

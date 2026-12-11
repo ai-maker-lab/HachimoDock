@@ -1,10 +1,4 @@
-/**
- * [Input] image-processing layout helpers for avatar reference frames.
- * [Output] Node regression coverage for 4:3 black-canvas compositing geometry, alpha normalization,
- *          Ark cloud-edit integration/fallback, and Ark minimum size.
- * [Pos] test node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

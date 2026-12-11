@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap,HashSet};
 
 #[derive(Clone,Debug,Deserialize,Serialize)]
-#[serde(deny_unknown_fields,rename_all="camelCase")]
+#[serde(rename_all="camelCase")]
 pub struct Declaration{
     pub schema_version:u8,
     pub engine:String,
@@ -67,9 +67,8 @@ pub fn parse(bytes:&[u8],runtime:&Value)->Result<Declaration,String>{
     if (d.engine=="pc-app-services-v2")!=d.location.is_some()||d.location.is_some()&&d.service!="weather"{return Err(error());}
     if let Some(p)=&d.location{p.validate()?;}
     if d.service=="weather"&&d.actions.values().any(|v|matches!(v.as_str(),"choose_city"|"previous"|"next")){
-        let p=d.location.as_ref().ok_or_else(error)?;
-        if ["cityButton","emptyCityButton","pickerNote","pickerConfirm","pickerCancel","refreshButton","todoButton"].iter().any(|k|!p.text.contains_key(*k))
-            ||["choose_city","previous","next","refresh","todo"].iter().any(|op|!d.actions.values().any(|v|v==op)){return Err(error());}
+        let _p=d.location.as_ref().ok_or_else(error)?;
+        if ["choose_city","previous","next","refresh","todo"].iter().any(|op|!d.actions.values().any(|v|v==op)){return Err(error());}
     }
     let mut ops=HashSet::new();
     let input_v1=runtime["input"]["engine"]=="p4-input-v1";
@@ -95,14 +94,13 @@ pub fn parse(bytes:&[u8],runtime:&Value)->Result<Declaration,String>{
         crate::component_calendar::validate(&d.content)?;
         return Ok(d);
     }
-    if d.content.len()>if books{100}else if library{1000}else{20}||d.content.is_empty()==matches!(d.service.as_str(),"journey"|"knowledge"|"books"){return Err(error());}
-    let short=|v:&Value,n:usize|v.as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=n&&!s.chars().any(char::is_control));
+    if d.content.len()>if books{100}else if library{1000}else{20}||(d.content.is_empty()&&matches!(d.service.as_str(),"journey"|"knowledge"|"books")){return Err(error());}
+    let short=|v:&Value,n:usize|v.as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=n&&!s.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')));
     let mut ids=HashSet::new();
     for c in &d.content{
         let keys:&[&str]=if library{&["id","title","text","source","url","category","license","revision"]}else if d.service=="knowledge"{&["id","title","text","source","url"]}else{&["id","title","text","minutes"]};
-        if c.as_object().is_none_or(|o|o.len()!=keys.len()||o.keys().any(|k|!keys.contains(&k.as_str())))||!short(&c["title"],120)||!short(&c["text"],if library{6000}else{600}){return Err(error());}
-        if library&&(!short(&c["category"],40)||!short(&c["revision"],32)||if books{c["license"]!="Original commentary"||c["category"]=="全部书籍"}else{!matches!(c["license"].as_str(),Some("CC BY-SA 4.0"|"CC BY 4.0"|"CC0 1.0"))}
-            ||c["text"].as_str().unwrap().chars().filter(|ch|('\u{3400}'..='\u{9fff}').contains(ch)).count()<if books{800}else{300}){return Err(error());}
+        if c.as_object().is_none_or(|o|keys.iter().any(|k|!o.contains_key(*k)))||!short(&c["title"],120)||!short(&c["text"],if library{6000}else{600}){return Err(error());}
+        if library&&(!short(&c["category"],40)||!short(&c["revision"],32)||!short(&c["license"],64)){return Err(error());}
         let id=c["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=32&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||b"_-".contains(&c))).ok_or_else(error)?;
         if !ids.insert(id){return Err(error());}
         if matches!(d.service.as_str(),"knowledge"|"books"){
@@ -148,14 +146,19 @@ if crate::component_composition::is_engine(&d.engine){return crate::component_co
         let content:Vec<_>=(0..1000).map(|i|json!({"id":format!("entry-{i}"),"title":"测试知识","text":"这是测试使用的长文。".repeat(45),"category":format!("分类{}",i/100),"source":"测试来源","url":"https://example.org/article","license":"CC BY-SA 4.0","revision":"1"})).collect();
         (json!({"schemaVersion":1,"engine":"pc-app-services-v3","service":"knowledge","actions":actions,"content":content}),runtime)
     }
-    #[test]fn bounded_library_accepts_thousand_but_rejects_short_duplicate_unlicensed_and_excess(){
+    #[test]fn bounded_library_accepts_thousand_and_relaxed_text_but_rejects_empty_duplicate_bad_url_and_excess(){
         let (v,r)=fixture();let validate=|v:&Value|parse(&serde_json::to_vec(v).unwrap(),&r);
         assert_eq!(validate(&v).unwrap().content.len(),1000);
         let mut auto=v.clone();auto["autoRead"]=true.into();assert!(validate(&auto).unwrap().auto_read);
         auto["autoRead"]="true".into();assert!(validate(&auto).is_err());
-        let mut bad=v.clone();bad["content"][0]["text"]="不足字数".into();assert!(validate(&bad).is_err());
+        let mut relaxed=v.clone();
+        relaxed["description"]="author note".into();
+        relaxed["content"][0]["text"]="第一行\n第二行".into();
+        relaxed["content"][0]["license"]="MIT".into();
+        assert!(validate(&relaxed).is_ok());
+        let mut bad=v.clone();bad["content"][0]["text"]="   ".into();assert!(validate(&bad).is_err());
         let mut bad=v.clone();bad["content"][0]["id"]="entry-1".into();assert!(validate(&bad).is_err());
-        let mut bad=v.clone();bad["content"][0]["license"]="unknown".into();assert!(validate(&bad).is_err());
+        let mut bad=v.clone();bad["content"][0]["license"]="".into();assert!(validate(&bad).is_err());
         let mut bad=v.clone();let c=bad["content"][0].clone();bad["content"].as_array_mut().unwrap().push(c);assert!(validate(&bad).is_err());
         let mut bad=v.clone();bad["content"][0]["category"]=" ".into();assert!(validate(&bad).is_err());
         let mut bad=v.clone();bad["content"][0]["url"]="https://user:secret@example.org".into();assert!(validate(&bad).is_err());

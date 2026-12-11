@@ -1,10 +1,5 @@
 import { secretInputProps } from "../lib/secret-input.js";
-/**
- * [Input] Existing Devin cloud configuration commands and local Agent detection.
- * [Output] A Devin configuration entry and dialog for credentials and cloud session sync.
- * [Pos] Agent interaction, on the Devin row.
- * [Sync] Keep pc/src/dashboard/.folder.md current.
- */
+
 
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";

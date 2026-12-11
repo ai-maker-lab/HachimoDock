@@ -1,5 +1,5 @@
 #include "pet_p4_storage_io_trace_rpc.h"
-#if PET_P4_STORAGE_IO_TRACE_ENABLE
+#if PET_P4_STORAGE_IO_TRACE_ENABLE && PET_P4_HIL_PROBES
 #include "pet_p4_audio.h"
 #include "pet_p4_json_source.h"
 #include "cJSON.h"

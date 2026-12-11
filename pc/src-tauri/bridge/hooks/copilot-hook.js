@@ -80,7 +80,7 @@ function send(sessionId, cwd) {
   const data = JSON.stringify(body);
   postStateToRunningServer(
     data,
-    { timeoutMs: 100 },
+    { timeoutMs: 750 },
     () => process.exit(0)
   );
 }

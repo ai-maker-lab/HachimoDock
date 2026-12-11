@@ -1,5 +1,10 @@
 #include "pet_p4_shared_font.h"
 #include "pet_p4_shared_font_id.h"
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#elif !defined(EXT_RAM_BSS_ATTR)
+#define EXT_RAM_BSS_ATTR
+#endif
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -13,8 +18,8 @@
 #define FONT_FILE "/spiffs/bubble32-v1.fpk"
 #define COUNT 6988u
 #define BLOCKS ((COUNT+63u)/64u)
-static uint16_t map[COUNT];
-static uint32_t offsets[BLOCKS];
+static EXT_RAM_BSS_ATTR uint16_t map[COUNT];
+static EXT_RAM_BSS_ATTR uint32_t offsets[BLOCKS];
 static _Atomic(uint8_t *) glyphs;
 static const uint8_t expected_hash[32] = PET_SHARED_FONT_DIGEST;
 

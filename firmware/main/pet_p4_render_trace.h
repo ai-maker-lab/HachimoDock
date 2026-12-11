@@ -1,9 +1,4 @@
-/*
- * [Input] One renderer frame's wall-clock measurements, in microseconds.
- * [Output] Bounded numeric diagnostics and a same-frame window-peak snapshot.
- * [Pos] Renderer-only diagnostics; no allocation, I/O, device state or policy.
- * [Sync] Keep renderer instrumentation and p4_render_trace_test.py in agreement.
- */
+
 #pragma once
 
 #include <stdbool.h>

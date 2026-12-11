@@ -1,9 +1,4 @@
-/**
- * [Input] useDeviceContext for the shared appearance, ordered follow queue, verified USB/Wi-Fi status and the settled-switch result; useToast for notices.
- * [Output] Agent matrix with USB-priority follow switching, authenticated Wi-Fi appearance sync, a byte/file/ETA progress strip, cancel controls, locked appearance switching while transferring, settled success/failure toasts with a retry entry, and Devin cloud configuration.
- * [Pos] component node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -12,15 +7,11 @@ import {
   Play,
   Repeat2,
   AudioLines,
-  Braces,
   Code,
-  Ghost,
   Loader,
   Timer,
-  Terminal,
   UploadCloud,
   X,
-  Zap,
 } from "lucide-react";
 import {
   appearanceById,
@@ -49,18 +40,6 @@ import { appearanceStateLabel } from "../lib/appearance-state-label.js";
 import Button from "../shell/Button.jsx";
 import { useToast } from "../shell/ToastStack.jsx";
 import DevinConfigurationButton from "./DevinConfigurationButton.jsx";
-
-const AGENT_ICONS = {
-  "claude-code": Code,
-  "cursor-agent": Terminal,
-  codex: Terminal,
-  openclaw: Zap,
-  mimocode: Braces,
-  workbuddy: Code,
-  devin: Code,
-  "deepseek-harness": Braces,
-  kiro: Ghost,
-};
 
 function appearanceKindLabel(appearance) {
   if (appearance?.type === "codex-import") return "Codex pet";
@@ -108,6 +87,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     refreshAppearances,
     applyDesktopPet,
     retryAppearanceSwitch,
+    acknowledgeAppearanceSettled,
     rememberAgent, enableQueuedAgent, removeQueuedAgent,
     cancelAppearanceSync,
 
@@ -132,18 +112,30 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     });
   }, [refreshAppearances]);
 
+  const mountedRef = useRef(true);
+  const inlineSwitchPendingRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   // Failure toast → retry entry. The retry re-enters the same explicit switch, which
   // DeviceContext only runs while the failed device session is still current; this
   // keeps the toast open long enough for a slow link.
   const handleRetryAppearance = useCallback(async (appearanceId, appearanceName) => {
+    inlineSwitchPendingRef.current = true;
     try {
       const { notice } = await retryAppearanceSwitch(appearanceId);
+      if (!mountedRef.current) return;
+      acknowledgeAppearanceSettled?.();
       push({
         tone: "success",
         title: `已切换形象：${appearanceName || ""}`.trim(),
         message: notice || "设备已确认新形象生效",
       });
     } catch (err) {
+      if (!mountedRef.current) return;
+      acknowledgeAppearanceSettled?.();
       const msg = err?.message || String(err);
       push(describeAppearanceOutcome({
         ok: false,
@@ -152,14 +144,17 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
         tone: msg === APPEARANCE_CHANGE_USB_REQUIRED_MESSAGE ? "warning" : "error",
         retry: () => { void handleRetryAppearanceRef.current?.(appearanceId, appearanceName); },
       }));
+    } finally {
+      inlineSwitchPendingRef.current = false;
     }
-  }, [push, retryAppearanceSwitch]);
+  }, [acknowledgeAppearanceSettled, push, retryAppearanceSwitch]);
   const handleRetryAppearanceRef = useRef(handleRetryAppearance);
   handleRetryAppearanceRef.current = handleRetryAppearance;
 
   const handleConfirmAppearance = useCallback(async (appearance) => {
     if (!appearance?.id) return;
     closePicker();
+    inlineSwitchPendingRef.current = true;
     try {
       const { notice } = await applyDesktopPet(appearance, {
         initialProgress: {
@@ -168,6 +163,10 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
           indeterminate: true,
         },
       });
+      if (!mountedRef.current) return;
+      // Clear provider-level settled state now that this view reported it inline,
+      // so returning to the dashboard later never replays the same toast.
+      acknowledgeAppearanceSettled?.();
       // A switch this view started always reports its own result here, even though
       // DeviceContext also publishes it for views the user has already left.
       push({ tone: "success", title: `已切换形象：${appearance.name}`, message: notice || "设备已确认新形象生效" });
@@ -182,6 +181,8 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
         push({ tone: "warning", title: "形象传输已中断", message: "已停止本次操作。" });
         return;
       }
+      if (!mountedRef.current) return;
+      acknowledgeAppearanceSettled?.();
       push(describeAppearanceOutcome({
         ok: false,
         appearanceName: appearance.name,
@@ -189,15 +190,20 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
         tone: msg === APPEARANCE_CHANGE_USB_REQUIRED_MESSAGE ? "warning" : "error",
         retry: () => { void handleRetryAppearance(appearance.id, appearance.name); },
       }));
+    } finally {
+      inlineSwitchPendingRef.current = false;
     }
-  }, [applyDesktopPet, closePicker, handleRetryAppearance, push]);
+  }, [acknowledgeAppearanceSettled, applyDesktopPet, closePicker, handleRetryAppearance, push]);
 
   // Escalate a device-confirmed outcome from any other view (gallery, another tab) into
-  // a toast. Consumes only the newest settled entry, exactly once.
+  // a toast. Consumes only the newest settled entry, exactly once — and clears it in
+  // DeviceContext so navigating away and returning to Home never re-toasts it.
   const consumedSettledRef = useRef(0);
   useEffect(() => {
     if (!appearanceSettled?.seq || consumedSettledRef.current === appearanceSettled.seq) return;
     consumedSettledRef.current = appearanceSettled.seq;
+    acknowledgeAppearanceSettled?.(appearanceSettled.seq);
+    if (inlineSwitchPendingRef.current) return;
     if (!shouldToastSettledAppearance(appearanceSettled)) return;
     push(describeAppearanceOutcome({
       ...appearanceSettled,
@@ -205,7 +211,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
       retry: appearanceSettled.ok === true ? null
         : () => { void handleRetryAppearanceRef.current?.(appearanceSettled.appearanceId, appearanceSettled.appearanceName); },
     }));
-  }, [appearanceSettled, push]);
+  }, [acknowledgeAppearanceSettled, appearanceSettled, push]);
 
   const changeFollow = async (operation, id) => {
     try {
@@ -330,21 +336,27 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
       ) : (
         <div className="channel-matrix__rows">
           {visibleAgents.map((agent) => {
-            const Icon = AGENT_ICONS[agent.id] || Code;
             const isFollowed = enabledAgents.has(agent.id);
+            const isCurrentTarget = isFollowed && activeAgentId === agent.id;
             const isDetected = agent.detected === true;
             return (
               <article
                 key={agent.id}
-                className={`channel-row${isFollowed ? " is-active" : ""}${isDetected ? "" : " is-undetected"}`}
+                className={`channel-row${isFollowed ? " is-active" : ""}${isCurrentTarget ? " is-current-target" : ""}${isDetected ? "" : " is-undetected"}`}
                 aria-current={activeAgentId === agent.id ? "true" : undefined}
               >
                 <div className="channel-row__channel">
-                  <span className="channel-row__icon"><Icon size={16} /></span>
+                  <span className="channel-row__icon"><Code size={16} /></span>
                   <div className="channel-row__label">
                     <strong>{agent.label}</strong>
                     <span className="channel-row__status" title={agent.detail || undefined}>
-                      {isDetected ? "已检测" : "未检测到客户端或 CLI"}
+                      {isCurrentTarget
+                        ? "当前操控目标"
+                        : isFollowed
+                          ? "已在跟随队列"
+                          : isDetected
+                            ? "已检测"
+                            : "未检测到客户端或 CLI"}
                     </span>
                   </div>
                 </div>
@@ -357,8 +369,28 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
 
                 <div className="channel-row__follow">
                   {isFollowed ? (
-                    enabledAgents.size === 1 ? <span className="channel-row__follow-current">已跟随</span> :
-                    <button type="button" className="btn-secondary btn-sm" onClick={() => changeFollow(removeQueuedAgent, agent.id)}>取消跟随</button>
+                    enabledAgents.size === 1 ? (
+                      <span className="channel-row__follow-current">已跟随</span>
+                    ) : (
+                      <>
+                        {!isCurrentTarget && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm channel-row__target-button"
+                            onClick={() => changeFollow(rememberAgent, agent.id)}
+                          >
+                            设为当前
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          onClick={() => changeFollow(removeQueuedAgent, agent.id)}
+                        >
+                          取消跟随
+                        </button>
+                      </>
+                    )
                   ) : !isDetected ? (
                     <span
                       className="channel-row__unavailable"
@@ -369,7 +401,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
                   ) : (
                     <button
                       type="button"
-                      className="btn-primary btn-sm channel-row__follow-button"
+                      className="btn-secondary btn-sm channel-row__follow-button"
                       onClick={() => changeFollow(enableQueuedAgent, agent.id)}
                       disabled={syncing || enabledAgents.size >= 3}
                       title={enabledAgents.size >= 3 ? "最多跟随 3 个 Agent" : ""}

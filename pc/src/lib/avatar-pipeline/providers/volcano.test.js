@@ -1,9 +1,4 @@
-/**
- * [Input] Volcano Ark image-to-video task payload builder.
- * [Output] Regression coverage for Ark payloads, stage-specific image moderation, conservative portrait classification, manual MP4 guidance, model access and non-retryable failures.
- * [Pos] test node in pc/src/lib/avatar-pipeline/providers
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -1,10 +1,4 @@
-/**
- * [Input] FirmwareUpdateNavItem.jsx and App.jsx source.
- * [Output] Static coverage for sidebar placement, version-gated Update/Up-to-date
- *          states, bundled OTA command, progress, and no detail-page routing.
- * [Pos] test node in pc/src/shell.
- * [Sync] If this file changes, update `pc/src/shell/.folder.md` and `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,6 +9,8 @@ import { dirname, join } from "node:path";
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "FirmwareUpdateNavItem.jsx"), "utf8");
 const app = readFileSync(join(here, "..", "App.jsx"), "utf8");
+const styles = readFileSync(join(here, "..", "styles.css"), "utf8");
+const theme = readFileSync(join(here, "..", "companion-theme.css"), "utf8");
 
 test("firmware module sits directly below API configuration without a page route", () => {
   assert.match(app, /title="其它设置"[\s\S]*?<FirmwareUpdateNavItem usb=\{usb\} wifi=\{wifi\} \/>/);
@@ -55,4 +51,22 @@ test("confirmed rollback hides the OTA action and remains visible after reloadin
   assert.match(source, /bundledFirmware\?\.rollbackBlocked/);
   assert.match(source, /!showRollback && \(disposition === "update"/);
   assert.match(source, /!pending && showRollback[\s\S]*?已回退/);
+});
+
+test("firmware sidebar item prevents narrow-sidebar overflow and styles font-check status", () => {
+  assert.match(source, /<span className="sidebar-firmware-update__latest" role="status">核对字库中<\/span>/);
+  assert.doesNotMatch(source, /<span role="status">核对字库中<\/span>/);
+  assert.match(styles, /\.sidebar-firmware-update\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;[^}]*overflow-x:\s*hidden;/);
+  assert.match(styles, /\.sidebar-firmware-update__action\s*\{[^}]*flex:\s*0 1 auto;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/);
+  assert.match(styles, /\.sidebar-firmware-update__latest\s*\{[^}]*flex:\s*0 1 auto;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/);
+  assert.match(theme, /\.sidebar-firmware-update \.sidebar-nav-label\s*\{\s*flex:\s*1 0 auto;\s*min-width:\s*0;\s*\}/);
+});
+
+test("mobile sidebar column stacking overrides tablet row wrap without !important sidebar padding", () => {
+  const tabletRowWrap = styles.lastIndexOf("@media (max-width: 1080px) {\n  .sidebar-nav { display: flex; flex-flow: row wrap;");
+  const mobileColumn = styles.lastIndexOf("@media (max-width: 560px) {\n  .sidebar-nav { flex-direction: column;");
+  assert.ok(tabletRowWrap >= 0, "expected tablet row-wrap media query in styles.css");
+  assert.ok(mobileColumn > tabletRowWrap, "expected <=560px column stacking after <=1080px row wrap");
+  assert.doesNotMatch(theme, /\.app-sidebar\s*\{[^}]*padding:[^;]*!important/);
+  assert.match(theme, /@media \(min-width: 1081px\)\s*\{\s*\.app-sidebar\s*\{\s*padding:\s*23px 13px 14px;/);
 });

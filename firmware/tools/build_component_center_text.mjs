@@ -15,7 +15,7 @@ function add(text, px, width, weight = 500) {
   labels.set(`${px}:${text}`, { text, px, width, weight });
 }
 add("组件中心", 32, 300, 700);
-for (const text of ["全部", "小游戏", "小工具", "影音"]) add(text, 20, 130, 700);
+for (const text of ["全部", "小游戏", "小工具", "影音", "设置"]) add(text, 20, 130, 700);
 for (const text of ["正在准备组件，可返回取消", "轻点打开 · 左右滑动翻页",
   "在 PC 组件中心添加后，即可在这里打开", "切换筛选查看其他组件",
   "摇杆选择 · 确认打开 · 长按摇杆切类 · 全局键返回"]) add(text, 18, 580);
@@ -41,7 +41,10 @@ for (const group of ["builtin-clawpkgs", "optional-clawpkgs"]) {
   }
 }
 
-const browser = await chromium.launch({ args: ["--allow-file-access-from-files"] });
+const browser = await chromium.launch({
+  executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+  args: ["--allow-file-access-from-files"],
+});
 try {
   const page = await browser.newPage();
   await page.goto(pathToFileURL(path.join(pc, "package.json")).href);

@@ -1,8 +1,4 @@
-/**
- * [Input] Summary label and the content revealed on demand.
- * [Output] A rounded, light-gray disclosure used for “如何使用” and other guidance.
- * [Pos] Shared shell primitive in pc/src/shell.
- */
+
 
 import React from "react";
 

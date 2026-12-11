@@ -1,9 +1,4 @@
-/**
- * [Input] Built-in Terrier MP4/WAV sources, the source-matched pinned ready cache, the shared P4 H.264 appearance profile, and a host FFmpeg binary.
- * [Output] A deterministic, SPS-compatible p4-ready pack that reuses validated source-matched video/audio and is shared by Pet Manager and factory images.
- * [Pos] Desktop/factory asset prebuild shared by local packaging and CI.
- * [Sync] If this file changes, update `scripts/.folder.md`.
- */
+
 
 import { createHash } from "node:crypto";
 import {

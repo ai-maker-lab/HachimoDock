@@ -1,9 +1,4 @@
-/**
- * [Input] Tauri command invoker for Codex pet availability, scan, install, and import commands.
- * [Output] Cached client facade that avoids repeated local Codex pet scans unless explicitly refreshed.
- * [Pos] lib node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { createAsyncCache } from "./client-cache.js";

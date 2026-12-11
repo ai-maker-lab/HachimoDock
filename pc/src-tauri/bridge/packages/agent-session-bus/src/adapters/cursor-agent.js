@@ -210,12 +210,15 @@ class CursorAgentAdapter extends BaseAdapter {
 
   _cliCommand(bin, args) {
     const env = this._spawnEnv();
-    if (!useWindowsCmdShell(bin)) return { file: bin, args, options: { env } };
+    if (!useWindowsCmdShell(bin)) {
+      return { file: bin, args, options: { env, ...(process.platform === "win32" ? { windowsHide: true } : {}) } };
+    }
     // Batch launchers require cmd.exe. Only flags and validated session IDs
     // enter its command line; the workspace is cwd and dictation uses stdin.
     env.HACHIMI_CURSOR_LAUNCHER = bin;
     const line = '""%HACHIMI_CURSOR_LAUNCHER%" ' + args.join(" ") + '"';
-    return { file: path.win32.join(process.env.SystemRoot, "System32", "cmd.exe"),
+    const systemRoot = env.SystemRoot || env.SYSTEMROOT || process.env.SystemRoot || "C:\\Windows";
+    return { file: path.win32.join(systemRoot, "System32", "cmd.exe"),
       args: ["/d", "/v:off", "/s", "/c", line],
       options: { env, windowsVerbatimArguments: true, windowsHide: true } };
   }

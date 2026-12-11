@@ -1,10 +1,5 @@
 import { secretInputProps } from "./lib/secret-input.js";
-/**
- * [Input] Shared avatar provider configs including persisted video parameters, native speech configuration and independent ASR/TTS probes, and optional return navigation.
- * [Output] Model settings with a three-category overview, speech-stage tests, and provider-specific online search setup guidance.
- * [Pos] top-level page node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";

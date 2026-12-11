@@ -88,6 +88,11 @@ fn control(c:&Capture,action:&str)->Result<(),String>{
     if action=="stop"{c.control.request();wake_control();return Ok(());}
     send_capture_control(c,action)
 }
+pub(crate) fn has_pending_control() -> bool {
+    control_slot()
+        .snapshot()
+        .is_some_and(|c| c.control.requested() && !c.control.failed())
+}
 /// Only the existing serial control worker calls this. Capture stays pinned in
 /// its reserved slot even after ACTIVE is removed. No slot/state lock spans TX.
 pub(crate) fn drain_control(){

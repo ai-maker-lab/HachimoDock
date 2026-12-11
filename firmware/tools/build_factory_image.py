@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""
-[Input] PlatformIO artifacts, factory-config.json, desktop-built Terrier P4 ready pack, and sprite-complete P4 components.
-[Output] A preloaded SPIFFS image and one flashable ESP32-P4 factory binary.
-[Pos] Factory provisioning tool for firmware.
-[Sync] If this file changes, update firmware/.folder.md and README.md.
-"""
 
 from __future__ import annotations
 

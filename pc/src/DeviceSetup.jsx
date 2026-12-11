@@ -1,9 +1,4 @@
-/**
- * [Input] Tauri USB scan/connect/status commands and persisted device bindings.
- * [Output] USB setup within normal navigation; discovers verified devices and only locks completion after successful dashboard handoff, retaining retry on readback failure.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -42,6 +37,7 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
   const [message, setMessage] = useState("正在自动查找已连接的桌宠…");
   const [device, setDevice] = useState(null);
   const scanInFlightRef = useRef(null);
+  const failedPortCooldownRef = useRef(new Map());
   const completedRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -77,7 +73,9 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
 
   const scan = useCallback(async ({ quiet = false } = {}) => {
     if (completedRef.current) return;
+    if (quiet && typeof document !== "undefined" && document.hidden) return;
     if (scanInFlightRef.current) return scanInFlightRef.current;
+    if (!quiet) failedPortCooldownRef.current.clear();
 
     const request = (async () => {
       if (!quiet && mountedRef.current) {
@@ -95,14 +93,22 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
         let status = normalizedUsbStatus(await invoke("usb_get_status"));
         if (!status.connected || !status.boardDeviceId) {
           const candidates = await invoke("usb_scan_devices");
+          const now = Date.now();
           for (const candidate of Array.isArray(candidates) ? candidates : []) {
             const portName = String(candidate?.portName || "").trim();
             if (!portName) continue;
+            const lastFailedAt = failedPortCooldownRef.current.get(portName) || 0;
+            if (quiet && lastFailedAt > 0 && now - lastFailedAt < 30_000) continue;
             try {
               status = normalizedUsbStatus(await invoke("usb_connect", { portName }));
-              if (status.connected && status.boardDeviceId) break;
+              if (status.connected && status.boardDeviceId) {
+                failedPortCooldownRef.current.delete(portName);
+                break;
+              }
+              failedPortCooldownRef.current.set(portName, Date.now());
             } catch {
-              // A serial port is not necessarily a Pet Manager device. Keep probing.
+              // A serial port is not necessarily a Pet Manager device. Cooldown before reprobing quietly.
+              failedPortCooldownRef.current.set(portName, Date.now());
             }
           }
         }

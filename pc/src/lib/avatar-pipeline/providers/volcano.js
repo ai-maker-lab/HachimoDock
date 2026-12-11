@@ -1,12 +1,5 @@
 import {withSubjectMotionPolicy} from '../motion-semantics.js';
-/**
- * [Input] per-family prompt + image payload + Volcengine Ark API-key/model-name config.
- * [Output] submitted task id, identity-reference payload (legacy 1.5: first frame only),
- *          stage-specific reference-image moderation/portrait and manual MP4 upload guidance, plus expiring/resettable model rejections,
- *          explicit video parameters, polled status, and downloaded MP4 bytes.
- * [Pos] provider node in pc/src/lib/avatar-pipeline/providers
- * [Sync] If this file changes, update this header.
- */
+
 
 import { downloadVideoWithRetry, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
 

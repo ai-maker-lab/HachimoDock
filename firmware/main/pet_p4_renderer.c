@@ -1,18 +1,5 @@
 #include "pet_p4_wasm_trial.h"
-/*
- * [Input] Pet lifecycle/session state, decoded assets, bounded mini-app views,
- *         semantic shapes, and persisted RGB565-alpha sprite frames.
- * [Output] Logical RGB565 P4 frames with aspect-fit asset scaling and an
- *          optional direct-to-panel H.264 path for full-size idle playback,
- *          plus a paginated component card catalog with native icons,
- *          global-binding-neutral navigation hints, modern clean cards/HUDs, and
- *          Session-independent recording feedback on the idle main page,
- *          a lightweight transfer screen that never reads changing assets,
- *          a modal DSH approval overlay above every page,
- *          and reusable bounded H.264 decode storage isolated from immutable asset caches.
- * [Pos] ESP32-P4 display renderer.
- * [Sync] If this file changes, update `firmware/.folder.md` and renderer tests.
- */
+
 
 #include "pet_p4_renderer.h"
 #include "pet_p4_ota.h"
@@ -69,6 +56,9 @@
 #include "miniz.h"
 
 #include "pet_p4_lcd.h"
+#if BSP_LCD_PANEL_AUTO
+#include "esp_cache.h"
+#endif
 #include "pet_p4_rgb565_span.h"
 #include "pet_p4_rgb565_blend.h"
 #include "pet_p4_rgb565_rotate.h"
@@ -308,6 +298,12 @@ static bool g_logged_ppa_scaling;
 static bool g_logged_ppa_scale_fallback;
 static bool g_logged_ppa_rotation;
 static bool g_logged_ppa_fallback;
+#if BSP_LCD_PANEL_AUTO
+static bool g_nv3049_ppa_direct_ready;
+static bool g_nv3049_ppa_rgb_swap;
+static bool g_nv3049_ppa_fallback_logged;
+static bool g_nv3049_last_logical_valid;
+#endif
 static char g_decoder_fs_path[80];
 static char g_rendered_family[PET_P4_ASSET_FAMILY_MAX];
 static pet_p4_behavior_t g_behavior;
@@ -343,6 +339,15 @@ static bool g_last_realtime_conversation;
  * its status bubble over retained component-center pixels. */
 static bool g_main_appearance_ready;
 static bool g_rendering_boot;
+/* Clean pet underlay band for translucent main-page overlays (realtime bubble,
+ * session queue, voice bar, component card). Lazily allocated in PSRAM so
+ * non-asset render ticks restore clean pet pixels and never flash opaque. */
+static uint16_t *g_main_bubble_underlay;
+static bool g_main_bubble_underlay_alloc_failed;
+static bool g_main_bubble_underlay_valid;
+static bool g_main_frame_has_clean_pet;
+static int g_main_bubble_underlay_top;
+static int g_main_bubble_underlay_bottom;
 /* Only the compact panel ROI is retained, never another full frame. */
 static EXT_RAM_BSS_ATTR pet_compact_underlay_t g_main_compact_underlay;
 static bool g_main_compact_frame_clean;
@@ -353,8 +358,8 @@ static bool g_last_approval_visible;
 static bool g_last_component_card_visible;
 static bool g_session_overlay_cache_allocation_failed;
 static uint8_t g_session_overlay_row_run_count[PET_P4_UI_HEIGHT];
-static uint16_t g_session_overlay_row_run_start[PET_P4_UI_HEIGHT][PET_P4_SESSION_CACHE_MAX_RUNS];
-static uint16_t g_session_overlay_row_run_end[PET_P4_UI_HEIGHT][PET_P4_SESSION_CACHE_MAX_RUNS];
+static EXT_RAM_BSS_ATTR uint16_t g_session_overlay_row_run_start[PET_P4_UI_HEIGHT][PET_P4_SESSION_CACHE_MAX_RUNS];
+static EXT_RAM_BSS_ATTR uint16_t g_session_overlay_row_run_end[PET_P4_UI_HEIGHT][PET_P4_SESSION_CACHE_MAX_RUNS];
 static esp_h264_dec_handle_t g_h264_decoder;
 static bool g_h264_decoder_open;
 static size_t g_h264_stream_offset;
@@ -533,7 +538,7 @@ typedef struct {
 #endif
 } pet_p4_render_perf_t;
 
-static pet_p4_render_perf_t g_render_perf;
+static EXT_RAM_BSS_ATTR pet_p4_render_perf_t g_render_perf;
 #if PET_P4_LOGICAL_COMPARE
 static bool g_app_logical_same;
 _Static_assert(PET_P4_NATIVE_OUTPUT_BUFFER_COUNT>=2,"Logical reuse needs distinct native buffers");
@@ -1753,11 +1758,13 @@ static const pet_bubble_text_view_t *g_bubble_glyph_view;
 static unsigned g_bubble_glyph_style;
 static bool draw_bubble_cell(uint32_t cp, int x, int y, uint16_t color, bool medium);
 
-/* Keep the existing advance, line wrapping and pagination. Only bubble ink
- * uses the shared face, with the 32px baseline scaled to 24px for body text. */
+/* Keep the existing advance, line wrapping and pagination. All device text
+ * shares the resident 32px MiSans face when available (16px 2x2 area filter,
+ * 24px 4:3 area filter, 32px perceptual alpha) so bubbles, status badges,
+ * settings and fallback labels render with one consistent typeface. */
 static bool draw_shared_bubble_glyph(uint32_t cp, int x, int y, uint16_t color, bool medium) {
   pet_shared_glyph_t glyph;
-  if (!g_bubble_glyph_view || !pet_shared_font_lookup(cp, &glyph)) return false;
+  if (!pet_shared_font_lookup(cp, &glyph)) return false;
   int width = glyph.width, height = glyph.height;
   int left = glyph.left, top = 30 - height - glyph.bottom;
   if (medium) {
@@ -1770,8 +1777,38 @@ static bool draw_shared_bubble_glyph(uint32_t cp, int x, int y, uint16_t color, 
   for (int dy=0; dy<height; ++dy)
     for (int dx=0; dx<width; ++dx) {
       unsigned alpha = pet_shared_alpha(&glyph, dx, dy, medium);
+      if (!medium) {
+        if (alpha == 85u) alpha = 112u;
+        else if (alpha == 170u) alpha = 200u;
+      }
       if (alpha) blend_px(x+left+dx, y+top+dy, r,g,b,alpha);
     }
+  return true;
+}
+
+static bool draw_shared_small_glyph(uint32_t cp, int x, int y, uint16_t color) {
+  pet_shared_glyph_t glyph;
+  if (!pet_shared_font_lookup(cp, &glyph)) return false;
+  int top32 = 30 - glyph.height - glyph.bottom;
+  int width = (glyph.width + 1) / 2;
+  int height = (glyph.height + 1) / 2;
+  int left = glyph.left / 2;
+  int top = top32 / 2;
+  uint8_t r = ((color>>11)&31)*255/31, g = ((color>>5)&63)*255/63, b = (color&31)*255/31;
+  for (int dy = 0; dy < height; ++dy) {
+    for (int dx = 0; dx < width; ++dx) {
+      unsigned sum =
+        pet_shared_level(&glyph, (unsigned)dx * 2u, (unsigned)dy * 2u) +
+        pet_shared_level(&glyph, (unsigned)dx * 2u + 1u, (unsigned)dy * 2u) +
+        pet_shared_level(&glyph, (unsigned)dx * 2u, (unsigned)dy * 2u + 1u) +
+        pet_shared_level(&glyph, (unsigned)dx * 2u + 1u, (unsigned)dy * 2u + 1u);
+      if (sum) {
+        unsigned alpha = (sum * 295u + 6u) / 12u;
+        if (alpha > 255u) alpha = 255u;
+        blend_px(x + left + dx, y + top + dy, r, g, b, (uint8_t)alpha);
+      }
+    }
+  }
   return true;
 }
 
@@ -1785,6 +1822,7 @@ static void draw_lvgl_glyph(uint32_t codepoint, uint32_t next_codepoint, int x, 
     draw_component_fixed(codepoint, next_codepoint, x, y, 16 * scale, color);
     return;
   }
+  if (scale == 1 && draw_shared_small_glyph(codepoint, x, y, color)) return;
   if (scale == 2 && draw_shared_bubble_glyph(codepoint,x,y,color,false)) return;
   if (!scaled_glyph_dsc(codepoint, next_codepoint, &glyph, &scale) || glyph.is_placeholder) {
     if (scale == 2 && draw_bubble_cell(codepoint, x, y, color, false)) return;
@@ -2251,6 +2289,27 @@ static void blend_ellipse(int cx, int cy, int rx, int ry, uint8_t r, uint8_t g, 
   }
 }
 
+static void blend_line(int x0, int y0, int x1, int y1, uint8_t r, uint8_t g, uint8_t b, uint8_t alpha) {
+  int dx = abs(x1 - x0);
+  int sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0);
+  int sy = y0 < y1 ? 1 : -1;
+  int err = dx + dy;
+  while (true) {
+    blend_px(x0, y0, r, g, b, alpha);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * err;
+    if (e2 >= dy) {
+      err += dy;
+      x0 += sx;
+    }
+    if (e2 <= dx) {
+      err += dx;
+      y0 += sy;
+    }
+  }
+}
+
 static void blend_round_rect(int x, int y, int w, int h, int radius, uint8_t r, uint8_t g, uint8_t b, uint8_t alpha) {
   if (w <= 0 || h <= 0 || !alpha) return;
   if (radius < 0) radius = 0;
@@ -2296,7 +2355,195 @@ static void blend_round_rect(int x, int y, int w, int h, int radius, uint8_t r, 
 #endif
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define PET_P4_PANEL_COLD_SIZE __attribute__((optimize("Oz"), noinline))
+#else
+#define PET_P4_PANEL_COLD_SIZE
+#endif
+
+static bool g_bubble_opacity_allow_blend = true;
+
+static inline bool bubble_dark_glass_style(void) {
+  return pet_p4_bubble_opacity_get() < PET_P4_BUBBLE_OPACITY_MAX;
+}
+
+static inline uint8_t bubble_opacity_alpha(uint8_t opacity) {
+  if (opacity >= PET_P4_BUBBLE_OPACITY_MAX) return 255;
+  if (opacity < PET_P4_BUBBLE_OPACITY_MIN) opacity = PET_P4_BUBBLE_OPACITY_MIN;
+  return (uint8_t)(((unsigned)opacity * 255u + 50u) / 100u);
+}
+
+static inline bool bubble_translucent_alpha(uint8_t *alpha_out) {
+  uint8_t opacity = pet_p4_bubble_opacity_get();
+  if (!g_bubble_opacity_allow_blend || opacity >= PET_P4_BUBBLE_OPACITY_MAX) return false;
+  if (alpha_out) *alpha_out = bubble_opacity_alpha(opacity);
+  return true;
+}
+
+static inline void unpack_rgb565(uint16_t color, uint8_t *r, uint8_t *g, uint8_t *b) {
+  *r = (uint8_t)(((color >> 11) & 0x1Fu) * 255u / 31u);
+  *g = (uint8_t)(((color >> 5) & 0x3Fu) * 255u / 63u);
+  *b = (uint8_t)((color & 0x1Fu) * 255u / 31u);
+}
+
+static inline uint8_t bubble_border_alpha(uint8_t panel_alpha) {
+  return (uint8_t)(((unsigned)panel_alpha * 115u + 127u) / 255u);
+}
+
+static inline uint8_t bubble_accent_alpha(uint8_t panel_alpha) {
+  return (uint8_t)(((unsigned)panel_alpha * 135u + 127u) / 255u);
+}
+
+static inline uint8_t bubble_icon_bg_alpha(uint8_t panel_alpha) {
+  return (uint8_t)(((unsigned)panel_alpha * 112u + 127u) / 255u);
+}
+
+static inline uint8_t bubble_icon_fg_alpha(uint8_t panel_alpha) {
+  return (uint8_t)(((unsigned)panel_alpha * 200u + 127u) / 255u);
+}
+
+PET_P4_PANEL_COLD_SIZE
+static void stroke_round_rect(int x, int y, int w, int h, int radius, int thickness, uint16_t color) {
+  if (w <= 0 || h <= 0 || thickness <= 0) return;
+  if (radius < 0) radius = 0;
+  if (radius > w / 2) radius = w / 2;
+  if (radius > h / 2) radius = h / 2;
+  if (thickness > w / 2) thickness = w / 2;
+  if (thickness > h / 2) thickness = h / 2;
+  if (w > radius * 2) {
+    fill_rect(x + radius, y, w - radius * 2, thickness, color);
+    fill_rect(x + radius, y + h - thickness, w - radius * 2, thickness, color);
+  }
+  if (h > radius * 2) {
+    fill_rect(x, y + radius, thickness, h - radius * 2, color);
+    fill_rect(x + w - thickness, y + radius, thickness, h - radius * 2, color);
+  }
+  if (radius <= 0) return;
+  const int ri = radius > thickness ? radius - thickness : 0;
+  const int r2 = radius * radius;
+  const int ri2 = ri * ri;
+  const int lx = x + radius;
+  const int rx = x + w - radius - 1;
+  const int ty = y + radius;
+  const int by = y + h - radius - 1;
+  for (int dy = 0; dy <= radius; dy += 1) {
+    const int dy2 = dy * dy;
+    for (int dx = 0; dx <= radius; dx += 1) {
+      const int d2 = dx * dx + dy2;
+      if (d2 <= r2 && (ri == 0 || d2 > ri2)) {
+        put_px(lx - dx, ty - dy, color);
+        put_px(rx + dx, ty - dy, color);
+        put_px(lx - dx, by + dy, color);
+        put_px(rx + dx, by + dy, color);
+      }
+    }
+  }
+}
+
+PET_P4_PANEL_COLD_SIZE
+static void blend_stroke_round_rect(
+  int x,
+  int y,
+  int w,
+  int h,
+  int radius,
+  int thickness,
+  uint8_t r,
+  uint8_t g,
+  uint8_t b,
+  uint8_t alpha
+) {
+  if (w <= 0 || h <= 0 || thickness <= 0 || !alpha) return;
+  if (radius < 0) radius = 0;
+  if (radius > w / 2) radius = w / 2;
+  if (radius > h / 2) radius = h / 2;
+  if (thickness > w / 2) thickness = w / 2;
+  if (thickness > h / 2) thickness = h / 2;
+  if (w > radius * 2) {
+    for (int t = 0; t < thickness; t += 1) {
+      for (int xx = x + radius; xx < x + w - radius; xx += 1) {
+        blend_px(xx, y + t, r, g, b, alpha);
+        blend_px(xx, y + h - 1 - t, r, g, b, alpha);
+      }
+    }
+  }
+  if (h > radius * 2) {
+    for (int yy = y + radius; yy < y + h - radius; yy += 1) {
+      for (int t = 0; t < thickness; t += 1) {
+        blend_px(x + t, yy, r, g, b, alpha);
+        blend_px(x + w - 1 - t, yy, r, g, b, alpha);
+      }
+    }
+  }
+  if (radius <= 0) return;
+  const int ri = radius > thickness ? radius - thickness : 0;
+  const int r_lim = radius * radius + radius;
+  const int ri_lim = ri > 0 ? ri * ri + ri : 0;
+  const int lx = x + radius;
+  const int rx = x + w - radius - 1;
+  const int ty = y + radius;
+  const int by = y + h - radius - 1;
+  for (int dy = 1; dy <= radius; dy += 1) {
+    const int dy2 = dy * dy;
+    for (int dx = 1; dx <= radius; dx += 1) {
+      const int d2 = dx * dx + dy2;
+      if (d2 <= r_lim && (ri == 0 || d2 > ri_lim)) {
+        blend_px(lx - dx, ty - dy, r, g, b, alpha);
+        blend_px(rx + dx, ty - dy, r, g, b, alpha);
+        blend_px(lx - dx, by + dy, r, g, b, alpha);
+        blend_px(rx + dx, by + dy, r, g, b, alpha);
+      }
+    }
+  }
+}
+
+PET_P4_PANEL_COLD_SIZE
+static void draw_translucent_card_panel(
+  int x,
+  int y,
+  int w,
+  int h,
+  int radius,
+  int thickness,
+  uint8_t fill_r,
+  uint8_t fill_g,
+  uint8_t fill_b,
+  uint16_t outline,
+  uint8_t alpha
+) {
+  int inner_r = radius > thickness ? radius - thickness : 0;
+  if (alpha >= 255) {
+    fill_round_rect(x + thickness, y + thickness, w - thickness * 2, h - thickness * 2,
+                    inner_r, rgb565(fill_r, fill_g, fill_b));
+    stroke_round_rect(x, y, w, h, radius, thickness, outline);
+    return;
+  }
+  blend_round_rect(
+    x + thickness,
+    y + thickness,
+    w - thickness * 2,
+    h - thickness * 2,
+    inner_r,
+    fill_r,
+    fill_g,
+    fill_b,
+    alpha
+  );
+  uint8_t or_, og_, ob_;
+  unpack_rgb565(outline, &or_, &og_, &ob_);
+  blend_stroke_round_rect(x, y, w, h, radius, thickness, or_, og_, ob_, bubble_border_alpha(alpha));
+}
+
 static void draw_home_white_panel(int x, int y, int w, int h, int radius, uint16_t outline) {
+  uint8_t alpha = 255;
+  if (bubble_dark_glass_style()) {
+    uint16_t glass_outline = (outline == rgb565(216, 221, 218))
+      ? rgb565(94, 120, 156)
+      : outline;
+    (void)bubble_translucent_alpha(&alpha);
+    draw_translucent_card_panel(x, y, w, h, radius, 2, 16, 24, 38, glass_outline, alpha);
+    return;
+  }
   // The panel is opaque, so a preblended solid shadow gives the same visible
   // edge without read/modify/write alpha blending tens of thousands of PSRAM
   // pixels every frame.
@@ -2319,12 +2566,33 @@ static void draw_session_card_panel(
     return;
   }
 
+  uint8_t alpha = 255;
+  if (bubble_dark_glass_style()) {
+    uint16_t glass_outline = rgb565(78, 166, 134);
+    (void)bubble_translucent_alpha(&alpha);
+    draw_translucent_card_panel(x, y, w, h, radius, 2, 14, 30, 38, glass_outline, alpha);
+    return;
+  }
   uint16_t selection = rgb565(25, 151, 99);
   uint16_t selected_surface = rgb565(237, 249, 242);
   fill_round_rect(x - 2, y - 2, w + 4, h + 4, radius + 2, rgb565(173, 220, 193));
   fill_round_rect(x + 2, y + 5, w, h, radius, rgb565(46, 50, 48));
   fill_round_rect(x, y, w, h, radius, selection);
   fill_round_rect(x + 4, y + 4, w - 8, h - 8, radius - 4, selected_surface);
+}
+
+static void draw_bubble_accent_bar(int x, int y, int w, int h, uint16_t color) {
+  if (bubble_dark_glass_style()) {
+    uint8_t alpha = 255;
+    uint8_t base = bubble_translucent_alpha(&alpha)
+      ? alpha
+      : bubble_opacity_alpha(pet_p4_bubble_opacity_get());
+    uint8_t r, g, b;
+    unpack_rgb565(color, &r, &g, &b);
+    blend_round_rect(x, y, w, h, 2, r, g, b, bubble_accent_alpha(base));
+    return;
+  }
+  fill_round_rect(x, y, w, h, 2, color);
 }
 
 static unsigned bubble_glyph_coverage(const char *text, unsigned style) {
@@ -2427,6 +2695,48 @@ static void fill_round_rect_outline(
 }
 
 static void draw_status_marker(pet_p4_view_status_t status, unsigned long long now_ms, int cx, int cy) {
+  if (status == PET_P4_VIEW_STATUS_IDLE) return;
+  if (bubble_dark_glass_style()) {
+    uint8_t pa = 255;
+    uint8_t base = bubble_translucent_alpha(&pa)
+      ? pa
+      : bubble_opacity_alpha(pet_p4_bubble_opacity_get());
+    uint8_t bg_a = bubble_icon_bg_alpha(base);
+    uint8_t fg_a = bubble_icon_fg_alpha(base);
+    if (status == PET_P4_VIEW_STATUS_DONE) {
+      blend_ellipse(cx, cy, 13, 13, 56, 162, 114, bg_a);
+      blend_line(cx - 6, cy, cx - 2, cy + 5, 228, 238, 248, fg_a);
+      blend_line(cx - 1, cy + 4, cx + 6, cy - 5, 228, 238, 248, fg_a);
+      return;
+    }
+    if (status == PET_P4_VIEW_STATUS_ERROR) {
+      blend_ellipse(cx, cy, 13, 13, 198, 78, 78, bg_a);
+      blend_line(cx - 5, cy - 5, cx + 5, cy + 5, 236, 238, 244, fg_a);
+      blend_line(cx + 5, cy - 5, cx - 5, cy + 5, 236, 238, 244, fg_a);
+      return;
+    }
+    if (status == PET_P4_VIEW_STATUS_STOPPED) {
+      blend_ellipse(cx, cy, 13, 13, 96, 108, 126, bg_a);
+      blend_rect(cx - 4, cy - 4, 8, 8, 224, 234, 246, fg_a);
+      return;
+    }
+    if (status == PET_P4_VIEW_STATUS_WAITING) {
+      blend_ellipse(cx, cy, 13, 13, 204, 146, 56, bg_a);
+      blend_ellipse(cx - 5, cy, 2, 2, 236, 240, 248, fg_a);
+      blend_ellipse(cx, cy, 2, 2, 236, 240, 248, fg_a);
+      blend_ellipse(cx + 5, cy, 2, 2, 236, 240, 248, fg_a);
+      return;
+    }
+    int phase = (int) ((now_ms / 150ULL) % 8ULL);
+    for (int i = 0; i < 8; i += 1) {
+      int dx[] = {0, 8, 12, 8, 0, -8, -12, -8};
+      int dy[] = {-12, -8, 0, 8, 12, 8, 0, -8};
+      if (i == phase) blend_ellipse(cx + dx[i], cy + dy[i], 2, 2, 78, 178, 184, fg_a);
+      else blend_ellipse(cx + dx[i], cy + dy[i], 2, 2, 106, 122, 144, bg_a);
+    }
+    return;
+  }
+
   uint16_t white = rgb565(245, 245, 245);
   uint16_t green = rgb565(0, 190, 95);
   uint16_t red = rgb565(225, 64, 64);
@@ -2434,7 +2744,6 @@ static void draw_status_marker(pet_p4_view_status_t status, unsigned long long n
   uint16_t amber = rgb565(232, 157, 38);
   uint16_t teal = rgb565(0, 176, 164);
 
-  if (status == PET_P4_VIEW_STATUS_IDLE) return;
   if (status == PET_P4_VIEW_STATUS_DONE) {
     fill_ellipse(cx, cy, 15, 15, green);
     draw_line(cx - 7, cy, cx - 2, cy + 6, white);
@@ -2667,6 +2976,9 @@ static void reset_h264_decoder_measured(void) {
 void pet_p4_renderer_reset_playback(void) {
   cancel_pending_asset_prepares();
   g_last_native_valid = false;
+#if BSP_LCD_PANEL_AUTO
+  g_nv3049_last_logical_valid = false;
+#endif
   pet_p4_behavior_init(&g_behavior);
 #if PET_P4_PET_CROSSFADE
   pet_fade_reset(&g_fade);
@@ -3402,7 +3714,7 @@ static bool render_h264_asset_frame(
  * or speaking clip is not cached, continue the last valid animation rather
  * than doing filesystem reads during conversation. Replacement/storage edits
  * invalidate it; a revoked or physically unfinished buffer is never reused. */
-static struct {
+static EXT_RAM_BSS_ATTR struct {
   pet_p4_asset_selection_t asset;
   char fs_path[80];
   uint64_t storage_epoch,cancel_epoch;
@@ -3748,20 +4060,31 @@ static void draw_bubble(const pet_p4_runtime_state_t *state,
     int w = PET_P4_SESSION_CARD_WIDTH;
     int h = PET_P4_SESSION_CARD_HEIGHT;
     const char *body = text.body;
-    uint16_t ink = rgb565(28, 31, 31);
-    uint16_t muted = rgb565(55, 61, 59);
+    bool dark_glass = bubble_dark_glass_style();
+    uint16_t ink = dark_glass ? rgb565(242, 247, 255) : rgb565(28, 31, 31);
+    uint16_t muted = dark_glass ? rgb565(204, 218, 236) : rgb565(55, 61, 59);
     bool realtime = view && view->realtime_conversation;
     uint16_t selection = realtime ? rgb565(42, 119, 225) : rgb565(25, 151, 99);
+    if (dark_glass) selection = realtime ? rgb565(86, 152, 232) : rgb565(74, 174, 136);
+    uint16_t tag_color = dark_glass ? rgb565(104, 162, 228) : selection;
     pet_p4_view_status_t status = view ? view->status : PET_P4_VIEW_STATUS_IDLE;
     if (!realtime) draw_session_card_panel(x, y, w, h, PET_P4_SESSION_CARD_RADIUS, true, selection);
     if (realtime) {
-      // Same card geometry, surface and shadow; replace only the selected outline.
-      fill_round_rect(x - 2, y - 2, w + 4, h + 4, PET_P4_SESSION_CARD_RADIUS + 2, rgb565(170, 205, 250));
-      fill_round_rect(x + 2, y + 5, w, h, PET_P4_SESSION_CARD_RADIUS, rgb565(46, 50, 48));
-      fill_round_rect(x, y, w, h, PET_P4_SESSION_CARD_RADIUS, selection);
-      fill_round_rect(x + 4, y + 4, w - 8, h - 8, PET_P4_SESSION_CARD_RADIUS - 4, rgb565(237, 249, 242));
+      if (dark_glass) {
+        uint8_t alpha = 255;
+        (void)bubble_translucent_alpha(&alpha);
+        draw_translucent_card_panel(
+          x, y, w, h, PET_P4_SESSION_CARD_RADIUS, 2, 14, 26, 46, rgb565(82, 136, 206), alpha
+        );
+      } else {
+        // Same card geometry, surface and shadow; replace only the selected outline.
+        fill_round_rect(x - 2, y - 2, w + 4, h + 4, PET_P4_SESSION_CARD_RADIUS + 2, rgb565(170, 205, 250));
+        fill_round_rect(x + 2, y + 5, w, h, PET_P4_SESSION_CARD_RADIUS, rgb565(46, 50, 48));
+        fill_round_rect(x, y, w, h, PET_P4_SESSION_CARD_RADIUS, selection);
+        fill_round_rect(x + 4, y + 4, w - 8, h - 8, PET_P4_SESSION_CARD_RADIUS - 4, rgb565(237, 249, 242));
+      }
     }
-    fill_round_rect(x + 10, y + 14, 7, h - 28, 2, selection);
+    draw_bubble_accent_bar(dark_glass ? x + 12 : x + 10, y + 14, dark_glass ? 4 : 7, h - 28, selection);
     unsigned host_pages = realtime && text.body_bitmap && !text.glyph_cells
       ? pet_bubble_pixels_pages(PET_BUBBLE_BODY, body) : 0;
     uint64_t caption_since = text.since_ms > view->caption_since_ms ? text.since_ms : view->caption_since_ms;
@@ -3809,7 +4132,7 @@ static void draw_bubble(const pet_p4_runtime_state_t *state,
         }
       } else draw_card_body_lines(body, x + 30, y + 50, w - 60, muted, &text);
     }
-    if (realtime) draw_text_line_vcenter(view->conversation_history ? "回看" : "对话", x + w - 78, y + 14, 30, 64, selection, 1, true);
+    if (realtime) draw_text_line_vcenter(view->conversation_history ? "回看" : "对话", x + w - 78, y + 14, 30, 64, tag_color, 1, true);
     else draw_status_marker(status, now_ms, x + w - 26, y + 26);
     pet_bubble_pixels_release(&text);
     pet_p4_render_trace_add(&g_render_trace.bubble_draw_us,
@@ -3822,7 +4145,7 @@ static void draw_bubble(const pet_p4_runtime_state_t *state,
   int y = PET_P4_UI_HEIGHT - h - 20;
   int w = 220;
   int text_x = x + 24;
-  uint16_t ink = rgb565(28, 31, 31);
+  uint16_t ink = bubble_dark_glass_style() ? rgb565(242, 247, 255) : rgb565(28, 31, 31);
   uint16_t outline = rgb565(216, 221, 218);
   uint16_t accent = view_status_color(view ? view->status : PET_P4_VIEW_STATUS_IDLE);
   const char *body = text.body;
@@ -3838,7 +4161,7 @@ static void draw_bubble(const pet_p4_runtime_state_t *state,
     return;
   }
   draw_home_white_panel(x, y, w, h, 16, outline);
-  fill_round_rect(x + 10, y + 14, 4, h - 28, 2, accent);
+  draw_bubble_accent_bar(x + 10, y + 14, 4, h - 28, accent);
   if (!(renderer_bubble_draw_pinned(&text, PET_BUBBLE_COMPACT, 0, g_framebuffer,
       text_x, y + (h - 38) / 2 + PET_P4_COMPACT_TEXT_OPTICAL_Y, w - 72, ink)))
     draw_bubble_large_line(&text, PET_BUBBLE_COMPACT, body, text_x,
@@ -4258,7 +4581,7 @@ static void draw_common_connection(uint8_t banner, const char *agent) {
   static const struct { const char *id, *name; } names[] = {
     {"codex","Codex"}, {"workbuddy","WorkBuddy"}, {"cursor-agent","Cursor"},
     {"claude-code","Claude"}, {"mimocode","MiMo"}, {"deepseek-harness","DeepSeek"},
-    {"doubao-work","豆包工作"}, {"trae","TRAE"}, {"antigravity","Antigravity"}, {"kiro","Kiro"}, {"devin","Devin"}, {"openclaw","OpenClaw"}
+    {"doubao-work","豆包工作"}, {"qianwen-work","千问办公"}, {"trae","TRAE"}, {"qoder","Qoder"}, {"antigravity","Antigravity"}, {"kiro","Kiro"}, {"devin","Devin"}, {"openclaw","OpenClaw"}
   };
   if (banner == PET_CONNECTION_USB || banner == PET_CONNECTION_WIFI || banner == PET_CONNECTION_BLE) {
     for (size_t i = 0; agent && i < sizeof(names)/sizeof(names[0]); ++i)
@@ -4359,8 +4682,9 @@ static void draw_voice_waveform(int x, int y, int width, uint16_t color) {
 
 static void draw_voice_input_row(int x, int y) {
   int64_t content_started = esp_timer_get_time();
-  uint16_t ink = rgb565(28, 31, 31);
-  uint16_t muted = rgb565(92, 98, 96);
+  bool dark_glass = bubble_dark_glass_style();
+  uint16_t ink = dark_glass ? rgb565(240, 246, 255) : rgb565(28, 31, 31);
+  uint16_t muted = dark_glass ? rgb565(184, 200, 222) : rgb565(92, 98, 96);
   draw_voice_waveform(x + 30, y, 230, rgb565(255, 163, 31));
   fill_ellipse(x + 288, y + 13, 7, 11, ink);
   fill_rect(x + 286, y + 22, 5, 7, ink);
@@ -4392,15 +4716,19 @@ static void draw_standalone_voice_overlay(const pet_voice_feedback_t *voice) {
   g_voice_bar_drawn = true;
   const int x = PET_P4_SESSION_CARD_X;
   const int y = PET_P4_SESSION_CARD_BOTTOM - height;
+  const bool dark_glass = bubble_dark_glass_style();
   draw_session_card_panel(x, y, PET_P4_SESSION_CARD_WIDTH, height,
     PET_P4_SESSION_CARD_RADIUS, true, rgb565(216, 221, 218));
   if (voice->phase == PET_VOICE_IDLE) {
-    fill_round_rect(x + 10, y + 14, 7, height - 28, 2, rgb565(25, 151, 99));
+    draw_bubble_accent_bar(dark_glass ? x + 12 : x + 10, y + 14, dark_glass ? 4 : 7, height - 28,
+      dark_glass ? rgb565(74, 174, 136) : rgb565(25, 151, 99));
     draw_voice_input_row(x, y + 18);
     return;
   }
   int64_t content_started = esp_timer_get_time();
-  const uint16_t accent = voice->phase >= PET_VOICE_ERROR ? rgb565(188, 92, 32) : rgb565(25, 151, 99);
+  const uint16_t accent = voice->phase >= PET_VOICE_ERROR
+    ? (dark_glass ? rgb565(224, 142, 92) : rgb565(188, 92, 32))
+    : (dark_glass ? rgb565(88, 186, 148) : rgb565(25, 151, 99));
   const char *label;
   switch (voice->phase) {
     case PET_VOICE_LISTENING:
@@ -4413,7 +4741,7 @@ static void draw_standalone_voice_overlay(const pet_voice_feedback_t *voice) {
     case PET_VOICE_CANCELLED: label = "已取消"; break;
     default: label = voice->confirmed ? "发送失败" : "语音处理失败"; break;
   }
-  fill_round_rect(x + 10, y + 14, 5, height - 28, 2, accent);
+  draw_bubble_accent_bar(dark_glass ? x + 12 : x + 10, y + 14, dark_glass ? 4 : 5, height - 28, accent);
   draw_text_line_vcenter(label, x + 25, y + 6, 30, 500, accent, 1, true);
   if (voice->phase <= PET_VOICE_PARTIAL) {
     for (unsigned i = 0; i < PET_VOICE_BARS; ++i) {
@@ -4424,7 +4752,8 @@ static void draw_standalone_voice_overlay(const pet_voice_feedback_t *voice) {
     draw_text_line_vcenter("按确认键发送", x + 330, y + 6, 30, 200, accent, 1, true);
     g_voice_draft_drawn = true;
   }
-  draw_text_line_medium_vcenter(voice->text, x + 25, y + 39, 30, 500, rgb565(28, 31, 31), true);
+  draw_text_line_medium_vcenter(voice->text, x + 25, y + 39, 30, 500,
+    dark_glass ? rgb565(238, 244, 252) : rgb565(28, 31, 31), true);
   pet_p4_render_trace_add(&g_render_trace.voice_us,
     elapsed_us_clamped(content_started, esp_timer_get_time()));
 }
@@ -4464,10 +4793,11 @@ static void draw_session_queue_uncached(
   int64_t content_started = esp_timer_get_time();
 
 
-  uint16_t ink = rgb565(28, 31, 31);
-  uint16_t muted = rgb565(55, 61, 59);
+  bool dark_glass = bubble_dark_glass_style();
+  uint16_t ink = dark_glass ? rgb565(242, 247, 255) : rgb565(28, 31, 31);
+  uint16_t muted = dark_glass ? rgb565(204, 218, 236) : rgb565(55, 61, 59);
   uint16_t card_outline = rgb565(216, 221, 218);
-  uint16_t selection = rgb565(25, 151, 99);
+  uint16_t selection = dark_glass ? rgb565(74, 174, 136) : rgb565(25, 151, 99);
   unsigned int selected, start, visible;
   session_overlay_visible_window(state, &selected, &start, &visible);
   int block_height = (int) visible * PET_P4_SESSION_CARD_HEIGHT
@@ -4493,7 +4823,13 @@ static void draw_session_queue_uncached(
       is_selected,
       card_outline
     );
-    fill_round_rect(x + 10, y + 14, is_selected ? 7 : 4, h - 28, 2, is_selected ? selection : status);
+    draw_bubble_accent_bar(
+      dark_glass ? x + 12 : x + 10,
+      y + 14,
+      dark_glass ? 4 : (is_selected ? 7 : 4),
+      h - 28,
+      is_selected ? selection : status
+    );
     pet_p4_view_status_t marker_status = session_view_status(item->state);
     if (draw_working_markers || marker_status != PET_P4_VIEW_STATUS_WORKING) {
       draw_status_marker(marker_status, now_ms, x + w - 26, y + 26);
@@ -4672,6 +5008,11 @@ static void draw_session_queue(
   if (!state || state->session_queue_count == 0) {
     g_session_overlay_cache_valid = false;
     g_session_text_refresh_ms = 0;
+    return;
+  }
+  if (bubble_dark_glass_style()) {
+    g_session_overlay_cache_valid = false;
+    draw_session_queue_uncached(state, now_ms, true);
     return;
   }
   uint64_t signature = session_overlay_signature(state);
@@ -5699,8 +6040,8 @@ static EXT_RAM_BSS_ATTR uint8_t g_surface_indices[PET_SURFACE_IMAGE_PIXELS];
 #define PET_SURFACE_BACKGROUND_ALIGN
 #endif
 static EXT_RAM_BSS_ATTR PET_SURFACE_BACKGROUND_ALIGN uint16_t g_surface_background[640*480];
-static uint16_t g_surface_colors[PET_SURFACE_IMAGES][256];
-static uint8_t g_surface_alpha[PET_SURFACE_IMAGES][256];
+static EXT_RAM_BSS_ATTR uint16_t g_surface_colors[PET_SURFACE_IMAGES][256];
+static EXT_RAM_BSS_ATTR uint8_t g_surface_alpha[PET_SURFACE_IMAGES][256];
 #if PET_P4_APP_COLD_FAST
 static bool g_surface_opaque[PET_SURFACE_IMAGES];
 #endif
@@ -7141,7 +7482,7 @@ static void instrument_layer(const uint8_t *data,int x,int y,int height) {
     g_framebuffer[py*640+px]=(r<<11)|(g<<5)|b;
   }
 }
-static pet_fruit_t g_fruit_render;
+static EXT_RAM_BSS_ATTR pet_fruit_t g_fruit_render;
 static void fruit_sprite(unsigned kind,float x,float y,float angle,int half,unsigned age,float radius) {
   if(kind>=g_miniapp_sprites.count)return;
   const pet_p4_miniapp_sprite_t *sp=&g_miniapp_sprites.items[kind];
@@ -7477,7 +7818,7 @@ static void render_miniapp_page(
 
   draw_text_line(title, title_x, 16, title_max_px, soft_ivory, 2, true);
   bool show_app_state = state
-    && pet_p4_state_host_connected(state, now_ms)
+    && (pet_p4_state_host_connected(state, now_ms) || state->lan_client_connected)
     && state->asset_family_count > 0;
   if (app->state[0] && show_app_state) {
     fill_round_rect_outline(state_x, 18, state_width, 32, 16, panel, panel_outline);
@@ -7658,6 +7999,98 @@ static esp_err_t rotate_landscape_to_panel(void) {
   return ESP_OK;
 }
 
+#if BSP_LCD_PANEL_AUTO
+typedef struct {
+  const uint16_t *src;
+  bool fill_attempted;
+  bool fill_ok;
+  uint32_t fill_us;
+} nv3049_ppa_ctx_t;
+
+static esp_err_t nv3049_ppa_srm_run(
+    const uint16_t *in, uint8_t *out, uint32_t in_w, uint32_t in_h,
+    uint32_t out_w, uint32_t out_h, uint32_t out_bytes, bool rgb_swap, bool traced) {
+  ppa_srm_oper_config_t cfg = {
+    .in = {
+      .buffer = in, .pic_w = in_w, .pic_h = in_h, .block_w = in_w, .block_h = in_h,
+      .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+    },
+    .out = {
+      .buffer = out, .buffer_size = out_bytes, .pic_w = out_w, .pic_h = out_h,
+      .srm_cm = PPA_SRM_COLOR_MODE_RGB888,
+    },
+    .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+    .scale_x = 1.0f, .scale_y = 1.0f,
+    .rgb_swap = rgb_swap,
+    .mode = PPA_TRANS_MODE_BLOCKING,
+  };
+  return traced ? ppa_trace_srm(PET_PPA_TRACE_ROTATE, &cfg)
+                : ppa_do_scale_rotate_mirror(g_ppa_srm_client, &cfg);
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("Oz"), noinline))
+#endif
+static void nv3049_ppa_direct_init_check(void) {
+  enum { kDim = 16, kInBytes = kDim * kDim * 2, kOutBytes = kDim * kDim * 3 };
+  static const struct { uint8_t ix, iy, ox, oy; uint16_t c; } checks[6] = {
+    {0, 0, 0, 15, 0xF800}, {15, 0, 0, 0, 0x07E0}, {0, 15, 15, 15, 0x001F},
+    {15, 15, 15, 0, 0xFFE0}, {3, 1, 1, 12, 0xF81F}, {7, 7, 7, 8, 0x0000},
+  };
+  g_nv3049_ppa_direct_ready = false;
+  g_nv3049_ppa_rgb_swap = false;
+  if (pet_p4_lcd_panel_model() != PET_LCD_PANEL_NV3049 ||
+      !g_ppa_srm_client || !g_framebuffer_ppa_compatible ||
+      !g_native_framebuffer_ppa_compatible ||
+      BSP_LCD_H_RES != PET_P4_UI_HEIGHT || BSP_LCD_V_RES != PET_P4_UI_WIDTH) {
+    return;
+  }
+  uint16_t *in = g_framebuffer;
+  uint8_t *out = (uint8_t *)g_native_framebuffers[0];
+  for (int swap = 0; swap <= 1 && !g_nv3049_ppa_direct_ready; ++swap) {
+    memset(in, 0, kInBytes);
+    memset(out, 0x5A, kOutBytes);
+    for (int i = 0; i < 6; ++i) in[checks[i].iy * kDim + checks[i].ix] = checks[i].c;
+    if (nv3049_ppa_srm_run(in, out, kDim, kDim, kDim, kDim, kOutBytes, swap != 0, false) == ESP_OK) {
+      (void)esp_cache_msync(out, kOutBytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+      bool ok = true;
+      for (int i = 0; i < 6; ++i) {
+        const uint8_t *p = out + ((size_t)checks[i].oy * kDim + (size_t)checks[i].ox) * 3U;
+        const uint16_t c = checks[i].c;
+        if (((unsigned)p[0] >> 3) != (c & 31U) || ((unsigned)p[1] >> 2) != ((c >> 5) & 63U) ||
+            ((unsigned)p[2] >> 3) != ((c >> 11) & 31U)) { ok = false; break; }
+      }
+      if (ok) { g_nv3049_ppa_direct_ready = true; g_nv3049_ppa_rgb_swap = swap != 0; }
+    }
+  }
+  memset(in, 0, kInBytes);
+  memset(out, 0, kOutBytes);
+  if (!g_nv3049_ppa_direct_ready) ESP_LOGW(TAG, "NV3049 PPA self-test fallback");
+}
+
+static esp_err_t nv3049_ppa_direct_fill(uint8_t *dst_rgb888, size_t dst_bytes, void *ctx_ptr) {
+  nv3049_ppa_ctx_t *ctx = (nv3049_ppa_ctx_t *)ctx_ptr;
+  ctx->fill_attempted = true;
+  ctx->fill_ok = false;
+  const size_t expected = (size_t)BSP_LCD_H_RES * (size_t)BSP_LCD_V_RES * 3U;
+  if (!dst_rgb888 || !ctx->src || dst_bytes != expected ||
+      ((((uintptr_t)dst_rgb888) | dst_bytes) & 127U) != 0) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  int64_t started_us = esp_timer_get_time();
+  esp_err_t err = nv3049_ppa_srm_run(
+    ctx->src, dst_rgb888, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT,
+    BSP_LCD_H_RES, BSP_LCD_V_RES, (uint32_t)dst_bytes, g_nv3049_ppa_rgb_swap, true);
+  ctx->fill_us = elapsed_us_clamped(started_us, esp_timer_get_time());
+  if (err == ESP_OK) ctx->fill_ok = true;
+  return err;
+}
+
+bool pet_p4_renderer_nv3049_ppa_direct_active(void) {
+  return g_nv3049_ppa_direct_ready;
+}
+#endif
+
 static void renderer_init_native_buffers(void) {
   if (!g_native_framebuffers[0] && !g_native_framebuffers[1])
     g_native_framebuffer_ppa_compatible = true;
@@ -7807,6 +8240,9 @@ esp_err_t pet_p4_renderer_init(void) {
         portENTER_CRITICAL(&g_ppa_trace_mux);
         pet_ppa_trace_set_available(&g_ppa_trace,available);
         portEXIT_CRITICAL(&g_ppa_trace_mux);
+#if BSP_LCD_PANEL_AUTO
+        nv3049_ppa_direct_init_check();
+#endif
       }
     } else {
       ESP_LOGW(TAG, "P4 PPA output buffer unavailable; using CPU rotation");
@@ -7874,20 +8310,93 @@ bool pet_p4_envelope_allowed(const pet_p4_runtime_state_t *s, uint64_t now) {
   return !strcmp(s->screen_page,"main") || !strcmp(s->screen_page,"app") ||
          !strcmp(s->screen_page,"components");
 }
-static void draw_component_card(const pet_component_card_t *card) {
-  const uint16_t paper = rgb565(255, 249, 234), ink = rgb565(45, 46, 44);
-  const uint16_t accent = rgb565(137, 65, 39);
+static void main_bubble_underlay_forget(void) {
+  g_main_bubble_underlay_valid = false;
+  g_main_frame_has_clean_pet = false;
+  g_main_bubble_underlay_top = 0;
+  g_main_bubble_underlay_bottom = 0;
+}
+
+static void main_bubble_underlay_restore(void) {
+  if (!g_main_bubble_underlay_valid || !g_main_bubble_underlay) return;
+  if (g_main_bubble_underlay_top < g_main_bubble_underlay_bottom) {
+    memcpy(
+      g_framebuffer + (size_t)g_main_bubble_underlay_top * PET_P4_UI_WIDTH,
+      g_main_bubble_underlay + (size_t)g_main_bubble_underlay_top * PET_P4_UI_WIDTH,
+      (size_t)(g_main_bubble_underlay_bottom - g_main_bubble_underlay_top)
+        * PET_P4_UI_WIDTH * sizeof(uint16_t)
+    );
+  }
+}
+
+static void main_bubble_underlay_capture_band(int top, int bottom) {
+  if (top < 0) top = 0;
+  if (bottom > PET_P4_UI_HEIGHT) bottom = PET_P4_UI_HEIGHT;
+  if (top >= bottom || !g_main_frame_has_clean_pet) return;
+  if (!g_main_bubble_underlay && !g_main_bubble_underlay_alloc_failed) {
+    g_main_bubble_underlay = (uint16_t *) heap_caps_malloc(
+      (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t),
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+    if (!g_main_bubble_underlay) {
+      g_main_bubble_underlay_alloc_failed = true;
+      ESP_LOGW(TAG, "P4 translucent bubble underlay unavailable");
+    }
+  }
+  if (!g_main_bubble_underlay) return;
+  if (!g_main_bubble_underlay_valid || g_main_bubble_underlay_top >= g_main_bubble_underlay_bottom) {
+    memcpy(
+      g_main_bubble_underlay + (size_t)top * PET_P4_UI_WIDTH,
+      g_framebuffer + (size_t)top * PET_P4_UI_WIDTH,
+      (size_t)(bottom - top) * PET_P4_UI_WIDTH * sizeof(uint16_t)
+    );
+    g_main_bubble_underlay_top = top;
+    g_main_bubble_underlay_bottom = bottom;
+    g_main_bubble_underlay_valid = true;
+    return;
+  }
+  if (top < g_main_bubble_underlay_top) {
+    memcpy(
+      g_main_bubble_underlay + (size_t)top * PET_P4_UI_WIDTH,
+      g_framebuffer + (size_t)top * PET_P4_UI_WIDTH,
+      (size_t)(g_main_bubble_underlay_top - top) * PET_P4_UI_WIDTH * sizeof(uint16_t)
+    );
+    g_main_bubble_underlay_top = top;
+  }
+  if (bottom > g_main_bubble_underlay_bottom) {
+    memcpy(
+      g_main_bubble_underlay + (size_t)g_main_bubble_underlay_bottom * PET_P4_UI_WIDTH,
+      g_framebuffer + (size_t)g_main_bubble_underlay_bottom * PET_P4_UI_WIDTH,
+      (size_t)(bottom - g_main_bubble_underlay_bottom) * PET_P4_UI_WIDTH * sizeof(uint16_t)
+    );
+    g_main_bubble_underlay_bottom = bottom;
+  }
+}
+
+static void draw_component_card(const pet_component_card_t *card, bool allow_translucent) {
+  const bool dark_glass = allow_translucent && bubble_dark_glass_style();
+  const uint16_t paper = rgb565(255, 249, 234);
+  const uint16_t ink = dark_glass ? rgb565(242, 247, 255) : rgb565(45, 46, 44);
+  const uint16_t body_ink = dark_glass ? rgb565(204, 218, 236) : ink;
+  const uint16_t accent = dark_glass ? rgb565(234, 164, 96) : rgb565(137, 65, 39);
   const int height = card->text[0] ? 154 : 94;
-  fill_round_rect_outline(44, 28, 552, height, 12, paper, accent);
-  fill_round_rect_outline(66, 47, 30, 21, 3, paper, accent);
+  if (dark_glass) {
+    uint8_t alpha = 255;
+    (void)bubble_translucent_alpha(&alpha);
+    draw_translucent_card_panel(44, 28, 552, height, 12, 2, 22, 24, 36, accent, alpha);
+    stroke_round_rect(66, 47, 30, 21, 3, 2, accent);
+  } else {
+    fill_round_rect_outline(44, 28, 552, height, 12, paper, accent);
+    fill_round_rect_outline(66, 47, 30, 21, 3, paper, accent);
+  }
   draw_line(66, 48, 81, 59, accent);
   draw_line(81, 59, 95, 48, accent);
   if (card->reply_ticket) draw_text_line_vcenter("SW1 快速回复", 380, 40, 34, 196, accent, 1, true);
   draw_text_line_vcenter(card->reply_ticket ? "组件来信" : "组件提醒", 108, 40, 34, 448, accent, 1, false);
   draw_text_line_vcenter(card->title, 66, 77, 36, 503, ink, 2, true);
   if (card->text[0]) {
-    const char *rest = draw_text_line_medium(card->text, 66, 119, 503, ink, false);
-    if (rest && *rest) draw_text_line_medium(rest, 66, 146, 503, ink, true);
+    const char *rest = draw_text_line_medium(card->text, 66, 119, 503, body_ink, false);
+    if (rest && *rest) draw_text_line_medium(rest, 66, 146, 503, body_ink, true);
   }
 }
 
@@ -8059,11 +8568,20 @@ esp_err_t pet_p4_renderer_render(
   const uint32_t underruns = pet_p4_lcd_underrun_count();
   const bool retry_scanout = underruns != g_lcd_underruns_at_last_submit && now_ms >= g_lcd_next_retry_ms;
   const bool previous_valid = g_last_native_valid && !retry_scanout;
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+  const bool nv3049_prev_logical_valid = g_nv3049_last_logical_valid && !retry_scanout;
+#endif
   pet_p4_lcd_render_phase(PET_LCD_COMPOSE);
 #else
   const bool previous_valid = g_last_native_valid;
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+  const bool nv3049_prev_logical_valid = g_nv3049_last_logical_valid;
+#endif
 #endif
   g_last_native_valid = false; /* rotation/draw failures must force a refresh */
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+  g_nv3049_last_logical_valid = false;
+#endif
   g_native_framebuffer_index =
     (g_native_framebuffer_index + 1U) % PET_P4_NATIVE_OUTPUT_BUFFER_COUNT;
   g_native_framebuffer = g_native_framebuffers[g_native_framebuffer_index];
@@ -8079,6 +8597,7 @@ esp_err_t pet_p4_renderer_render(
   if(strcmp(page,"main")) {
     g_main_appearance_ready=false;
     pet_compact_underlay_forget(&g_main_compact_underlay);
+    main_bubble_underlay_forget();
 #if PET_P4_PET_CROSSFADE
     pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
 #endif
@@ -8098,7 +8617,12 @@ esp_err_t pet_p4_renderer_render(
   g_app_common_plan=pet_logical_common_plan(state!=NULL,
     pet_p4_state_touch_feedback_active(state,now_ms),state?state->local_touch_x:0,state?state->local_touch_y:0,
     connection, now_ms<=P4_BOOT_DIAGNOSTIC_MS);
-  g_app_may_retain=pet_logical_retention_begin(&g_app_final_retention,g_app_common_plan,previous_valid,
+  g_app_may_retain=pet_logical_retention_begin(&g_app_final_retention,g_app_common_plan,
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+    previous_valid || nv3049_prev_logical_valid,
+#else
+    previous_valid,
+#endif
     !strcmp(g_last_render_page,"app"),!strcmp(page,"app"));
   g_app_final_reused=g_app_final_eligible=false;
 #endif
@@ -8134,6 +8658,7 @@ esp_err_t pet_p4_renderer_render(
     g_session_overlay_cache_valid = false;
     g_main_appearance_ready = false;
     pet_compact_underlay_forget(&g_main_compact_underlay);
+    main_bubble_underlay_forget();
     g_last_realtime_conversation = realtime_mode;
 #if PET_P4_PET_CROSSFADE
     pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
@@ -8170,6 +8695,7 @@ esp_err_t pet_p4_renderer_render(
     g_session_overlay_cache_valid = false;
     g_main_appearance_ready = false;
     pet_compact_underlay_forget(&g_main_compact_underlay);
+    main_bubble_underlay_forget();
     g_last_approval_visible = approval_visible;
 #if PET_P4_HAS_BLE
     g_last_voice_notice_visible = voice_notice_visible;
@@ -8223,7 +8749,7 @@ esp_err_t pet_p4_renderer_render(
     /* RGB conversion is complete. Decode the next frame into the independent
      * back buffer while this main-page frame is composited and submitted. */
     if (drew_asset && !realtime && g_h264_rgb_cached && presented_video_frame >= 0 &&
-        g_h264_frame_offer.pending && !strcmp(pet_p4_lcd_panel_name(), "ST7701S")) {
+        g_h264_frame_offer.pending) {
       g_h264_appearance_queued_early = true;
       h264_frame_offer_end(true);
     }
@@ -8260,12 +8786,56 @@ esp_err_t pet_p4_renderer_render(
     }
     bool compact_requested = !show_session_queue
       && (!view || (view->show_bubble && view->compact_bubble && !view->show_voice_overlay));
-    if (retained_voice_bar && !drew_asset && (!view || !view->show_voice_overlay))
+    if (drew_asset) {
+      g_main_bubble_underlay_valid = false;
+      g_main_bubble_underlay_top = 0;
+      g_main_bubble_underlay_bottom = 0;
+      g_main_frame_has_clean_pet = true;
+    } else {
+      main_bubble_underlay_restore();
+    }
+    if (retained_voice_bar && !drew_asset && !g_main_bubble_underlay_valid
+        && (!view || !view->show_voice_overlay))
       clear_standalone_voice_overlay();
     main_compact_underlay_prepare(drew_asset, compact_requested);
     /* Appearance and its overlays enter the same logical/LCD frame. While the
      * first decode is queued, retain the previous page without an early bubble. */
     if(g_main_appearance_ready){
+      int overlay_top = 0, overlay_bottom = 0;
+      if (view && view->show_voice_overlay) {
+        overlay_top = PET_P4_SESSION_CARD_BOTTOM - PET_P4_VOICE_BAR_HEIGHT - 4;
+        overlay_bottom = PET_P4_SESSION_CARD_BOTTOM + 6;
+      } else if (show_session_queue) {
+        unsigned int visible = state->session_queue_count < 3 ? state->session_queue_count : 3;
+        int block_height = (int)visible * PET_P4_SESSION_CARD_HEIGHT
+          + ((int)visible - 1) * PET_P4_SESSION_CARD_GAP;
+        overlay_top = PET_P4_SESSION_CARD_BOTTOM - block_height - 4;
+        overlay_bottom = PET_P4_SESSION_CARD_BOTTOM + 6;
+      } else if (!compact_requested && (!view || view->show_bubble)) {
+        overlay_top = PET_P4_SESSION_CARD_BOTTOM - PET_P4_SESSION_CARD_HEIGHT - 4;
+        overlay_bottom = PET_P4_SESSION_CARD_BOTTOM + 6;
+      }
+      if (card_visible && !voice_notice_visible) {
+        int card_top = 24, card_bottom = 188;
+        if (overlay_top >= overlay_bottom) {
+          overlay_top = card_top;
+          overlay_bottom = card_bottom;
+        } else {
+          if (card_top < overlay_top) overlay_top = card_top;
+          if (card_bottom > overlay_bottom) overlay_bottom = card_bottom;
+        }
+      }
+      if (bubble_dark_glass_style() && overlay_top < overlay_bottom) {
+        main_bubble_underlay_capture_band(overlay_top, overlay_bottom);
+      } else {
+        if (overlay_top < overlay_bottom) {
+          g_main_frame_has_clean_pet = false;
+        }
+        g_main_bubble_underlay_valid = false;
+        g_main_bubble_underlay_top = 0;
+        g_main_bubble_underlay_bottom = 0;
+      }
+      g_bubble_opacity_allow_blend = drew_asset || g_main_bubble_underlay_valid || compact_requested;
       if (view && view->show_voice_overlay) {
         draw_standalone_voice_overlay(&state->voice_feedback);
       } else {
@@ -8273,6 +8843,7 @@ esp_err_t pet_p4_renderer_render(
         if (!realtime) draw_session_queue(state, now_ms);
         else g_session_overlay_cache_valid = false;
       }
+      g_bubble_opacity_allow_blend = true;
     }else g_session_overlay_cache_valid=false;
   }
   const int64_t common_overlay_started_us = esp_timer_get_time();
@@ -8305,7 +8876,12 @@ esp_err_t pet_p4_renderer_render(
 #else
   if (!dedicated_page) draw_boot_diagnostic(now_ms);
 #endif
-  if (card_visible && !voice_notice_visible) draw_component_card(&state->component_card);
+  if (card_visible && !voice_notice_visible) {
+    bool card_on_main = strcmp(page, "main") == 0 && g_main_appearance_ready;
+    g_bubble_opacity_allow_blend = card_on_main && g_main_bubble_underlay_valid;
+    draw_component_card(&state->component_card, card_on_main);
+    g_bubble_opacity_allow_blend = true;
+  }
   draw_approval_overlay(state, now_ms);
 #if PET_P4_HAS_BLE
   if (voice_notice_visible) draw_voice_usb_notice();
@@ -8316,10 +8892,30 @@ esp_err_t pet_p4_renderer_render(
   int64_t rotate_started_us = esp_timer_get_time();
   g_render_trace.common_overlay_us = elapsed_us_clamped(common_overlay_started_us, rotate_started_us);
   uint32_t overlay_us = elapsed_us_clamped(overlay_started_us, rotate_started_us);
+  bool new_appearance_frame = false;
+#if PET_H264_OVERLAP_APPEARANCE
+  // Every new decoded frame gets its own submission on the paced playback
+  // path. Skip the PSRAM comparison for that frame, including the clip tail.
+  new_appearance_frame = presented_video_frame >= 0 &&
+    presented_video_frame != g_h264_playback_last_frame &&
+    (g_h264_packed_current.data == g_h264_worker_packed[0] ||
+     g_h264_packed_current.data == g_h264_worker_packed[1]) &&
+    !realtime_mode;
+#endif
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+  const bool nv3049_direct_eligible = pet_p4_lcd_panel_model() == PET_LCD_PANEL_NV3049 &&
+    g_nv3049_ppa_direct_ready && g_ppa_srm_client && g_framebuffer_ppa_compatible &&
+    BSP_LCD_H_RES == PET_P4_UI_HEIGHT && BSP_LCD_V_RES == PET_P4_UI_WIDTH;
+  bool nv3049_used_direct = nv3049_direct_eligible;
+#endif
 #if PET_P4_LOGICAL_COMPARE
   int64_t compare_started_us=rotate_started_us;
   bool logical_unchanged=false;
-  if(g_app_logical_same&&previous_valid&&BSP_LCD_H_RES==PET_P4_UI_HEIGHT&&BSP_LCD_V_RES==PET_P4_UI_WIDTH){
+  if(
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+     !nv3049_direct_eligible&&
+#endif
+     g_app_logical_same&&previous_valid&&BSP_LCD_H_RES==PET_P4_UI_HEIGHT&&BSP_LCD_V_RES==PET_P4_UI_WIDTH){
     logical_unchanged=pet_p4_logical_frame_unchanged(g_framebuffer,previous_native,PET_P4_UI_WIDTH,PET_P4_UI_HEIGHT);
     g_render_trace.logical_compare_us=elapsed_us_clamped(compare_started_us,esp_timer_get_time());
   }
@@ -8330,6 +8926,9 @@ esp_err_t pet_p4_renderer_render(
     g_native_framebuffer_index=previous_native_index;
     g_native_framebuffer=g_native_framebuffers[previous_native_index];
   }else
+#endif
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+  if (!nv3049_direct_eligible)
 #endif
   {
     esp_err_t rotate_err=rotate_landscape_to_panel();
@@ -8351,22 +8950,17 @@ esp_err_t pet_p4_renderer_render(
 #if PET_P4_RENDER_LCD_SPLIT_PROBE
   g_last_compare_us=0;memset(&g_last_lcd_observation,0,sizeof(g_last_lcd_observation));
 #endif
-  bool new_appearance_frame = false;
-#if PET_H264_OVERLAP_APPEARANCE
-  // Every new decoded frame gets its own submission on the paced playback
-  // path. Skip the PSRAM comparison for that frame, including the clip tail.
-  new_appearance_frame = presented_video_frame >= 0 &&
-    presented_video_frame != g_h264_playback_last_frame &&
-    (g_h264_packed_current.data == g_h264_worker_packed[0] ||
-     g_h264_packed_current.data == g_h264_worker_packed[1]) &&
-    !realtime_mode && !strcmp(pet_p4_lcd_panel_name(), "ST7701S");
-#endif
+  const size_t fb_bytes = (size_t) BSP_LCD_H_RES * BSP_LCD_V_RES * sizeof(uint16_t);
   bool unchanged = !new_appearance_frame && (
-#if PET_P4_LOGICAL_COMPARE
-    logical_unchanged||
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+    nv3049_direct_eligible
+      ? pet_p4_frame_unchanged(g_framebuffer, g_native_framebuffers[0], fb_bytes, nv3049_prev_logical_valid) :
 #endif
-    pet_p4_frame_unchanged(g_native_framebuffer, previous_native,
-    (size_t) BSP_LCD_H_RES * BSP_LCD_V_RES * sizeof(uint16_t), previous_valid));
+    (
+#if PET_P4_LOGICAL_COMPARE
+      logical_unchanged||
+#endif
+      pet_p4_frame_unchanged(g_native_framebuffer, previous_native, fb_bytes, previous_valid)));
 #if PET_P4_SYSTEM_WIFI
   if (retry_scanout) g_lcd_next_retry_ms = now_ms + 500;
   if (!unchanged) pet_p4_lcd_render_phase(PET_LCD_SUBMIT);
@@ -8375,18 +8969,66 @@ esp_err_t pet_p4_renderer_render(
   g_last_compare_valid=true;g_last_compare_us=pet_lcd_elapsed(lcd_started_us,esp_timer_get_time(),&g_last_compare_valid);
   esp_err_t lcd_err=unchanged?ESP_OK:pet_p4_lcd_draw_rgb565_observed(0,0,BSP_LCD_H_RES,BSP_LCD_V_RES,g_native_framebuffer,&g_last_lcd_observation);
 #else
-  esp_err_t lcd_err = unchanged ? ESP_OK : pet_p4_lcd_draw_rgb565(
-    0,
-    0,
-    BSP_LCD_H_RES,
-    BSP_LCD_V_RES,
-    g_native_framebuffer
-  );
+  esp_err_t lcd_err = ESP_OK;
+  if (!unchanged) {
+#if BSP_LCD_PANEL_AUTO
+    if (nv3049_direct_eligible) {
+      nv3049_ppa_ctx_t nv_ctx = {.src = g_framebuffer};
+      lcd_err = pet_p4_lcd_draw_nv3049_direct(nv3049_ppa_direct_fill, &nv_ctx);
+      if (lcd_err != ESP_OK && nv_ctx.fill_attempted && !nv_ctx.fill_ok) {
+        g_nv3049_ppa_direct_ready = false;
+        nv3049_used_direct = false;
+        if (!g_nv3049_ppa_fallback_logged) {
+          ESP_LOGW(TAG, "NV3049 PPA fallback: %s", esp_err_to_name(lcd_err));
+          g_nv3049_ppa_fallback_logged = true;
+        }
+        int64_t fb_rot_started = esp_timer_get_time();
+        esp_err_t rotate_err = rotate_landscape_to_panel();
+        if (rotate_err != ESP_OK) {
+#if PET_P4_H264_WORKER_PACK
+          h264_frame_offer_end(false);
+#endif
+#if PET_P4_SYSTEM_WIFI
+          pet_p4_lcd_render_phase(PET_LCD_BETWEEN_FRAMES);
+#endif
+          return rotate_err;
+        }
+        rotate_us = elapsed_us_clamped(fb_rot_started, esp_timer_get_time());
+        lcd_err = pet_p4_lcd_draw_rgb565(
+          0, 0, BSP_LCD_H_RES, BSP_LCD_V_RES, g_native_framebuffer);
+      } else {
+        rotate_us = nv_ctx.fill_us;
+      }
+    } else
+#endif
+    {
+      lcd_err = pet_p4_lcd_draw_rgb565(
+        0,
+        0,
+        BSP_LCD_H_RES,
+        BSP_LCD_V_RES,
+        g_native_framebuffer
+      );
+    }
+  }
 #endif
   g_last_native_valid = lcd_err == ESP_OK;
 #if PET_P4_SYSTEM_WIFI
   if (!unchanged && g_last_native_valid) g_lcd_underruns_at_last_submit = underruns;
   pet_p4_lcd_render_phase(PET_LCD_BETWEEN_FRAMES);
+#endif
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+  if (nv3049_used_direct) {
+    g_last_native_valid = false;
+    if (lcd_err == ESP_OK) {
+      if (unchanged) {
+        g_nv3049_last_logical_valid = nv3049_prev_logical_valid;
+      } else if (!new_appearance_frame) {
+        memcpy(g_native_framebuffers[0], g_framebuffer, fb_bytes);
+        g_nv3049_last_logical_valid = true;
+      }
+    }
+  }
 #endif
 #if PET_P4_APP_RETAIN_LOGICAL
   pet_logical_retention_finish(&g_app_final_retention,g_app_common_plan,
@@ -8431,13 +9073,17 @@ esp_err_t pet_p4_renderer_render(
   ppa_trace_frame_snapshot(&g_render_trace.ppa);
   pet_widget_trace_snapshot(&operation_snapshot);
   pet_p4_render_trace_observe(&g_render_trace, &operation_snapshot, true);
+  uint32_t lcd_us = elapsed_us_clamped(lcd_started_us, render_ended_us);
+#if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
+  if (nv3049_used_direct && lcd_us >= rotate_us) lcd_us -= rotate_us;
+#endif
   record_render_performance(
     render_started_us,
     render_ended_us,
     asset_us,
     overlay_us,
     rotate_us,
-    elapsed_us_clamped(lcd_started_us, render_ended_us)
+    lcd_us
   );
 #if PET_P4_H264_WORKER_PACK
   /* A new QUEUED decode may start only after the full frame was submitted and
@@ -8459,6 +9105,9 @@ esp_err_t pet_p4_renderer_render_transfer_status(
   cancel_pending_asset_prepares();
   ESP_RETURN_ON_ERROR(pet_p4_renderer_init(), TAG, "allocate transfer render buffers");
   g_last_native_valid = false; /* transfer renders bypass normal frame gating */
+#if BSP_LCD_PANEL_AUTO
+  g_nv3049_last_logical_valid = false;
+#endif
   g_native_framebuffer_index =
     (g_native_framebuffer_index + 1U) % PET_P4_NATIVE_OUTPUT_BUFFER_COUNT;
   g_native_framebuffer = g_native_framebuffers[g_native_framebuffer_index];

@@ -1,10 +1,6 @@
 "use strict";
 
-/*
- * [Input] Synthetic Codex rollout directories, Desktop diagnostic rows, and append events.
- * [Output] Regression coverage for low-cost discovery, Desktop fallback recovery, arbitrary-age active recovery, prompt live updates, and current-day Token aggregation.
- * [Pos] Unit tests for the managed bridge's Codex rollout monitor.
- */
+
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -861,4 +857,155 @@ test("only successful work belonging to the completed turn makes it audible", ()
   push("task_complete", "next-question");
 
   assert.deepEqual(states, ["reply_complete", "done", "done", "reply_complete"]);
+});
+
+test("CodexLogMonitor seedDailyTokenUsageFromFile closes FD when readSync throws", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-seed-fd-"));
+  try {
+    const dir = dayDir(path.join(home, ".codex", "sessions"));
+    const filePath = path.join(dir, rolloutName(99));
+    writeJsonl(filePath, [{ type: "session_meta", payload: { cwd: home } }]);
+
+    const monitor = new CodexLogMonitor({
+      SESSION_DIR: path.join(home, ".codex", "sessions"),
+      SESSION_INDEX_PATH: "",
+      WATCH_FILES: false,
+    }, () => {});
+
+    const origOpen = fs.openSync;
+    const origRead = fs.readSync;
+    const origClose = fs.closeSync;
+    let openedFd = null;
+    const closedFds = [];
+    fs.openSync = (...args) => {
+      openedFd = origOpen.apply(fs, args);
+      return openedFd;
+    };
+    fs.readSync = () => {
+      throw new Error("simulated read failure");
+    };
+    fs.closeSync = (fd) => {
+      closedFds.push(fd);
+      return origClose.call(fs, fd);
+    };
+    try {
+      monitor.seedDailyTokenUsageFromFile(filePath, path.basename(filePath));
+    } finally {
+      fs.openSync = origOpen;
+      fs.readSync = origRead;
+      fs.closeSync = origClose;
+    }
+
+    assert.notEqual(openedFd, null);
+    assert.deepEqual(closedFds, [openedFd]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CodexLogMonitor sets SQLite busy_timeout and reopens replaced desktop DBs", (t) => {
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = require("node:sqlite"));
+  } catch {
+    t.skip("node:sqlite unavailable");
+    return;
+  }
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sqlite-reopen-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const codexRoot = path.join(home, ".codex");
+  const sessionDir = path.join(codexRoot, "sessions");
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const logDbPath = path.join(codexRoot, "logs_2.sqlite");
+  const historyDbPath = path.join(codexRoot, "thread_history_1.sqlite");
+
+  const initLogDb = (dbPath, rows) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        target TEXT NOT NULL,
+        feedback_log_body TEXT NOT NULL,
+        thread_id TEXT NOT NULL
+      );
+    `);
+    const insert = db.prepare("INSERT INTO logs (ts, target, feedback_log_body, thread_id) VALUES (?, ?, ?, ?)");
+    for (const row of rows) insert.run(row.ts, row.target, row.body, row.threadId);
+    db.close();
+  };
+
+  const initHistoryDb = (dbPath, rows) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE thread_items (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        item_type TEXT NOT NULL,
+        item_json TEXT NOT NULL,
+        rollout_ordinal INTEGER NOT NULL
+      );
+    `);
+    const insert = db.prepare("INSERT INTO thread_items (thread_id, turn_id, item_type, item_json, rollout_ordinal) VALUES (?, ?, ?, ?, ?)");
+    for (const row of rows) insert.run(row.threadId, row.turnId, row.itemType, row.itemJson, row.ordinal);
+    db.close();
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  initLogDb(logDbPath, [{
+    ts: nowSec - 5,
+    target: "codex_core::session::handlers",
+    body: 'Submission sub=Submission { id: "turn-1", op: TurnInput {} }',
+    threadId: "sess-a",
+  }]);
+  initHistoryDb(historyDbPath, []);
+
+  const events = [];
+  const monitor = new CodexLogMonitor({
+    SESSION_DIR: sessionDir,
+    SESSION_INDEX_PATH: "",
+    DESKTOP_LOG_DB_PATH: logDbPath,
+    WATCH_FILES: false,
+  }, (sessionId, state, event) => {
+    events.push({ sessionId, state, event });
+  });
+  monitor.getIndexedTitle = () => "用户任务";
+  t.after(() => monitor.stop());
+
+  monitor.pollDesktopLogState();
+  const firstLogDb = monitor.desktopLogDb;
+  assert.equal(firstLogDb.prepare("PRAGMA busy_timeout").get().timeout, 25);
+  assert.equal(events.some((e) => e.sessionId === "codex:sess-a" && e.state === "thinking"), true);
+  assert.equal(monitor.desktopTurnCompletedWork("codex:sess-b", "turn-2"), false);
+  const firstHistoryDb = monitor.desktopHistoryDb;
+  assert.equal(firstHistoryDb.prepare("PRAGMA busy_timeout").get().timeout, 25);
+
+  // Replace both SQLite files atomically with new inodes (simulating recreate/vacuum).
+  const tmpLogDb = `${logDbPath}.new`;
+  initLogDb(tmpLogDb, [{
+    ts: nowSec,
+    target: "codex_core::session::handlers",
+    body: 'Submission sub=Submission { id: "turn-2", op: TurnInput {} }',
+    threadId: "sess-b",
+  }]);
+  fs.renameSync(tmpLogDb, logDbPath);
+
+  const tmpHistoryDb = `${historyDbPath}.new`;
+  initHistoryDb(tmpHistoryDb, [{
+    threadId: "sess-b",
+    turnId: "turn-2",
+    itemType: "fileChange",
+    itemJson: JSON.stringify({ type: "fileChange", status: "completed", changes: [{ kind: "update" }] }),
+    ordinal: 1,
+  }]);
+  fs.renameSync(tmpHistoryDb, historyDbPath);
+
+  monitor.pollDesktopLogState();
+  assert.notEqual(monitor.desktopLogDb, firstLogDb);
+  assert.equal(monitor.desktopLogDb.prepare("PRAGMA busy_timeout").get().timeout, 25);
+  assert.equal(events.some((e) => e.sessionId === "codex:sess-b" && e.state === "thinking"), true);
+  assert.equal(monitor.desktopTurnCompletedWork("codex:sess-b", "turn-2"), true);
+  assert.notEqual(monitor.desktopHistoryDb, firstHistoryDb);
+  assert.equal(monitor.desktopHistoryDb.prepare("PRAGMA busy_timeout").get().timeout, 25);
 });

@@ -108,3 +108,44 @@ int main(void) {
     src.write_text(code)
     subprocess.run(["cc", "-Wall", "-Werror", str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_shared_font_covers_global_small_and_large_ui_and_center_settings_mask(tmp_path):
+    from p4_render_trace_test import function
+    masks = (ROOT / "assets/component-center/text_masks.h").read_text()
+    assert '{"设置", 20,' in masks
+    renderer = (ROOT / "main/pet_p4_renderer.c").read_text()
+    assert "!g_bubble_glyph_view" not in function(renderer, "draw_shared_bubble_glyph")
+    code = r'''
+#include "pet_p4_shared_font.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+static uint8_t bits[8] = {0xff, 0xff, 0xaa, 0x55, 0x00, 0x00, 0x00, 0x00};
+bool pet_shared_font_lookup(uint32_t cp, pet_shared_glyph_t *g) {
+    if (cp != 0x8bbe) return false;
+    *g = (pet_shared_glyph_t){bits, 4, 4, 1, -2};
+    return true;
+}
+static unsigned blended, partial;
+static void blend_px(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    (void)x; (void)y; (void)r; (void)g; (void)b;
+    blended++;
+    if (a > 0 && a < 255) partial++;
+}
+''' + function(renderer, "draw_shared_bubble_glyph") + "\n" + function(renderer, "draw_shared_small_glyph") + r'''
+int main(void) {
+    blended = partial = 0;
+    assert(draw_shared_small_glyph(0x8bbe, 10, 20, 0xffff));
+    assert(blended == 4 && partial >= 1);
+    assert(!draw_shared_small_glyph(0x1234, 10, 20, 0xffff));
+    blended = partial = 0;
+    assert(draw_shared_bubble_glyph(0x8bbe, 10, 20, 0xffff, false));
+    assert(blended == 16 && partial == 8);
+    return 0;
+}
+'''
+    src, exe = tmp_path / "global_font.c", tmp_path / "global_font"
+    src.write_text(code)
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-I", str(ROOT / "main"), str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

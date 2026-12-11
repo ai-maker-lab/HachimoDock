@@ -21,9 +21,11 @@ test("activity ends through RAII and cannot migrate to an async worker", () => {
   assert.doesNotMatch(source, /Command::new|mem::forget|into_raw/);
 });
 
-test("Mac protection does not introduce busy spinning or change Windows transport", () => {
+test("Mac protection does not introduce busy spinning and Windows uses high-res waitable timer", () => {
   const source = rust("usb_serial/live_audio_pacing.rs").split("#[cfg(test)]\nmod tests")[0];
-  assert.match(source, /#\[cfg\(windows\)\][\s\S]*spin_loop/);
+  assert.doesNotMatch(source, /spin_loop/);
+  assert.match(source, /#\[cfg\(windows\)\][\s\S]*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION/);
+  assert.match(source, /#\[cfg\(windows\)\]\s*wait_windows_serial_gap\(gap\)/);
   assert.match(source, /#\[cfg\(not\(windows\)\)\]\s*std::thread::sleep\(gap\)/);
   assert.match(rust("lib.rs"), /#\[cfg\(target_os = "macos"\)\]\s*mod realtime_audio_macos;/);
 });

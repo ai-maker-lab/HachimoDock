@@ -188,7 +188,7 @@ mod tests {
     }
     #[test]
     fn three_row_workspace_reaches_all_tasks_and_rejects_hidden_rows() {
-        let mut s=Reading::default();let mut all=(0..8).map(|i|item(i,"需要完成的事项")).collect::<Vec<_>>();
+        let mut s=Reading::default();let all=(0..8).map(|i|item(i,"需要完成的事项")).collect::<Vec<_>>();
         let mut store=|i:Input| {assert_eq!(i.operation,"list");Ok(all.clone())};
         let a=apply_rows(&mut s,"status",&json!({}),&mut store,3).unwrap();
         assert_eq!(a["badge"],"1/3");assert!(s.ui["operations"].as_array().unwrap().contains(&json!("row_c")));

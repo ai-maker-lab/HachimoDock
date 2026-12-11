@@ -1,13 +1,4 @@
-/*
- * [Input] firmware update JSON topics, inactive ESP-IDF OTA partition, and runtime
- *         readiness from the LCD/render initialization path.
- * [Output] 4KB ACK-gated A/B image writes, request-correlated resumable status,
- *          SHA-256 verification, boot-slot switching, delayed validity
- *          confirmation, automatic rollback and chip-revision anti-misflash checks.
- * [Pos] ESP32-P4 firmware update node in firmware/main
- * [Sync] Keep firmware/protocol.md and .folder.md aligned with the public USB protocol.
- *        See firmware/docs/wireless-ota-adapter.md for the typed wireless contract.
- */
+
 
 // This control path is paced by flash writes and transport acknowledgements.
 #pragma GCC optimize ("Oz")
@@ -16,6 +7,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,11 +78,47 @@ static unsigned long long g_last_activity_ms;
 static SemaphoreHandle_t g_ota_mutex;
 static bool g_initialized;
 static pet_p4_ota_commit_result_t g_commit_result;
+static pet_p4_ota_io_begin_fn g_ota_io_begin;
+static pet_p4_ota_io_end_fn g_ota_io_end;
+static void *g_ota_io_ctx;
+static bool g_ota_io_lent;
+static _Atomic bool g_ota_io_in_flight;
+/* Lock-free mirrors of g_active / (g_active || g_pending_verify || g_restart_at_ms),
+ * republished after every write under g_ota_mutex. Readers on other tasks must never
+ * see "idle" just because the mutex is busy with a wireless chunk write or timeout
+ * abort: that let a pending diagnostics reboot fire mid-flash. */
+static _Atomic bool g_transfer_mirror;
+static _Atomic bool g_busy_mirror;
+
+typedef struct {
+  char *line;
+} ota_buffered_reply_t;
+
+static void ota_buffer_reply_line(const char *line, void *ctx) {
+  ota_buffered_reply_t *out = (ota_buffered_reply_t *) ctx;
+  if (!out || !line) return;
+  size_t len = strlen(line);
+  char *copy = (char *) malloc(len + 1);
+  if (!copy) return;
+  memcpy(copy, line, len + 1);
+  free(out->line);
+  out->line = copy;
+}
+
+static void ota_lend_io_once(void) {
+  if (!g_ota_io_lent && g_ota_io_begin && g_ota_io_begin(g_ota_io_ctx)) {
+    g_ota_io_lent = true;
+    atomic_store_explicit(&g_ota_io_in_flight, true, memory_order_release);
+  }
+}
 #if PET_P4_SYSTEM_WIFI
 static uint8_t g_wireless_owner[PET_P4_WIRELESS_OTA_OWNER_BYTES];
 static uint8_t g_wireless_installed_digest[PET_P4_WIRELESS_OTA_DIGEST_BYTES];
 #endif
 
+/* Inactive OTA slot size, cached once observed; partitions are fixed until
+ * reboot, so repeated hello frames never touch the partition table. */
+static atomic_uint_fast32_t g_next_slot_bytes;
 #if PET_P4_OTA_METADATA_CACHED
 /* Descriptor pointers are native boot data, stable until reboot, and are
  * only read/written under the existing OTA mutex. A failed set-boot result
@@ -325,6 +353,18 @@ static void send_commit_ack(pet_p4_send_line_fn send_line, void *ctx) {
   send_topic(send_line, ctx, "firmware/ack", ack);
 }
 
+
+static void ota_publish_state_locked(void) {
+  atomic_store_explicit(&g_transfer_mirror, g_active, memory_order_release);
+  atomic_store_explicit(&g_busy_mirror, g_active || g_pending_verify || g_restart_at_ms != 0,
+                        memory_order_release);
+#if PET_P4_OTA_METADATA_CACHED
+  if (g_observed_next && g_observed_next->size) {
+    atomic_store_explicit(&g_next_slot_bytes, g_observed_next->size, memory_order_release);
+  }
+#endif
+}
+
 static void clear_transfer(bool abort_write) {
   if (g_active && abort_write && g_ota_handle) {
     (void) esp_ota_abort(g_ota_handle);
@@ -349,6 +389,7 @@ static void clear_transfer(bool abort_write) {
   g_last_chunk_valid = false;
   g_last_activity_ms = 0;
   g_active = false;
+  ota_publish_state_locked();
 }
 
 static bool transfer_matches(const cJSON *payload) {
@@ -415,7 +456,7 @@ static const char *begin_transfer(const char *transfer_id, const char *sha256,
       return "firmware chip revision mismatch";
     }
   }
-  esp_err_t err = esp_ota_begin(g_update_partition, (size_t) size, &g_ota_handle);
+  esp_err_t err = esp_ota_begin(g_update_partition, OTA_WITH_SEQUENTIAL_WRITES, &g_ota_handle);
   if (err != ESP_OK) {
     clear_transfer(false);
     return esp_err_to_name(err);
@@ -425,6 +466,7 @@ static const char *begin_transfer(const char *transfer_id, const char *sha256,
   if (mbedtls_sha256_starts(&g_sha256, false) != 0) {
     snprintf(g_transfer_id, sizeof(g_transfer_id), "%s", transfer_id);
     g_active = true;
+    ota_publish_state_locked();
     clear_transfer(true);
     return "SHA-256 initialization failed";
   }
@@ -440,6 +482,7 @@ static const char *begin_transfer(const char *transfer_id, const char *sha256,
   g_next_sequence = 0;
   g_last_activity_ms = (unsigned long long) (esp_timer_get_time() / 1000ULL);
   g_active = true;
+  ota_publish_state_locked();
   ESP_LOGI(TAG, "OTA begin transfer=%s target=%s bytes=%llu", g_transfer_id,
            g_update_partition->label, g_expected_size);
   return NULL;
@@ -449,6 +492,7 @@ static void handle_begin(const cJSON *payload, pet_p4_send_line_fn send_line, vo
   const char *id = json_string(payload, "transferId");
   bool has_revision = cJSON_GetObjectItemCaseSensitive(payload, "chipRevisionMin")
     || cJSON_GetObjectItemCaseSensitive(payload, "chipRevisionMax");
+  ota_lend_io_once();
   const char *error = begin_transfer(id, json_string(payload, "sha256"),
     json_u64(payload, "size", 0), has_revision,
     json_u64(payload, "chipRevisionMin", UINT64_MAX),
@@ -605,6 +649,7 @@ static void handle_chunk(const cJSON *payload, pet_p4_send_line_fn send_line, vo
     );
     return;
   }
+  ota_lend_io_once();
   const char *error = write_chunk(sequence, decoded, actual_size);
   free(decoded);
   if (error) {
@@ -663,11 +708,13 @@ static const char *commit_transfer(bool wireless, uint8_t *installed_digest) {
     return "firmware project identity mismatch";
   }
 #if PET_P4_SYSTEM_WIFI
-  if (wireless) {
+  {
     const size_t n = strnlen(image_desc.version, sizeof(image_desc.version));
     if (n < 6 || n == sizeof(image_desc.version) || memcmp(image_desc.version + n - 6, "-wifi6", 6)) {
       clear_transfer(false);
-      return "wireless firmware requires a Wi-Fi 6 image";
+      return wireless
+        ? "wireless firmware requires a Wi-Fi 6 image"
+        : "firmware board variant mismatch: expected Wi-Fi 6 image";
     }
   }
   // Read the validated target's native digest before changing boot metadata.
@@ -679,6 +726,14 @@ static const char *commit_transfer(bool wireless, uint8_t *installed_digest) {
                          sizeof(g_wireless_installed_digest)) != 0) {
     clear_transfer(false);
     return "firmware partition digest mismatch";
+  }
+#else
+  {
+    const size_t n = strnlen(image_desc.version, sizeof(image_desc.version));
+    if (n < 5 || n == sizeof(image_desc.version) || memcmp(image_desc.version + n - 5, "-pico", 5)) {
+      clear_transfer(false);
+      return "firmware board variant mismatch: expected Pico image";
+    }
   }
 #endif
   esp_err_t boot_err = esp_ota_set_boot_partition(g_update_partition);
@@ -706,6 +761,7 @@ static const char *commit_transfer(bool wireless, uint8_t *installed_digest) {
   clear_transfer(false);
   g_restart_at_ms = (unsigned long long) (esp_timer_get_time() / 1000ULL)
     + PET_P4_OTA_RESTART_DELAY_MS;
+  ota_publish_state_locked();
   return NULL;
 }
 
@@ -716,8 +772,11 @@ static void handle_commit(const cJSON *payload, pet_p4_send_line_fn send_line, v
     send_commit_ack(send_line, ctx);
     return;
   }
-  const char *error = transfer_matches(payload)
-    ? commit_transfer(false, NULL) : "firmware transferId mismatch";
+  const char *error = "firmware transferId mismatch";
+  if (transfer_matches(payload)) {
+    ota_lend_io_once();
+    error = commit_transfer(false, NULL);
+  }
   if (error) send_ack(send_line, ctx, id, "commit", false, error);
   else send_commit_ack(send_line, ctx);
 }
@@ -733,7 +792,20 @@ static void handle_abort(const cJSON *payload, pet_p4_send_line_fn send_line, vo
     return;
   }
   send_ack(send_line, ctx, g_transfer_id, "abort", true, NULL);
+  ota_lend_io_once();
   clear_transfer(true);
+}
+
+bool pet_p4_ota_io_configure(
+  pet_p4_ota_io_begin_fn begin,
+  pet_p4_ota_io_end_fn end,
+  void *ctx
+) {
+  if ((begin == NULL) != (end == NULL)) return false;
+  g_ota_io_begin = begin;
+  g_ota_io_end = end;
+  g_ota_io_ctx = ctx;
+  return true;
 }
 
 esp_err_t pet_p4_ota_init(
@@ -758,6 +830,7 @@ esp_err_t pet_p4_ota_init(
   observe_image_state(err,image_state);
 #endif
   g_pending_verify = err == ESP_OK && image_state == ESP_OTA_IMG_PENDING_VERIFY;
+  ota_publish_state_locked();
 #if PET_P4_BOOT_TRACE_ENABLE
   if(err==ESP_OK&&image_state==ESP_OTA_IMG_VALID)(void)pet_boot_trace_mark(PET_BOOT_IMAGE_VALID);
 #endif
@@ -986,20 +1059,34 @@ bool pet_p4_ota_handle_topic(
     }
   }
 #endif
+  ota_buffered_reply_t buffered = {0};
+  pet_p4_send_line_fn sink = send_line ? ota_buffer_reply_line : NULL;
+  void *sink_ctx = send_line ? (void *) &buffered : NULL;
   if (strcmp(topic, "firmware/begin") == 0) {
-    handle_begin(payload, send_line, ctx);
+    handle_begin(payload, sink, sink_ctx);
   } else if (strcmp(topic, "firmware/chunk") == 0) {
-    handle_chunk(payload, send_line, ctx);
+    handle_chunk(payload, sink, sink_ctx);
   } else if (strcmp(topic, "firmware/commit") == 0) {
-    handle_commit(payload, send_line, ctx);
+    handle_commit(payload, sink, sink_ctx);
   } else if (strcmp(topic, "firmware/abort") == 0) {
-    handle_abort(payload, send_line, ctx);
+    handle_abort(payload, sink, sink_ctx);
   } else if (strcmp(topic, "firmware/query") == 0) {
-    send_status_locked(payload, send_line, ctx);
+    send_status_locked(payload, sink, sink_ctx);
   } else {
     handled = false;
   }
+  bool io_lent = g_ota_io_lent;
+  g_ota_io_lent = false;
+  atomic_store_explicit(&g_ota_io_in_flight, false, memory_order_release);
+  /* Release g_ota_mutex BEFORE re-acquiring g_state_mutex via g_ota_io_end so
+   * g_ota_mutex -> g_state_mutex lock-order inversion can never deadlock with
+   * the main loop holding g_state_mutex. */
   xSemaphoreGive(g_ota_mutex);
+  if (io_lent && g_ota_io_end) g_ota_io_end(g_ota_io_ctx);
+  if (buffered.line) {
+    if (send_line) send_line(buffered.line, ctx);
+    free(buffered.line);
+  }
   return handled;
 }
 
@@ -1010,7 +1097,7 @@ void pet_p4_ota_send_status(pet_p4_send_line_fn send_line, void *ctx) {
 }
 
 void pet_p4_ota_runtime_ready(unsigned long long now_ms) {
-  if (!g_ota_mutex || xSemaphoreTake(g_ota_mutex, portMAX_DELAY) != pdTRUE) return;
+  if (!g_ota_mutex || xSemaphoreTake(g_ota_mutex, 0) != pdTRUE) return;
   if (!g_runtime_last_healthy_ms
       || now_ms - g_runtime_last_healthy_ms > PET_P4_OTA_VALIDATE_SAMPLE_GAP_MS) {
     g_runtime_first_healthy_ms = now_ms;
@@ -1034,7 +1121,7 @@ void pet_p4_ota_runtime_failed(unsigned long long now_ms) {
 void pet_p4_ota_process(unsigned long long now_ms) {
   bool rollback = false;
   bool restart = false;
-  if (!g_ota_mutex || xSemaphoreTake(g_ota_mutex, portMAX_DELAY) != pdTRUE) return;
+  if (!g_ota_mutex || xSemaphoreTake(g_ota_mutex, 0) != pdTRUE) return;
   if (g_active && g_last_activity_ms
       && now_ms >= g_last_activity_ms
       && now_ms - g_last_activity_ms >= PET_P4_OTA_TRANSFER_IDLE_TIMEOUT_MS) {
@@ -1053,6 +1140,7 @@ void pet_p4_ota_process(unsigned long long now_ms) {
 #endif
     if (err == ESP_OK) {
       g_pending_verify = false;
+      ota_publish_state_locked();
 #if PET_P4_BOOT_TRACE_ENABLE
       (void)pet_boot_trace_mark(PET_BOOT_IMAGE_VALID);
 #endif
@@ -1083,17 +1171,22 @@ void pet_p4_ota_process(unsigned long long now_ms) {
 }
 
 bool pet_p4_ota_active(void) {
-  bool active = false;
-  if (!g_ota_mutex || xSemaphoreTake(g_ota_mutex, portMAX_DELAY) != pdTRUE) return false;
-  active = g_active || g_pending_verify || g_restart_at_ms != 0;
-  xSemaphoreGive(g_ota_mutex);
-  return active;
+  return atomic_load_explicit(&g_busy_mirror, memory_order_acquire)
+    || atomic_load_explicit(&g_ota_io_in_flight, memory_order_acquire);
+}
+
+uint32_t pet_p4_ota_max_image_bytes(void) {
+  const uint32_t cached = (uint32_t)atomic_load_explicit(&g_next_slot_bytes, memory_order_acquire);
+  if (cached) return cached;
+  const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+  if (next && next->size) {
+    atomic_store_explicit(&g_next_slot_bytes, next->size, memory_order_release);
+    return next->size;
+  }
+  return PET_P4_OTA_FALLBACK_IMAGE_BYTES;
 }
 
 bool pet_p4_ota_transfer_active(void) {
-  bool active = false;
-  if (!g_ota_mutex || xSemaphoreTake(g_ota_mutex, portMAX_DELAY) != pdTRUE) return false;
-  active = g_active;
-  xSemaphoreGive(g_ota_mutex);
-  return active;
+  return atomic_load_explicit(&g_transfer_mirror, memory_order_acquire)
+    || atomic_load_explicit(&g_ota_io_in_flight, memory_order_acquire);
 }

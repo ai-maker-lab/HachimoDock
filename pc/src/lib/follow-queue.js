@@ -1,16 +1,27 @@
 import { buildP4ConversationQueue, filterDismissedP4Sessions, p4SessionDisplayTitle } from "./p4-session-service.js";
 import { deviceSessionTerminalRemainingMs, deviceSessionTransitionRevision, isActiveDeviceSession } from "./session-display.js";
 
-export function workbuddyFollowSnapshot(rows, clearedAt, now = Date.now()) {
+export function agentFollowSnapshot(agentId, rows, clearedAt, now = Date.now()) {
   const visible = buildP4ConversationQueue(filterDismissedP4Sessions(rows, clearedAt), [], now,
     { authoritativeSnapshot: true, restoreRecentTerminal: true });
-  const sessions = visible.map(row => ({
-    id: row.id, title: p4SessionDisplayTitle(row), content: row.displayContent || "", state: row.state,
-    transitionRevision: deviceSessionTransitionRevision(row), terminalRemainingMs: deviceSessionTerminalRemainingMs(row, now),
-  }));
-  return { agentId: "workbuddy", sessionId: "auto", title: sessions[0]?.title || "", count: sessions.length,
+  const sessions = visible.map(row => {
+    const title = p4SessionDisplayTitle(row);
+    const liveContent = typeof row.displayContent === "string" ? row.displayContent.trim() : "";
+    const summary = typeof row.summary === "string" ? row.summary.trim() : "";
+    const content = liveContent
+      || (summary && summary !== title && !summary.startsWith("<recommended_plugins>") ? summary : "");
+    return {
+      id: row.id, title, content, state: row.state,
+      transitionRevision: deviceSessionTransitionRevision(row), terminalRemainingMs: deviceSessionTerminalRemainingMs(row, now),
+    };
+  });
+  return { agentId, sessionId: "auto", title: sessions[0]?.title || "", count: sessions.length,
     index: sessions.length ? 1 : 0, displayEnabled: sessions.length > 0, sessions,
     activeSessionIds: visible.filter(isActiveDeviceSession).map(row => row.id) };
+}
+
+export function workbuddyFollowSnapshot(rows, clearedAt, now = Date.now()) {
+  return agentFollowSnapshot("workbuddy", rows, clearedAt, now);
 }
 
 export function usbNavigationOrigin(row, usb, active) {

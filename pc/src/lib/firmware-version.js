@@ -1,10 +1,4 @@
-/**
- * [Input] Device and bundled firmware version strings such as `0.7.34-p4` or `0.7.103-p4-r144`.
- * [Output] Numeric comparison (the `-rNNN` build revision breaks ties between equal
- *          numeric cores) plus update/latest/unknown sidebar disposition.
- * [Pos] Pure firmware-version helper in pc/src/lib.
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 export function parseFirmwareVersion(value) {
   const normalized = String(value || "").trim().replace(/^v/i, "");

@@ -1,5 +1,4 @@
 //! Native community boundary: fixed public origin, OS/private credentials, safe packages.
-//! [Sync] Update pc/.folder.md when changing publication/download behavior.
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,13 +10,21 @@ use std::{
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
+    time::SystemTime,
 };
 
 // This is the intentionally public community endpoint, not an internal API.
 const ORIGIN: &str = "https://115.191.67.48";
 const MAX_PACKAGE: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
+pub const PREVIEW_CACHE_DIR_NAME: &str = "community-preview-cache";
+const MAX_PREVIEW_CACHE_FILES: usize = 120;
+const MAX_PREVIEW_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PREVIEW_CACHE_QUERY_HASHES: usize = 64;
 const RESERVED: &[&str] = &[
     "stock-watchlist",
     "wooden-fish",
@@ -39,6 +46,9 @@ const RESERVED: &[&str] = &[
 ];
 static MUTATION: Mutex<()> = Mutex::new(());
 static IMAGE_CACHE: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+static PREVIEW_CACHE_LOCK: Mutex<()> = Mutex::new(());
+static PREVIEW_HOVER_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_PREFETCH_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,8 +78,13 @@ pub struct CommunityInput {
     pub metadata: Option<Value>,
     pub covers: Option<Vec<String>>,
     pub expected_content_hash: Option<String>,
+    pub hashes: Option<Vec<String>>,
+    pub priority: Option<String>,
+    pub force_refresh: Option<bool>,
     // Accepted for older clients; publication no longer requires or fabricates acknowledgments.
+    #[allow(dead_code)]
     pub rights_confirmed: Option<bool>,
+    #[allow(dead_code)]
     pub privacy_confirmed: Option<bool>,
 }
 
@@ -119,10 +134,25 @@ fn response_bytes(response: reqwest::blocking::Response, max: u64) -> Result<Vec
     receive_response(response, max, None)
 }
 
-fn receive_response(mut response: reqwest::blocking::Response, max: u64, progress: Option<&dyn Fn(u64, Option<u64>)>) -> Result<Vec<u8>, String> {
+fn receive_response(response: reqwest::blocking::Response, max: u64, progress: Option<&dyn Fn(u64, Option<u64>)>) -> Result<Vec<u8>, String> {
+    receive_response_cancellable(response, max, progress, &|| false)
+}
+
+fn receive_response_cancellable(
+    mut response: reqwest::blocking::Response,
+    max: u64,
+    progress: Option<&dyn Fn(u64, Option<u64>)>,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, String> {
     let status = response.status();
     let total = response.content_length();
-    let bytes = media_stream::receive(&mut response, max, total, if status.is_success() { progress } else { None })?;
+    let bytes = media_stream::receive_cancellable(
+        &mut response,
+        max,
+        total,
+        if status.is_success() { progress } else { None },
+        should_cancel,
+    )?;
     if !status.is_success() {
         let detail = serde_json::from_slice::<Value>(&bytes)
             .ok()
@@ -135,6 +165,109 @@ fn receive_response(mut response: reqwest::blocking::Response, max: u64, progres
         return Err(detail);
     }
     Ok(bytes)
+}
+
+fn preview_cache_path(cache_dir: &Path, hash: &str) -> Option<PathBuf> {
+    valid_hash(hash).then(|| cache_dir.join(format!("{hash}.mp4")))
+}
+
+fn preview_cache_relative_path(hash: &str) -> String {
+    format!("{PREVIEW_CACHE_DIR_NAME}/{hash}.mp4")
+}
+
+fn touch_preview_cache_file(path: &Path) {
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(SystemTime::now()));
+}
+
+fn preview_cache_hit(cache_dir: &Path, hash: &str) -> Option<PathBuf> {
+    let path = preview_cache_path(cache_dir, hash)?;
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    Some(path)
+}
+
+fn prune_preview_cache_with_limits(
+    cache_dir: &Path,
+    keep_hash: &str,
+    max_files: usize,
+    max_bytes: u64,
+) {
+    let Ok(_guard) = PREVIEW_CACHE_LOCK.lock() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let keep_name = format!("{keep_hash}.mp4");
+    let mut files: Vec<(SystemTime, u64, PathBuf, bool)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".mp4") {
+            continue;
+        }
+        let is_keep = name == keep_name;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((modified, len, path, is_keep));
+    }
+    if files.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _, is_keep)| (*is_keep, *modified));
+    let mut remaining_files = files.len();
+    for (_, len, path, is_keep) in files {
+        if remaining_files <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if is_keep {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            remaining_files = remaining_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn write_preview_cache(cache_dir: &Path, hash: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let target = preview_cache_path(cache_dir, hash).ok_or_else(|| "形象素材标识无效".to_string())?;
+    fs::create_dir_all(cache_dir).map_err(|_| "无法创建预览缓存目录")?;
+    let mut temp = tempfile::NamedTempFile::new_in(cache_dir).map_err(|_| "无法写入预览缓存")?;
+    temp.write_all(bytes).map_err(|_| "无法写入预览缓存")?;
+    temp.flush().map_err(|_| "无法刷新预览缓存")?;
+    match temp.persist(&target) {
+        Ok(_) => {}
+        Err(err) => {
+            // Concurrent writer for the same immutable SHA-256 already persisted the file.
+            if preview_cache_hit(cache_dir, hash).is_none() {
+                return Err(format!("无法保存预览缓存: {}", err.error));
+            }
+        }
+    }
+    touch_preview_cache_file(&target);
+    prune_preview_cache_with_limits(
+        cache_dir,
+        hash,
+        MAX_PREVIEW_CACHE_FILES,
+        MAX_PREVIEW_CACHE_BYTES,
+    );
+    Ok(target)
 }
 fn community_headers(home: &Path, owner: bool, identify: bool) -> Result<reqwest::header::HeaderMap, String> {
     let mut headers=reqwest::header::HeaderMap::new();
@@ -235,6 +368,7 @@ fn validate_numbered_frames(files: &BTreeMap<String, Vec<u8>>) -> Result<(), Str
 }
 
 fn allowed_file(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("README.md") || name.eq_ignore_ascii_case("README.txt") { return true; }
     if [
         "component.json",
         "negative-screen.json",
@@ -599,6 +733,23 @@ fn install_download(
     }
     Ok(entry)
 }
+// Keep pixel and palette chunks byte-identical when removing publication metadata.
+fn publication_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let invalid = || "组件封面 PNG 数据不完整".to_string();
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Err(invalid()); }
+    let mut clean = bytes[..8].to_vec();
+    let mut chunks = &bytes[8..];
+    while chunks.len() >= 12 {
+        let size = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+        let (chunk, rest) = chunks.split_at_checked(size.checked_add(12).ok_or_else(invalid)?).ok_or_else(invalid)?;
+        let kind = &chunk[4..8];
+        if !matches!(kind, b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf") { clean.extend_from_slice(chunk); }
+        if kind == b"IEND" { return Ok(clean); }
+        chunks = rest;
+    }
+    Err(invalid())
+}
+
 fn prepare(home: &Path, path: &str) -> Result<Prepared, String> {
     let source = PathBuf::from(path);
     let canonical = source.canonicalize().map_err(|_| "组件源不存在")?;
@@ -642,9 +793,12 @@ fn prepare(home: &Path, path: &str) -> Result<Prepared, String> {
     if local.downloaded.contains_key(&entry.id) && !local.owned.contains_key(&entry.id) {
         return Err("下载的作品需使用新 ID 并注明来源与授权后再发布".into());
     }
-    if let Some(cover) = files.get(crate::clawpkg::HACHI_COVER_PATH) {
+    if let Some(cover) = files.get_mut(crate::clawpkg::HACHI_COVER_PATH) {
+        let clean = publication_png(cover)?;
+        expanded -= cover.len() - clean.len();
+        *cover = clean;
         if crate::clawpkg::require_publication_cover(Some(cover)).is_ok() {
-            entry.cover_data_url = Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(cover)));
+            entry.cover_data_url = Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&*cover)));
         }
     }
     // Supply the legacy dashboard projection when the desktop knows this
@@ -688,6 +842,26 @@ fn prepare(home: &Path, path: &str) -> Result<Prepared, String> {
     })
 }
 
+fn apply_unlist_receipt(local: &mut LocalState, id: &str, result: &Value) -> Result<bool, String> {
+    if result["id"] != id || result["available"] != false {
+        return Err("服务端下架回执不匹配，请刷新我的创作核对".into());
+    }
+    let Some(object) = local.owned.get_mut(id).and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    object.insert("available".into(), json!(false));
+    if object.get("status").and_then(Value::as_str) == Some("pending") {
+        object.insert("status".into(), json!("withdrawn"));
+    }
+    object.insert("afterUnlist".into(), json!(false));
+    if let Some(published) = object.get_mut("published").and_then(Value::as_object_mut) {
+        published.insert("available".into(), json!(false));
+        published.insert("unlistedBy".into(), json!("author"));
+        published.insert("canRepublish".into(), json!(true));
+    }
+    Ok(true)
+}
+
 fn check_server_publication(home: &Path, prepared: &Prepared) -> Result<Vec<String>, String> {
     let result = request(
         home,
@@ -705,8 +879,23 @@ fn check_server_publication(home: &Path, prepared: &Prepared) -> Result<Vec<Stri
 }
 
 pub fn execute(home: &Path, input: CommunityInput, progress: Option<&dyn Fn(u64, Option<u64>)>) -> Result<Value, String> {
+    execute_with_cache(home, None, input, progress)
+}
+
+pub fn execute_with_cache(
+    home: &Path,
+    preview_cache_dir: Option<&Path>,
+    input: CommunityInput,
+    progress: Option<&dyn Fn(u64, Option<u64>)>,
+) -> Result<Value, String> {
     let id = input.id.as_deref().unwrap_or("");
-    if !id.is_empty() && !safe_id(id) && !(matches!(input.action.as_str(), "image" | "appearanceMedia" | "appearanceOwnerPreview") && valid_hash(id)) {
+    if !id.is_empty()
+        && !safe_id(id)
+        && !(matches!(
+            input.action.as_str(),
+            "image" | "appearanceMedia" | "appearanceOwnerPreview" | "appearancePreviewFetch"
+        ) && valid_hash(id))
+    {
         return Err("组件标识无效".into());
     }
     match input.action.as_str() {
@@ -726,8 +915,115 @@ pub fn execute(home: &Path, input: CommunityInput, progress: Option<&dyn Fn(u64,
         "appearanceDetail" if safe_id(id) => request(home, &format!("/api/v1/appearances/{id}"), None, false, true),
         "appearanceFavorite" if safe_id(id) => request(home, &format!("/api/v1/appearances/{id}/favorite"),
             Some(json!({"active":input.active.ok_or("缺少收藏状态")?})), false, true),
+        "appearancePreviewCacheStatus" => {
+            let mut cached = serde_json::Map::new();
+            if let Some(cache_dir) = preview_cache_dir {
+                for hash in input.hashes.unwrap_or_default().into_iter().take(MAX_PREVIEW_CACHE_QUERY_HASHES) {
+                    if let Some(path) = preview_cache_hit(cache_dir, &hash) {
+                        cached.insert(
+                            hash.clone(),
+                            json!({
+                                "path": path.to_string_lossy(),
+                                "relativePath": preview_cache_relative_path(&hash),
+                            }),
+                        );
+                    }
+                }
+            }
+            Ok(json!({ "cached": cached }))
+        }
+        "appearancePreviewCancel" => {
+            PREVIEW_HOVER_EPOCH.fetch_add(1, Ordering::SeqCst);
+            PREVIEW_PREFETCH_EPOCH.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        }
+        "appearancePreviewFetch" if valid_hash(id) => {
+            let is_hover = input.priority.as_deref().unwrap_or("hover") != "prefetch";
+            let force_refresh = input.force_refresh.unwrap_or(false);
+            if !force_refresh {
+                if let Some(path) = preview_cache_dir.and_then(|dir| preview_cache_hit(dir, id)) {
+                    touch_preview_cache_file(&path);
+                    return Ok(json!({
+                        "hash": id,
+                        "path": path.to_string_lossy(),
+                        "relativePath": preview_cache_relative_path(id),
+                        "cached": true,
+                    }));
+                }
+            } else if let Some(path) = preview_cache_dir.and_then(|dir| preview_cache_path(dir, id)) {
+                let _ = fs::remove_file(path);
+            }
+            let hover_epoch = if is_hover {
+                let next = PREVIEW_HOVER_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+                PREVIEW_PREFETCH_EPOCH.fetch_add(1, Ordering::SeqCst);
+                next
+            } else {
+                PREVIEW_HOVER_EPOCH.load(Ordering::SeqCst)
+            };
+            let prefetch_epoch = if is_hover {
+                0
+            } else {
+                PREVIEW_PREFETCH_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+            };
+            let should_cancel = || {
+                if is_hover {
+                    PREVIEW_HOVER_EPOCH.load(Ordering::SeqCst) != hover_epoch
+                } else {
+                    PREVIEW_HOVER_EPOCH.load(Ordering::SeqCst) != hover_epoch
+                        || PREVIEW_PREFETCH_EPOCH.load(Ordering::SeqCst) != prefetch_epoch
+                }
+            };
+            if should_cancel() {
+                return Ok(json!({ "hash": id, "cancelled": true }));
+            }
+            let url = format!("{ORIGIN}/api/v1/appearances/media/{id}");
+            let headers = community_headers(home, false, false)?;
+            let response = network::send(home, &url, None, headers)?;
+            if should_cancel() {
+                return Ok(json!({ "hash": id, "cancelled": true }));
+            }
+            let bytes = match receive_response_cancellable(response, 16 * 1024 * 1024, progress, &should_cancel) {
+                Ok(bytes) => bytes,
+                Err(err) if err == media_stream::CANCELLED => {
+                    return Ok(json!({ "hash": id, "cancelled": true }));
+                }
+                Err(err) => return Err(err),
+            };
+            if digest(&bytes) != id {
+                return Err("形象素材校验失败，请重试".into());
+            }
+            if let Some(cache_dir) = preview_cache_dir {
+                let path = write_preview_cache(cache_dir, id, &bytes)?;
+                return Ok(json!({
+                    "hash": id,
+                    "path": path.to_string_lossy(),
+                    "relativePath": preview_cache_relative_path(id),
+                    "cached": false,
+                }));
+            }
+            Ok(json!({
+                "hash": id,
+                "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "cached": false,
+            }))
+        }
         "appearanceMedia" | "appearanceOwnerPreview" if valid_hash(id) => {
             let owner = input.action == "appearanceOwnerPreview";
+            if !owner {
+                if let Some(path) = preview_cache_dir.and_then(|dir| preview_cache_hit(dir, id)) {
+                    if let Ok(bytes) = fs::read(&path) {
+                        if digest(&bytes) == id {
+                            touch_preview_cache_file(&path);
+                            if let Some(report) = progress {
+                                let len = bytes.len() as u64;
+                                report(len, Some(len));
+                            }
+                            return Ok(Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)));
+                        }
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
             let prefix = if owner { "mine/media" } else { "media" };
             let url = format!("{ORIGIN}/api/v1/appearances/{prefix}/{id}");
             let headers = community_headers(home, owner, false)?;
@@ -987,6 +1283,31 @@ pub fn execute(home: &Path, input: CommunityInput, progress: Option<&dyn Fn(u64,
             false,
             true,
         ),
+        "unlist" => {
+            let _lock = MUTATION.lock().map_err(|_| "社区操作繁忙")?;
+            if !safe_id(id) {
+                return Err("组件标识无效".into());
+            }
+            let result = request(
+                home,
+                &format!("/api/v1/works/{id}/unlist"),
+                Some(json!({})),
+                true,
+                false,
+            )
+            .map_err(|error| {
+                if error == "接口不存在" {
+                    "当前社区服务暂不支持自助下架，请稍后重试或联系开发者".into()
+                } else {
+                    error
+                }
+            })?;
+            let mut local = state(home)?;
+            if apply_unlist_receipt(&mut local, id, &result)? {
+                save(home, &local)?;
+            }
+            Ok(result)
+        }
         _ => Err("未知社区操作".into()),
     }
 }
@@ -1162,6 +1483,176 @@ mod tests {
         work["version"] = json!("1.0.0");
         work["contentHash"] = json!("a".repeat(64));
         assert!(verify_download(&bytes, &work).is_err());
+    }
+    #[test]
+    fn unlist_receipt_updates_owned_state_and_rejects_mismatched_receipt() {
+        let mut local = LocalState::default();
+        local.owned.insert(
+            "focus-timer".into(),
+            json!({
+                "id": "focus-timer",
+                "status": "pending",
+                "available": false,
+                "published": { "id": "focus-timer", "version": "1.0.0", "available": true }
+            }),
+        );
+        assert!(apply_unlist_receipt(&mut local, "focus-timer", &json!({"id": "other", "available": false})).is_err());
+        assert!(apply_unlist_receipt(&mut local, "focus-timer", &json!({"id": "focus-timer", "available": true})).is_err());
+        assert_eq!(
+            apply_unlist_receipt(&mut local, "focus-timer", &json!({"id": "focus-timer", "available": false})),
+            Ok(true)
+        );
+        let updated = &local.owned["focus-timer"];
+        assert_eq!(updated["available"], json!(false));
+        assert_eq!(updated["status"], json!("withdrawn"));
+        assert_eq!(updated["afterUnlist"], json!(false));
+        assert_eq!(updated["published"]["available"], json!(false));
+        assert_eq!(updated["published"]["unlistedBy"], json!("author"));
+        assert_eq!(updated["published"]["canRepublish"], json!(true));
+        assert_eq!(
+            apply_unlist_receipt(&mut local, "untracked", &json!({"id": "untracked", "available": false})),
+            Ok(false)
+        );
+        let home = tempfile::tempdir().unwrap();
+        let bad = execute(
+            home.path(),
+            CommunityInput {
+                action: "unlist".into(),
+                id: Some("../bad".into()),
+                query: None, category: None, order: None, metric: None, window: None,
+                offset: None, path: None, active: None, name: None, text: None,
+                request_id: None, metadata: None, covers: None, expected_content_hash: None,
+                hashes: None, priority: None, force_refresh: None,
+                rights_confirmed: None, privacy_confirmed: None,
+            },
+            None,
+        );
+        assert!(bad.is_err());
+        let empty = execute(
+            home.path(),
+            CommunityInput {
+                action: "unlist".into(),
+                id: None,
+                query: None, category: None, order: None, metric: None, window: None,
+                offset: None, path: None, active: None, name: None, text: None,
+                request_id: None, metadata: None, covers: None, expected_content_hash: None,
+                hashes: None, priority: None, force_refresh: None,
+                rights_confirmed: None, privacy_confirmed: None,
+            },
+            None,
+        );
+        assert_eq!(empty.unwrap_err(), "组件标识无效");
+    }
+    #[test]
+    fn preview_disk_cache_hydrates_prunes_lru_and_reuses_verified_media() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let bytes_a = b"fake-mp4-payload-alpha".to_vec();
+        let bytes_b = b"fake-mp4-payload-beta-longer".to_vec();
+        let bytes_c = b"fake-mp4-payload-gamma".to_vec();
+        let hash_a = digest(&bytes_a);
+        let hash_b = digest(&bytes_b);
+        let hash_c = digest(&bytes_c);
+
+        let path_a = write_preview_cache(cache.path(), &hash_a, &bytes_a).unwrap();
+        assert!(path_a.is_file());
+        // Query status returns hit for hash_a, ignores misses and invalid hashes.
+        let status = execute_with_cache(
+            home.path(),
+            Some(cache.path()),
+            CommunityInput {
+                action: "appearancePreviewCacheStatus".into(),
+                id: None, query: None, category: None, order: None, metric: None, window: None,
+                offset: None, path: None, active: None, name: None, text: None,
+                request_id: None, metadata: None, covers: None, expected_content_hash: None,
+                hashes: Some(vec![hash_a.clone(), hash_b.clone(), "../escape".into()]),
+                priority: None, force_refresh: None,
+                rights_confirmed: None, privacy_confirmed: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            status["cached"][&hash_a]["relativePath"],
+            json!(format!("{PREVIEW_CACHE_DIR_NAME}/{hash_a}.mp4"))
+        );
+        assert!(status["cached"].get(&hash_b).is_none());
+        assert!(status["cached"].get("../escape").is_none());
+
+        // appearancePreviewFetch returns cached=true directly from disk without network.
+        let fetch_hit = execute_with_cache(
+            home.path(),
+            Some(cache.path()),
+            CommunityInput {
+                action: "appearancePreviewFetch".into(),
+                id: Some(hash_a.clone()),
+                query: None, category: None, order: None, metric: None, window: None,
+                offset: None, path: None, active: None, name: None, text: None,
+                request_id: None, metadata: None, covers: None, expected_content_hash: None,
+                hashes: None, priority: Some("hover".into()), force_refresh: None,
+                rights_confirmed: None, privacy_confirmed: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(fetch_hit["cached"], json!(true));
+        assert_eq!(fetch_hit["path"], json!(path_a.to_string_lossy()));
+
+        // appearanceMedia reuses the verified cached file directly without network.
+        let media = execute_with_cache(
+            home.path(),
+            Some(cache.path()),
+            CommunityInput {
+                action: "appearanceMedia".into(),
+                id: Some(hash_a.clone()),
+                query: None, category: None, order: None, metric: None, window: None,
+                offset: None, path: None, active: None, name: None, text: None,
+                request_id: None, metadata: None, covers: None, expected_content_hash: None,
+                hashes: None, priority: None, force_refresh: None,
+                rights_confirmed: None, privacy_confirmed: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            media,
+            Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes_a))
+        );
+
+        // LRU pruning keeps keep_hash and newest files within limit.
+        let path_b = write_preview_cache(cache.path(), &hash_b, &bytes_b).unwrap();
+        let path_c = write_preview_cache(cache.path(), &hash_c, &bytes_c).unwrap();
+        let old = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let mid = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(200);
+        let newest = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(300);
+        fs::OpenOptions::new().write(true).open(&path_a).unwrap().set_modified(old).unwrap();
+        fs::OpenOptions::new().write(true).open(&path_b).unwrap().set_modified(mid).unwrap();
+        fs::OpenOptions::new().write(true).open(&path_c).unwrap().set_modified(newest).unwrap();
+        prune_preview_cache_with_limits(cache.path(), &hash_c, 2, 1024);
+        assert!(!path_a.exists());
+        assert!(path_b.exists());
+        assert!(path_c.exists());
+
+        // Cancel bumps epochs cleanly.
+        let before_hover = PREVIEW_HOVER_EPOCH.load(Ordering::SeqCst);
+        let before_prefetch = PREVIEW_PREFETCH_EPOCH.load(Ordering::SeqCst);
+        let cancel = execute_with_cache(
+            home.path(),
+            Some(cache.path()),
+            CommunityInput {
+                action: "appearancePreviewCancel".into(),
+                id: None, query: None, category: None, order: None, metric: None, window: None,
+                offset: None, path: None, active: None, name: None, text: None,
+                request_id: None, metadata: None, covers: None, expected_content_hash: None,
+                hashes: None, priority: None, force_refresh: None,
+                rights_confirmed: None, privacy_confirmed: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(cancel["ok"], json!(true));
+        assert!(PREVIEW_HOVER_EPOCH.load(Ordering::SeqCst) > before_hover);
+        assert!(PREVIEW_PREFETCH_EPOCH.load(Ordering::SeqCst) > before_prefetch);
     }
     #[test]
     #[ignore = "requires the desktop FFmpeg H.264 encoder"]
