@@ -245,7 +245,7 @@ fn load(path:&Path)->Result<State,String>{
     Ok(state)
 }
 fn resolve(id:&str)->Result<(String,std::sync::Arc<Declaration>,Value),String>{
-    crate::component_library::latest_application(&crate::get_home_dir()?, id)
+    crate::component_library::current_application(&crate::get_home_dir()?, id)
 }
 pub(crate) fn python_spec(id: &str) -> Result<(String, crate::component_python::Spec), String> {
     let (hash, declaration, _) = resolve(id)?;
@@ -1229,7 +1229,7 @@ fn refresh_event(event:&Value,wifi:Option<crate::lan_agent::runtime_events::Scop
     tauri::async_runtime::spawn_blocking(move||{
         let _permit=permit;
         let Ok(home)=crate::get_home_dir()else{return;};
-        let Ok(Some(entry))=crate::component_library::latest(&home,&id)else{return;};
+        let Ok(Some(entry))=crate::component_library::current(&home,&id)else{return;};
         if !entry.valid{return;}
         let Some(runtime)=entry.app_runtime else{return;};
         if runtime["data"]["source"]!=source||runtime["data"]["refresh_action"]!="data.refresh"{return;}

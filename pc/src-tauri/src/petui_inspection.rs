@@ -322,7 +322,7 @@ pub(super) fn run(command: &str, args: &[OsString]) -> Result<String, String> {
     let clean = tempfile::tempdir().map_err(|e| e.to_string())?;
     let open = |path: &OsString| -> Result<(Entry, Value), String> {
         let e = component_library::import_hachiapp(clean.path(), Path::new(path))?;
-        let current = component_library::latest(clean.path(), &e.id)?.ok_or("导入后组件不可见")?;
+        let current = component_library::current(clean.path(), &e.id)?.ok_or("导入后组件不可见")?;
         if !current.valid || current.version_hash != e.version_hash {
             return Err("新导入的版本未成为当前可用版本".into());
         }
