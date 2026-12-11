@@ -157,7 +157,7 @@ The paired hardware uses ESP32-P4, 32 MiB Flash, 32 MiB PSRAM and a 480×640 MIP
 
 ### Source and release provenance
 
-The [release metadata](latest-release.json) lists SHA-256 digests for the installers and firmware.
+The [public source snapshot](https://github.com/ai-maker-lab/HachimoDock/tree/83b6a6e0f5f4bb617dd69931fe6c7d6e5533fca3) covers desktop 0.1.293 and firmware R341. The [release metadata](latest-release.json) lists SHA-256 digests for all nine downloads.
 
 Resources are stored in ordinary Git; Git LFS is not required. Preserve dependency locks and choose the correct target configuration. Published binaries retain their original build contents even when `main` changes.
 

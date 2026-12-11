@@ -238,7 +238,7 @@ macOS 安装受阻时，先检查下载来源和校验值，再按系统“隐�
 
 ### 源码与发布对应关系
 
-安装包和固件的 SHA-256 见[发布元数据](latest-release.json)。
+0.1.293 桌面客户端和 R341 固件的[公开源码](https://github.com/ai-maker-lab/HachimoDock/tree/83b6a6e0f5f4bb617dd69931fe6c7d6e5533fca3)已归档。九个下载附件的 SHA-256 见[发布元数据](latest-release.json)。
 
 资源保存在普通 Git 中，克隆不依赖 Git LFS。构建以锁定依赖和目标平台配置为准；不同发布包的源码对应关系以各 Release 说明为准。自行编译请查阅下列构建文档，并按实际板型选择配置。
 
