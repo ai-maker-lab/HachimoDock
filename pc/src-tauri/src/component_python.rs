@@ -89,7 +89,7 @@ fn program(id: &str, spec: &Spec) -> Result<Program, String> {
 }
 
 fn program_at(home: &Path, id: &str, spec: &Spec) -> Result<Program, String> {
-    let entry = crate::component_library::latest(home, id)?.ok_or("组件未安装")?;
+    let entry = crate::component_library::current(home, id)?.ok_or("组件未安装")?;
     if !entry.valid {
         return Err("组件校验未通过".into());
     }
@@ -229,7 +229,7 @@ pub(crate) fn local_input_status(id: &str, version: &str, spec: &Spec) -> &'stat
     let Ok(home) = crate::get_home_dir() else {
         return "unknown";
     };
-    let Ok(Some(entry)) = crate::component_library::latest(&home, id) else {
+    let Ok(Some(entry)) = crate::component_library::current(&home, id) else {
         return "not-installed";
     };
     if entry.version_hash != version {

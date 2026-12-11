@@ -1047,7 +1047,7 @@ fn scan_versions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<Componen
             .collect();
         versions.sort_by(compare_component_versions);
         if let Some(id)=component_path.file_name().and_then(|v|v.to_str()) {
-            let selected=read_json_from_dir(&components_root(home).join("selected"), &format!("{id}.json"));
+            let selected=read_selection(home,id);
             if let Some(value)=selected {
                 if let Some(index)=versions.iter().position(|v|Some(v.version_hash.as_str())==value["hash"].as_str()) {
                     let mut entry=versions.remove(index);
@@ -1112,7 +1112,16 @@ struct HostVersion {
     address: Option<String>,
 }
 
-fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
+/// Every import/publish records its package here. This record, not the highest
+/// version number, decides which installed package is current: a confirmed
+/// downgrade must move the list, the device and the PC host together.
+fn read_selection(home:&Path,id:&str)->Option<serde_json::Value>{
+    read_json_from_dir(&components_root(home).join("selected"), &format!("{id}.json"))
+}
+
+/// The current package of a component: the last imported one while it is still
+/// installed, otherwise the highest version. It is not necessarily the newest.
+fn current_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
     if !crate::component_extension::valid_id(id){return Err("组件 ID 无效".into());}
     if let Some((configured_home,root))=BUNDLED_HOST_ROOT.get(){
         if home==configured_home {ensure_bundled_for_host(home,root)?;}
@@ -1138,6 +1147,18 @@ fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
         candidates.push((rank, HostVersion { path, version: version.into(), address: address.map(str::to_owned) }));
     }
     candidates.sort_by(|(a,_),(b,_)| b.cmp(a));
+    if let Some(selected) = read_selection(home, id).and_then(|v| v["hash"].as_str().map(str::to_owned)) {
+        let mut found = candidates.iter().position(|(_, c)| c.address.as_deref() == Some(selected.as_str()));
+        // Legacy directories are not named by hash; read them only for a selection that missed.
+        if found.is_none() {
+            for (index, (_, candidate)) in candidates.iter_mut().enumerate() {
+                if candidate.address.is_some() { continue; }
+                candidate.address = Some(package_content_hash(&candidate.path)?);
+                if candidate.address.as_deref() == Some(selected.as_str()) { found = Some(index); break; }
+            }
+        }
+        if let Some(index) = found { return Ok(Some(candidates.swap_remove(index).1)); }
+    }
     let mut candidates = candidates.into_iter();
     let Some((rank, mut best)) = candidates.next() else { return Ok(None); };
     for (_, mut other) in candidates.take_while(|(r,_)| *r == rank) {
@@ -1150,8 +1171,8 @@ fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
     Ok(Some(best))
 }
 
-pub(crate) fn latest(home:&Path,id:&str)->Result<Option<ComponentLibraryEntry>,String>{
-    let Some(version) = latest_host_version(home, id)? else { return Ok(None); };
+pub(crate) fn current(home:&Path,id:&str)->Result<Option<ComponentLibraryEntry>,String>{
+    let Some(version) = current_host_version(home, id)? else { return Ok(None); };
     let entry = host_entry(&version.path)?;
     if entry.id != id || entry.version != version.version || version.address.is_some_and(|h| entry.version_hash != h) {
         return Err("组件内容已变化，请重新导入".into());
@@ -1161,8 +1182,8 @@ pub(crate) fn latest(home:&Path,id:&str)->Result<Option<ComponentLibraryEntry>,S
 
 pub(crate) type HostApplication = (String, std::sync::Arc<crate::app_services::Declaration>, serde_json::Value);
 
-pub(crate) fn latest_application(home: &Path, id: &str) -> Result<HostApplication, String> {
-    let version = latest_host_version(home, id)?.ok_or("电脑未安装此组件，请在组件中心恢复或导入同一组件")?;
+pub(crate) fn current_application(home: &Path, id: &str) -> Result<HostApplication, String> {
+    let version = current_host_version(home, id)?.ok_or("电脑未安装此组件，请在组件中心恢复或导入同一组件")?;
     let changed = "组件内容已变化，请重新导入";
     // Empty assets/ is valid, and its presence is part of directory validation
     // even though empty directories are absent from the publication digest.
@@ -1353,12 +1374,12 @@ mod tests {
     fn fresh_host_can_resolve_radio_without_opening_component_center(){
         let home=tempfile::tempdir().unwrap();
         let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../builtin-clawpkgs");
-        assert!(latest(home.path(),"city-radio").unwrap().is_none());
+        assert!(current(home.path(),"city-radio").unwrap().is_none());
         ensure_bundled_for_host(home.path(),&root).unwrap();
-        let entry=latest(home.path(),"city-radio").unwrap().unwrap();
+        let entry=current(home.path(),"city-radio").unwrap().unwrap();
         assert!(entry.valid && entry.pc_extension.is_some());
         ensure_bundled_for_host(home.path(),&root).unwrap();
-        assert_eq!(latest(home.path(),"city-radio").unwrap().unwrap().version_hash,entry.version_hash);
+        assert_eq!(current(home.path(),"city-radio").unwrap().unwrap().version_hash,entry.version_hash);
     }
 
     #[test]
@@ -1390,15 +1411,15 @@ mod tests {
         let home=tempfile::tempdir().unwrap();
         let source=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../optional-clawpkgs/hachimi-weather");
         let published=publish_source(home.path(),&source).unwrap();
-        let first=latest(home.path(),"hachimi-weather").unwrap().unwrap();
+        let first=current(home.path(),"hachimi-weather").unwrap().unwrap();
         assert!(first.valid);assert!(first.scene_sprites.is_empty());assert!(first.pc_application.is_none());
-        assert_eq!(latest(home.path(),"hachimi-weather").unwrap().unwrap().version_hash,first.version_hash);
+        assert_eq!(current(home.path(),"hachimi-weather").unwrap().unwrap().version_hash,first.version_hash);
         let file=PathBuf::from(&published.path).join("pc/application.json");
         let original=fs::read(&file).unwrap();let mut edited=original.clone();edited.push(b' ');
         fs::write(&file,&edited).unwrap();
-        assert!(!latest(home.path(),"hachimi-weather").unwrap().unwrap().valid);
+        assert!(!current(home.path(),"hachimi-weather").unwrap().unwrap().valid);
         fs::write(&file,original).unwrap();
-        assert!(latest(home.path(),"hachimi-weather").unwrap().unwrap().valid);
+        assert!(current(home.path(),"hachimi-weather").unwrap().unwrap().valid);
     }
 
     #[test]
@@ -1407,7 +1428,7 @@ mod tests {
         let id = "hachimi-weather";
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../optional-clawpkgs").join(id);
         let published = publish_source(home.path(), &source).unwrap();
-        let resolve = || latest_application(home.path(), id);
+        let resolve = || current_application(home.path(), id);
         let (hash, declaration, _) = resolve().unwrap();
         assert_eq!(hash, published.version_hash);
         assert!(std::sync::Arc::ptr_eq(&declaration, &resolve().unwrap().1));
@@ -1443,6 +1464,45 @@ mod tests {
     }
 
     #[test]
+    fn host_follows_the_last_import_even_when_it_is_a_downgrade() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "hachimi-weather";
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../optional-clawpkgs").join(id);
+        let versioned = |version: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            copy_dir_recursive_safe(&source, dir.path()).unwrap();
+            let mut manifest = read_json_from_dir(dir.path(), "component.json").unwrap();
+            manifest["version"] = version.into();
+            fs::write(dir.path().join("component.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            dir
+        };
+        let (high, low) = (versioned("1.2.0"), versioned("1.1.0"));
+        let high = publish_source(home.path(), high.path()).unwrap();
+        let low = publish_source(home.path(), low.path()).unwrap();
+        let listed = |home: &Path| scan_latest_versions(home).unwrap().into_iter().find(|c| c.id == id).unwrap().version_hash;
+        // The list, the host entry and the host application all name the downgrade.
+        assert_eq!(listed(home.path()), low.version_hash);
+        assert_eq!(current(home.path(), id).unwrap().unwrap().version_hash, low.version_hash);
+        assert_eq!(current_application(home.path(), id).unwrap().0, low.version_hash);
+        // Re-importing the higher package selects it again.
+        publish_source(home.path(), &PathBuf::from(&high.path)).unwrap();
+        assert_eq!(current_application(home.path(), id).unwrap().0, high.version_hash);
+        assert_eq!(listed(home.path()), high.version_hash);
+    }
+
+    #[test]
+    fn stale_selection_falls_back_to_the_highest_version() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "hachimi-weather";
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../optional-clawpkgs").join(id);
+        let published = publish_source(home.path(), &source).unwrap();
+        atomic_write_json(&components_root(home.path()).join("selected").join(format!("{id}.json")),
+            &serde_json::json!({"hash":"0123456789abcdef","importedAt":1})).unwrap();
+        assert_eq!(current(home.path(), id).unwrap().unwrap().version_hash, published.version_hash);
+        assert_eq!(current_application(home.path(), id).unwrap().0, published.version_hash);
+    }
+
+    #[test]
     fn host_requires_full_package_validation_on_a_declaration_cache_miss() {
         let home = tempfile::tempdir().unwrap();
         let draft = tempfile::tempdir().unwrap();
@@ -1452,7 +1512,7 @@ mod tests {
         fs::remove_file(draft.path().join("buttons.json")).unwrap();
         let hash = package_content_hash(draft.path()).unwrap();
         copy_dir_recursive_safe(draft.path(), &library_root(home.path()).join(id).join(hash)).unwrap();
-        assert!(latest_application(home.path(), id).is_err());
+        assert!(current_application(home.path(), id).is_err());
     }
 
     #[test]
@@ -1479,7 +1539,7 @@ mod tests {
                     fs::rename(stage.path(), root.join(hash)).unwrap();
                 }
                 if count == 1 || count == 16 {
-                    let resolve = || latest_application(home.path(), id).unwrap();
+                    let resolve = || current_application(home.path(), id).unwrap();
                     assert_eq!(resolve().0, first.version_hash);
                     // Measure the former cache-hit path on the same files and OS cache.
                     let previous = || {
@@ -1656,7 +1716,7 @@ mod tests {
 
         let error = import_hachiapp(temp.path(), &archive).unwrap_err();
         assert!(error.contains("通用应用图片缺失"), "{error}");
-        assert!(latest(temp.path(), "cloud-hop").unwrap().is_none());
+        assert!(current(temp.path(), "cloud-hop").unwrap().is_none());
     }
 
     fn directory_members(path: &Path) -> Vec<PathBuf> {
