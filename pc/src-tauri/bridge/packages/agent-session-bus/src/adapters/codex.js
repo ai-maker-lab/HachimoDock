@@ -9,7 +9,7 @@ const {
   readVersion,
   compareVersions,
 } = require("../util/binary-resolver");
-const { listCodexSessions } = require("../util/codex-paths");
+const { listCodexSessions, releaseCodexSessionWatches } = require("../util/codex-paths");
 const { parseLine, frameToEvents } = require("../util/stream-json");
 const { resolveSpawnCommand } = require("../util/windows-cmd-spawn");
 
@@ -147,6 +147,10 @@ class CodexAdapter extends BaseAdapter {
     this._cachedAvailability = value;
     this._cachedAt = Date.now();
     return value;
+  }
+
+  dispose() {
+    releaseCodexSessionWatches({ env: this._env });
   }
 
   async listSessions({ limit = 20 } = {}) {

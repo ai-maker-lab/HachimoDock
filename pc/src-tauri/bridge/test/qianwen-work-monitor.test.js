@@ -200,10 +200,14 @@ test("qianwen-work-monitor reads qwenwork.db turns across working, speaking, too
   }
   const os = require("node:os");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qianwen-db-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const dbPath = path.join(dir, "qwenwork.db");
-  const db = new DatabaseSync(dbPath);
-  t.after(() => db.close());
+  let db, monitor;
+  t.after(() => {
+    monitor?.stop();
+    db?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  db = new DatabaseSync(dbPath);
   db.exec(`
     CREATE TABLE session (
       id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
@@ -241,8 +245,9 @@ test("qianwen-work-monitor reads qwenwork.db turns across working, speaking, too
   );
 
   const events = [];
-  const monitor = startQianwenWorkMonitor({
+  monitor = startQianwenWorkMonitor({
     enabled: true,
+    platform: "win32",
     dbPaths: [dbPath],
     now: () => baseNow,
     dbActivePollMs: 60000,
@@ -250,7 +255,6 @@ test("qianwen-work-monitor reads qwenwork.db turns across working, speaking, too
     enableUiFallback: false,
     onState: (payload) => events.push(payload),
   });
-  t.after(() => monitor.stop());
 
   assert.equal(events.length, 1);
   assert.equal(events[0].session_id, "ses_main_1");
@@ -300,10 +304,14 @@ test("qianwen-work-monitor keeps pending normal tools in working state and only 
   }
   const os = require("node:os");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qianwen-tool-pending-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const dbPath = path.join(dir, "qwenwork.db");
-  const db = new DatabaseSync(dbPath);
-  t.after(() => db.close());
+  let db, monitor;
+  t.after(() => {
+    monitor?.stop();
+    db?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  db = new DatabaseSync(dbPath);
   db.exec(`
     CREATE TABLE session (
       id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
@@ -334,8 +342,9 @@ test("qianwen-work-monitor keeps pending normal tools in working state and only 
   );
 
   const events = [];
-  const monitor = startQianwenWorkMonitor({
+  monitor = startQianwenWorkMonitor({
     enabled: true,
+    platform: "win32",
     dbPaths: [dbPath],
     now: () => baseNow,
     dbActivePollMs: 60000,
@@ -343,7 +352,6 @@ test("qianwen-work-monitor keeps pending normal tools in working state and only 
     enableUiFallback: false,
     onState: (payload) => events.push(payload),
   });
-  t.after(() => monitor.stop());
 
   assert.equal(events.length, 1);
   assert.equal(events[0].state, "working");
@@ -411,10 +419,14 @@ test("qianwen-work-monitor strips host_context wrappers and scans past context-o
   }
   const os = require("node:os");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qianwen-hostctx-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const dbPath = path.join(dir, "qwenwork.db");
-  const db = new DatabaseSync(dbPath);
-  t.after(() => db.close());
+  let db, monitor;
+  t.after(() => {
+    monitor?.stop();
+    db?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  db = new DatabaseSync(dbPath);
   db.exec(`
     CREATE TABLE session (
       id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
@@ -469,8 +481,9 @@ test("qianwen-work-monitor strips host_context wrappers and scans past context-o
   );
 
   const events = [];
-  const monitor = startQianwenWorkMonitor({
+  monitor = startQianwenWorkMonitor({
     enabled: true,
+    platform: "win32",
     dbPaths: [dbPath],
     now: () => baseNow,
     dbActivePollMs: 60000,
@@ -478,7 +491,6 @@ test("qianwen-work-monitor strips host_context wrappers and scans past context-o
     enableUiFallback: false,
     onState: (payload) => events.push(payload),
   });
-  t.after(() => monitor.stop());
 
   const byId = new Map(events.map((e) => [e.session_id, e]));
   assert.equal(byId.get("ses_host_inline")?.session_title, "hello，你好啊");

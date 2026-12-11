@@ -26,6 +26,22 @@ const MAX_CACHED_DIR_FILES = 8192;
 const MAX_CACHED_STATS = 32768;
 const STAT_RECHECK_MS = 30_000;
 
+function releaseStatDirectory(dir, entry) {
+  if (watchedStatDirs.get(dir) === entry) watchedStatDirs.delete(dir);
+  clearTimeout(entry.expiry);
+  entry.watcher.close();
+}
+
+function releaseCodexSessionWatches({ env = process.env } = {}) {
+  const root = path.resolve(codexSessionsRoot({ env }));
+  for (const [dir, entry] of watchedStatDirs) {
+    const relative = path.relative(root, dir);
+    if (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+      releaseStatDirectory(dir, entry);
+    }
+  }
+}
+
 function watchedStatsForDirectory(dir, now) {
   let entry = watchedStatDirs.get(dir);
   let identity;
@@ -35,8 +51,7 @@ function watchedStatsForDirectory(dir, now) {
     if (!info.ino) return null;
   } catch { return null; }
   if (entry && (entry.identity !== identity || now - entry.checkedAt >= STAT_RECHECK_MS)) {
-    entry.watcher.close();
-    watchedStatDirs.delete(dir);
+    releaseStatDirectory(dir, entry);
     entry = null;
   }
   if (!entry) {
@@ -47,10 +62,11 @@ function watchedStatsForDirectory(dir, now) {
         else stats.clear();
       });
       entry = { watcher, stats, checkedAt: now, identity };
-      watcher.on("error", () => {
-        watcher.close();
-        if (watchedStatDirs.get(dir) === entry) watchedStatDirs.delete(dir);
-      });
+      watcher.unref();
+      const retire = () => releaseStatDirectory(dir, entry);
+      entry.expiry = setTimeout(retire, STAT_RECHECK_MS);
+      entry.expiry.unref();
+      watcher.on("error", retire);
     } catch { return null; }
   }
   // Bound both live OS descriptors and retained stat objects across homes.
@@ -60,9 +76,8 @@ function watchedStatsForDirectory(dir, now) {
   for (const other of watchedStatDirs.values()) retained += other.stats.size;
   while (watchedStatDirs.size > MAX_WATCHED_STAT_DIRS || retained > MAX_CACHED_STATS) {
     const [oldDir, oldEntry] = watchedStatDirs.entries().next().value;
-    oldEntry.watcher.close();
+    releaseStatDirectory(oldDir, oldEntry);
     retained -= oldEntry.stats.size;
-    watchedStatDirs.delete(oldDir);
   }
   return entry.stats;
 }
@@ -785,6 +800,7 @@ function sameCwd(a, b) {
 }
 
 module.exports = {
+  releaseCodexSessionWatches,
   codexModelsCachePath,
   codexSessionIndexPath,
   codexSessionsRoot,

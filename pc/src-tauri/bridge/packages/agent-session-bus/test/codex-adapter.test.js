@@ -2,15 +2,27 @@
 
 
 
-const { test } = require("node:test");
+const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
 const { CodexAdapter } = require("../src/adapters/codex");
+const { releaseCodexSessionWatches } = require("../src/util/codex-paths");
 
 const FAKE_CODEX = path.join(__dirname, "fixtures", "fake-codex.js");
+
+// A completed file should exit promptly. Report only handle types if another
+// native resource still keeps this Windows test worker alive.
+after(() => {
+  if (process.platform !== "win32") return;
+  setTimeout(() => {
+    const counts = {};
+    for (const type of process.getActiveResourcesInfo()) counts[type] = (counts[type] || 0) + 1;
+    console.error("Codex test worker still active:", JSON.stringify(counts));
+  }, 5000).unref();
+});
 
 function fakeCodexEntryForHost(home) {
   if (process.platform !== "win32") return FAKE_CODEX;
@@ -63,6 +75,7 @@ async function withFakeHome(setup, fn) {
   try {
     return await fn(home);
   } finally {
+    releaseCodexSessionWatches({ env: { HOME: home } });
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
@@ -707,6 +720,51 @@ test("large named histories reuse stats and promote a resumed older rollout by f
       try { assert.equal((await list())[0].id, index[2].id); }
       finally { fs.watch = originalWatch; }
     } finally { fs.statSync = original; }
+  });
+});
+
+test("stopped or idle Codex lists close native watchers and their process exits", { timeout: 15_000 }, async () => {
+  const sessions = {}, sessionIndex = [];
+  for (let i = 0; i < 128; i++) {
+    sessions["thread-" + i] = i * 1000;
+    sessionIndex.push({ id: "thread-" + i, thread_name: "named" });
+  }
+  await withFakeHome({ sessions: { current: sessions }, sessionIndex }, async home => {
+    const run = require("node:util").promisify(require("node:child_process").execFile);
+    const script = `
+      const assert = require("node:assert/strict"), fs = require("node:fs");
+      const { createAgentSessionBus, CodexAdapter } = require(process.argv[1]);
+      const adapter = new CodexAdapter({ env: { HOME: process.argv[2] } });
+      const bus = createAgentSessionBus({ port: 0, adapters: [adapter] });
+      const watch = fs.watch;
+      let open = 0;
+      fs.watch = (...args) => {
+        const watcher = watch(...args);
+        open++;
+        watcher.once("close", () => open--);
+        return watcher;
+      };
+      (async () => {
+        await bus.start();
+        let first;
+        try {
+          first = await adapter.listSessions({ limit: 1 });
+          assert.equal(open, 1);
+          assert.deepEqual(await adapter.listSessions({ limit: 1 }), first);
+          assert.equal(open, 1);
+        } finally { await bus.stop(); }
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(open, 0);
+        const schedule = global.setTimeout;
+        global.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 30000 ? 25 : ms, ...args);
+        try { assert.deepEqual(await adapter.listSessions({ limit: 1 }), first); }
+        finally { global.setTimeout = schedule; }
+        assert.equal(open, 1);
+        await new Promise(resolve => schedule(resolve, 100));
+        assert.equal(open, 0);
+      })().catch(error => { console.error(error); process.exitCode = 1; });
+    `;
+    await run(process.execPath, ["-e", script, require.resolve("../src/index"), home], { timeout: 10_000 });
   });
 });
 
