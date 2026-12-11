@@ -178,6 +178,7 @@ class AgentSessionBus {
       try { run.abort(); } catch { /* ignore */ }
     }
     this._activeRuns.clear();
+    for (const id of this.registry.ids()) this.registry.get(id)?.dispose?.();
     if (!this._server) return;
     const server = this._server;
     this._server = null;

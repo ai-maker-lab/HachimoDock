@@ -913,10 +913,17 @@ test("CodexLogMonitor sets SQLite busy_timeout and reopens replaced desktop DBs"
   }
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sqlite-reopen-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  let monitor;
+  t.after(() => {
+    monitor?.stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
   const codexRoot = path.join(home, ".codex");
   const sessionDir = path.join(codexRoot, "sessions");
-  fs.mkdirSync(sessionDir, { recursive: true });
+  const firstGeneration = path.join(home, "first");
+  const secondGeneration = path.join(home, "second");
+  for (const generation of [firstGeneration, secondGeneration]) fs.mkdirSync(path.join(generation, "sessions"), { recursive: true });
+  fs.symlinkSync(firstGeneration, codexRoot, "junction");
   const logDbPath = path.join(codexRoot, "logs_2.sqlite");
   const historyDbPath = path.join(codexRoot, "thread_history_1.sqlite");
 
@@ -962,7 +969,7 @@ test("CodexLogMonitor sets SQLite busy_timeout and reopens replaced desktop DBs"
   initHistoryDb(historyDbPath, []);
 
   const events = [];
-  const monitor = new CodexLogMonitor({
+  monitor = new CodexLogMonitor({
     SESSION_DIR: sessionDir,
     SESSION_INDEX_PATH: "",
     DESKTOP_LOG_DB_PATH: logDbPath,
@@ -971,7 +978,6 @@ test("CodexLogMonitor sets SQLite busy_timeout and reopens replaced desktop DBs"
     events.push({ sessionId, state, event });
   });
   monitor.getIndexedTitle = () => "用户任务";
-  t.after(() => monitor.stop());
 
   monitor.pollDesktopLogState();
   const firstLogDb = monitor.desktopLogDb;
@@ -981,17 +987,17 @@ test("CodexLogMonitor sets SQLite busy_timeout and reopens replaced desktop DBs"
   const firstHistoryDb = monitor.desktopHistoryDb;
   assert.equal(firstHistoryDb.prepare("PRAGMA busy_timeout").get().timeout, 25);
 
-  // Replace both SQLite files atomically with new inodes (simulating recreate/vacuum).
-  const tmpLogDb = `${logDbPath}.new`;
+  // Switch the directory entry: the monitored filenames stay the same and refer
+  // to new inodes even on Windows, where live SQLite files cannot be replaced.
+  const tmpLogDb = path.join(secondGeneration, "logs_2.sqlite");
   initLogDb(tmpLogDb, [{
     ts: nowSec,
     target: "codex_core::session::handlers",
     body: 'Submission sub=Submission { id: "turn-2", op: TurnInput {} }',
     threadId: "sess-b",
   }]);
-  fs.renameSync(tmpLogDb, logDbPath);
 
-  const tmpHistoryDb = `${historyDbPath}.new`;
+  const tmpHistoryDb = path.join(secondGeneration, "thread_history_1.sqlite");
   initHistoryDb(tmpHistoryDb, [{
     threadId: "sess-b",
     turnId: "turn-2",
@@ -999,7 +1005,8 @@ test("CodexLogMonitor sets SQLite busy_timeout and reopens replaced desktop DBs"
     itemJson: JSON.stringify({ type: "fileChange", status: "completed", changes: [{ kind: "update" }] }),
     ordinal: 1,
   }]);
-  fs.renameSync(tmpHistoryDb, historyDbPath);
+  fs.unlinkSync(codexRoot);
+  fs.symlinkSync(secondGeneration, codexRoot, "junction");
 
   monitor.pollDesktopLogState();
   assert.notEqual(monitor.desktopLogDb, firstLogDb);
