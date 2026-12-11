@@ -1,51 +1,4 @@
-/*
- * [Input] serialport-enumerated CDC USB ports plus JSON-line OTA/state payloads.
- * [Output] USB serial manager for device handshake, state/speech forwarding,
- *          timeout-preserving bounded frames, boot-aware Windows probing,
- *          reusable port handles, verified-rate reconnect caching and
- *          lifecycle-updated status snapshots during bulk writes;
- *          persistent prebuilt P4 H.264 Annex-B/WAV ready packs plus
- *          LGPL-safe VideoToolbox/Media Foundation custom-media encoding with
- *          native-SPS structural and full-decode validation, plus paced
- *          4 Mbaud JSON control frames plus the hardware-proven 8KiB raw
- *          chunks and 64-byte macOS CH343 drain pacing,
- *          transactional OTA with checksum acks and deterministic pack IDs
- *          with bounded app-data JSONL diagnostics and durable unknown-result latches
- *          that instantly reactivate either cached P4 A/B slot,
- *          serialized bulk-write transactions and native-USB raw-pack
- *          rejection before any destructive full-sync write plus nonce-bound
- *          boardDeviceId selection across multiple native-USB candidates,
- *          audio-only patch commits, no post-submission transport fallback, short-id ACK-gated widget
- *          .clawpkg OTA with frame-contiguous PNG-to-RGB565-alpha sprite compilation,
- *          plus capability-gated removal with legacy unsupported-phase NACK
- *          correlation and same-connection read-only checks after missing ACKs,
- *          capability-sized,
- *          retry-before-downshift Base64 firmware chunks with stale-transfer
- *          discovery, exact abort recovery, and connection-generation pinning,
- *          request-id-matched live device widget inventory, and persisted
- *          input configuration reads/writes serialized behind bulk transfers;
- *          transaction_waiters owns shared ACK/request matching;
- *          appearance_transaction owns appearance integrity, sync planning,
- *          slot fallback, ACK fallback, and deterministic pack-ID policy;
- *          widget_transaction owns component capability/path/payload policy;
- *          while the manager retains transfer sequencing;
- *          firmware_transaction owns reusable bundled/manual ESP-IDF image
- *          inspection, preflight, and rollback validation
- *          while the manager performs
- *          ESP32-P4 A/B OTA with SHA-256 and per-chunk ACKs; macOS
- *          scans prefer /dev/cu.* callout ports to avoid blocking /dev/tty.*
- *          opens, reconnects cancel stale reader clones before reopening, and
- *          connection_handle owns paired serial resources and keeps Windows
- *          handles non-inheritable by Bridge child processes; windows_serial
- *          opens overlapped RX/TX with separate completion events;
- *          background probes use bounded handshakes and per-adapter retry backoff;
- *          failed heartbeat writes mark stale connections for auto-reconnect;
- *          ignored hardware coverage verifies active-set-driven terminal-card
- *          retention and stable first-seen ordering across working refreshes.
- * [Output] Fixed-category media rejection diagnostics without device message text.
- * [Pos] Tauri USB transport node in pc/src-tauri/src
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -254,7 +207,11 @@ fn admit_voice_shortcut<'a>(
         return None;
     }
     let profile = payload["value"].as_str()?;
-    if !matches!(profile, "win-ctrl" | "win-h" | "mac-ctrl-alt-d") {
+    let supports_custom_chords = status.capabilities["nativeUsbHidChords"] == "hid-usage-v1"
+        || status.capabilities["bluetoothShortcutKeys"] == "hid-usage-v1";
+    let allowed_profile = matches!(profile, "win-ctrl" | "win-h" | "mac-ctrl-alt-d")
+        || (supports_custom_chords && crate::hotkeys::valid_safe_hid_voice_chord(profile));
+    if !allowed_profile {
         return None;
     }
     let seq = u32::try_from(payload["seq"].as_u64()?).ok()?;
@@ -265,6 +222,67 @@ fn admit_voice_shortcut<'a>(
     }
     *cursor = Some((generation, status.boot_id.clone(), seq));
     Some(profile)
+}
+
+struct VoiceShortcutJob {
+    profile: String,
+    board_device_id: serde_json::Value,
+    send_preset: Box<dyn FnOnce(&str) -> Result<(), String> + Send + 'static>,
+    emit: Box<dyn FnOnce(String, serde_json::Value) + Send + 'static>,
+}
+
+fn voice_shortcut_result_payload(
+    board_device_id: serde_json::Value,
+    result: Result<(), String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "boardDeviceId": board_device_id,
+        "ok": result.is_ok(),
+        "message": result.err().unwrap_or_else(|| "已发送电脑语音快捷键".into()),
+    })
+}
+
+static VOICE_SHORTCUT_WORKER: OnceLock<mpsc::SyncSender<VoiceShortcutJob>> = OnceLock::new();
+
+// Execute desktop hotkey presets (e.g. Linux X11 xdotool) off the serial RX
+// loop so UART frames and inbound_owner lifecycle locks never stall.
+fn enqueue_voice_shortcut(job: VoiceShortcutJob) {
+    let tx = VOICE_SHORTCUT_WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<VoiceShortcutJob>(8);
+        let _ = thread::Builder::new()
+            .name("usb-voice-shortcut".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let result = (job.send_preset)(&job.profile);
+                    (job.emit)(
+                        "input/voice-shortcut-result".into(),
+                        voice_shortcut_result_payload(job.board_device_id, result),
+                    );
+                }
+            });
+        tx
+    });
+    match tx.try_send(job) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(job)) => {
+            (job.emit)(
+                "input/voice-shortcut-result".into(),
+                voice_shortcut_result_payload(
+                    job.board_device_id,
+                    Err("语音快捷键队列繁忙，请稍后再试".into()),
+                ),
+            );
+        }
+        Err(mpsc::TrySendError::Disconnected(job)) => {
+            (job.emit)(
+                "input/voice-shortcut-result".into(),
+                voice_shortcut_result_payload(
+                    job.board_device_id,
+                    Err("语音快捷键后台线程不可用".into()),
+                ),
+            );
+        }
+    }
 }
 
 const APPEARANCE_ASSET_CHUNK_SIZE: usize = 49_152;
@@ -377,7 +395,9 @@ const P4_RAW_APPEARANCE_SAFE_CHUNK_SIZE: usize = 8 * 1024;
 const P4_RAW_APPEARANCE_ASSET_CHUNK_SIZE: usize = 64 * 1024;
 #[cfg(not(windows))]
 const P4_RAW_APPEARANCE_ASSET_CHUNK_SIZE: usize = P4_RAW_APPEARANCE_SAFE_CHUNK_SIZE;
+#[allow(dead_code)]
 const P4_RAW_APPEARANCE_CHUNK_MAX_ATTEMPTS: u32 = 4;
+#[allow(dead_code)]
 const P4_RAW_APPEARANCE_RECOVERY_DELAY: Duration = Duration::from_millis(100);
 const P4_APPEARANCE_CHUNK_DECODE_MAX_ATTEMPTS: u32 = 3;
 const P4_NATIVE_USB_VID: u16 = 0x303a;
@@ -766,6 +786,7 @@ fn p4_raw_asset_chunk_size_for_limit(advertised_limit: Option<u64>) -> usize {
         .unwrap_or(P4_RAW_APPEARANCE_SAFE_CHUNK_SIZE)
 }
 
+#[allow(dead_code)]
 fn should_downgrade_p4_raw_chunk_size(error: &str) -> bool {
     error.contains("raw chunk checksum mismatch")
         || error.contains("timed out waiting for raw P4 asset chunk")
@@ -849,10 +870,7 @@ fn write_serial_bytes_paced(
         for (index, chunk) in chunks.enumerate() {
             writer.write_all(chunk)?;
             if index + 1 < chunk_count && !gap.is_zero() {
-                let deadline = Instant::now() + gap;
-                while Instant::now() < deadline {
-                    std::hint::spin_loop();
-                }
+                live_audio_pacing::wait_windows_serial_gap(gap);
             }
         }
         writer.flush()?;
@@ -1261,6 +1279,7 @@ fn probe_serial_port_with(
     ))
 }
 
+#[allow(dead_code)]
 const P4_AUDIO_PATCH_CONTRACT: &str = "p4-audio-patch-v1";
 
 #[derive(Clone)]
@@ -1341,6 +1360,7 @@ where F: FnMut(&str, u32, u64, &[u8]) -> Result<(), String>,
     Ok(())
 }
 
+#[allow(dead_code)]
 fn p4_audio_patch_target(
     builtin: bool, builtin_protected: bool, active_slot: Option<u32>,
     active_pack: &str, capability: Option<&str>,
@@ -2133,6 +2153,7 @@ pub struct UsbSerialManager {
     firmware_ack_waiters: Arc<Mutex<Vec<FirmwareAckWaiter>>>,
     firmware_status_waiters: Arc<Mutex<Vec<FirmwareStatusWaiter>>>,
     device_response_waiters: Arc<Mutex<Vec<DeviceResponseWaiter>>>,
+    disconnect_listener: Arc<Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>>,
 }
 fn component_sync_media_blocks(state:&str)->bool{
     matches!(state,"playing"|"buffering"|"preparing"|"paused"|"ended")
@@ -2564,7 +2585,30 @@ impl UsbSerialManager {
             firmware_ack_waiters: Arc::new(Mutex::new(Vec::new())),
             firmware_status_waiters: Arc::new(Mutex::new(Vec::new())),
             device_response_waiters: Arc::new(Mutex::new(Vec::new())),
+            disconnect_listener: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn set_disconnect_listener(&self, listener: Arc<dyn Fn(String) + Send + Sync>) {
+        if let Ok(mut slot) = self.disconnect_listener.lock() {
+            *slot = Some(listener);
+        }
+    }
+
+    pub(crate) fn is_capture_active(&self) -> bool {
+        self.connection
+            .lock()
+            .ok()
+            .and_then(|conn| conn.as_ref().map(|c| c.capture_active.load(Ordering::Acquire)))
+            .unwrap_or(false)
+    }
+
+    fn clear_inflight_waiters(&self) {
+        if let Ok(mut waiters) = self.asset_ack_waiters.lock() { waiters.clear(); }
+        if let Ok(mut waiters) = self.widget_ack_waiters.lock() { waiters.clear(); }
+        if let Ok(mut waiters) = self.firmware_ack_waiters.lock() { waiters.clear(); }
+        if let Ok(mut waiters) = self.firmware_status_waiters.lock() { waiters.clear(); }
+        if let Ok(mut waiters) = self.device_response_waiters.lock() { waiters.clear(); }
     }
 
     // Caller owns connection; enqueue never holds pending_hello while acquiring
@@ -2903,6 +2947,7 @@ impl UsbSerialManager {
             Box::new(probed.reader)
         };
 
+        let shared_on_message = Arc::new(Mutex::new(on_message));
         {
             let (_dispatch,mut conn) = self.inbound_owner.connection(&self.connection)?;
             *conn = Some(connection);
@@ -2914,21 +2959,78 @@ impl UsbSerialManager {
             drop(probe_wire);
             self.retire_ble_data();
             // No connection/waiter/physical-wire mutex is held during callback.
-            on_message(initial_hello.topic, initial_hello.payload);
+            if let Ok(callback) = shared_on_message.lock() {
+                callback(initial_hello.topic, initial_hello.payload);
+            }
         }
 
         // The generic reader is also exercised with memory transports; no alternate parser.
         let reader_owner=self.clone();
-        thread::spawn(move || reader_owner.read_connected(reader_port,connection_id,reader_baud,
-            cancel_reader,capture_active,negotiated_control_integrity,negotiated_control_nonce,on_message));
+        let reader_emit = {
+            let shared = Arc::clone(&shared_on_message);
+            move |topic: String, payload: serde_json::Value| {
+                if let Ok(callback) = shared.lock() {
+                    callback(topic, payload);
+                }
+            }
+        };
+        let voice_shortcut_emit: Arc<dyn Fn(String, serde_json::Value) + Send + Sync> = {
+            let shared = Arc::clone(&shared_on_message);
+            Arc::new(move |topic: String, payload: serde_json::Value| {
+                if let Ok(callback) = shared.lock() {
+                    callback(topic, payload);
+                }
+            })
+        };
+        thread::spawn(move || reader_owner.read_connected_with_voice_shortcut_worker(
+            reader_port,
+            connection_id,
+            reader_baud,
+            cancel_reader,
+            capture_active,
+            negotiated_control_integrity,
+            negotiated_control_nonce,
+            reader_emit,
+            Some(voice_shortcut_emit),
+            crate::hotkeys::send_voice_preset,
+        ));
 
         Ok(())
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    fn read_connected<R:BufRead,F:Fn(String,serde_json::Value)>(&self,mut reader:R,mut connection_id:u64,reader_baud:u32,
-        cancel_reader:Arc<AtomicBool>,mut capture_active:Arc<AtomicBool>,negotiated_control_integrity:bool,
-        mut negotiated_control_nonce:Option<String>,on_message:F) {
+    fn read_connected<R:BufRead,F:Fn(String,serde_json::Value)>(&self,reader:R,connection_id:u64,reader_baud:u32,
+        cancel_reader:Arc<AtomicBool>,capture_active:Arc<AtomicBool>,negotiated_control_integrity:bool,
+        negotiated_control_nonce:Option<String>,on_message:F) {
+        self.read_connected_with_voice_shortcut_worker(
+            reader,
+            connection_id,
+            reader_baud,
+            cancel_reader,
+            capture_active,
+            negotiated_control_integrity,
+            negotiated_control_nonce,
+            on_message,
+            None,
+            crate::hotkeys::send_voice_preset,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_connected_with_voice_shortcut_worker<R:BufRead,F:Fn(String,serde_json::Value)>(
+        &self,
+        mut reader:R,
+        mut connection_id:u64,
+        reader_baud:u32,
+        cancel_reader:Arc<AtomicBool>,
+        mut capture_active:Arc<AtomicBool>,
+        negotiated_control_integrity:bool,
+        mut negotiated_control_nonce:Option<String>,
+        on_message:F,
+        voice_shortcut_emit: Option<Arc<dyn Fn(String, serde_json::Value) + Send + Sync>>,
+        send_voice_preset: fn(&str) -> Result<(), String>,
+    ) {
         let conn_ref=&self.connection;
         let inbound_owner=&self.inbound_owner;
         let status_snapshot=&self.status_snapshot;
@@ -3247,12 +3349,21 @@ impl UsbSerialManager {
                             &msg.payload, &mut voice_shortcut_cursor)
                     });
                     if let Some(profile) = profile {
-                        let result = crate::hotkeys::send_voice_preset(profile);
-                        on_message("input/voice-shortcut-result".into(), serde_json::json!({
-                            "boardDeviceId": msg.payload["boardDeviceId"],
-                            "ok": result.is_ok(),
-                            "message": result.err().unwrap_or_else(|| "已发送电脑语音快捷键".into()),
-                        }));
+                        let board_device_id = msg.payload["boardDeviceId"].clone();
+                        if let Some(emit) = voice_shortcut_emit.as_ref().map(Arc::clone) {
+                            enqueue_voice_shortcut(VoiceShortcutJob {
+                                profile: profile.to_owned(),
+                                board_device_id,
+                                send_preset: Box::new(move |preset| send_voice_preset(preset)),
+                                emit: Box::new(move |topic, payload| emit(topic, payload)),
+                            });
+                        } else {
+                            let result = send_voice_preset(profile);
+                            on_message(
+                                "input/voice-shortcut-result".into(),
+                                voice_shortcut_result_payload(board_device_id, result),
+                            );
+                        }
                     }
                 }
                 on_message(msg.topic, msg.payload);
@@ -3262,21 +3373,35 @@ impl UsbSerialManager {
             inbound_owner.retire(connection_id);
             #[cfg(test)] lifecycle_safety_tests::pause_before_disconnect();
             let mut current_connection=false;
+            let mut disconnected_board_id = String::new();
+            let physical_disconnect = !cancel_reader.load(Ordering::SeqCst);
             if let Ok(mut conn) = conn_ref.lock() {
                 if let Some(ref mut c) = *conn {
                     if c.connection_id == connection_id {
                         current_connection=true;
+                        disconnected_board_id = c.board_device_id.clone();
                         c.connected = false;
                         cache_usb_status(&status_snapshot, Some(c));
                     }
                 }
+                if current_connection && physical_disconnect {
+                    *conn = None;
+                    cache_usb_status(&status_snapshot, None);
+                }
             }
-            if current_connection && !cancel_reader.load(Ordering::SeqCst) {
+            if current_connection && physical_disconnect {
+                if let Ok(mut bridge) = bubble_ref.lock() {
+                    bridge.clear_peer();
+                }
+                self.clear_inflight_waiters();
                 if let Some((reason,error_kind,os_error))=read_failure {
                     let details=serde_json::json!({"reason":reason,"errorKind":error_kind,"osError":os_error,
                         "generation":connection_id,"ok":false});
                     transfer_log::record("connection","serial_read_ended",details.clone());
                     crate::realtime_chat_log::record("","serial_read_ended",details);
+                }
+                if let Some(listener) = self.disconnect_listener.lock().ok().and_then(|slot| slot.clone()) {
+                    listener(disconnected_board_id);
                 }
             }
     }
@@ -3285,11 +3410,16 @@ impl UsbSerialManager {
     pub fn disconnect(&self) {
         if let Ok(_guard) = self.connect_guard.lock() {
             let Ok((_dispatch,mut conn)) = self.inbound_owner.connection(&self.connection) else { return; };
+            let had_connection = conn.is_some();
             if let Some(existing) = conn.as_mut() {
                 existing.cancel_reader.store(true, Ordering::SeqCst);
                 self.inbound_owner.retire(existing.connection_id);
             }
             *conn = None;
+            drop(conn);
+            if had_connection {
+                self.clear_inflight_waiters();
+            }
             if let Ok(mut bridge)=self.bubble_renderer.lock(){bridge.clear_peer();}
             cache_usb_status(&self.status_snapshot, None);
         }
@@ -3986,6 +4116,7 @@ impl UsbSerialManager {
     }
 
     /// Low-priority snapshots never interleave with firmware/widget/appearance transfers.
+    #[allow(dead_code)]
     pub(crate) fn send_widget_data(&self, board: &str, payload: &serde_json::Value) -> Result<(), String> {
         self.send_widget_data_scoped(board, None, payload)
     }
@@ -4005,9 +4136,11 @@ impl UsbSerialManager {
         }
         self.send_inner("widget/data", payload, true, Some(board), connection, None)
     }
+    #[allow(dead_code)]
     pub(crate) fn send_app_snapshot(&self,board:&str,payload:&serde_json::Value)->Result<(),String>{
         self.app_snapshot_scoped(board,None,payload,false)
     }
+    #[allow(dead_code)]
     pub(crate) fn try_send_app_snapshot(&self,board:&str,payload:&serde_json::Value)->Result<(),String>{
         self.app_snapshot_scoped(board,None,payload,true)
     }
@@ -4709,6 +4842,118 @@ impl UsbSerialManager {
         self.send_device_payload_and_wait(board,"widget/activate","protocol/ack",serde_json::json!({"widgetId":widget_id,"show":show}))
     }
 
+    pub fn get_wasm_config_slots(
+        &self,
+        expected_board_device_id: Option<&str>,
+        widget_id: &str,
+        slots: &[u8],
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        if !crate::component_extension::valid_id(widget_id) {
+            return Err("组件 ID 无效".into());
+        }
+        let status = self.link_status();
+        if !status.connected {
+            return Err("USB 设备未连接".into());
+        }
+        if status.capabilities["widgetWasmConfig"] != crate::wasm_config::ENGINE {
+            return Err("当前设备固件暂不支持组件详情页配置同步".into());
+        }
+        let board = expected_board_device_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(status.board_device_id.as_str());
+        let reply = self.send_device_payload_and_wait(
+            board,
+            "component/config-get",
+            "component/config-state",
+            serde_json::json!({ "widgetId": widget_id, "slots": slots }),
+        )?;
+        if reply["ok"] != true {
+            return Err("设备读取组件配置失败".into());
+        }
+        let mut out = std::collections::BTreeMap::new();
+        if let Some(map) = reply["slots"].as_object() {
+            for (k, v) in map {
+                if let Some(s) = v.as_str() {
+                    out.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_wasm_config_slots(
+        &self,
+        expected_board_device_id: Option<&str>,
+        widget_id: &str,
+        slots: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if !crate::component_extension::valid_id(widget_id) {
+            return Err("组件 ID 无效".into());
+        }
+        let entries = crate::wasm_config::validate_slot_map(slots)?;
+        let status = self.link_status();
+        if !status.connected {
+            return Err("USB 设备未连接".into());
+        }
+        if status.capabilities["widgetWasmConfig"] != crate::wasm_config::ENGINE {
+            return Err("当前设备固件暂不支持组件详情页配置同步".into());
+        }
+        let board = expected_board_device_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(status.board_device_id.as_str());
+        let wire_slots: Vec<serde_json::Value> = entries
+            .into_iter()
+            .map(|(slot, value)| serde_json::json!({ "slot": slot, "value": value }))
+            .collect();
+        let reply = self.send_device_payload_and_wait(
+            board,
+            "component/config-set",
+            "component/config-result",
+            serde_json::json!({ "widgetId": widget_id, "slots": wire_slots }),
+        )?;
+        if reply["ok"] != true {
+            return Err("设备写入组件配置失败".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_bubble_opacity(&self, expected_board_device_id: Option<&str>, opacity: u8) -> Result<u8, String> {
+        let status = self.link_status();
+        if !status.connected {
+            return Err("设备未连接，无法设置气泡透明度".to_string());
+        }
+        if status.capabilities["bubbleOpacity"] != "p4-bubble-opacity-v1" {
+            return Err("当前设备固件暂不支持气泡背景透明度调节".to_string());
+        }
+        let board = expected_board_device_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(status.board_device_id.as_str());
+        let ack = self.send_device_payload_and_wait(
+            board,
+            "ui/bubble-opacity",
+            "protocol/ack",
+            serde_json::json!({ "opacity": opacity }),
+        )?;
+        if ack["ok"] != true {
+            let detail = ack["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("设备未能保存气泡背景透明度");
+            return Err(detail.to_string());
+        }
+        if let Ok(mut guard) = self.connection.lock() {
+            if let Some(c) = guard.as_mut() {
+                if c.connected && c.board_device_id == board {
+                    if let Some(obj) = c.capabilities.as_object_mut() {
+                        obj.insert("bubbleOpacityValue".into(), serde_json::json!(opacity));
+                    }
+                    cache_usb_status(&self.status_snapshot, Some(c));
+                }
+            }
+        }
+        Ok(opacity)
+    }
+
     fn send_device_payload_and_wait(&self,expected_board_device_id:&str,request_topic:&str,response_topic:&str,payload:serde_json::Value)->Result<serde_json::Value,String>{
         self.send_device_payload_and_wait_scoped(expected_board_device_id, None, request_topic, response_topic, payload)
     }
@@ -4826,6 +5071,7 @@ impl UsbSerialManager {
     pub(crate) fn media_request(&self, board: &str, topic: &str, payload: serde_json::Value) -> Result<serde_json::Value,String> {
         self.media_request_scoped(board,None,topic,payload,false)
     }
+    #[allow(dead_code)]
     pub(crate) fn media_request_for_connection(&self, board:&str, generation:u64, topic:&str, payload:serde_json::Value)->Result<serde_json::Value,String> {
         if generation==0 {return Err("invalid radio connection scope".into());}
         self.media_request_scoped(board,Some(generation),topic,payload,false)
@@ -5331,6 +5577,7 @@ impl UsbSerialManager {
             connection_id: verified_connection_id.to_string(),
             image_state: verified.image_state,
             pending_reboot: false,
+            font_sync_pending: false,
         })
     }
 
@@ -6248,8 +6495,13 @@ impl UsbSerialManager {
     }
 
     fn supports_p4_raw_ready_ack(&self) -> bool {
-        self.status()
-            .capabilities
+        let capabilities = self
+            .connection
+            .lock()
+            .ok()
+            .and_then(|conn| conn.as_ref().map(|c| c.capabilities.clone()))
+            .unwrap_or_else(|| self.status().capabilities);
+        capabilities
             .get("transport")
             .and_then(|value| value.get("rawAssetReadyAck"))
             .and_then(|value| value.as_bool())
@@ -6597,6 +6849,7 @@ impl UsbSerialManager {
     }
 
     /// Widget OTA: begin transfer of a .clawpkg widget directory.
+    #[allow(dead_code)]
     pub fn send_widget_install_begin(
         &self,
         transfer_id: &str,
@@ -6609,6 +6862,7 @@ impl UsbSerialManager {
     /// Widget OTA: send one file's content as base64 chunk.
     /// Mirrors send_asset_chunk wire format (path/data/index) - server-side
     /// uses the same b64 staging + decode helpers.
+    #[allow(dead_code)]
     pub fn send_widget_install_chunk(
         &self,
         transfer_id: &str,
@@ -6633,6 +6887,7 @@ impl UsbSerialManager {
 
     /// Widget OTA: commit - server unpacks staging into widgets/<id>/ and
     /// writes .active-widget so board-widget-runtime reloads.
+    #[allow(dead_code)]
     pub fn send_widget_install_commit(
         &self,
         transfer_id: &str,
@@ -6644,6 +6899,7 @@ impl UsbSerialManager {
 
     /// Remove an installed widget and wait until the board confirms both
     /// package cleanup and the return to its main screen.
+    #[allow(dead_code)]
     pub fn remove_widget(
         &self,
         expected_board_device_id: &str,
@@ -6735,6 +6991,7 @@ impl UsbSerialManager {
     /// chunk, commits. Optional binding_overrides applied to buttons.json
     /// before sending (action -> new_control mapping).
     /// Returns (file_count, byte_count_sent_base64).
+    #[allow(dead_code)]
     pub fn install_widget_clawpkg<F>(
         &self,
         widget_id: &str,
@@ -6749,6 +7006,7 @@ impl UsbSerialManager {
         self.install_widget_clawpkg_on_board(&target,widget_id,widget_dir,binding_overrides,on_progress)
     }
 
+    #[allow(dead_code)]
     pub fn install_widget_clawpkg_on_board<F>(
         &self,
         expected_board_device_id:&str,
@@ -7619,6 +7877,7 @@ impl UsbSerialManager {
         Ok((file_count, byte_count))
     }
 
+    #[allow(dead_code)]
     pub fn sync_appearance_p4<F>(
         &self,
         appearance_dir: &std::path::Path,
@@ -8666,6 +8925,21 @@ pub fn prepare_p4_appearance(
     appearance_dir: &Path,
     app_data_dir: &Path,
 ) -> Result<PreparedP4Appearance, String> {
+    prepare_p4_appearance_from_source(appearance_dir, app_data_dir, None)
+}
+
+pub fn prepare_p4_appearance_if_needed(
+    appearance_dir: &Path,
+    app_data_dir: &Path,
+) -> Result<PreparedP4Appearance, String> {
+    {
+        let _guard = p4_ready_prepare_lock()
+            .lock()
+            .map_err(|error| format!("lock P4 ready preparation failed: {error}"))?;
+        if let Ok(existing) = inspect_prepared_p4_appearance(appearance_dir) {
+            return Ok(existing);
+        }
+    }
     prepare_p4_appearance_from_source(appearance_dir, app_data_dir, None)
 }
 
@@ -9983,6 +10257,131 @@ mod tests {
         status.capabilities["inputDoublePress"] = serde_json::json!(true);
         assert!(super::admit_voice_shortcut(&status, 2, true, &double, &mut cursor).is_some());
         assert!(super::admit_voice_shortcut(&status, 2, true, &double, &mut cursor).is_none());
+
+        // Custom hid-XX-YY chords require explicit firmware capability and reject dangerous OS combos.
+        let mut custom = double;
+        custom["value"] = serde_json::json!("hid-0a-06");
+        custom["seq"] = serde_json::json!(9);
+        assert!(super::admit_voice_shortcut(&status, 2, true, &custom, &mut cursor).is_none());
+        status.capabilities["nativeUsbHidChords"] = serde_json::json!("hid-usage-v1");
+        assert_eq!(super::admit_voice_shortcut(&status, 2, true, &custom, &mut cursor), Some("hid-0a-06"));
+        let mut dangerous = custom;
+        for (idx, blocked) in ["hid-05-4c", "hid-0c-29", "hid-04-3d", "hid-08-14"].into_iter().enumerate() {
+            dangerous["value"] = serde_json::json!(blocked);
+            dangerous["seq"] = serde_json::json!(10 + idx as u64);
+            assert!(super::admit_voice_shortcut(&status, 2, true, &dangerous, &mut cursor).is_none());
+        }
+    }
+
+    #[test]
+    fn voice_shortcut_offloads_off_serial_rx_without_stalling_frames_or_inbound_owner() {
+        use std::io::Cursor;
+
+        static HOOK_STARTED: OnceLock<Mutex<Option<mpsc::Sender<String>>>> = OnceLock::new();
+        static HOOK_RELEASE: OnceLock<Mutex<Option<mpsc::Receiver<()>>>> = OnceLock::new();
+        fn blocking_voice_preset(profile: &str) -> Result<(), String> {
+            if let Some(tx) = HOOK_STARTED.get().and_then(|slot| slot.lock().ok()).and_then(|mut g| g.take()) {
+                let _ = tx.send(profile.to_string());
+            }
+            if let Some(rx) = HOOK_RELEASE.get().and_then(|slot| slot.lock().ok()).and_then(|mut g| g.take()) {
+                let _ = rx.recv_timeout(Duration::from_secs(3));
+            }
+            Ok(())
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *HOOK_STARTED.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(started_tx);
+        *HOOK_RELEASE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(release_rx);
+
+        let manager = super::UsbSerialManager::new();
+        let mut status = super::disconnected_usb_status();
+        status.connected = true;
+        status.connection_id = "2".into();
+        status.boot_id = "0123456789abcdef".into();
+        status.board_device_id = "p4-fixture".into();
+        status.runtime = "esp-p4".into();
+        status.capabilities = serde_json::json!({"nativeUsbHid":"p4-hid-keyboard-v1"});
+        *manager.status_snapshot.lock().unwrap() = status;
+        {
+            let _owner = manager.inbound_owner.lock().unwrap();
+            manager.inbound_owner.publish(2);
+        }
+
+        let frame = |topic: &str, payload: serde_json::Value| -> Vec<u8> {
+            let body = serde_json::to_vec(&serde_json::json!({"topic": topic, "payload": payload})).unwrap();
+            let mut bytes = format!(
+                "!P4C1:{:05}:{:08x}:",
+                body.len(),
+                super::control_integrity::fingerprint(&body)
+            )
+            .into_bytes();
+            bytes.extend(body);
+            bytes.push(b'\n');
+            bytes
+        };
+
+        let mut wire = frame("input/event", serde_json::json!({
+            "boardDeviceId": "p4-fixture",
+            "action": "voice_key_forward",
+            "context": "main",
+            "handledLocally": false,
+            "event": "button.sw1.short_press",
+            "control": "key.1",
+            "gesture": "short_press",
+            "value": "mac-ctrl-alt-d",
+            "seq": 1
+        }));
+        wire.extend(frame("state", serde_json::json!({"ok": true})));
+
+        let (event_tx, event_rx) = mpsc::channel::<(String, serde_json::Value)>();
+        let async_tx = event_tx.clone();
+        let async_emit: Arc<dyn Fn(String, serde_json::Value) + Send + Sync> =
+            Arc::new(move |topic, payload| {
+                let _ = async_tx.send((topic, payload));
+            });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let capture = Arc::new(AtomicBool::new(false));
+
+        let reader_manager = manager.clone();
+        let reader_done = thread::spawn(move || {
+            reader_manager.read_connected_with_voice_shortcut_worker(
+                Cursor::new(wire),
+                2,
+                115200,
+                cancel,
+                capture,
+                true,
+                None,
+                move |topic, payload| {
+                    let _ = event_tx.send((topic, payload));
+                },
+                Some(async_emit),
+                blocking_voice_preset,
+            );
+        });
+
+        // Wait until the worker thread is actively blocked inside send_voice_preset.
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "mac-ctrl-alt-d");
+        // Serial RX must drain the following frame and exit (releasing inbound_owner)
+        // WITHOUT waiting for send_voice_preset to return.
+        reader_done.join().expect("serial RX must not block on send_voice_preset");
+        let _owner_lock = manager.inbound_owner.connection(&manager.connection).unwrap();
+
+        let mut seen_before_unblock = Vec::new();
+        while let Ok((topic, _)) = event_rx.try_recv() {
+            seen_before_unblock.push(topic);
+        }
+        assert!(seen_before_unblock.iter().any(|t| t == "input/event"));
+        assert!(seen_before_unblock.iter().any(|t| t == "state"));
+        assert!(!seen_before_unblock.iter().any(|t| t == "input/voice-shortcut-result"));
+
+        // Release the simulated xdotool worker and verify the shortcut result arrives asynchronously.
+        let _ = release_tx.send(());
+        let (topic, payload) = event_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(topic, "input/voice-shortcut-result");
+        assert_eq!(payload["boardDeviceId"], "p4-fixture");
+        assert_eq!(payload["ok"], true);
     }
 
     #[cfg(target_os = "macos")]
@@ -11078,7 +11477,7 @@ manager.activate_memory_test_connection();
     fn prefers_macos_callout_port_over_blocking_tty_pair() {
         let devices = vec![
             UsbDeviceInfo {
-                port_name: "/dev/tty.usbmodem11201".to_string(),
+                port_name: "/dev/tty.usbmodemExample".to_string(),
                 vid: 0x0525,
                 pid: 0xa4a7,
                 serial_number: String::new(),
@@ -11086,7 +11485,7 @@ manager.activate_memory_test_connection();
                 product: "Gadget Serial v2.4".to_string(),
             },
             UsbDeviceInfo {
-                port_name: "/dev/cu.usbmodem11201".to_string(),
+                port_name: "/dev/cu.usbmodemExample".to_string(),
                 vid: 0x0525,
                 pid: 0xa4a7,
                 serial_number: String::new(),
@@ -11098,7 +11497,7 @@ manager.activate_memory_test_connection();
         let normalized = prefer_callout_ports_for_macos(devices);
 
         assert_eq!(normalized.len(), 1);
-        assert_eq!(normalized[0].port_name, "/dev/cu.usbmodem11201");
+        assert_eq!(normalized[0].port_name, "/dev/cu.usbmodemExample");
     }
 
     #[test]
@@ -15380,6 +15779,7 @@ manager.activate_memory_test_connection();
 }
 
 /// The v3 profile covers v2 declarations; plural advertisements also explicitly list support.
+#[allow(dead_code)]
 fn widget_quota_supported(required: &str, capabilities: &serde_json::Value) -> bool {
     if !matches!(required, "p4-quota-v2" | "p4-quota-v3") { return false; }
     matches!((required, capabilities["widgetQuota"].as_str()),

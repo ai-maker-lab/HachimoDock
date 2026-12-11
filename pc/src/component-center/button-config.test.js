@@ -1,10 +1,4 @@
-/**
- * [Input] component-center/button-config.js pure option and P4 downlink helpers.
- * [Output] Regression coverage for model-v9 signaling, exact-default-only board
- *          migration, unique component controls, and repeatable optional global-exit resolution.
- * [Pos] test node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

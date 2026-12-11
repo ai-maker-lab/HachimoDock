@@ -1,9 +1,3 @@
-<#
- [Input] P4 tooling action, optional serial port, and optional ASCII PlatformIO core path.
- [Output] Reproducible UTF-8 P4 test/build/flash/factory/monitor workflows with guarded device writes.
- [Pos] Canonical Windows entry point for ESP32-P4 development and recovery.
- [Sync] If this file changes, update firmware/.folder.md and README.md.
-#>
 param(
     [Parameter(Position = 0)]
     [ValidateSet("doctor", "setup", "test", "build", "flash", "factory", "factory-flash", "monitor")]

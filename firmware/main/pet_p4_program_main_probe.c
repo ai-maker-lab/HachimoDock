@@ -3,6 +3,7 @@
  * UI locks. Each turn performs at most one lifecycle operation or host quantum.
  * Caller guarantees reply callback/context lifetime until terminal delivery. */
 #include "pet_p4_program_probe.h"
+#if PET_P4_HIL_PROBES
 #include "pet_p4_component_features.h"
 #if PET_COMPONENT_PROGRAM_ENABLED
 #include "pet_p4_component_program_session.h"
@@ -210,4 +211,5 @@ void pet_p4_program_main_probe(pet_program_probe_send_fn send,void*context){
 void pet_p4_program_main_probe_process(void){}
 bool pet_p4_program_main_probe_pending(void){return false;}
 void pet_p4_program_main_probe_reply(void){}
+#endif
 #endif

@@ -107,17 +107,28 @@
 
 ## 组件自定义网络音频
 
-设备声明 `widgetWifiAudio=p4-wifi-audio-v1` 时，使用既有的 `p4-media-surface-v1` 媒体界面和 `media.*` 控件：
+设备声明 `widgetWifiAudio=p4-wifi-audio-v1` 时，使用既有的 `p4-media-surface-v1` 媒体界面和 `media.*` 控件；当设备同时声明 `widgetWifiAudioHls=p4-wifi-audio-hls-v1` 时，同一 `wifi.audio` 接口额外支持公开 HTTPS ADTS AAC（含 HE-AAC）与 HTTPS HLS（`.m3u8`）：
 
 ```json
-{"media":{"source":"wifi.audio","playlist":[{"title":"音乐","url":"https://audio.example.org/music.mp3"},{"title":"直播","url":"https://audio.example.org/radio.mp3","live":true}]}}
+{"media":{"source":"wifi.audio","playlist":[
+  {"title":"音乐","url":"https://audio.example.org/music.mp3"},
+  {"title":"直播电台","url":"https://live.example.org/radio/64.m3u8","live":true},
+  {"title":"播客单集","url":"https://vod.example.org/ep01/index.m3u8"},
+  {"title":"AAC 单曲","url":"https://audio.example.org/track.aac"}
+]}}
 ```
 
-列表可放 1–16 项。普通曲目支持 MP3 和 16 位 PCM WAV，`live:true` 用于 MP3 直播。
-组件自行声明曲目和地址。播放须由用户发起，沿用媒体通道的录音和实时对话优先级。退出组件时设备停止播放并取消正在缓冲或重连的网络音频。
+- 列表可放 1–16 项。基础能力 `widgetWifiAudio=p4-wifi-audio-v1` 支持有限长 MP3 / 16 位 PCM WAV 及 MP3 直播（`live:true`）。
+- 扩展能力 `widgetWifiAudioHls=p4-wifi-audio-hls-v1` 支持：
+  - 公开 HTTPS ADTS AAC（AAC-LC 与 HE-AAC v1/v2，有限长或 `live:true` 直播）；
+  - 公开 HTTPS HLS（`.m3u8` 播放列表，最多 1 级 Master → Media 变体解析，优先低码率音频变体；支持纯 ADTS `.aac` 分片（含 RFC 8216 前置 ID3v2）与 MPEG-TS `.ts` 封装的 AAC/MP3 音频分片）；
+  - 直播 HLS 自动追尾去重刷新；带 `#EXT-X-ENDLIST` 的点播 HLS 顺序播完所有分片后正常结束。
+  - 若 `playlist[*].url` 路径以 `.m3u8` 或 `.aac` 结尾，校验器与兼容清单自动要求目标固件具备 `widgetWifiAudioHls=p4-wifi-audio-hls-v1`；仅含 MP3/WAV 的旧包仍只要求 `widgetWifiAudio=p4-wifi-audio-v1`。
+- 不支持加密 HLS（非 `METHOD=NONE` 的 `#EXT-X-KEY` / DRM）、fMP4 分片（`#EXT-X-MAP` / `.m4s`）或视频轨。单个 `.m3u8` 播放列表上限 16 KiB，单个媒体分片上限 2 MiB。
+- 组件自行声明曲目和地址。播放须由用户发起，沿用媒体通道的录音和实时对话优先级。退出组件时设备停止播放并取消正在缓冲或重连的网络音频。
 
-两项能力都使用公开 DNS 域名上的 HTTPS GET（443）。设备校验公网 IPv4、证书链和域名，使用固件的常用公网根证书集合，
-拒绝私网、重定向和 URL 中的用户信息。设备不添加认证头，组件地址及其查询参数不得包含密钥或令牌。
+两项能力都使用公开 DNS 域名上的 HTTPS GET（443）。设备校验公网 IPv4、证书链和域名，使用固件的常用公网根证书集合（`DEFAULT_CMN`；制作 HLS/音频组件前须确认播放列表与分片 CDN 均使用常用公网根证书），
+拒绝私网、重定向和 URL 中的用户信息；HLS 播放列表内返回的 `http://` 或协议相对 `//` 分片地址由设备统一升级为 HTTPS 443 并同样执行公网 IPv4 与证书校验，绝不发起明文 HTTP 连接。设备不添加认证头，组件地址及其查询参数不得包含密钥或令牌。
 
 ## 设备私有数据源
 

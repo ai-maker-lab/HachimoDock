@@ -127,10 +127,13 @@ def test_metadata_parent_and_boot_only_boundary(tmp_path):
     # are required; a host incbin test cannot prove the SCons .S was generated.
     embedded=[section for section in config.sections() if 'board_build.embed_files' in config[section]]
     base = 'env:esp32_p4_evboard'
-    pico = {'env:esp32_p4_pico_v1', 'env:esp32_p4_pico_v3'}
-    assert set(embedded) == {base} | pico
+    predictive = {
+        'env:esp32_p4_pico_v1', 'env:esp32_p4_pico_v3',
+        'env:esp32_p4_wifi6_system_settings_v1', 'env:esp32_p4_wifi6_system_settings_v3',
+    }
+    assert set(embedded) == {base} | predictive
     assert 'assets/fonts/pet_cn_metrics.deflate' in config[base]['board_build.embed_files'].splitlines()
-    for section in pico:
+    for section in predictive:
         assert config[section]['board_build.embed_files'].split() == [
             '${env:esp32_p4_evboard.board_build.embed_files}', 'assets/fonts/pet_cn_16_predictive.bin']
     assert 'target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_LIST_DIR}/../assets/fonts/pet_cn_metrics.deflate" BINARY)' in (ROOT/'main/CMakeLists.txt').read_text()

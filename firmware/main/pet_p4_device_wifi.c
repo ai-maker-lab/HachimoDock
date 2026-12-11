@@ -30,7 +30,7 @@
 #define WIFI_LOST_IP BIT2
 #define WIFI_TRANSPORT_FAILURE BIT3
 #define WIFI_SCAN_RECORDS 36
-#define WIFI_RETRY_FIRST_MS 15000
+#define WIFI_RETRY_FIRST_MS 2000
 #define WIFI_RETRY_MAX_MS 120000
 #define HOSTED_CHIP_ESP32C5 0x17u
 
@@ -48,6 +48,7 @@ static atomic_bool request_pending;
 static atomic_bool online;
 static atomic_bool reboot_requested;
 static atomic_bool reboot_ready;
+static atomic_uint_least64_t reboot_deadline_ms;
 static atomic_uint transport_failures;
 static atomic_uint disconnect_reason;
 static portMUX_TYPE link_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -112,8 +113,13 @@ void pet_device_wifi_restore_power_save(int previous) {
 
 bool pet_device_wifi_prepare_reboot(void) {
   if (!requests) return true;
+  const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000ULL);
+  uint64_t expected = 0;
+  (void)atomic_compare_exchange_strong(&reboot_deadline_ms, &expected, now_ms + 3000ULL);
+  atomic_store(&cancelled, true);
   atomic_store(&reboot_requested, true);
-  return atomic_load(&reboot_ready);
+  const uint64_t deadline = atomic_load(&reboot_deadline_ms);
+  return atomic_load(&reboot_ready) || (deadline && now_ms >= deadline);
 }
 
 void pet_device_wifi_note_https(pet_wifi_https_stage_t stage, int error) {
@@ -779,7 +785,7 @@ static void wifi_task(void *arg) {
         }
       }
       retry = xTaskGetTickCount() + pdMS_TO_TICKS(retry_delay_ms);
-      if (retry_delay_ms < WIFI_RETRY_MAX_MS) retry_delay_ms *= 2;
+      retry_delay_ms = retry_delay_ms > WIFI_RETRY_MAX_MS / 2 ? WIFI_RETRY_MAX_MS : retry_delay_ms * 2;
       publish();
     }
   }

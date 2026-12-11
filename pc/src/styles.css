@@ -1,9 +1,4 @@
-/*
- * [Input] Consume the sidebar shell in `pc/src/App.jsx`[Pos], plus the setup and dashboard flows rendered below it.
- * [Output] Provide the token-driven Pet Manager visual language, including unified page/card/control/modal primitives, a semantic shared Button hierarchy, USB-only first-run and dashboard status surfaces without Wi-Fi configuration chrome, first-visit page onboarding with compact reopenable quick-start dialogs, a unified Component Center library whose cards own device sync/removal state, keep type filters in a compact row below title actions, and show concise mapping-aware game instructions while pixel styling remains inside widget previews, a compact step-based device guide with hardware-shaped cues, a responsive centralized API-configuration workspace with official credential links and provider-readiness strips, the preview-first appearance workspace, editable per-component button mappings with compact/mobile layouts, image-first grouped Linux/P4 hardware controls with shared voice enablement, compact Agent rows, responsive shell/context navigation with inline firmware-update states, and a high-density voice command bar with API readiness, diagnostics, and platform-specific foreground-input recovery tips.
- * [Pos] style node in pc/src
- * [Sync] Keyboard configuration uses two top tabs with an accent underline. Device settings align the headers and descriptions of their top-level cards. If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 :root {
   color-scheme: light;
@@ -612,6 +607,20 @@ select:focus-visible {
 
 .sidebar-firmware-update {
   cursor: default;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.sidebar-firmware-update > svg {
+  flex-shrink: 0;
+}
+
+.sidebar-firmware-update .sidebar-nav-label {
+  flex: 1 0 auto;
+  min-width: 0;
 }
 
 .modal-card.firmware-board-dialog {
@@ -635,8 +644,9 @@ select:focus-visible {
 }
 
 .sidebar-firmware-update__action {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   min-width: 42px;
+  max-width: 100%;
   height: 26px;
   padding: 0 9px;
   border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
@@ -646,6 +656,8 @@ select:focus-visible {
   font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar-firmware-update__action:hover:not(:disabled) {
@@ -659,11 +671,14 @@ select:focus-visible {
 }
 
 .sidebar-firmware-update__latest {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
   color: var(--text-muted);
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar-foot {
@@ -1424,24 +1439,73 @@ input.ui-control {
 
 .bluetooth-shortcut-editor {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-2);
   min-width: 0;
 }
 
 .bluetooth-shortcut-chord {
+  position: relative;
   min-width: 0;
+  min-inline-size: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
+  margin: 0;
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: var(--space-3);
 }
 
+/* The control-group legend rule is absolutely positioned on the card edge; the nested
+   editor legend must stay in normal flow instead of jumping onto the card title. */
+.board-button-control-group .bluetooth-shortcut-chord legend {
+  position: static;
+  display: block;
+  max-width: 100%;
+  margin: 0;
+  padding: 0 4px;
+  transform: none;
+  color: var(--text-muted);
+  background: transparent;
+  font-weight: 600;
+}
+
 .bluetooth-shortcut-chord__modifiers {
-  display: flex;
-  gap: var(--space-3);
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 6px var(--space-3);
   align-items: center;
+}
+
+.bluetooth-shortcut-chord > label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bluetooth-shortcut-chord select.ui-control {
+  width: 100%;
+  min-width: 0;
+}
+
+/* The trigger shows the full chord (e.g. 左 Ctrl + 左 Alt / Option + …); never let it
+   widen the card past its grid column. */
+.board-button-control-field {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.board-button-control-field .bluetooth-shortcut-trigger {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Give the card that is being edited two columns so the modifier list stays readable. */
+.board-button-control-group:has(.bluetooth-shortcut-editor) {
+  grid-column: span 2;
 }
 
 .bluetooth-shortcut-actions {
@@ -1474,6 +1538,20 @@ input.ui-control {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.voice-shortcut-editor {
+  margin-top: 6px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+
+.voice-shortcut-editor__warn {
+  color: var(--danger, #c62828);
+  font-size: var(--font-size-xs);
+  line-height: 1.4;
 }
 
 .llm-network-settings summary { cursor: pointer; font-weight: 600; }
@@ -7366,12 +7444,6 @@ select.field__input {
 
 }
 
-@media (max-width: 560px) {
-  .sidebar-nav {
-    flex-direction: column;
-  }
-}
-
 /* ===================================================================
  * Appearance gallery / custom-avatar wizard / appearance detail
  * (Added for M06/M07/M08 — custom avatar pipeline integration.)
@@ -12487,6 +12559,10 @@ select.field__input {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .board-button-control-group:has(.bluetooth-shortcut-editor) {
+    grid-column: auto;
+  }
+
   .board-button-control-group__visual {
     grid-template-columns: 118px minmax(0, 1fr);
   }
@@ -14911,7 +14987,6 @@ select.field__input {
 /* Desktop workspace. Keep device content and media in their original palettes. */
 .app-sidebar {
   background: var(--bg-soft);
-  padding-inline: var(--space-4);
 }
 .sidebar-brand:hover { background: transparent; }
 .sidebar-brand-name { font-size: var(--font-size-lg); }
@@ -14970,7 +15045,7 @@ select.field__input {
 @media (min-width: 1081px) {
   .sidebar-nav { padding-block: 0 var(--space-4); margin-top: 0; }
   .sidebar-nav > [title="键盘配置"] { margin-top: var(--space-3); }
-  .app-sidebar { padding-block: var(--space-5); }
+  .app-sidebar { padding-block: var(--space-5); padding-inline: var(--space-4); }
   .page-shell__header { padding-block: var(--space-2); }
 }
 @media (min-width: 701px) and (max-width: 1080px) {
@@ -14984,6 +15059,11 @@ select.field__input {
   .sidebar-nav__item { width: auto; min-width: 0; flex: 0 1 auto; gap: 6px; }
   .sidebar-nav-label { flex: 0 1 auto; }
   .sidebar-nav > button[aria-current="page"] { box-shadow: inset 0 -2px var(--accent-action); }
+}
+@media (max-width: 560px) {
+  .sidebar-nav { flex-direction: column; flex-wrap: nowrap; }
+  .sidebar-nav__item { width: 100%; justify-content: flex-start; }
+  .sidebar-nav-label { flex: 1 1 auto; }
 }
 
 /* Functional regions stay on the original white page. */
@@ -15279,3 +15359,40 @@ input[type="password"]::-ms-reveal { display: none; }
   overflow-wrap: anywhere;
 }
 .realtime-chat-panel .disclosure-panel__body p { margin: 4px 0; }
+
+.dashboard-actions-menu__toggle {
+  justify-content: space-between;
+  gap: 16px;
+}
+.dashboard-actions-menu__toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.dashboard-actions-menu__switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transition: background-color 120ms ease;
+}
+.dashboard-actions-menu__switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 120ms ease;
+}
+.dashboard-actions-menu__switch.is-on {
+  background: var(--accent);
+}
+.dashboard-actions-menu__switch.is-on::after {
+  transform: translateX(12px);
+}

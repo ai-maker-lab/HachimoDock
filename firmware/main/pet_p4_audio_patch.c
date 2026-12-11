@@ -58,6 +58,7 @@ static void put32(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)
 static void put64(uint8_t *p,uint64_t n){put32(p,(uint32_t)n);put32(p+4,(uint32_t)(n>>32));}
 bool pet_audio_patch_hex(const char *p,size_t n){if(!p||strlen(p)!=n)return false;for(size_t i=0;i<n;i++)if(!((p[i]>='0'&&p[i]<='9')||(p[i]>='a'&&p[i]<='f')))return false;return true;}
 static _Atomic uint32_t global_family_mask;
+static _Atomic bool global_family_mask_ready;
 static uint32_t global_family_bit(const char *family){
   static const char *const names[]={"welcome","working","idle","done","error","waiting_user",
     "permission_request","permission_approved","permission_denied","permission_expired","session_terminated",
@@ -134,10 +135,14 @@ static bool latest(int slot,int *bank,uint32_t *generation){
 }
 void pet_audio_patch_global_refresh(void){
   int bank;uint32_t generation,mask=0;
-  if(latest(PET_AUDIO_PATCH_GLOBAL_SLOT,&bank,&generation)&&bank>=0
-      &&read_index(PET_AUDIO_PATCH_GLOBAL_SLOT,bank,&scratch)==INDEX_VALID
-      &&!strcmp(scratch.pack,PET_AUDIO_PATCH_GLOBAL_PACK))mask=global_plan_mask(&scratch);
+  bool known=latest(PET_AUDIO_PATCH_GLOBAL_SLOT,&bank,&generation);
+  if(known&&bank>=0) {
+    index_result_t res=read_index(PET_AUDIO_PATCH_GLOBAL_SLOT,bank,&scratch);
+    if(res==INDEX_VALID&&!strcmp(scratch.pack,PET_AUDIO_PATCH_GLOBAL_PACK))mask=global_plan_mask(&scratch);
+    else if(res==INDEX_IO_UNKNOWN)known=false;
+  }
   atomic_store_explicit(&global_family_mask,mask,memory_order_release);
+  atomic_store_explicit(&global_family_mask_ready,known,memory_order_release);
 }
 /* The bounded installer runs with playback excluded. Preserve the playback
  * lookup profile below while minimizing flash for these storage operations. */
@@ -218,8 +223,10 @@ bool pet_audio_patch_commit(bool *attempted,uint32_t *generation,bool (*current)
   *attempted=true;FILE *f=fopen(p,"wb");if(!f)return false;bool ok=fwrite(index_bytes,1,n,f)==n;if(!close_written(f))ok=false;
   if(!ok||read_index(pending.slot,pending.bank,&scratch)!=INDEX_VALID||scratch.generation!=pending.generation||strcmp(scratch.pack,pending.pack)||hash(index_bytes,n-8)!=expected_hash)return false;
   pending.published=true;*generation=pending.generation;
-  if(pending.slot==PET_AUDIO_PATCH_GLOBAL_SLOT&&!strcmp(pending.pack,PET_AUDIO_PATCH_GLOBAL_PACK))
+  if(pending.slot==PET_AUDIO_PATCH_GLOBAL_SLOT&&!strcmp(pending.pack,PET_AUDIO_PATCH_GLOBAL_PACK)){
     atomic_store_explicit(&global_family_mask,global_plan_mask(&pending),memory_order_release);
+    atomic_store_explicit(&global_family_mask_ready,true,memory_order_release);
+  }
   return true;
 }
 bool pet_audio_patch_abort(bool *attempted){if(!pending.active||pending.publication_attempted)return false;return clear_bank(pending.slot,pending.bank,attempted);}
@@ -232,6 +239,9 @@ uint32_t pet_audio_patch_total_bytes(void){return pending.total;}
 #endif
 bool pet_audio_patch_resolve(int slot,const char *pack,const char *family,char *out,size_t n){
   if(slot<0||slot>PET_AUDIO_PATCH_GLOBAL_SLOT||!pet_audio_patch_hex(pack,64)||!family_valid(family)||!out||n<32)return false;
+  if(slot==PET_AUDIO_PATCH_GLOBAL_SLOT&&!strcmp(pack,PET_AUDIO_PATCH_GLOBAL_PACK)
+      &&atomic_load_explicit(&global_family_mask_ready,memory_order_acquire)
+      &&pet_audio_patch_global_family_known(family)&&!pet_audio_patch_global_enabled(family))return false;
   int bank;uint32_t generation;if(!latest(slot,&bank,&generation)||bank<0||read_index(slot,bank,&scratch)!=INDEX_VALID||strcmp(scratch.pack,pack))return false;
   for(unsigned i=0;i<scratch.count;i++)if(!strcmp(scratch.files[i].family,family))return file_path(slot,bank,i,out,n);
   return false;

@@ -1,9 +1,4 @@
-/**
- * [Input] Provider id, optional browser storage, and user-provided API credentials.
- * [Output] Shared video provider config with Kling API-key defaults and user-config-first persistence; failed writes throw instead of reporting a false save. Ark models are discovered live.
- * [Pos] config node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import { KLING_BASE_URL, KLING_MODELS, klingModel, klingVideoParameters } from "./kling-models.js";
 import { DEFAULT_THINKING_MODEL } from "./thinking-model.js";

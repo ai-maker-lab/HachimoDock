@@ -1,17 +1,4 @@
-/*
- * [Input] A unique or current-visible ChatGPT（Codex）/Claude task, a pinned WorkBuddy composer, or a captured MiMoCode terminal caret, plus staged device speech and a later explicit Confirm action.
- * [Output] Read-only active-Agent detection, native consent with activation-ordered Accessibility-pane routing,
- *          activation-gated Chromium AX priming, AX-only stable/rebindable
- *          exact-session per-recording draft append with original-prefix preservation, including
- *          no-op-safe Claude focus confirmation across CLI/desktop metadata aliases, plus
- *          ID-deeplink-confirmed visible-composer recovery
- *          when a Codex build omits both the active title and sidebar row,
- *          nonempty-current-draft Confirm submission (Codex uses a unique native
- *          Send/Queue/Steer action first, never retries an attempted submission), and clipboard-preserving
- *          current-caret insertion separated from the later Return.
- * [Pos] macOS foreground-input backend for codex_composer.rs; requests Apple's native consent alert first and routes the activated System Settings window only after the user chooses to open it.
- * [Sync] If this file changes, update pc/.folder.md.
- */
+
 
 #[cfg(test)]
 #[path = "codex_voice_receipt.rs"]
@@ -57,7 +44,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     fs,
     path::PathBuf,
@@ -127,12 +114,14 @@ pub(super) enum MacosAgent {
     DeepSeekHarness,
     Antigravity,
     DoubaoWork,
+    QianwenWork,
     MimoDesktop,
     Trae,
+    Qoder,
 }
 
 impl MacosAgent {
-    fn current_electron(self) -> bool { matches!(self, Self::WorkBuddy | Self::DeepSeekHarness | Self::Antigravity | Self::DoubaoWork | Self::Trae | Self::MimoDesktop) }
+    fn current_electron(self) -> bool { matches!(self, Self::WorkBuddy | Self::DeepSeekHarness | Self::Antigravity | Self::DoubaoWork | Self::QianwenWork | Self::Trae | Self::Qoder | Self::MimoDesktop) }
     fn label(self) -> &'static str {
         match self {
             Self::Codex => "ChatGPT（Codex）",
@@ -140,8 +129,10 @@ impl MacosAgent {
             Self::WorkBuddy => "WorkBuddy",
             Self::DeepSeekHarness => "DeepSeek Harness",
             Self::DoubaoWork => "豆包工作",
+            Self::QianwenWork => "千问办公",
             Self::MimoDesktop => "MiMo Desktop",
             Self::Trae => "TRAE",
+            Self::Qoder => "Qoder",
             Self::Antigravity => "Antigravity",
         }
     }
@@ -240,8 +231,10 @@ fn agent_bundle_identifiers(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::WorkBuddy => &["com.tencent.workbuddy.mac"],
         MacosAgent::DeepSeekHarness => &["com.deepseek.dsh"],
         MacosAgent::DoubaoWork => &["com.work.pc.doubao"],
+        MacosAgent::QianwenWork => &["cn.qwenwork.desktop.mac", "ai.qwenwork.desktop.mac"],
         MacosAgent::MimoDesktop => &[mimo_voice_target::DESKTOP_BUNDLE_ID],
         MacosAgent::Trae => &["cn.trae.app", "com.trae.app"],
+        MacosAgent::Qoder => &["com.qodercn.app", "com.qoder.app", "com.qodercn.app.canary", "com.qoder.app.canary"],
         MacosAgent::Antigravity => &["com.google.antigravity"],
     }
 }
@@ -253,8 +246,10 @@ fn agent_application_names(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::WorkBuddy => &["WorkBuddy"],
         MacosAgent::DeepSeekHarness => &["DeepSeek Harness"],
         MacosAgent::DoubaoWork => &["DoubaoWork", "豆包工作"],
+        MacosAgent::QianwenWork => &["QwenWorkCN", "千问办公", "QwenWork"],
         MacosAgent::MimoDesktop => &["Xiaomi MiMo"],
         MacosAgent::Trae => &["Trae CN", "Trae"],
+        MacosAgent::Qoder => &["Qoder CN", "Qoder", "Qoder CN App", "Qoder App"],
         MacosAgent::Antigravity => &["Antigravity"],
     }
 }
@@ -271,10 +266,12 @@ pub(super) fn clear_last_dsh_written() {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
 pub struct AgentDiagnostics {
     pub pids: usize,
 }
 
+#[allow(dead_code)]
 pub(super) fn agent_pid_count(agent: MacosAgent) -> usize {
     agent_application_pids(agent).len()
 }
@@ -909,6 +906,7 @@ pub(super) fn prepare_mimo_text_target(still_current: impl Fn() -> bool) -> Resu
 
 // Preserve the old public entry point for callers; preparation now scopes the
 // target to MiMo Desktop (or an explicitly identified CLI terminal).
+#[allow(dead_code)]
 pub(super) fn capture_focused_text_target() -> Result<FocusedTextTarget, String> {
     prepare_mimo_text_target(|| true)
 }
@@ -1387,19 +1385,43 @@ fn element_array_attribute(element: &AXUIElement, name: &str) -> Vec<AXUIElement
         .unwrap_or_default()
 }
 
+struct HashBucketSet<T> {
+    buckets: HashMap<usize, Vec<T>>,
+}
+
+impl<T: PartialEq> HashBucketSet<T> {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, hash: usize, item: T) -> bool {
+        let bucket = self.buckets.entry(hash).or_default();
+        if bucket.iter().any(|existing| existing == &item) {
+            return false;
+        }
+        bucket.push(item);
+        true
+    }
+}
+
+fn ax_element_hash(element: &AXUIElement) -> usize {
+    unsafe { CFHash(element.as_CFTypeRef()) as usize }
+}
+
 fn walk_elements(
     root: &AXUIElement,
     mut visit: impl FnMut(&AXUIElement) -> bool,
 ) -> Vec<AXUIElement> {
     let mut matches = Vec::new();
     let mut stack = vec![(root.clone(), 0usize)];
-    let mut seen = Vec::<AXUIElement>::new();
+    let mut seen = HashBucketSet::<AXUIElement>::new();
     let mut visited = 0usize;
     while let Some((element, depth)) = stack.pop() {
-        if seen.iter().any(|candidate| candidate == &element) {
+        if !seen.insert(ax_element_hash(&element), element.clone()) {
             continue;
         }
-        seen.push(element.clone());
         visited += 1;
         if visit(&element) {
             matches.push(element.clone());
@@ -1408,6 +1430,12 @@ fn walk_elements(
             continue;
         }
         let mut children = Vec::new();
+        let mut child_seen = HashBucketSet::<AXUIElement>::new();
+        let mut push_child = |child: AXUIElement| {
+            if child_seen.insert(ax_element_hash(&child), child.clone()) {
+                children.push(child);
+            }
+        };
         for candidates in [
             element.children().ok(),
             element.visible_children().ok(),
@@ -1417,27 +1445,42 @@ fn walk_elements(
         .flatten()
         {
             for child in candidates.iter().map(|child| child.clone()) {
-                if !children.iter().any(|candidate| candidate == &child) {
-                    children.push(child);
-                }
+                push_child(child);
             }
         }
         for attribute in ["AXChildrenInNavigationOrder", "AXRows"] {
             for child in element_array_attribute(&element, attribute) {
-                if !children.iter().any(|candidate| candidate == &child) {
-                    children.push(child);
-                }
+                push_child(child);
             }
         }
         if let Ok(contents) = element.contents() {
-            if !children.iter().any(|candidate| candidate == &contents) {
-                children.push(contents);
-            }
+            push_child(contents);
         }
         children.reverse();
         stack.extend(children.into_iter().map(|child| (child, depth + 1)));
     }
     matches
+}
+
+/// Window ownership for desktop editors. DoubaoWork 2.39 (Chromium 147) returns a dead
+/// AXWindow (no role, no frame) for every web element, so the strict AXWindow equality
+/// found 0 editors. A real, different window still rejects the element; an invalid one
+/// falls back to proving the parent chain reaches this exact window.
+fn element_in_window(element: &AXUIElement, window: &AXUIElement) -> bool {
+    match ax_element_attribute(element, "AXWindow") {
+        Some(owner) if &owner == window => true,
+        Some(owner) if !element_role(&owner).is_empty() => false,
+        _ => {
+            let mut current = element.clone();
+            for _ in 0..MAX_TREE_DEPTH {
+                let Ok(parent) = current.parent() else { return false; };
+                if &parent == window { return true; }
+                if parent == current { return false; }
+                current = parent;
+            }
+            false
+        }
+    }
 }
 
 fn ancestors(element: &AXUIElement) -> Vec<AXUIElement> {
@@ -1613,8 +1656,24 @@ fn is_agent_primary_window_title(agent: MacosAgent, title: &str) -> bool {
         MacosAgent::WorkBuddy => title == "workbuddy",
         MacosAgent::DeepSeekHarness => title == "deepseek harness",
         MacosAgent::DoubaoWork => matches!(title.as_str(), "豆包工作" | "doubaowork"),
+        MacosAgent::QianwenWork => matches!(title.as_str(), "千问办公" | "qwenworkcn" | "qwenwork")
+            || title.ends_with(" - 千问办公")
+            || title.ends_with(" — 千问办公")
+            || title.ends_with(" - qwenworkcn")
+            || title.ends_with(" - qwenwork"),
         MacosAgent::Trae => matches!(title.as_str(), "trae" | "trae cn"),
-        MacosAgent::Antigravity => title == "antigravity",
+        MacosAgent::Qoder => {
+            matches!(title.as_str(), "qoder cn" | "qoder" | "qoder cn canary" | "qoder canary")
+                || title.ends_with("— qoder cn")
+                || title.ends_with("- qoder cn")
+                || title.ends_with("— qoder")
+                || title.ends_with("- qoder")
+        }
+        MacosAgent::Antigravity => {
+            title == "antigravity"
+                || title.ends_with("— antigravity")
+                || title.ends_with("- antigravity")
+        }
         MacosAgent::MimoDesktop => title == "xiaomi mimo",
     }
 }
@@ -1627,7 +1686,7 @@ fn window_area(window: &AXUIElement) -> f64 {
 
 fn primary_agent_window(agent: MacosAgent) -> Result<CodexWindow, String> {
     let windows = agent_windows(agent)?;
-    if matches!(agent, MacosAgent::Trae | MacosAgent::DoubaoWork) {
+    if matches!(agent, MacosAgent::Trae | MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Qoder) {
         let metadata = windows.iter().map(|w| (
             ax_string_attribute(&w.window, "AXSubrole"), task_window_is_blocked(&w.window)
         )).collect::<Vec<_>>();
@@ -1657,7 +1716,9 @@ fn primary_agent_window(agent: MacosAgent) -> Result<CodexWindow, String> {
         })
         .cloned()
         .collect::<Vec<_>>();
-    let candidates = if preferred.is_empty() && agent == MacosAgent::Claude {
+    let candidates = if preferred.is_empty()
+        && matches!(agent, MacosAgent::Claude | MacosAgent::Antigravity)
+    {
         windows
     } else {
         preferred
@@ -2034,6 +2095,9 @@ fn released_composer_labels_match(role: &str, labels: &[String]) -> bool {
             "write a message",
             "随心输入",
             "输入消息",
+            "输入内容",
+            "描述你的工作",
+            "跟进任务",
         ]
         .iter()
         .any(|needle| label.contains(needle))
@@ -2137,9 +2201,20 @@ fn composer_value(element: &AXUIElement) -> String {
 }
 
 /// Every hint an editor can show while it is empty: its own placeholder / title /
-/// description / help, plus the static-text children rich editors (Chromium,
-/// Electron) draw the gray hint with. None of these is user input.
-fn element_hint_texts(element: &AXUIElement) -> Vec<String> {
+/// description / help, plus placeholder-only static-text children. Real user-text
+/// `AXStaticText` children inside contenteditable editors (such as Qoder's
+/// `loop-rich-editor`, which writes `e.textContent = text`) must NEVER be treated
+/// as hints when the editor reports positive character count.
+fn child_is_placeholder_hint(child: &AXUIElement, parent_characters: Option<i64>) -> bool {
+    if parent_characters == Some(0) {
+        return true;
+    }
+    composer_dom_metadata(child)
+        .iter()
+        .any(|token| token.to_ascii_lowercase().contains("placeholder"))
+}
+
+fn element_hint_texts(element: &AXUIElement, characters: Option<i64>) -> Vec<String> {
     let mut hints: Vec<String> = [
         cf_string(element.title()),
         cf_string(element.description()),
@@ -2154,6 +2229,7 @@ fn element_hint_texts(element: &AXUIElement) -> Vec<String> {
     if let Ok(children) = element.children() {
         for child in children.iter().take(24) {
             if element_role(&child) != "AXStaticText" { continue; }
+            if !child_is_placeholder_hint(&child, characters) { continue; }
             for text in [Some(element_value(&child)), cf_string(child.title()), cf_string(child.description())].into_iter().flatten() {
                 let text = normalize_text(&text);
                 if !text.is_empty() && !hints.contains(&text) { hints.push(text); }
@@ -2163,7 +2239,53 @@ fn element_hint_texts(element: &AXUIElement) -> Vec<String> {
     hints
 }
 
+/// Chromium exposes an empty contenteditable paragraph (`<p><br></p>`) as a lone "\n",
+/// and custom rich editors (such as Qoder's `loop-rich-editor`) insert a zero-width
+/// caret sentinel ("\u{200b}") when empty. None of these is user draft text.
+fn is_blank_editor_value(raw: &str) -> bool {
+    let value = raw.trim_start_matches('\u{feff}');
+    !value.is_empty() && value.chars().all(|c| matches!(c, '\n' | '\r' | '\u{feff}' | '\u{200b}'))
+}
+
+fn normalize_rich_editor_readback(value: &str) -> String {
+    value
+        .replace("\r\n", "\n")
+        .replace('\u{feff}', "")
+        .replace('\u{200b}', "")
+        .replace('\u{a0}', " ")
+}
+
+fn desktop_rich_editor_value_matches(agent: MacosAgent, actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if !matches!(
+        agent,
+        MacosAgent::WorkBuddy
+            | MacosAgent::DoubaoWork
+            | MacosAgent::QianwenWork
+            | MacosAgent::Trae
+            | MacosAgent::Qoder
+    ) {
+        return false;
+    }
+    let actual_norm = normalize_rich_editor_readback(actual);
+    let expected_norm = normalize_rich_editor_readback(expected);
+    if actual_norm == expected_norm {
+        return true;
+    }
+    // Chromium block contenteditable editors (e.g. ProseMirror/TipTap `<p>text</p>`)
+    // commonly expose a single structural trailing '\n' in AXValue even after pasting
+    // single-line plain text without a trailing newline.
+    actual_norm.strip_suffix('\n') == Some(expected_norm.as_str())
+}
+
 fn normalize_element_composer_value(element: &AXUIElement, raw: &str) -> String {
+    if is_blank_editor_value(raw) {
+        return String::new();
+    }
+    let cleaned_raw = raw.replace('\u{200b}', "");
+    let raw = cleaned_raw.as_str();
     let placeholder = cf_string(element.placeholder_value());
     let characters = element.attribute(&AXAttribute::new(&CFString::new("AXNumberOfCharacters")))
         .ok().and_then(|value: CFType| value.downcast::<CFNumber>())
@@ -2181,11 +2303,23 @@ fn normalize_element_composer_value(element: &AXUIElement, raw: &str) -> String 
         && ancestors(element).iter().take(7).any(|parent| ax_string_attribute(parent, "AXDOMIdentifier") == "input-engine-container") {
         return String::new();
     }
+    if matches!(
+        normalize_text(raw).to_lowercase().as_str(),
+        "描述你的工作，输入“/”使用技能或使用语音讲述"
+            | "描述你的工作，輸入「/」使用技能或使用語音講述"
+            | "跟进任务..."
+            | "跟进任务…"
+            | "describe your work, type “/” to use skills or dictate with voice"
+            | "follow up on this task..."
+            | "follow up…"
+    ) && ancestors(element).iter().take(7).any(|parent| composer_dom_metadata(parent).iter().any(|class| class == "group/composer")) {
+        return String::new();
+    }
     // Generic rule: text that only mirrors one of the editor's own hints is the
-    // gray placeholder, not a draft. Chromium-based editors may count the hint
-    // in AXNumberOfCharacters, so the character count cannot vouch for it here.
+    // gray placeholder, not a draft. Only element metadata or explicit placeholder
+    // children qualify so real typed/pasted AXStaticText children are never erased.
     if !value.is_empty()
-        && (is_workbuddy_hint(&value) || composer_value_is_hint(&value, &element_hint_texts(element)))
+        && (is_workbuddy_hint(&value) || composer_value_is_hint(&value, &element_hint_texts(element, characters)))
     {
         return String::new();
     }
@@ -2356,11 +2490,11 @@ fn assert_antigravity_target(target: &ComposerTarget, conversation: &str) -> Res
 }
 
 fn find_composer(agent: MacosAgent, window: &CodexWindow) -> Result<(AXUIElement, String), String> {
-    if matches!(agent, MacosAgent::MimoDesktop | MacosAgent::DoubaoWork) {
+    if matches!(agent, MacosAgent::MimoDesktop | MacosAgent::DoubaoWork | MacosAgent::QianwenWork) {
         let mut editors = walk_elements(&window.window, |editor| {
             element_role(editor) == "AXTextArea" && element_is_enabled(editor)
                 && composer_is_visible(editor, window)
-                && ax_element_attribute(editor, "AXWindow").as_ref() == Some(&window.window)
+                && element_in_window(editor, &window.window)
                 && desktop_editor_container(agent, editor).is_some()
         });
         if editors.len() != 1 {
@@ -2411,12 +2545,21 @@ fn candidate_exposure(window: &CodexWindow, candidate: &AXUIElement) -> composer
 }
 
 fn select_window_composer(agent: MacosAgent, window: &CodexWindow, mut candidates: Vec<(AXUIElement, String)>) -> Result<(AXUIElement, String), String> {
-    if matches!(agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
+    if matches!(agent, MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Trae | MacosAgent::Qoder) {
         candidates.retain(|(element,_)| {
+            if !composer_is_visible(element, window) {
+                return false;
+            }
+            if agent == MacosAgent::Qoder {
+                return composer_dom_metadata(element).iter().any(|token| token == "loop-rich-editor")
+                    && desktop_editor_container(agent, element).is_some();
+            }
             let metadata = std::iter::once(element.clone()).chain(ancestors(element).into_iter().take(7))
                 .flat_map(|el| composer_dom_metadata(&el)).collect::<Vec<_>>().join(" ").to_lowercase();
-            composer_is_visible(element, window) && if agent == MacosAgent::DoubaoWork {
+            if agent == MacosAgent::DoubaoWork {
                 metadata.contains("input-engine-container") || metadata.contains("guidance-input")
+            } else if agent == MacosAgent::QianwenWork {
+                metadata.split_whitespace().any(|token| matches!(token, "group/composer" | "chat-input-editor-text" | "new-task-chat-input"))
             } else {
                 metadata.split_whitespace().any(|token| token.starts_with("chat-input-") || token == "messageinputeditorwrapper")
             }
@@ -2741,7 +2884,7 @@ fn find_stable_current_target(agent: MacosAgent, current_task: bool) -> Result<C
             // chat composer. Task window/modal and pinned-target checks remain
             // independent of editor selection and must not be bypassed.
             let focused = focused_codex_composer(agent, &target);
-            let (composer, value) = if matches!(agent, MacosAgent::Antigravity | MacosAgent::MimoDesktop | MacosAgent::DoubaoWork) {
+            let (composer, value) = if matches!(agent, MacosAgent::Antigravity | MacosAgent::MimoDesktop | MacosAgent::DoubaoWork | MacosAgent::QianwenWork) {
                 find_composer(agent, &target)?
             } else if let Some(focused) = focused {
                 focused
@@ -2860,12 +3003,12 @@ fn restore_exact_pinned_electron_from_current_client(state: &MacosComposerState,
         let (editor, _) = find_composer(state.agent, &current)?;
         if editor != pinned.composer || !element_is_enabled(&editor)
             || !composer_is_visible(&editor, &current)
-            || ax_element_attribute(&editor, "AXWindow").as_ref() != Some(&pinned.window) {
+            || !element_in_window(&editor, &pinned.window) {
             return Err("DESKTOP_TASK_TARGET_CHANGED".into());
         }
         let raw = current_electron_raw_value(&editor)?;
         let actual = normalize_element_composer_value(&editor, &raw);
-        if actual.is_empty() || actual != state.draft.last {
+        if actual.is_empty() || !desktop_rich_editor_value_matches(state.agent, &actual, &state.draft.last) {
             return Err("DESKTOP_TASK_READBACK_CHANGED".into());
         }
         Ok(raw)
@@ -2945,7 +3088,7 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
             Some(normalize_element_composer_value(&pinned_composer, &read_desktop_editor_draft(&pinned_composer)?))
         } else if state.agent == MacosAgent::DeepSeekHarness {
             LAST_DSH_WRITTEN.lock().ok().and_then(|v| v.clone())
-        } else if matches!(state.agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
+        } else if matches!(state.agent, MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Trae | MacosAgent::Qoder) {
             Some(current_electron_value(&pinned_composer)?)
         } else {
             state.last_written_value.clone()
@@ -3212,7 +3355,7 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
     }
     if target.agent == MacosAgent::DeepSeekHarness {
         replace_current_electron_without_clipboard(target, &text)?;
-    } else if matches!(target.agent, MacosAgent::WorkBuddy | MacosAgent::DoubaoWork | MacosAgent::Trae) {
+    } else if matches!(target.agent, MacosAgent::WorkBuddy | MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Trae | MacosAgent::Qoder) {
         // Its rich-text editor can expose writable AXValue while bypassing the
         // editor's input events. Use a guarded native paste, never mutate AXValue.
         let mut snapshot = PasteboardSnapshot::capture()?;
@@ -3286,11 +3429,32 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
             }
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
-                if composer_value(&target.composer) == text {
+                if desktop_rich_editor_value_matches(target.agent, &composer_value(&target.composer), &text) {
                     return Ok::<(), String>(());
                 }
                 thread::sleep(Duration::from_millis(25));
             }
+            let actual = composer_value(&target.composer);
+            let raw_len = element_value(&target.composer).chars().count();
+            let state_label = if actual.is_empty() && raw_len == 0 {
+                "empty_raw"
+            } else if actual.is_empty() {
+                "wiped_by_normalize"
+            } else if actual == target.value {
+                "unchanged_before"
+            } else if actual.trim_end_matches('\n') == text.trim_end_matches('\n') {
+                "trailing_newline_only"
+            } else {
+                "different"
+            };
+            crate::realtime_chat_log::record("", "voice_write_timing", serde_json::json!({
+                "stage": "write_readback",
+                "ok": false,
+                "state": state_label,
+                "actualChars": actual.chars().count(),
+                "rawChars": raw_len,
+                "expectedChars": text.chars().count(),
+            }));
             Err(format!("{} 未确认语音文字写入，请检查当前草稿", target.agent.label()))
         })();
         snapshot.restore();
@@ -3303,7 +3467,7 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
     }
     let deadline = Instant::now() + COMPOSER_READBACK_TIMEOUT;
     while Instant::now() < deadline {
-        if composer_value(&target.composer) == text {
+        if desktop_rich_editor_value_matches(target.agent, &composer_value(&target.composer), &text) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(25));
@@ -3742,6 +3906,7 @@ fn task_window_is_blocked(window: &AXUIElement) -> bool {
         || sheets.ok().and_then(|v| v.downcast::<CFArray>()).is_some_and(|v| v.len() > 0)
 }
 
+#[allow(dead_code)]
 fn current_task_window() -> Result<CodexWindow, String> {
     current_task_window_for(MacosAgent::Codex)
 }
@@ -3755,6 +3920,7 @@ fn current_task_window_for(agent: MacosAgent) -> Result<CodexWindow, String> {
     Ok(windows[index].clone())
 }
 
+#[allow(dead_code)]
 pub(super) fn begin_current_task() -> Result<MacosComposerState, String> {
     begin_current_task_for(MacosAgent::Codex)
 }
@@ -3880,7 +4046,10 @@ pub(super) fn update_voice(state: &mut MacosComposerState, text: &str) -> Result
             let want_identity = state.agent.current_electron()
                 && state.agent != MacosAgent::DeepSeekHarness;
             let identity_before = want_identity.then(|| task_window_identity(&target.window));
-            if !state.draft.can_update(&target.value, &text) {
+            let can_update = state.draft.can_update(&target.value, &text)
+                || (!state.draft.last.is_empty()
+                    && desktop_rich_editor_value_matches(state.agent, &target.value, &state.draft.last));
+            if !can_update {
                 /* The draft baseline drifted from what the composer actually holds
                  * (previous draft was sent, cleared or edited). Rebuild the draft
                  * around the current value and append at its end instead of
@@ -3906,7 +4075,7 @@ pub(super) fn update_voice(state: &mut MacosComposerState, text: &str) -> Result
                         "DeepSeek Harness 本次语音不是追加更新，已保留原草稿且未写入".into()),
                 }
             }
-            if target.value != text {
+            if !desktop_rich_editor_value_matches(target.agent, &target.value, &text) {
                 match replace_composer_text(&target, &text) {
                     Ok(()) => {}
                     Err(error) => {
@@ -3984,7 +4153,7 @@ fn send_button_label_score(agent: MacosAgent, labels: &[String]) -> Option<u8> {
         return Some(1);
     }
     if labels.iter().any(|label| {
-        ["send message", "submit message", "发送消息", "提交消息"]
+        ["send message", "submit message", "发送消息", "發送訊息", "提交消息"]
             .iter()
             .any(|needle| label.contains(needle))
     }) {
@@ -3996,8 +4165,10 @@ fn send_button_label_score(agent: MacosAgent, labels: &[String]) -> Option<u8> {
 fn desktop_editor_container(agent: MacosAgent, editor: &AXUIElement) -> Option<AXUIElement> {
     let marker = match agent {
         MacosAgent::DoubaoWork => "guidance-input-content",
+        MacosAgent::QianwenWork => "group/composer",
         MacosAgent::MimoDesktop => "composer",
         MacosAgent::Trae => "chat-input-v2-editor-part",
+        MacosAgent::Qoder => "group/chat-composer",
         _ => return None,
     };
     ancestors(editor).into_iter().find(|node| composer_dom_metadata(node).iter().any(|class| class == marker))
@@ -4007,7 +4178,7 @@ fn desktop_send_control(agent: MacosAgent, node: &AXUIElement) -> bool {
     if element_role(node) != "AXButton" { return false; }
     let labels = element_labels(node);
     if labels.iter().any(|label| matches!(label.to_lowercase().as_str(),
-        "停止" | "停止生成" | "stop" | "stop generating" | "cancel" | "取消")) { return false; }
+        "停止" | "停止生成" | "停止执行" | "正在停止生成" | "正在提交" | "stop" | "stop generating" | "stopping generation" | "stop execution" | "submitting" | "cancel" | "取消")) { return false; }
     match agent {
         MacosAgent::MimoDesktop => composer_dom_metadata(node).iter().any(|class| class == "send-btn")
             && (labels.iter().all(|label| label.trim().is_empty()) || send_button_label_score(agent, &labels).is_some()),
@@ -4015,6 +4186,11 @@ fn desktop_send_control(agent: MacosAgent, node: &AXUIElement) -> bool {
             && node.parent().ok().is_some_and(|parent| composer_dom_metadata(&parent).iter().any(|class| class == "send-btn-wrapper")),
         MacosAgent::Trae => composer_dom_metadata(node).iter().any(|class| class == "chat-input-v2-send-button")
             && (labels.iter().all(|label| label.trim().is_empty()) || send_button_label_score(agent, &labels).is_some()),
+        MacosAgent::QianwenWork => send_button_label_score(agent, &labels).is_some()
+            || labels.iter().any(|label| matches!(label.trim(), "傳送訊息" | "メッセージを送信"))
+            || (composer_dom_metadata(node).iter().any(|class| matches!(class.as_str(), "SendButton-send" | "conversation-composer-compact-send"))
+                && labels.iter().all(|label| label.trim().is_empty())),
+        MacosAgent::Qoder => send_button_label_score(agent, &labels).is_some(),
         _ => false,
     }
 }
@@ -4091,6 +4267,7 @@ fn press_enter(agent: MacosAgent, app: &AXUIElement) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 fn press_unique_send_button(target: &ComposerTarget, allow_queue: bool) -> Result<bool, String> {
     press_unique_submission(target, allow_queue).map(|mode| mode.is_some())
 }
@@ -4109,6 +4286,7 @@ fn submission_kind(agent: MacosAgent, labels: &[String]) -> &'static str {
 fn assert_submission_focus(target: &ComposerTarget) -> Result<(), String> {
     if !agent_is_frontmost(target.agent)
         || ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer)
+        || ax_element_attribute(&target.app, "AXFocusedWindow").as_ref() != Some(&target.window)
     {
         return Err("发送前焦点已变化，未执行发送".into());
     }
@@ -4139,13 +4317,14 @@ fn press_unique_submission(target: &ComposerTarget, allow_queue: bool) -> Result
 
 fn press_native_submission(target: &ComposerTarget, allow_queue: bool, check_value: bool) -> Result<Option<&'static str>, String> {
     focus_composer(target)?;
-    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::Trae | MacosAgent::MimoDesktop) {
+    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Trae | MacosAgent::MimoDesktop | MacosAgent::Qoder) {
         let container = desktop_editor_container(target.agent, &target.composer)
             .ok_or("发送前无法确认当前对话输入区")?;
         let candidates = walk_elements(&container, |node|
             desktop_send_control(target.agent, node) && element_is_enabled(node) && element_supports_press(node));
         let [button] = candidates.as_slice() else { return Err("当前对话的发送按钮不可用或无法唯一确认".into()); };
-        assert_submission_target(target)?;
+        if check_value { assert_submission_target(target)?; }
+        else { assert_submission_focus(target)?; }
         button.press().map_err(|err| format!("COMPOSER_SUBMIT_UNCONFIRMED: 发送按钮执行结果未确认：{err}"))?;
         return Ok(Some("send"));
     }
@@ -4194,6 +4373,7 @@ enum SubmitReadback {
     ComposerChanged,
 }
 
+#[allow(dead_code)]
 fn submit_readback(value: &str, submitted_text: &str) -> SubmitReadback {
     if value.is_empty() {
         SubmitReadback::Confirmed
@@ -4224,11 +4404,13 @@ fn submit_failure_diagnostic(state: &MacosComposerState, submitted_text: &str) -
         value.as_ref().map(|value| value == submitted_text))
 }
 
+#[allow(dead_code)]
 fn codex_successor_is_clear(same_identity: bool, old_still_present: bool, focused_owned: bool, value: Option<&str>) -> bool {
     same_identity && !old_still_present && focused_owned
         && value.is_some_and(|value| value.is_empty() || value == "\n")
 }
 
+#[allow(dead_code)]
 fn cleared_codex_submit_successor(state: &MacosComposerState, identity: &[String]) -> Result<AXUIElement, String> {
     let pinned = state.current_visible_target.as_ref().ok_or("发送前未固定输入框")?;
     let window = agent_windows(state.agent)?.into_iter()
@@ -4239,7 +4421,7 @@ fn cleared_codex_submit_successor(state: &MacosComposerState, identity: &[String
     let focused = ax_element_attribute(&window.app, "AXFocusedUIElement");
     let (successor, _) = select_window_composer(state.agent, &window, candidates)?;
     let focused_owned = focused.as_ref() == Some(&successor)
-        && ax_element_attribute(&successor, "AXWindow").as_ref() == Some(&window.window);
+        && element_in_window(&successor, &window.window);
     let value = successor.value().ok().and_then(|value| value.downcast::<CFString>())
         .map(|value| normalize_element_composer_value(&successor, &value.to_string()));
     if codex_successor_is_clear(same_identity, old_still_present, focused_owned, value.as_deref()) {
@@ -4299,17 +4481,17 @@ fn observe_submit_readback(target:&ComposerTarget, submitted:&str, identity:&[St
         select_window_composer(target.agent,&window,candidates).map_err(|_|PostSubmitError::Unavailable)?
     };
     let focused_owned=ax_element_attribute(&window.app,"AXFocusedUIElement").as_ref()==Some(&editor)
-        && ax_element_attribute(&editor,"AXWindow").as_ref()==Some(&window.window);
+        && element_in_window(&editor, &window.window);
     if !post_submit_scope(same_window,true,old_present,focused_owned) { return Err(PostSubmitError::ScopeChanged); }
     // Read-only: do not refocus, rebind, cancel, or write to a successor editor.
     let raw=editor.value().ok().and_then(|v|v.downcast::<CFString>()).map(|v|v.to_string());
     let characters=editor.attribute(&AXAttribute::new(&CFString::new("AXNumberOfCharacters")))
         .ok().and_then(|v:CFType|v.downcast::<CFNumber>()).and_then(|v|v.to_i64());
-    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::Trae) {
+    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Trae | MacosAgent::Qoder) {
         let value = raw.as_deref().map(|text| normalize_element_composer_value(&editor, text));
         let status = match value.as_deref() {
             Some("") => PostSubmitValue::Clear,
-            Some(text) if text == submitted => PostSubmitValue::Unchanged,
+            Some(text) if desktop_rich_editor_value_matches(target.agent, text, submitted) => PostSubmitValue::Unchanged,
             Some(_) => PostSubmitValue::Changed,
             None => PostSubmitValue::Unproven,
         };
@@ -4319,7 +4501,7 @@ fn observe_submit_readback(target:&ComposerTarget, submitted:&str, identity:&[St
         && send_button_score(target.agent, button).is_some() && send_button_matches_composer(button,&editor));
     // Missing AXEnabled is not disabled; ambiguous controls prove nothing.
     let send_disabled=buttons.len()==1 && buttons[0].enabled().ok().map(bool::from)==Some(false);
-    let exact_hint=raw.as_ref().is_some_and(|raw|composer_value_is_hint(raw,&element_hint_texts(&editor)));
+    let exact_hint=raw.as_ref().is_some_and(|raw|composer_value_is_hint(raw,&element_hint_texts(&editor, characters)));
     Ok((editor,post_submit_value(raw.as_deref(),characters,exact_hint,send_disabled,submitted)))
 }
 
@@ -4334,7 +4516,7 @@ fn wait_for_submit_readback(
     let mut clear:Option<(AXUIElement,Instant)>=None;
     let mut changed=false;
     let mut scope_changed=false;
-    let mut last_unchanged=false;
+    let mut last_unchanged;
     loop {
         match observe_submit_readback(original_target,submitted_text,submit_identity) {
             Ok((editor,PostSubmitValue::Clear)) if !changed && !scope_changed => {
@@ -4401,6 +4583,10 @@ fn task_composer_error_kind(error: &str) -> &'static str {
     else { "other" }
 }
 
+fn normalize_task_draft_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 // A task replaces the snapshot with a handoff containing that original draft.
 // Unlike AXValue assignment, native paste updates the rich editor's input state.
 // Native Select All is scoped to the pinned process/editor. AX text selection
@@ -4408,6 +4594,8 @@ fn task_composer_error_kind(error: &str) -> &'static str {
 // inconsistently. Do not gate a new request on selected-text or length equality.
 // The original draft remains inside the handoff; paste and submit happen once.
 fn replace_codex_task_text(target: &ComposerTarget, text: &str, conversation: Option<&str>) -> Result<(), String> {
+    let normalized = normalize_task_draft_text(text);
+    let text = normalized.as_str();
     focus_composer(target)?;
     let assert_unchanged = || -> Result<(), String> {
         if target.agent == MacosAgent::Antigravity {
@@ -4451,6 +4639,23 @@ fn task_composer_stage<T>(stage: &'static str, operation: impl FnOnce() -> Resul
     result
 }
 
+fn submit_mimo_desktop_task_after_paste(state: &mut MacosComposerState) -> Result<String, String> {
+    // Revalidate the pinned window/editor ownership and focus, then press the
+    // unique MimoDesktop send control inside desktop_editor_container without
+    // demanding exact rich-text AXValue equality after native paste.
+    let target = find_voice_target(state)?;
+    if !element_in_window(&target.composer, &target.window) {
+        return Err("DESKTOP_TASK_TARGET_CHANGED".into());
+    }
+    focus_composer(&target)?;
+    assert_submission_focus(&target)?;
+    let mode = task_composer_stage("submit_button", || {
+        press_native_submission(&target, true, false)?
+            .ok_or_else(|| "DESKTOP_TASK_SEND_UNAVAILABLE".to_string())
+    })?;
+    Ok(mode.into())
+}
+
 fn submit_codex_task_after_paste(state: &mut MacosComposerState) -> Result<String, String> {
     // Revalidate the pinned window/editor, not equality with the outgoing
     // payload or its length. Sending must not wait for AX text acknowledgement.
@@ -4468,6 +4673,8 @@ pub(super) fn dispatch_task_from_draft(
     text: &str,
     expected: &serde_json::Value,
 ) -> Result<String, String> {
+    let normalized = normalize_task_draft_text(text);
+    let text = normalized.as_str();
     let target = task_composer_stage("target_refresh", || find_voice_target(state))?;
     let current = task_composer_stage("draft_snapshot", || task_draft_snapshot(state, &target))?;
     if expected.get("target") != current.get("target") {
@@ -4486,6 +4693,7 @@ pub(super) fn dispatch_task_from_draft(
     state.draft.last = text.to_string();
     task_composer_stage("confirm", || {
         if state.agent == MacosAgent::Codex { submit_codex_task_after_paste(state) }
+        else if state.agent == MacosAgent::MimoDesktop { submit_mimo_desktop_task_after_paste(state) }
         else { confirm_voice_inner(state, Some(text)) }
     })
 }
@@ -4560,7 +4768,9 @@ fn confirm_voice_inner(state: &mut MacosComposerState, expected: Option<&str>) -
         restore_exact_pinned_electron_from_current_client(state, &window, pinned, true)?;
     }
     let target = find_voice_target(state)?;
-    if expected.is_some_and(|text| target.value != text) {
+    if expected.is_some_and(|text| target.value != text)
+        && expected.is_some_and(|text| !desktop_rich_editor_value_matches(state.agent, &target.value, text))
+    {
         return Err("DESKTOP_TASK_READBACK_CHANGED".into());
     }
     if target.value.is_empty() {
@@ -4574,7 +4784,8 @@ fn confirm_voice_inner(state: &mut MacosComposerState, expected: Option<&str>) -
     thread::sleep(Duration::from_millis(80));
     focus_composer(&target)?;
     if let Some(expected) = expected {
-        if find_voice_target(state)?.value != expected {
+        let current = find_voice_target(state)?.value;
+        if current != expected && !desktop_rich_editor_value_matches(state.agent, &current, expected) {
             return Err("DESKTOP_TASK_READBACK_CHANGED".into());
         }
     }
@@ -4660,7 +4871,14 @@ fn confirm_voice_inner(state: &mut MacosComposerState, expected: Option<&str>) -
 pub(super) fn cancel_voice(state: &mut MacosComposerState) {
     if state.agent == MacosAgent::Antigravity { return; }
     if let Ok(target) = find_voice_target(state) {
-        if let Some(base) = state.draft.rollback(&target.value) {
+        let current = if !state.draft.last.is_empty()
+            && desktop_rich_editor_value_matches(state.agent, &target.value, &state.draft.last)
+        {
+            state.draft.last.as_str()
+        } else {
+            target.value.as_str()
+        };
+        if let Some(base) = state.draft.rollback(current) {
             let _ = replace_composer_text(&target, base);
         }
     }
@@ -4775,6 +4993,8 @@ mod tests {
         let agent = match std::env::var("HACHIMI_LIVE_VOICE_AGENT").as_deref() {
             Ok("trae") => MacosAgent::Trae,
             Ok("doubao-work") => MacosAgent::DoubaoWork,
+            Ok("qianwen-work") => MacosAgent::QianwenWork,
+            Ok("qoder") => MacosAgent::Qoder,
             _ => panic!("Select a test Agent explicitly"),
         };
         assert!(wake_for_device_voice(agent, || true), "wake the target app");
@@ -4785,6 +5005,25 @@ mod tests {
         let target = find_voice_target(&mut state).expect("verify editor");
         assert_eq!(current_electron_value(&target.composer).unwrap(), sample);
         confirm_voice(&mut state, sample).expect("verify submission to the same conversation");
+    }
+
+    #[test]
+    fn empty_contenteditable_paragraph_is_not_a_draft() {
+        use super::{desktop_rich_editor_value_matches, is_blank_editor_value, MacosAgent};
+        for blank in ["\n", "\u{feff}\n", "\n\n", "\r\n", "\u{200b}", "\u{200b}\n"] {
+            assert!(is_blank_editor_value(blank), "{blank:?}");
+        }
+        for draft in ["", "a", "\nHello", "Hello\n", " \n", "今天\n"] {
+            assert!(!is_blank_editor_value(draft), "{draft:?}");
+        }
+        // Rich-editor readback accepts structural trailing '\n', zero-width caret sentinels,
+        // and HTML NBSP while rejecting missing/altered characters or non-rich-editor agents.
+        assert!(desktop_rich_editor_value_matches(MacosAgent::QianwenWork, "今天天气如何\n", "今天天气如何"));
+        assert!(desktop_rich_editor_value_matches(MacosAgent::Qoder, "\u{200b}今天晚上吃什么？", "今天晚上吃什么？"));
+        assert!(desktop_rich_editor_value_matches(MacosAgent::QianwenWork, "Hello,\u{a0}Hello\n", "Hello, Hello"));
+        assert!(!desktop_rich_editor_value_matches(MacosAgent::Qoder, "今天天气如何\n\n", "今天天气如何"));
+        assert!(!desktop_rich_editor_value_matches(MacosAgent::Qoder, "", "今天天气如何"));
+        assert!(!desktop_rich_editor_value_matches(MacosAgent::Codex, "今天天气如何\n", "今天天气如何"));
     }
 
     #[test]
@@ -5544,6 +5783,11 @@ mod tests {
             "Codex Pet Mascot Effect"
         ));
         assert!(is_agent_primary_window_title(MacosAgent::Claude, "Claude"));
+        assert!(is_agent_primary_window_title(MacosAgent::Antigravity, "Antigravity"));
+        assert!(is_agent_primary_window_title(
+            MacosAgent::Antigravity,
+            "lib.rs — HachimoDock — Antigravity"
+        ));
     }
 
     #[test]
@@ -5561,6 +5805,31 @@ mod tests {
             &["Codex", "ChatGPT"]
         );
         assert_eq!(agent_application_names(MacosAgent::Claude), &["Claude"]);
+        assert_eq!(
+            agent_bundle_identifiers(MacosAgent::QianwenWork),
+            &["cn.qwenwork.desktop.mac", "ai.qwenwork.desktop.mac"]
+        );
+        assert_eq!(
+            agent_application_names(MacosAgent::QianwenWork),
+            &["QwenWorkCN", "千问办公", "QwenWork"]
+        );
+        assert_eq!(MacosAgent::QianwenWork.label(), "千问办公");
+        assert!(MacosAgent::QianwenWork.current_electron());
+        assert!(is_agent_primary_window_title(MacosAgent::QianwenWork, "千问办公"));
+        assert!(is_agent_primary_window_title(MacosAgent::QianwenWork, "QwenWorkCN"));
+        assert!(is_agent_primary_window_title(MacosAgent::QianwenWork, "周报整理 - 千问办公"));
+        assert_eq!(
+            send_button_label_score(MacosAgent::QianwenWork, &["发送消息".to_string()]),
+            Some(2)
+        );
+        assert_eq!(
+            send_button_label_score(MacosAgent::QianwenWork, &["Send message".to_string()]),
+            Some(2)
+        );
+        assert_eq!(
+            send_button_label_score(MacosAgent::QianwenWork, &["停止生成".to_string()]),
+            None
+        );
     }
 
     #[test]
@@ -5795,5 +6064,101 @@ mod tests {
         );
         assert_eq!(mapped_only.target.unwrap().path, mapped);
         assert!(!mapped_only.target_is_latest);
+    }
+
+    #[test]
+    fn qoder_macos_metadata_supports_cn_and_international_editions() {
+        assert!(MacosAgent::Qoder.current_electron());
+        assert_eq!(MacosAgent::Qoder.label(), "Qoder");
+        let bundles = agent_bundle_identifiers(MacosAgent::Qoder);
+        assert!(bundles.contains(&"com.qodercn.app"));
+        assert!(bundles.contains(&"com.qoder.app"));
+        let names = agent_application_names(MacosAgent::Qoder);
+        assert!(names.contains(&"Qoder CN"));
+        assert!(names.contains(&"Qoder"));
+        assert!(is_agent_primary_window_title(MacosAgent::Qoder, "Qoder CN"));
+        assert!(is_agent_primary_window_title(MacosAgent::Qoder, "Qoder"));
+        assert!(is_agent_primary_window_title(MacosAgent::Qoder, "workspace — Qoder CN"));
+        assert!(!is_agent_primary_window_title(MacosAgent::Qoder, "Settings"));
+        assert_eq!(
+            send_button_label_score(MacosAgent::Qoder, &["发送消息".to_string()]),
+            Some(2)
+        );
+        assert_eq!(
+            send_button_label_score(MacosAgent::Qoder, &["Send message".to_string()]),
+            Some(2)
+        );
+        assert_eq!(
+            send_button_label_score(MacosAgent::Qoder, &["發送訊息".to_string()]),
+            Some(2)
+        );
+        assert_eq!(
+            send_button_label_score(MacosAgent::Qoder, &["停止生成".to_string()]),
+            None
+        );
+    }
+
+    #[test]
+    fn hash_bucket_set_deduplicates_and_handles_hash_collisions() {
+        let mut set = HashBucketSet::new();
+        assert!(set.insert(42, "first"));
+        assert!(!set.insert(42, "first"));
+        assert!(set.insert(42, "colliding-second"));
+        assert!(!set.insert(42, "colliding-second"));
+        assert!(set.insert(99, "distinct-hash"));
+        assert_eq!(set.buckets[&42], vec!["first", "colliding-second"]);
+        assert_eq!(set.buckets[&99], vec!["distinct-hash"]);
+    }
+
+    #[test]
+    fn mimo_desktop_task_dispatch_normalizes_and_submits_without_ax_value_equality() {
+        assert_eq!(normalize_task_draft_text("line1\r\nline2\r\n"), "line1\nline2\n");
+        assert_eq!(normalize_task_draft_text("已有草稿\r\n新请求"), "已有草稿\n新请求");
+        assert_eq!(normalize_task_draft_text("already\nnormalized"), "already\nnormalized");
+
+        let source = include_str!("codex_composer_macos.rs");
+        let dispatch = source
+            .split("pub(super) fn dispatch_task_from_draft(")
+            .nth(1)
+            .unwrap()
+            .split("pub(super) fn dispatch_voice_task")
+            .next()
+            .unwrap();
+        assert!(dispatch.contains("normalize_task_draft_text(text)"));
+        assert!(dispatch.contains("state.agent == MacosAgent::MimoDesktop"));
+        assert!(dispatch.contains("submit_mimo_desktop_task_after_paste(state)"));
+
+        let mimo_submit = source
+            .split("fn submit_mimo_desktop_task_after_paste(")
+            .nth(1)
+            .unwrap()
+            .split("fn submit_codex_task_after_paste(")
+            .next()
+            .unwrap();
+        assert!(mimo_submit.contains("find_voice_target(state)?"));
+        assert!(mimo_submit.contains("element_in_window(&target.composer, &target.window)"));
+        assert!(mimo_submit.contains("focus_composer(&target)?"));
+        assert!(mimo_submit.contains("assert_submission_focus(&target)?"));
+        assert!(mimo_submit.contains("press_native_submission(&target, true, false)"));
+        assert!(!mimo_submit.contains("assert_submission_target"));
+        assert!(!mimo_submit.contains("target.value"));
+
+        let native_submit = source
+            .split("fn press_native_submission(")
+            .nth(1)
+            .unwrap()
+            .split("enum SubmitReadback")
+            .next()
+            .unwrap();
+        let desktop_branch = native_submit
+            .split("desktop_editor_container(target.agent, &target.composer)")
+            .nth(1)
+            .unwrap()
+            .split("return Ok(Some(\"send\"));")
+            .next()
+            .unwrap();
+        assert!(desktop_branch.contains("desktop_send_control(target.agent, node)"));
+        assert!(desktop_branch.contains("if check_value { assert_submission_target(target)?; }"));
+        assert!(desktop_branch.contains("else { assert_submission_focus(target)?; }"));
     }
 }

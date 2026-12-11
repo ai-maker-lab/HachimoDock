@@ -289,9 +289,9 @@ impl owner::Storage for OwnerJournal {
 impl Service {
     fn status_on(&self,board:&str,connection:&str,topic:&str,p:Value)->Result<Value,String>{
         if connection.starts_with("wifi-") {
-            let b=crate::lan_agent::component_av::radio(&self.id,&self.usb).ok_or("无线电台视图已退出")?;
+            let b=crate::lan_agent::component_av::radio_for_connection(&self.id,&self.usb,connection).ok_or("无线电台视图已退出")?;
             if b.board()!=board || b.radio_key()!=connection {return Err("电台视图已更换".into());}
-            return b.status(&self.usb,topic,p);
+            return b.status_reconciled(&self.usb,topic,p);
         }
         let generation=connection.parse::<u64>().map_err(|_|"电台连接代次无效")?;
         self.usb.media_status_for_connection(board,generation,topic,p)
@@ -324,19 +324,38 @@ impl Service {
         self.poison_bound_owner();
     }
     fn ensure_owner(&self)->Result<(),String> {let (scope,_)=self.owner_scope()?;self.owner.ensure_known(&scope)}
+    fn wire_scope(&self, allow_retired: bool) -> Result<(owner::Scope,String),String> {
+        match self.owner_scope() {
+            Ok(pair) => Ok(pair),
+            Err(err) => {
+                if !allow_retired { return Err(err); }
+                let pinned = self.binding.lock().ok().and_then(|b| b.clone()).ok_or(err.clone())?;
+                if !pinned.connection.starts_with("wifi-") { return Err(err); }
+                let b = crate::lan_agent::component_av::radio_for_connection(
+                    &self.id, &self.usb, &pinned.connection,
+                ).ok_or(err.clone())?;
+                let scope = owner::Scope::new(b.board(), &b.boot).map_err(|_| err.clone())?;
+                if scope != pinned.scope || b.radio_key() != pinned.connection {
+                    return Err(err);
+                }
+                Ok((pinned.scope, pinned.connection))
+            }
+        }
+    }
     fn media_wire(&self, board:&str, topic:&str, payload:Value)->Result<owner::Outcome<Value>,String> {
-        let (scope,connection)=self.owner_scope()?;
-        if scope.board!=board {return Err("电台连接主体已变化，未发送操作".into());}
         let operation=match topic {
             "media/library"=>owner::Op::Library,"media/begin"=>owner::Op::Begin,
             "media/chunk"=>owner::Op::Chunk,"media/query"=>owner::Op::Query,
             "media/stop"=>owner::Op::Stop,_=>return Err("电台操作未准入".into()),
         };
+        let allow_retired = matches!(operation, owner::Op::Chunk | owner::Op::Query | owner::Op::Stop);
+        let (scope,connection)=self.wire_scope(allow_retired)?;
+        if scope.board!=board {return Err("电台连接主体已变化，未发送操作".into());}
         let session=payload["sessionId"].as_str().unwrap_or("");
         self.owner.request_observed(&scope,&self.id,session,operation,|| {
-            if self.owner_scope()? != (scope.clone(),connection.clone()) {return Err("电台连接已变化".into());}
+            if self.wire_scope(allow_retired)? != (scope.clone(),connection.clone()) {return Err("电台连接已变化".into());}
             let ack=self.status_on(board,&connection,topic,payload.clone())?;
-            if self.owner_scope()? != (scope.clone(),connection.clone()) {return Err("电台连接已变化".into());}
+            if self.wire_scope(allow_retired)? != (scope.clone(),connection.clone()) {return Err("电台连接已变化".into());}
             if owner::stopped_rejection(operation,ack["ok"].as_bool(),ack["bufferedMs"].as_u64(),ack["state"].as_str(),ack["sessionId"].as_str()) {
                 crate::realtime_chat_log::record("", "radio_device_stopped", json!({"stage":"correlated_terminal_rejection",
                     "state":ack["state"],"bufferedMs":ack["bufferedMs"],"seq":payload["seq"],
@@ -534,9 +553,21 @@ impl Service {
         let _wire = self.transport.lock().unwrap();
         let id = self.session.lock().unwrap().clone();
         if !id.is_empty() {
-            if radio_board(&self.usb,&self.id).connected {
+            let board = radio_board(&self.usb, &self.id);
+            let target_board = if board.connected {
+                Some(board.board_device_id)
+            } else {
+                self.binding.lock().ok().and_then(|b| b.clone()).and_then(|pinned| {
+                    pinned.connection.starts_with("wifi-").then(|| {
+                        crate::lan_agent::component_av::radio_for_connection(
+                            &self.id, &self.usb, &pinned.connection,
+                        ).map(|b| b.board().to_owned())
+                    }).flatten()
+                })
+            };
+            if let Some(target_board) = target_board {
                 let _ = self.device_state.request(|| self.media_stop(
-                    &radio_board(&self.usb,&self.id).board_device_id, json!({"sessionId":id}),
+                    &target_board, json!({"sessionId":id}),
                 ));
             } else {
                 // Disconnect proves no stop receipt, not that this session ended.
@@ -1149,6 +1180,7 @@ fn device_notice(id: &str, state: &str, message: &str) {
     // component's active playback; it does not flush or start any audio.
     let _ = host.usb.media_request(&board.board_device_id,"media/notice",json!({"source":format!("pc.{id}"),"state":state,"message":crate::widget_data::bounded_text(message,120)}));
 }
+#[allow(dead_code)]
 pub fn execute(id: &str, input: Value) -> Result<Value, String> {
     execute_for_binding(id, input, None)
 }
@@ -1200,10 +1232,15 @@ fn execute_for_binding(id: &str, input: Value, expected: Option<&RadioConnection
         let boot=input["boot"].as_u64().ok_or("无效媒体生命周期")?;
         let epoch=input["epoch"].as_u64().ok_or("无效媒体生命周期")?;
         let visible=input["visible"].as_bool().ok_or("无效媒体生命周期")?;
-        let fallback=if id=="city-radio" && input["fallback"]=="format_unsupported" {
-            Some(input["key"].as_str().filter(|key|!key.is_empty()&&key.len()<=80)
-                .ok_or("无效设备电台选择")?.to_owned())
-        } else {None};
+        let fallback_kind = if id == "city-radio" { input["fallback"].as_str() } else { None };
+        let fallback = match fallback_kind {
+            Some("format_unsupported") => Some(
+                input["key"].as_str().filter(|key| !key.is_empty() && key.len() <= 80)
+                    .ok_or("无效设备电台选择")?.to_owned()
+            ),
+            _ => None,
+        };
+        let device_failed = fallback_kind == Some("device_failed");
         let mut prior=s.visibility.lock().unwrap();
         if boot==prior.0 && epoch<prior.1 {return Ok(s.snapshot());}
         let entered=visible && (boot!=prior.0 || epoch!=prior.1 || !prior.2);
@@ -1211,11 +1248,11 @@ fn execute_for_binding(id: &str, input: Value, expected: Option<&RadioConnection
         let device_direct = id == "city-radio" && input["deviceDirect"].as_bool() == Some(true);
         if entered || !visible {
             crate::realtime_chat_log::record("","radio_lifecycle",json!({"stage":"visibility",
-                "reason":if !visible {"hidden"}else if fallback.is_some(){"format_fallback"}else if device_direct {"device_direct"}else{"pc_enter"},"seq":epoch}));
+                "reason":if !visible {"hidden"}else if fallback.is_some(){"format_fallback"}else if device_failed {"device_fallback"}else if device_direct {"device_direct"}else{"pc_enter"},"seq":epoch}));
         }
         // The device deliberately keeps deviceDirect=true so older PCs
         // cannot autoplay a stale current station when ignoring fallback/key.
-        if !visible || (device_direct && fallback.is_none()) {s.pending_auto.store(false,Ordering::SeqCst);}
+        if !visible || (device_direct && fallback.is_none() && !device_failed) {s.pending_auto.store(false,Ordering::SeqCst);}
         else if entered && s.extension.discovery.as_ref().is_some_and(|d|d.auto_play_on_enter) {
             *s.auto_station.lock().unwrap()=fallback;
             s.pending_auto.store(true,Ordering::SeqCst);
@@ -1267,6 +1304,14 @@ fn execute_for_binding(id: &str, input: Value, expected: Option<&RadioConnection
                         .chain(&d.history)
                         .find(|t| t.id == id)
                         .cloned()
+                })
+                .or_else(|| {
+                    s.extension.catalog_rows.iter().find_map(|row| {
+                        s.extension
+                            .map_results(&json!([row]), "")
+                            .into_iter()
+                            .find(|t| t.id == id)
+                    })
                 })
                 .ok_or("电台已过期，请重新搜索")?;
             {
@@ -1407,7 +1452,7 @@ fn request_for_binding(id: String, input: Value, expected: Option<&RadioConnecti
         return Ok(json!({"enabled":enabled,"permissions":extension.permissions}));
     }
     if op == "status" && !enabled {
-        let board = host.usb.status();
+        let board = radio_board(&host.usb, &id);
         let mut value = json!(Snapshot::default());
         value["enabled"] = false.into();
         value["connected"] = board.connected.into();

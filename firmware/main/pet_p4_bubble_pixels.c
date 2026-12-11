@@ -13,6 +13,11 @@
 #include <inttypes.h>
 #include "esp_random.h"
 #include "esp_heap_caps.h"
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#elif !defined(EXT_RAM_BSS_ATTR)
+#define EXT_RAM_BSS_ATTR
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "mbedtls/base64.h"
@@ -59,9 +64,9 @@ typedef struct {
   uint8_t         body_page, body_shown_page;
 } text_view_t;
 static text_image_t cache[CACHE_SLOTS], staging;
-static desired_t desired[VIEW_SLOTS];
+static EXT_RAM_BSS_ATTR desired_t desired[VIEW_SLOTS];
 static unsigned desired_count;
-static text_view_t views[VIEW_SLOTS];
+static EXT_RAM_BSS_ATTR text_view_t views[VIEW_SLOTS];
 static size_t received, cache_bytes;
 static unsigned stage_pixels, clock_age;
 static uint32_t stage_hash;
@@ -78,7 +83,7 @@ typedef struct {
   char            text[512];
   uint64_t        owner, version;
 } need_t;
-static need_t needs[8];
+static EXT_RAM_BSS_ATTR need_t needs[8];
 static unsigned need_count;
 static uint64_t last_need_ms;
 static char     boot[17], client[33], transfer[33];

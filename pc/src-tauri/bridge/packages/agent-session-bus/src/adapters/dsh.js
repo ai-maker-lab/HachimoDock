@@ -1,11 +1,6 @@
 "use strict";
 
-/**
- * [Input] HachimoDock DSH bridge plugin loopback HTTP/SSE API (docs/dsh-integration-contract.md §2).
- * [Output] DshAdapter translating DSH health/sessions/inject frames into the shared AgentEvent shape.
- * [Pos] adapter node in agent-session-bus/src/adapters.
- * [Sync] If the DSH bridge contract changes, update this file and test/dsh-adapter.test.js.
- */
+
 
 const http = require("node:http");
 const fs = require("node:fs");

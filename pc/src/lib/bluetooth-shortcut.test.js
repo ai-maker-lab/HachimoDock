@@ -51,3 +51,15 @@ test("live keyboard state verifies board, complete HID slots, ownership and exac
     assert.throws(()=>verifiedKeyboardState({...state,...patch},"peer"));
   }
 });
+
+test("voice shortcut helpers format valid chords and block dangerous OS combos", async () => {
+  const { formatBluetoothShortcut, isDangerousVoiceShortcutChord, DEFAULT_CUSTOM_VOICE_SHORTCUT } = await import("./bluetooth-shortcut.js");
+  assert.equal(formatBluetoothShortcut(DEFAULT_CUSTOM_VOICE_SHORTCUT), "Ctrl + Alt / Option + D");
+  assert.equal(formatBluetoothShortcut("hid-0a-06"), "Shift + Win / Command + C");
+  assert.equal(formatBluetoothShortcut("invalid"), "");
+  assert.equal(isDangerousVoiceShortcutChord(0x05, 0x4c), true);
+  assert.equal(isDangerousVoiceShortcutChord(0x0c, 0x29), true);
+  assert.equal(isDangerousVoiceShortcutChord(0x04, 0x3d), true);
+  assert.equal(isDangerousVoiceShortcutChord(0x08, 0x14), true);
+  assert.equal(isDangerousVoiceShortcutChord(0x0a, 0x06), false);
+});

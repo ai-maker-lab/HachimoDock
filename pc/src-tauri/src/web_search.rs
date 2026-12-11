@@ -216,6 +216,7 @@ pub async fn search(cfg: &LlmConfig, query: &str) -> Result<SearchResult, String
 
 /// Multi-story briefings need room for three distinct citations and facts;
 /// the realtime answer path keeps its own per-provider budget.
+#[allow(dead_code)]
 pub async fn search_news(cfg: &LlmConfig, query: &str) -> Result<SearchResult,String> {
     search_with_budget(cfg,query,4000,NEWS_DEADLINE).await
 }
@@ -236,6 +237,7 @@ fn budgeted_request(kind:Provider,cfg:&LlmConfig,query:&str,budget:u32)->(&'stat
     (url,body)
 }
 
+#[allow(dead_code)]
 async fn search_with_budget(cfg: &LlmConfig, query: &str, budget:u32, deadline:Duration) -> Result<SearchResult,String> {
     let kind = provider(cfg).ok_or("当前服务未启用或不支持原生联网检索，请选择豆包、MiMo 或 DeepSeek 官方接口")?;
     let query = query.trim();
@@ -437,6 +439,7 @@ fn parse_deepseek_results(value: &Value, limit: usize) -> Result<SearchResult, S
     })
 }
 
+#[allow(dead_code)]
 fn parse_result(provider: Provider, value: &Value) -> Result<SearchResult,String> {
     parse_result_with_limit(provider,value,MAX_SOURCES)
 }

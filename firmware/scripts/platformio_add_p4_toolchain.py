@@ -10,6 +10,9 @@ import subprocess
 import sys
 
 project_dir = env.subst("$PROJECT_DIR")
+if os.path.isdir(os.path.join(project_dir, "managed_components")) and os.environ.get("PET_P4_ALLOW_COMPONENT_OVERWRITE") != "1":
+    os.environ["IDF_COMPONENT_OVERWRITE_MANAGED_COMPONENTS"] = "0"
+    env["ENV"]["IDF_COMPONENT_OVERWRITE_MANAGED_COMPONENTS"] = "0"
 # Keep exact per-environment SDK compilation contexts available to host checks.
 env.Replace(COMPILATIONDB_INCLUDE_TOOLCHAIN=False,
             COMPILATIONDB_PATH=os.path.join(env.subst("$BUILD_DIR"), "platformio_compile_commands.json"))
@@ -113,15 +116,63 @@ env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", normalize_component_lock)
 # unchanged. Interrupted/abrupt exits still require the normal source hash gate.
 atexit.register(normalize_component_lock,None,None,env)
 
+def prepend_process_path(directory):
+    if not directory or not os.path.isdir(directory):
+        return
+    if hasattr(env, "PrependENVPath"):
+        env.PrependENVPath("PATH", directory)
+    else:
+        env_map = env.setdefault("ENV", {})
+        current = env_map.get("PATH", "").split(os.pathsep)
+        env_map["PATH"] = os.pathsep.join([directory, *(p for p in current if p and p != directory)])
+    # ESP-IDF also launches CMake outside the SCons child environment.
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join([directory, *(path for path in paths if path != directory)])
+
+
 if toolchain_dir:
     candidates = [
         os.path.join(toolchain_dir, "bin"),
         os.path.join(toolchain_dir, "riscv32-esp-elf", "bin"),
     ]
+    selected_bin = None
     for candidate in candidates:
         if os.path.isdir(candidate):
-            env.PrependENVPath("PATH", candidate)
-            # ESP-IDF also launches CMake outside the SCons child environment.
-            paths = os.environ.get("PATH", "").split(os.pathsep)
-            os.environ["PATH"] = os.pathsep.join([candidate, *(path for path in paths if path != candidate)])
+            prepend_process_path(candidate)
+            selected_bin = candidate
             break
+    # ESP-IDF CMake find_program(CMAKE_OBJDUMP riscv32-esp-elf-objdump) can miss
+    # on Windows v1 clean builds when the toolchain package only carries an unprefixed
+    # objdump.exe or keeps the triplet binary under a sibling tools directory.
+    # Expose a build-local shim directory without mutating shared toolchain inputs.
+    suffix = ".exe" if os.name == "nt" else ""
+    objdump_name = f"riscv32-esp-elf-objdump{suffix}"
+    if selected_bin and not os.path.isfile(os.path.join(selected_bin, objdump_name)):
+        core_packages = os.path.dirname(toolchain_dir)
+        tools_bin = os.path.join(os.path.dirname(core_packages), "tools", "toolchain-riscv32-esp", "bin")
+        search_sources = [
+            os.path.join(tools_bin, objdump_name),
+            os.path.join(toolchain_dir, "riscv32-esp-elf", "bin", objdump_name),
+            os.path.join(toolchain_dir, "riscv32-esp-elf", "bin", f"objdump{suffix}"),
+            os.path.join(selected_bin, f"objdump{suffix}"),
+        ]
+        for source_bin in search_sources:
+            if os.path.isfile(source_bin):
+                shim_dir = os.path.join(env.subst("$BUILD_DIR"), "p4-toolchain-shims")
+                os.makedirs(shim_dir, exist_ok=True)
+                shim_path = os.path.join(shim_dir, objdump_name)
+                if not os.path.isfile(shim_path):
+                    try:
+                        if os.name != "nt":
+                            os.symlink(source_bin, shim_path)
+                        else:
+                            import shutil
+                            shutil.copy2(source_bin, shim_path)
+                    except OSError:
+                        pass
+                if os.path.isfile(shim_path):
+                    prepend_process_path(shim_dir)
+                break
+
+if env["PIOENV"] == "esp32_p4_wifi6_system_settings_v1":
+    prepend_process_path(os.environ.get("PET_P4_PRE_V3_LINKER_DIR", ""))

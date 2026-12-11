@@ -1,9 +1,4 @@
-/**
- * [Input] state (busStatus/busSessions/busSessionId/voiceRuntime/audioBridge{*}/mockInject/deviceVoiceFlow/selectedAgentId/deviceOnline) + dispatch + toggleAudioBridge/sendMockButtonInject + voiceConfig + selectedTrigger + onVoiceConfigChange/onVoiceEnabledChange + API-settings navigation.
- * [Output] Region 4: a compact voice console with draft-only long-press recognition, explicit Confirm-key delivery, desktop composer labels, and permission/foreground recovery tips.
- * [Pos] component node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import { formatModelIssue } from "../lib/model-issue.js";
 import React, { useEffect, useRef, useState } from "react";
@@ -86,9 +81,9 @@ export function needsVisibleComposerGuidance(state) {
     flow.message,
     flow.composerError,
   ].filter((value) => typeof value === "string").join("\n");
-  const isVisibleDesktopAgent = ["codex", "claude-code", "workbuddy", "deepseek-harness"].includes(state?.selectedAgentId)
-    || ["codex", "claude-code", "workbuddy", "deepseek-harness"].includes(flow.agentId)
-    || /ChatGPT|Codex|Claude|WorkBuddy|DeepSeek/i.test(details);
+  const isVisibleDesktopAgent = ["codex", "claude-code", "workbuddy", "deepseek-harness", "qianwen-work", "qoder"].includes(state?.selectedAgentId)
+    || ["codex", "claude-code", "workbuddy", "deepseek-harness", "qianwen-work", "qoder"].includes(flow.agentId)
+    || /ChatGPT|Codex|Claude|WorkBuddy|DeepSeek|千问办公|Qoder/i.test(details);
   const isMimocode = state?.selectedAgentId === "mimocode"
     || flow.agentId === "mimocode"
     || /\bMiMoCode\b/i.test(details);
@@ -96,8 +91,8 @@ export function needsVisibleComposerGuidance(state) {
     /(macOS|Windows).*辅助功能/i.test(details)
     || /(macOS|Windows).*输入焦点无法确认/i.test(details)
     || /(macOS|Windows).*输入框已有用户草稿/i.test(details)
-    || /(ChatGPT（Codex）|Codex|Claude|WorkBuddy|DeepSeek(?: Harness)?) 前台会话未定位/i.test(details)
-    || /(ChatGPT（Codex）|Codex|Claude|WorkBuddy|DeepSeek(?: Harness)?) 前台提交失败/i.test(details)
+    || /(ChatGPT（Codex）|Codex|Claude|WorkBuddy|DeepSeek(?: Harness)?|千问办公|Qoder) 前台会话未定位/i.test(details)
+    || /(ChatGPT（Codex）|Codex|Claude|WorkBuddy|DeepSeek(?: Harness)?|千问办公|Qoder) 前台提交失败/i.test(details)
   );
 }
 
@@ -167,7 +162,9 @@ export default function VoiceAssistantPanel({
   sendMockButtonInject,
   voiceConfig,
   selectedTrigger,
+  voiceTriggerOptions,
   onVoiceConfigChange,
+  onVoiceTriggerChange,
   onVoiceEnabledChange,
   onOpenApiSettings,
 }) {
@@ -245,7 +242,7 @@ export default function VoiceAssistantPanel({
   if (!runtimeCurrent || state.voiceRuntime?.mode === "waiting_device") {
     audioBlockingReason = runtimeWaitHint;
   } else if (!state.selectedAgentId) {
-    audioBlockingReason = "请先在「当前展示」里选择一个渠道";
+    audioBlockingReason = "请先在上方 Agent 列表中跟随并选择一个 Agent";
   } else if (platformWarning) {
     audioBlockingReason = platformWarning;
   } else if (state.voiceRuntime == null) {
@@ -267,8 +264,21 @@ export default function VoiceAssistantPanel({
   const isMimocodeVoice = state.selectedAgentId === "mimocode"
     || state.deviceVoiceFlow?.agentId === "mimocode";
   const visibleVoiceAgentId = state.deviceVoiceFlow?.agentId || state.selectedAgentId;
-  const visibleVoiceAgentLabel = visibleVoiceAgentId === "deepseek-harness" ? "DeepSeek Harness" : visibleVoiceAgentId === "workbuddy" ? "WorkBuddy" : visibleVoiceAgentId === "claude-code"
-    ? "Claude"
+  const visibleVoiceAgentLabel = visibleVoiceAgentId === "deepseek-harness" ? "DeepSeek Harness"
+    : visibleVoiceAgentId === "workbuddy" ? "WorkBuddy"
+    : visibleVoiceAgentId === "devin" ? "Devin"
+    : visibleVoiceAgentId === "trae" ? "TRAE"
+    : visibleVoiceAgentId === "qoder" ? "Qoder"
+    : visibleVoiceAgentId === "doubao-work" ? "豆包工作"
+    : visibleVoiceAgentId === "qianwen-work" ? "千问办公"
+    : visibleVoiceAgentId === "antigravity" ? "Antigravity"
+    : visibleVoiceAgentId === "cursor-agent" ? "Cursor"
+    : visibleVoiceAgentId === "openclaw" ? "OpenClaw"
+    : visibleVoiceAgentId === "kiro" ? "Kiro"
+    : visibleVoiceAgentId === "opencode" ? "OpenCode"
+    : visibleVoiceAgentId === "hermes" ? "Hermes"
+    : visibleVoiceAgentId === "mimocode" ? "MiMoCode"
+    : visibleVoiceAgentId === "claude-code" ? "Claude"
     : "ChatGPT（Codex）";
   const hasLiveActivity = voicePhase !== "idle"
     || Boolean(state.deviceVoiceFlow?.text)
@@ -407,6 +417,11 @@ export default function VoiceAssistantPanel({
             <span className="voice-panel__status-chip">
               {triggerLabel}
             </span>
+            {state.selectedAgentId && (
+              <span className="voice-panel__status-chip">
+                目标：{visibleVoiceAgentLabel}
+              </span>
+            )}
           </div>
           <span>{listenHint}</span>
         </div>

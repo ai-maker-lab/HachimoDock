@@ -1,9 +1,3 @@
-<#
- [Input] Optional Vite port for a Windows Pet Manager development session.
- [Output] Foreground Tauri dev process with UTF-8 console, logs, and child environment.
- [Pos] Canonical Windows development launcher.
- [Sync] If this file changes, update scripts/.folder.md.
-#>
 param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 4173

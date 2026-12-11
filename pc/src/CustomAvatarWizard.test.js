@@ -1,11 +1,4 @@
-/**
- * [Input] CustomAvatarWizard generation-config source.
- * [Output] Static Node regression coverage for reusable full-generation wizard steps,
- *          shared provider-config-backed Volcano Ark credential readiness, 1.5-first defaults,
- *          activation/manual MP4 upload guidance, product-fit dropdown model names, inline progress support, and fixed reference upload sizing.
- * [Pos] test node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

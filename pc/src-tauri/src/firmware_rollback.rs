@@ -15,9 +15,13 @@ static UPDATE: Mutex<()> = Mutex::new(());
 static IN_MEMORY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 pub(crate) fn start_update() -> Result<MutexGuard<'static, ()>, String> {
-    UPDATE
-        .try_lock()
-        .map_err(|_| "another firmware transfer is active".into())
+    // The guard carries no data: a panic in an earlier transfer must not report
+    // "another transfer is active" until the app restarts.
+    match UPDATE.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err("another firmware transfer is active".into()),
+    }
 }
 
 pub(crate) fn directory(app_data: &Path) -> PathBuf {

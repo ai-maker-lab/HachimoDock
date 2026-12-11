@@ -14,12 +14,20 @@ function devinPaths(env = process.env, home = os.homedir()) {
     apps.push(path.join(env.LOCALAPPDATA, "Devin", "devin.exe"));
   }
   if (env.ProgramFiles) apps.push(path.join(env.ProgramFiles, "Devin", "devin.exe"));
+  if (process.platform === "darwin") {
+    apps.push(path.join(home, "Applications", "Devin.app"));
+    apps.push(path.join(home, "Library", "Application Support", "Devin"));
+    apps.push(path.join(home, "Library", "Application Support", "devin"));
+    if (home === os.homedir()) {
+      apps.push("/Applications/Devin.app");
+    }
+  }
   return { root, apps };
 }
 
 class DevinAdapter extends BaseAdapter {
   constructor(options = {}) {
-    super({ agentId: "devin", log: options.log });
+    super({ agentId: "devin", log: options.log, supportsDirectInject: false });
     this.paths = devinPaths(options.env || process.env, options.home || os.homedir());
     this.cloudEnabled = options.cloudEnabled === true
       || /^(1|true|yes)$/i.test((options.env || process.env).CLAWD_DEVIN_CLOUD_ENABLED || "");

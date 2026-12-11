@@ -110,6 +110,33 @@ pub async fn spec(urn: &str) -> Result<Value, String> {
     Ok(result)
 }
 
+/// Chinese names for a spec's services/properties/actions/value-lists, keyed like
+/// `service:002:property:001` (public MIoT catalog). Best effort: an unreachable
+/// catalog leaves the English spec descriptions in place.
+pub async fn spec_names_zh(urn: &str) -> std::collections::HashMap<String, String> {
+    let mut names = std::collections::HashMap::new();
+    if !urn.starts_with("urn:miot-spec-v2:device:") || urn.len() > 512 {
+        return names;
+    }
+    let Ok(client) = crate::llm_network::client(Duration::from_secs(10)) else { return names; };
+    let Ok(response) = client
+        .get("https://miot-spec.org/instance/v2/multiLanguage")
+        .query(&[("urn", urn)])
+        .send()
+        .await
+    else {
+        return names;
+    };
+    let Ok(bytes) = body(response).await else { return names; };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { return names; };
+    for (key, text) in value["data"]["zh_cn"].as_object().into_iter().flatten() {
+        if let Some(text) = text.as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= 128) {
+            names.insert(key.clone(), text.to_string());
+        }
+    }
+    names
+}
+
 pub async fn urn_by_model(model: &str) -> Result<String, String> {
     if model.is_empty()
         || model.len() > 160

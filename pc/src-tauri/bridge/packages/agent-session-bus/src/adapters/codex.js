@@ -11,6 +11,7 @@ const {
 } = require("../util/binary-resolver");
 const { listCodexSessions } = require("../util/codex-paths");
 const { parseLine, frameToEvents } = require("../util/stream-json");
+const { resolveSpawnCommand } = require("../util/windows-cmd-spawn");
 
 const DEFAULT_AVAILABILITY_CACHE_MS = process.platform === "win32" ? 30_000 : 5_000;
 
@@ -66,6 +67,7 @@ class CodexAdapter extends BaseAdapter {
     this._sandbox = typeof sandbox === "string" && sandbox ? sandbox : "workspace-write";
     this._cachedBin = null;
     this._cachedAvailability = null;
+    this._availabilityProbe = null;
     this._cachedAt = 0;
     this._availabilityCacheMs = Math.max(
       5_000,
@@ -114,6 +116,13 @@ class CodexAdapter extends BaseAdapter {
     if (this._cachedAvailability && now - this._cachedAt < this._availabilityCacheMs) {
       return this._cachedAvailability;
     }
+    if (!this._availabilityProbe) {
+      this._availabilityProbe = this._probeAvailability().finally(() => { this._availabilityProbe = null; });
+    }
+    return this._availabilityProbe;
+  }
+
+  async _probeAvailability() {
     let value;
     const bin = this._resolveBinary();
     if (!bin) {
@@ -122,8 +131,9 @@ class CodexAdapter extends BaseAdapter {
         reason: "codex CLI 未找到（请运行 `npm i -g @openai/codex` 或设置 CODEX_CLI_PATH）",
       };
     } else {
-      const version = readVersion(bin, { env: this._env });
+      const version = await readVersion(bin, { env: this._env });
       if (!version) {
+        this._cachedBin = null;
         value = { ready: false, reason: `codex --version 调用失败 (${bin})` };
       } else if (compareVersions(version, this._minVersion) < 0) {
         value = {
@@ -135,7 +145,7 @@ class CodexAdapter extends BaseAdapter {
       }
     }
     this._cachedAvailability = value;
-    this._cachedAt = now;
+    this._cachedAt = Date.now();
     return value;
   }
 
@@ -286,12 +296,15 @@ class CodexAdapter extends BaseAdapter {
 
   async *_spawnAppServerAndIterate({ bin, cwd, signal, sessionId, text }) {
     this.log("info", "spawning codex app-server", { bin, cwd, sessionId });
-    const useWindowsCmdShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const child = spawn(bin, [...this._globalConfigArgs(), "app-server", "--listen", "stdio://"], {
+    const command = resolveSpawnCommand(
+      bin,
+      [...this._globalConfigArgs(), "app-server", "--listen", "stdio://"],
+      this._spawnEnv(),
+    );
+    const child = spawn(command.file, command.args, {
       cwd,
-      env: this._spawnEnv(),
+      ...command.options,
       stdio: ["pipe", "pipe", "pipe"],
-      shell: useWindowsCmdShell,
     });
 
     const rpc = createStdioJsonRpcClient({
@@ -454,12 +467,11 @@ class CodexAdapter extends BaseAdapter {
 
   async *_spawnAndIterate({ bin, args, cwd, signal, fallbackSessionId }) {
     this.log("info", "spawning codex", { bin, args, cwd, hasSession: Boolean(fallbackSessionId) });
-    const useWindowsCmdShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const child = spawn(bin, args, {
+    const command = resolveSpawnCommand(bin, args, this._spawnEnv());
+    const child = spawn(command.file, command.args, {
       cwd,
-      env: this._spawnEnv(),
+      ...command.options,
       stdio: ["ignore", "pipe", "pipe"],
-      shell: useWindowsCmdShell,
     });
 
     const aborter = signal && !signal.aborted

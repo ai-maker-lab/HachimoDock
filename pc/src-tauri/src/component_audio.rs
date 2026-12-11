@@ -17,6 +17,12 @@ pub(crate) fn active_for_exit()->bool {
         !j.cancel.load(Ordering::Acquire) && j.phase.try_lock().map(|phase|
             matches!(phase.as_str(),"preparing"|"buffering"|"playing")).unwrap_or(true))).unwrap_or(true))
 }
+#[cfg(test)]
+pub(crate) struct ActiveForExitGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, Option<Arc<Job>>>);
+#[cfg(test)]
+pub(crate) fn test_active_for_exit_guard() -> ActiveForExitGuard {
+    ActiveForExitGuard(jobs().lock().unwrap())
+}
 static RUN:Mutex<()>=Mutex::new(());
 static PLAYBACK:OnceLock<Mutex<std::collections::HashMap<String,Value>>>=OnceLock::new();
 pub(crate) fn report(id:&str,phase:&str,message:&str){

@@ -14,7 +14,7 @@ def compile_wasm(code, sdk, clang, linker, wasm, large=False):
         result = subprocess.run([linker, "--no-entry", "--export-memory", "--strip-all",
                                  f"--initial-memory={memory}", f"--max-memory={memory}", "-z",
                                  "stack-size=16384", obj, "-o", wasm],
-                                stderr=subprocess.PIPE, text=True, timeout=30)
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", timeout=30)
         if result.returncode == 0:
             return
         if memory != 131072 or "initial memory too small" not in result.stderr:

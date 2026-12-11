@@ -1,17 +1,4 @@
-/**
- * [Input] Read appearances persisted by `lib/appearance-store.js`.
- * [Output] Card grid with the built-in Terrier first, near-viewport hover-play previews,
- *          compact source chooser and direct MP4-upload creation, cached local/Codex scans,
- *          cached initial render, unobstructed previews, gallery-only creation/import/detail management actions,
- *          and device-aware custom-appearance deletion with device-only or PC-and-device scope,
- *          Codex/community import flows, a first-visit quick-start modal
- *          that stays reopenable from the page help action, and per-card 人设与声音
- *          (persona + Doubao voice) editing that is mandatory right after any creation flow;
- *          saving explains next-reply application without switching the device appearance;
- *          generation cards distinguish shared-reference rejection and retained partial results.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import { navigateTabs } from "./lib/tab-navigation.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
@@ -119,6 +106,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     deviceConnected,
     applyDesktopPet,
     refreshAppearances,
+    wifi,
   } = useDeviceContext();
   const { push } = useToast();
   const { status: ttsSettings, loading: ttsLoading } = usePersonaTtsSettings();
@@ -183,6 +171,15 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
   }, []);
 
   const closePersonaEditor = useCallback(() => setPersonaTarget(null), []);
+
+  const handlePersonaSkipped = useCallback(() => {
+    const target = personaTarget;
+    if (target?.appearance?.id) {
+      clearPersonaSetupPending(target.appearance.id);
+    }
+    setPersonaTarget(null);
+    if (target?.afterSave) target.afterSave();
+  }, [personaTarget]);
 
   const handlePersonaSaved = useCallback(
     async (saved) => {
@@ -343,13 +340,17 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     }, 0);
   }, [deletePending]);
 
+  // Resetting the active appearance needs a device ACK: USB, or a trusted
+  // Wi-Fi control channel that reports appearance capacity.
+  const canResetActiveDevice = deviceConnected || Boolean(wifi?.appearanceCapacity && wifi?.controlTrusted);
+
   const confirmAppearanceDelete = useCallback(async (mode) => {
     if (!deleteTarget || deletePending) return;
     const deleteFromPc = mode === "pc-and-device";
     const isActiveOnDevice = deleteTarget.id === activeAppearanceId;
     if (!deleteFromPc && !isActiveOnDevice) return;
-    if (isActiveOnDevice && !deviceConnected) {
-      setDeleteError("请先通过 USB 连接当前设备，再删除设备端正在使用的形象。");
+    if (isActiveOnDevice && !canResetActiveDevice) {
+      setDeleteError("请先通过 USB（或已授权无线控制的 Wi-Fi）连接当前设备，再删除设备端正在使用的形象。");
       return;
     }
 
@@ -363,9 +364,6 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
             text: "正在把设备恢复为内置默认形象…",
             percent: 0,
           },
-          // A retried reset must not mutate a different device session than the one
-          // the failed delete started on.
-          requireRetryIntent: true,
         });
       }
 
@@ -404,9 +402,9 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     activeAppearanceId,
     applyDesktopPet,
     currentDisplay.agentId,
+    canResetActiveDevice,
     deletePending,
     deleteTarget,
-    deviceConnected,
     push,
     refreshAppearances,
   ]);
@@ -565,6 +563,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
           appearance={personaTarget.appearance}
           required={personaTarget.required}
           onClose={closePersonaEditor}
+          onSkip={handlePersonaSkipped}
           onSaved={handlePersonaSaved}
           onOpenApiSettings={onOpenApiSettings}
         />
@@ -574,7 +573,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
         <AppearanceDeleteModal
           appearance={deleteTarget}
           activeOnDevice={deleteTarget.id === activeAppearanceId}
-          deviceConnected={deviceConnected}
+          canResetActiveDevice={canResetActiveDevice}
           pending={deletePending}
           error={deleteError}
           onClose={closeAppearanceDelete}
@@ -1628,7 +1627,7 @@ function AppearanceCard({
 function AppearanceDeleteModal({
   appearance,
   activeOnDevice,
-  deviceConnected,
+  canResetActiveDevice,
   pending,
   error,
   onClose,
@@ -1666,8 +1665,8 @@ function AppearanceDeleteModal({
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [onClose, pending]);
 
-  const deviceActionDisabled = pending || !activeOnDevice || !deviceConnected;
-  const bothActionDisabled = pending || (activeOnDevice && !deviceConnected);
+  const deviceActionDisabled = pending || !activeOnDevice || !canResetActiveDevice;
+  const bothActionDisabled = pending || (activeOnDevice && !canResetActiveDevice);
 
   return (
     <div className="component-replace-modal" role="presentation">
@@ -1683,9 +1682,9 @@ function AppearanceDeleteModal({
         <h2 id="appearance-delete-confirm-title">删除“{appearance.name}”？</h2>
         <p id="appearance-delete-confirm-description">
           {activeOnDevice
-            ? deviceConnected
+            ? canResetActiveDevice
               ? "该形象正在设备上使用。设备端删除会先等待设备确认切回内置默认形象，PC 本地源是否保留由你选择。"
-              : "该形象正在设备上使用。请先通过 USB 连接当前设备，避免 PC 与设备状态失配。"
+              : "该形象正在设备上使用。请先通过 USB 或已信任的 Wi-Fi 连接当前设备，避免 PC 与设备状态失配。"
             : "该形象当前未同步到设备；可以清理 PC 本地源，但“仅删除设备端”不可用。"}
         </p>
         {error && (
@@ -1706,7 +1705,7 @@ function AppearanceDeleteModal({
             type="button"
             onClick={() => onConfirm?.("device-only")}
             disabled={deviceActionDisabled}
-            title={!activeOnDevice ? "当前设备未使用该形象" : !deviceConnected ? "请先通过 USB 连接当前设备" : undefined}
+            title={!activeOnDevice ? "当前设备未使用该形象" : !canResetActiveDevice ? "请先通过 USB 或已信任的 Wi-Fi 连接当前设备" : undefined}
           >
             <Unplug size={15} />
             {pending ? "处理中…" : "仅删除设备端"}

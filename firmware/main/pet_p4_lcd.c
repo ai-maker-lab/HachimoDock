@@ -1,9 +1,4 @@
-/*
- * [Input] Waveshare panel/BSP operations, boot lifecycle, and RGB565 pixels.
- * [Output] Backlight-gated LCD initialization, first-frame reveal, and draws.
- * [Pos] ESP32-P4 LCD hardware boundary.
- * [Sync] If this file changes, update `firmware/.folder.md`.
- */
+
 
 #include "pet_p4_lcd.h"
 #if PET_P4_RENDER_LCD_SPLIT_PROBE
@@ -569,6 +564,51 @@ esp_err_t pet_p4_lcd_draw_rgb565(int x,int y,int width,int height,const uint16_t
 #if PET_P4_RENDER_LCD_SPLIT_PROBE
 esp_err_t pet_p4_lcd_draw_rgb565_observed(int x,int y,int width,int height,const uint16_t *pixels,pet_lcd_observation_t *out){
   return lcd_draw_core(x,y,width,height,pixels,out);
+}
+#endif
+#if BSP_LCD_PANEL_AUTO
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("Oz")))
+#endif
+esp_err_t pet_p4_lcd_draw_nv3049_direct(pet_p4_lcd_nv3049_fill_fn fill, void *ctx) {
+  if (!g_panel_handle) return ESP_ERR_INVALID_STATE;
+  if (!fill) return ESP_ERR_INVALID_ARG;
+  if (pet_p4_lcd_panel_model() != PET_LCD_PANEL_NV3049) return ESP_ERR_NOT_SUPPORTED;
+  if (xTaskGetCurrentTaskHandle() != g_nv_render_task ||
+      xPortGetCoreID() != 0) return ESP_ERR_INVALID_STATE;
+  esp_err_t err = nv_recover();
+  if (err != ESP_OK) {
+    if (!g_backlight_revealed) g_nv_reveal_on_full_draw = true;
+    return err;
+  }
+  const unsigned next = g_nv_front ^ 1U;
+  err = fill(g_nv_buffers[next], (size_t)BSP_LCD_H_RES * (size_t)BSP_LCD_V_RES * 3U, ctx);
+  if (err != ESP_OK) return err;
+  err = nv_publish(next);
+  if (err == ESP_OK) err = nv_wait_for_refresh(g_nv_published_at);
+  if (err != ESP_OK) {
+    if (!g_backlight_revealed) g_nv_reveal_on_full_draw = true;
+    if (err == ESP_ERR_TIMEOUT) ESP_LOGW(TAG, "LCD refresh wait timed out");
+    return err;
+  }
+  g_nv_front = next;
+  g_nv_state = NV_READY;
+  TickType_t now = xTaskGetTickCount();
+  if (g_nv_recovery_redraw) {
+    TickType_t gap = now - g_nv_last_draw_tick;
+    if (gap > g_nv_max_recovery_gap) g_nv_max_recovery_gap = gap;
+    ++g_nv_recoveries;
+    ESP_LOGW(TAG, "NV3049 redraw recovered count=%u draw_gap_ticks=%u max_gap_ticks=%u",
+      g_nv_recoveries, (unsigned)gap, (unsigned)g_nv_max_recovery_gap);
+    g_nv_recovery_redraw = false;
+  }
+  g_nv_last_draw_tick = now;
+  if (g_nv_reveal_on_full_draw) {
+    err = pet_p4_lcd_reveal();
+    if (err != ESP_OK) return err;
+    g_nv_reveal_on_full_draw = false;
+  }
+  return ESP_OK;
 }
 #endif
 

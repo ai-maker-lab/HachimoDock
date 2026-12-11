@@ -1,10 +1,6 @@
 "use strict";
 
-/*
- * [Input] Fake MiMoCode CLI output.
- * [Output] Regression coverage for MiMoCode discovery, multi-session ordering, and phase-one input rejection.
- * [Pos] Node tests for the agent-session-bus MiMoCode adapter.
- */
+
 
 const test = require("node:test");
 const assert = require("node:assert/strict");

@@ -1,11 +1,4 @@
-/**
- * [Input] component, explicit kind, local/installed/enabled state, and select/sync/delete actions.
- * [Output] Compact card used in the component library grid: adaptive complete device-screen mini preview,
- *          source + game/tool metadata, full goal blurb plus mapping-aware game instructions,
- *          one repeatable sync/update action plus one consolidated delete entry.
- * [Pos] component node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import React from "react";
 import { Download, PackageCheck, Trash2 } from "lucide-react";

@@ -7,7 +7,7 @@ import bounded_app
 import data_rows
 import validate_generated_widget as validator
 
-SUITE = json.loads(Path(__file__).parent.parent.joinpath('contracts/pc-contract-regressions-v1.json').read_text())
+SUITE = json.loads(Path(__file__).resolve().parents[3].joinpath('test-fixtures/petui/component-navigation-cases.json').read_text(encoding='utf-8'))
 
 class PcContractRegressions(unittest.TestCase):
     def test_scene_guard_slots_match_complete_runtime_validator(self):

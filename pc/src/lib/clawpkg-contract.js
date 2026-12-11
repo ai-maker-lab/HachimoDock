@@ -2,14 +2,7 @@ import {validateDataRows} from '../component-center/data-rows-schema.js';
 import {validateCredentialActions} from '../component-center/credential-vault.js';
 import {validateFormWriters,validateDerivedWriters} from '../component-center/app-writers.js';
 import {validateRuntimeTexts} from '../component-center/texts-schema.js';
-/**
- * [Input] 设备端 fb_speech_overlay.c 的 STATS_DASHBOARD_V1 版式与 br_stats_dashboard_model 字节上限。
- * [Output] .clawpkg 包结构常量、game/tool 类型、可选 COMPONENT_DASHBOARD_V1 内容与视觉槽位、
- *          v3/v4 scene、现代轮廓与受控 PNG 精灵动画约束、每组件按钮数量/事件/标签尺寸
- *          （含四向摇杆和旧旋钮别名）、P4 vars 对象与单条规则 effect 约束，以及清单校验函数。
- * [Pos] lib node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import {validateBodiesScene} from '../component-center/bodies-schema.js';
 import {validateSceneViewBindings} from '../component-center/graphics-scene-view.js';

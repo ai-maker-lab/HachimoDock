@@ -357,10 +357,6 @@ static int gap_event(struct ble_gap_event *event, void *arg) {
         peer_since=now_ms();
         atomic_fetch_add(&connects,1);
         security_requested=false;
-        if (pairing_open()) {
-          atomic_store(&security_result,ble_gap_security_initiate(peer));
-          security_requested=true;
-        }
       }
       break;
     case BLE_GAP_EVENT_DISCONNECT:
@@ -389,6 +385,14 @@ static int gap_event(struct ble_gap_event *event, void *arg) {
 #if PET_P4_HAS_BLE
         pet_p4_ble_on_auth_changed(peer, pet_p4_ble_peer_authorized(peer));
 #endif
+      } else if (peer!=NO_PEER && pairing_open() && !bonded_identity_valid) {
+#if PET_P4_HAS_BLE
+        pet_p4_ble_on_auth_changed(peer, false);
+#endif
+        if (!security_requested) {
+          security_requested=true;
+          atomic_store(&security_result,ble_gap_security_initiate(peer));
+        }
       } else if (peer!=NO_PEER) {
 #if PET_P4_HAS_BLE
         pet_p4_ble_on_auth_changed(peer, false);
@@ -412,6 +416,15 @@ static int gap_event(struct ble_gap_event *event, void *arg) {
       (void)ble_gap_terminate(event->passkey.conn_handle,BLE_ERR_REM_USER_CONN_TERM);
       break;
     case BLE_GAP_EVENT_REPEAT_PAIRING:
+      if (pairing_open()) {
+        struct ble_gap_conn_desc d;
+        if (!ble_gap_conn_find(event->repeat_pairing.conn_handle,&d)) {
+          (void)ble_store_util_delete_peer(&d.peer_id_addr);
+          bonded_identity_valid=false;
+          atomic_store(&paired,0);
+          return BLE_GAP_REPEAT_PAIRING_RETRY;
+        }
+      }
       return BLE_GAP_REPEAT_PAIRING_IGNORE;
   }
   return 0;
@@ -484,12 +497,12 @@ static void tick(struct ble_npl_event *event) {
     atomic_store(&displayed_code,0);
   }
   const bool open=pairing_open() && !atomic_load(&paired);
-  if (peer!=NO_PEER && !open && !secure(peer) && !security_requested &&
-      (int32_t)(now_ms()-peer_since)>800) {
+  if (peer!=NO_PEER && !secure(peer) && !security_requested &&
+      (int32_t)(now_ms()-peer_since)>(open ? 350 : 800)) {
     security_requested=true;
     atomic_store(&security_result,ble_gap_security_initiate(peer));
   }
-  if (peer!=NO_PEER && !open && (!secure(peer) || !trusted_peer()) &&
+  if (peer!=NO_PEER && (!secure(peer) || (!open && !trusted_peer())) &&
       (int32_t)(now_ms()-peer_since)>12000)
     (void)ble_gap_terminate(peer,BLE_ERR_REM_USER_CONN_TERM);
   if (peer==NO_PEER) {
@@ -500,12 +513,14 @@ static void tick(struct ble_npl_event *event) {
     if (!ble_gap_adv_active()) {
       // Let peers with rotating private addresses reach encryption. Access
       // stays gated by the persisted identity and authenticated bond.
+      // Use 30 ms fast advertising and Apple-recommended 152.5 ms (244 * 0.625 ms)
+      // background interval so macOS bluetoothd auto-reconnects promptly.
       if (open || bonded_identity_valid) {
 #if PET_P4_HAS_BLE
         pet_p4_ble_advertise_service();
 #endif
         const struct ble_gap_adv_params params={.conn_mode=BLE_GAP_CONN_MODE_UND,
-          .disc_mode=BLE_GAP_DISC_MODE_GEN,.itvl_min=fast?48:1600,.itvl_max=fast?48:1600};
+          .disc_mode=BLE_GAP_DISC_MODE_GEN,.itvl_min=fast?48:244,.itvl_max=fast?48:244};
         const int rc=ble_gap_adv_start(local_address,NULL,BLE_HS_FOREVER,&params,gap_event,NULL);
         atomic_store(&directed_result,rc ? -rc : 1);
         if (!rc) {adv_open=open;fast_adv=fast;}

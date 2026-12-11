@@ -295,6 +295,17 @@ static unsigned voice_draws, voice_clears;
 #define clear_standalone_voice_overlay(...) (voice_clears++, (void)0)
 #define pet_compact_underlay_forget(...) ((void)0)
 #define main_compact_underlay_prepare(...) ((void)0)
+// Overlay drawing is outside this media ownership test.
+static bool g_main_bubble_underlay_valid, g_main_frame_has_clean_pet, g_bubble_opacity_allow_blend;
+static int g_main_bubble_underlay_top, g_main_bubble_underlay_bottom;
+#define main_bubble_underlay_forget(...) ((void)0)
+#define main_bubble_underlay_restore(...) ((void)0)
+#define main_bubble_underlay_capture_band(...) ((void)0)
+#define bubble_dark_glass_style() false
+#define PET_P4_SESSION_CARD_BOTTOM 460
+#define PET_P4_VOICE_BAR_HEIGHT 76
+#define PET_P4_SESSION_CARD_HEIGHT 120
+#define PET_P4_SESSION_CARD_GAP 8
 #define draw_bubble(...) ((void)0)
 #define draw_session_queue(...) ((void)0)
 #define pet_p4_miniapp_media_active(...) false

@@ -41,12 +41,13 @@ class BaseAdapter {
    * @param {string} opts.agentId  must match the public agent id (e.g. "claude-code")
    * @param {(level: string, msg: string, details?: object) => void} [opts.log]
    */
-  constructor({ agentId, log } = {}) {
+  constructor({ agentId, log, supportsDirectInject = true } = {}) {
     if (!agentId || typeof agentId !== "string") {
       throw new Error("BaseAdapter requires an agentId");
     }
     this.agentId = agentId;
     this.log = log || (() => {});
+    this.supportsDirectInject = supportsDirectInject !== false;
   }
 
   /**

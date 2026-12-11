@@ -1,9 +1,4 @@
-/**
- * [Input] Target desktop platform, relocatable target-compatible Node executable, audited LGPL-only FFmpeg runtime/notices, bridge runtime lock, built-in pet media, and release P4 application image.
- * [Output] Install-relative Node/FFmpeg/bridge resources plus a validated, preconverted built-in P4 ready pack and version-matched bundled firmware.
- * [Pos] Desktop packaging preflight shared by local builds and CI.
- * [Sync] If this file changes, update `scripts/.folder.md`.
- */
+
 
 import { createHash } from "node:crypto";
 import {
@@ -298,9 +293,19 @@ function ensureBundledFfmpeg(target, arch) {
   if (sha256(readFileSync(targetSourceArchive)) !== "99b393871f64a2d860587bcf0f9bdbf68b28693100b51c9dfdf3f37b604896a9") {
     throw new Error("已暂存 FFmpeg 源码包校验失败");
   }
-  const expectedBinaryHash = auditedFfmpegBinarySha256[`${target}-${arch}`];
+  const targetKey = `${target}-${arch}`;
+  const auditedHash = auditedFfmpegBinarySha256[targetKey];
+  const localHashOverride = !auditedHash && targetKey === "macos-x64"
+    ? String(process.env.PET_MANAGER_FFMPEG_LOCAL_SHA256 || "").trim().toLowerCase()
+    : "";
+  const expectedBinaryHash = auditedHash
+    || (/^[0-9a-f]{64}$/.test(localHashOverride) ? localHashOverride : "");
   if (!expectedBinaryHash) {
-    throw new Error(`没有 ${target}-${arch} 的已审计 FFmpeg 二进制哈希`);
+    throw new Error(
+      targetKey === "macos-x64"
+        ? "没有 macos-x64 的已审计 FFmpeg 二进制哈希；本地自建请参考 pc/docs/macos-x64-build.md 并显式设置 PET_MANAGER_FFMPEG_LOCAL_SHA256"
+        : `没有 ${targetKey} 的已审计 FFmpeg 二进制哈希`,
+    );
   }
   const actualBinaryHash = sha256(readFileSync(targetRuntime));
   if (actualBinaryHash !== expectedBinaryHash) {

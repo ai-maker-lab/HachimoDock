@@ -139,7 +139,19 @@ def fixture():
      let mut preset=fallback.clone();preset["key"]="preset".into();
      execute_for_binding("city-radio",preset,Some(&binding)).unwrap();assert_eq!(s.starts.load(Ordering::SeqCst),1);
      assert_eq!(s.data.lock().unwrap().current.as_ref().unwrap().id,"preset");
-     println!("PASS exact-key format fallback, delayed catalog, unknown ACK and user stop guards");
+     // Device transport/timeout failure ("device_failed") keeps deviceDirect=true for
+     // legacy-PC safety, while new PCs play their own verified current/queue station.
+     reset();request_for_binding("city-radio".into(),event(true),Some(&binding)).unwrap();let s=service("city-radio").unwrap();
+     let dev_failed=json!({"operation":"visibility","boot":43,"epoch":2,"visible":true,"deviceDirect":true,"fallback":"device_failed","key":"preset"});
+     legacy_visibility(s.clone(),dev_failed.clone()).unwrap();
+     assert_eq!(s.starts.load(Ordering::SeqCst),0);assert!(!s.pending_auto.load(Ordering::SeqCst));
+     s.visibility.lock().unwrap().1=1;
+     execute_for_binding("city-radio",dev_failed.clone(),Some(&binding)).unwrap();
+     assert_eq!(s.starts.load(Ordering::SeqCst),1);
+     assert_eq!(s.data.lock().unwrap().current.as_ref().unwrap().id,"hls");
+     assert!(realtime_chat_log::LOG.lock().unwrap().iter().any(|v|v["reason"]=="device_fallback"));
+     execute_for_binding("city-radio",dev_failed,Some(&binding)).unwrap();assert_eq!(s.starts.load(Ordering::SeqCst),1);
+     println!("PASS exact-key format fallback, device_failed handoff, delayed catalog, unknown ACK and user stop guards");
      reset();component_service_settings::set_enabled(&dir.path().join("city-radio"),false).unwrap();
      assert!(request_for_binding("city-radio".into(),event(false),Some(&binding)).is_err());assert!(service("city-radio").is_err());assert_eq!(log_count(),0);
      component_service_settings::set_enabled(&dir.path().join("city-radio"),true).unwrap();println!("PASS disabled preference: reject before service/auto log");

@@ -1,10 +1,4 @@
-/*
- * [Input] Bonded BLE link (NimBLE over ESP-Hosted VHCI), protocol line dispatcher.
- * [Output] BLE desktop GATT service; inbound JSONL lines enter the shared
- *          serialized protocol queue with a BLE send_line shim; outbound
- *          replies are event-driven, bounded, and filtered by exact topic prefix.
- * [Pos] Single-bond desktop data channel coexisting with BLE HID and accessory client.
- */
+
 
 #include "pet_p4_ble.h"
 
@@ -64,6 +58,7 @@ static uint16_t g_ctl_handle;
 static bool g_ctl_subscribed;
 static bool g_peer_authorized;
 static bool g_interval_requested;
+static bool g_link_tuned;
 static bool g_service_ready;
 static atomic_bool g_link_ready;
 
@@ -107,6 +102,10 @@ static bool ble_topic_allowed(const char *line) {
       "firmware/status", /* passive version/OTA status broadcast only */
       "app/",
       "resources/bubble-font/status\"",
+      "wifi/status\"",        /* diagnostic reply to wifi/query */
+      "miniapp/state\"",      /* reply to miniapp/query */
+      "button-config-ack\"",  /* legacy reply to control/command button_config */
+      "approval/decision\"",  /* user decision reply to approval/request */
   };
   if (!line) return false;
   while (*line == '\n' || *line == '\r' || *line == ' ') line++;
@@ -408,6 +407,32 @@ static void handle_ctl_byte(char c) {
 extern int ble_att_svr_read_handle(uint16_t conn, uint16_t attr, uint16_t offset,
                                    struct os_mbuf *om, uint8_t *att_err);
 
+static void request_desktop_interval(uint16_t conn) {
+  if (g_interval_requested || conn == BLE_HS_CONN_HANDLE_NONE) return;
+  g_interval_requested = true;
+  struct ble_gap_upd_params params = {
+    .itvl_min = 12, .itvl_max = 12, .latency = 0, .supervision_timeout = 400,
+  };
+  int rc = ble_gap_update_params(conn, &params);
+  ESP_LOGI(TAG, "Desktop 15 ms interval request: %d", rc);
+  (void)rc;
+}
+
+/* Once per connection, after the desktop control notifications are enabled,
+ * either by a fresh CCCD write or by a bonded peer's persisted CCCD. */
+static void tune_desktop_link(uint16_t conn) {
+  if (g_link_tuned || conn == BLE_HS_CONN_HANDLE_NONE) return;
+  g_link_tuned = true;
+  int length_rc = ble_gap_set_data_len(conn, 251, 2120);
+  int phy_rc = ble_gap_set_prefered_le_phy(conn, BLE_GAP_LE_PHY_2M_MASK,
+                                           BLE_GAP_LE_PHY_2M_MASK, 0);
+  ESP_LOGI(TAG, "Desktop link negotiation: length=%d phy=%d", length_rc, phy_rc);
+  (void)length_rc;
+  /* If the controller/peer declines starting 2M PHY negotiation, request the
+   * 15 ms connection interval immediately instead of waiting forever. */
+  if (phy_rc != 0) request_desktop_interval(conn);
+}
+
 static void reconcile_control_subscription(uint16_t conn) {
   g_peer_authorized = true; /* caller has just checked the current bond */
   if (!g_ctl_subscribed) {
@@ -421,6 +446,7 @@ static void reconcile_control_subscription(uint16_t conn) {
     }
   }
   ble_update_link_ready();
+  if (g_ctl_subscribed) tune_desktop_link(conn);
 }
 
 static int access_cb(uint16_t conn, uint16_t attr,
@@ -490,17 +516,6 @@ static const struct ble_gatt_svc_def g_svcs[] = {
   {0},
 };
 
-static void request_desktop_interval(uint16_t conn) {
-  if (g_interval_requested || conn == BLE_HS_CONN_HANDLE_NONE) return;
-  g_interval_requested = true;
-  struct ble_gap_upd_params params = {
-    .itvl_min = 12, .itvl_max = 12, .latency = 0, .supervision_timeout = 400,
-  };
-  int rc = ble_gap_update_params(conn, &params);
-  ESP_LOGI(TAG, "Desktop 15 ms interval request: %d", rc);
-  (void)rc;
-}
-
 void pet_p4_ble_reset(void) {
   if (g_service_ready) ble_npl_callout_stop(&g_tx_retry);
   q_clear_all(false);
@@ -508,6 +523,7 @@ void pet_p4_ble_reset(void) {
   g_ctl_subscribed = false;
   g_peer_authorized = false;
   g_interval_requested = false;
+  g_link_tuned = false;
   g_linelen = 0;
   atomic_store_explicit(&g_link_ready, false, memory_order_release);
 }
@@ -531,6 +547,7 @@ void pet_p4_ble_gap_event(const struct ble_gap_event *event) {
         g_ctl_subscribed = false;
         g_peer_authorized = false;
         g_interval_requested = false;
+        g_link_tuned = false;
         g_linelen = 0;
       }
       break;
@@ -543,17 +560,7 @@ void pet_p4_ble_gap_event(const struct ble_gap_event *event) {
       if (event->subscribe.conn_handle == g_conn && event->subscribe.attr_handle == g_ctl_handle) {
         g_ctl_subscribed = event->subscribe.cur_notify;
         ble_update_link_ready();
-        if (g_ctl_subscribed && !event->subscribe.prev_notify) {
-          uint16_t conn = event->subscribe.conn_handle;
-          int length_rc = ble_gap_set_data_len(conn, 251, 2120);
-          int phy_rc = ble_gap_set_prefered_le_phy(conn, BLE_GAP_LE_PHY_2M_MASK,
-                                                   BLE_GAP_LE_PHY_2M_MASK, 0);
-          ESP_LOGI(TAG, "Desktop link negotiation: length=%d phy=%d", length_rc, phy_rc);
-          (void)length_rc;
-          /* If the controller/peer declines starting 2M PHY negotiation, request the
-           * 15 ms connection interval immediately instead of waiting forever. */
-          if (phy_rc != 0) request_desktop_interval(conn);
-        }
+        if (g_ctl_subscribed) tune_desktop_link(event->subscribe.conn_handle);
       }
       break;
     case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:

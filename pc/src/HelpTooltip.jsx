@@ -1,9 +1,4 @@
-/**
- * [Input] Small help copy that should be shown on hover/focus/click.
- * [Output] Unified rounded-rectangle help tooltip trigger for compact UI hints.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import React, { useEffect, useRef, useState } from "react";
 import { HelpCircle } from "lucide-react";

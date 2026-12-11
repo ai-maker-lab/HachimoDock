@@ -1,5 +1,6 @@
 /* Explicit fixed-vector measurement, never caller code/state or user saves. */
 #include "pet_p4_program_probe.h"
+#if PET_P4_HIL_PROBES
 #include "pet_p4_resources_device.h"
 #include "pet_p4_audio.h"
 #include "esp_timer.h"
@@ -87,3 +88,4 @@ void pet_p4_program_publication_probe(pet_program_probe_send_fn send,void *conte
   if(n>0&&(size_t)n<sizeof(reply))send(reply,context);else early(send,context,"reply_overflow");
   portENTER_CRITICAL(&publication_probe_mux);active=false;portEXIT_CRITICAL(&publication_probe_mux);
 }
+#endif

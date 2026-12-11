@@ -1,9 +1,11 @@
 //! Bounded public-news service. No desktop-agent dispatch, arbitrary tools or
 //! personal context. A cancelled/obsolete job can never publish its result.
+#![allow(dead_code)]
+#[cfg(test)]
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use futures_util::StreamExt;
 use std::{collections::{HashMap, HashSet}, io::Read, sync::{Mutex, OnceLock}, time::Duration};
 
 /// Optional device headline projection for ordinary host applications.

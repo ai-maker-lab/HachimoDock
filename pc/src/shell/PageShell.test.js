@@ -1,9 +1,4 @@
-/**
- * [Input] Read PageShell.jsx source.
- * [Output] Static Node coverage that PageShell renders title, optional subtitle/actions/help with documented class names and prop signature.
- * [Pos] test node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

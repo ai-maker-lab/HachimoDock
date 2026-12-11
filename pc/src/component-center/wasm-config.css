@@ -1,0 +1,112 @@
+.wasm-config-panel {
+  margin: 0 0 18px;
+  padding: 16px 18px;
+  border: 1px solid #eadfe2;
+  border-radius: 14px;
+  background: #fffdfb;
+}
+.wasm-config-panel__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.wasm-config-panel__head h4 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #2d2628;
+}
+.wasm-config-panel__head p {
+  margin: 0;
+  font-size: 12px;
+  color: #776c70;
+  line-height: 1.5;
+}
+.wasm-config-panel__badge {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: #f3eff0;
+  color: #6f6468;
+}
+.wasm-config-panel__badge.is-live {
+  background: #e7f7ef;
+  color: #1c7c54;
+}
+.wasm-config-panel__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.wasm-config-panel__field > label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 500;
+  color: #352c2f;
+  margin-bottom: 6px;
+}
+.wasm-config-panel__field > label small {
+  font-weight: 400;
+  font-size: 11px;
+  color: #8a7f83;
+}
+.wasm-config-panel__input,
+.wasm-config-panel__select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 11px;
+  border: 1px solid #dfd6d9;
+  border-radius: 9px;
+  background: #fff;
+  font-size: 13px;
+  color: #2d2628;
+}
+.wasm-config-panel__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wasm-config-panel__chip {
+  padding: 6px 11px;
+  border: 1px solid #dfd6d9;
+  border-radius: 999px;
+  background: #fff;
+  color: #4b4144;
+  font-size: 12px;
+  cursor: pointer;
+}
+.wasm-config-panel__chip.is-active {
+  border-color: #e86c3a;
+  background: #fff1eb;
+  color: #c54e20;
+  font-weight: 600;
+}
+.wasm-config-panel__toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #352c2f;
+  cursor: pointer;
+}
+.wasm-config-panel__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+.wasm-config-panel__status {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #2c7a56;
+}
+.wasm-config-panel__status.is-error {
+  color: #c23b2b;
+}

@@ -1,9 +1,4 @@
-/**
- * [Input] family definitions for the avatar generation pipeline.
- * [Output] FAMILIES array for all known/imported states plus CUSTOM_GENERATION_FAMILIES for user-created avatar generation.
- * [Pos] lib node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update this header.
- */
+
 
 /**
  * @typedef {{

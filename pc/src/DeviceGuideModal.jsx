@@ -1,13 +1,4 @@
-/**
- * [Input] Static content from `./lib/device-guide-content.js` + isOpen / onClose
- *         props from DeviceDashboard.
- * [Output] First-launch + re-openable modal explaining device controls
- *         (screen switch, button map, widget takeover) in a compact, responsive
- *         3-step workspace with hardware-shaped visual cues and shared controls.
- * [Pos] standalone modal rendered by DeviceDashboard
- * [Sync] If this component changes, update `pc/src/.folder.md` and
- *        `./lib/device-guide-content.js` headline copy where relevant.
- */
+
 import { useDialogFocus } from "./component-center/use-dialog-focus.js";
 import React, { useEffect, useState } from "react";
 import {

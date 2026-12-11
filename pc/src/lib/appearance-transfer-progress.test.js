@@ -1,10 +1,4 @@
-/**
- * [Input] Pure appearance transfer presentation helpers.
- * [Output] Progress normalization, monotonic rate/ETA estimation over a rolling window,
- *   dashboard copy with file/byte counters and remaining time, and settled-switch toast wording.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/lib/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

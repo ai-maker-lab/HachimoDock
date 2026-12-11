@@ -91,6 +91,19 @@ fn sha(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+// Keep at most one runtime manifest in memory. Unix change time also changes
+// when a caller restores the original modification time after rewriting a file.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp { dev: u64, ino: u64, len: u64, change: (i64, i64), modified: (i64, i64) }
+
+#[cfg(unix)]
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    FileStamp { dev: meta.dev(), ino: meta.ino(), len: meta.len(),
+        change: (meta.ctime(), meta.ctime_nsec()), modified: (meta.mtime(), meta.mtime_nsec()) }
+}
+
 impl Compiler {
     fn open(resources: &Path, skill: &Path) -> Result<Self, String> {
         let root = development_resource(
@@ -113,6 +126,12 @@ impl Compiler {
         {
             return Err("PetUI 工具版本或系统架构不匹配".into());
         }
+        #[cfg(unix)]
+        static VERIFIED: Mutex<BTreeMap<PathBuf, (FileStamp, String)>> = Mutex::new(BTreeMap::new());
+        #[cfg(unix)]
+        let mut verified = VERIFIED.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(unix)]
+        let mut current = BTreeMap::new();
         for (name, hash) in manifest.files {
             let relative = Path::new(&name);
             if relative
@@ -122,12 +141,28 @@ impl Compiler {
                 return Err("PetUI 工具清单含无效路径".into());
             }
             let path = root.join(relative);
-            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
-                || !sha(&path).is_ok_and(|actual| actual == hash)
+            let invalid = "安装包内的 PetUI 创作工具校验失败，请重新安装客户端";
+            let meta = fs::symlink_metadata(&path).map_err(|_| invalid)?;
+            if !meta.is_file() { return Err(invalid.into()); }
+            #[cfg(unix)]
             {
-                return Err("安装包内的 PetUI 创作工具校验失败，请重新安装客户端".into());
+                let stamp = file_stamp(&meta);
+                if stamp.change.1 != 0 {
+                    let identity = (stamp, hash.clone());
+                    if verified.get(&path) != Some(&identity) {
+                        if !sha(&path).is_ok_and(|actual| actual == hash)
+                            || !fs::symlink_metadata(&path).is_ok_and(|after| file_stamp(&after) == stamp) {
+                            return Err(invalid.into());
+                        }
+                    }
+                    current.insert(path, identity);
+                    continue;
+                }
             }
+            if !sha(&path).is_ok_and(|actual| actual == hash) { return Err(invalid.into()); }
         }
+        #[cfg(unix)]
+        { *verified = current; }
         Ok(Self {
             clang: root.join(clang),
             linker: root.join(linker),
@@ -428,19 +463,66 @@ pub(super) fn install_launcher(home: &Path, skill: &Path) -> Result<PathBuf, Str
     Ok(command)
 }
 
+fn health_receipt_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if env::var_os("PETUI_TEST_RESOURCES").is_some() {
+        return None;
+    }
+    crate::get_home_dir()
+        .ok()
+        .map(|home| home.join(".claw-pet/authoring/runtime-health.stamp"))
+}
+
+fn runtime_binaries_present(root: &Path) -> bool {
+    let clang = root.join(format!("bin/clang{}", env::consts::EXE_SUFFIX));
+    let linker = root.join(format!("bin/wasm-ld{}", env::consts::EXE_SUFFIX));
+    let checker = root.join(format!("bin/petui-wasm-check{}", env::consts::EXE_SUFFIX));
+    [clang, linker, checker]
+        .into_iter()
+        .all(|p| fs::symlink_metadata(&p).is_ok_and(|meta| meta.is_file()))
+}
+
 pub(super) fn ensure_healthy(skill: &Path) -> Result<(), String> {
     static HEALTH: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
     let resources = local_resources()?;
     let root = development_resource(resources.join("authoring-runtime"), "authoring-runtime-bundle");
-    let key = format!("{}:{}:{}", env::current_exe().map_err(|e| e.to_string())?.display(),
-        sha(&root.join("manifest.json")).map_err(|e|e.to_string())?, env!("CARGO_PKG_VERSION"));
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let exe_stamp = fs::metadata(&exe)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let sdk_stamp = sha(&skill.join("sdk/hachi.h")).unwrap_or_default();
+    let key = format!(
+        "{}:{}:{}:{}:{}",
+        exe.display(),
+        exe_stamp,
+        sha(&root.join("manifest.json")).map_err(|e| e.to_string())?,
+        sdk_stamp,
+        env!("CARGO_PKG_VERSION")
+    );
     let mut health = HEALTH.get_or_init(Default::default).lock().map_err(|_| "PetUI health busy")?;
-    if health.as_ref() == Some(&key) { return Ok(()); }
+    if health.as_ref() == Some(&key) {
+        return Ok(());
+    }
+    let receipt = health_receipt_path();
+    if let Some(receipt_path) = receipt.as_deref() {
+        if runtime_binaries_present(&root)
+            && fs::read_to_string(receipt_path).is_ok_and(|saved| saved.trim() == key)
+        {
+            *health = Some(key);
+            return Ok(());
+        }
+    }
     let compiler = Compiler::open(&resources, skill)?;
     let work = tempfile::tempdir().map_err(|e|e.to_string())?;
     let code = work.path().join("probe.c");
     fs::write(&code, PROBE_SOURCE).map_err(|e|e.to_string())?;
     validate_wasm(&compiler.compile(&code)?)?;
+    if let Some(receipt_path) = receipt.as_deref() {
+        let _ = write_if_changed(receipt_path, format!("{key}\n").as_bytes(), false);
+    }
     *health = Some(key);
     Ok(())
 }
@@ -811,6 +893,36 @@ pub(super) fn cli(args: &[OsString]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_verification_rechecks_changed_files_and_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("authoring-runtime");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let mut hashes = BTreeMap::new();
+        for name in ["clang", "wasm-ld", "petui-wasm-check"] {
+            let relative = format!("bin/{name}{}", env::consts::EXE_SUFFIX);
+            let file = root.join(&relative);
+            fs::write(&file, b"original").unwrap();
+            hashes.insert(relative, sha(&file).unwrap());
+        }
+        let manifest = root.join("manifest.json");
+        let mut data = json!({"version":"wasi27-v4-test","target":target(),"files":hashes});
+        fs::write(&manifest, data.to_string()).unwrap();
+        let open = || Compiler::open(tmp.path(), tmp.path()).is_ok();
+        assert!(open() && open());
+        let clang = format!("bin/clang{}", env::consts::EXE_SUFFIX);
+        let file = root.join(&clang);
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, b"modified").unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+        assert!(!open());
+        fs::write(&file, b"original").unwrap();
+        assert!(open());
+        data["files"][clang] = "bad digest".into();
+        fs::write(&manifest, data.to_string()).unwrap();
+        assert!(!open());
+    }
+
     use super::*;
 
     fn source(root: &Path) -> PathBuf {

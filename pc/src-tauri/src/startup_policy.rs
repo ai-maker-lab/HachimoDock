@@ -33,6 +33,12 @@ impl Policy {
             || now.saturating_sub(self.started_ms)<TIMEOUT_MS { return None; }
         self.notified=true;self.dialog=Some(self.generation);Some(self.generation)
     }
+    pub fn next_timeout_ms(&self, now: u64) -> Option<u64> {
+        if self.closed || self.ready || self.notified || self.dialog.is_some() {
+            return None;
+        }
+        Some(TIMEOUT_MS.saturating_sub(now.saturating_sub(self.started_ms)))
+    }
     pub fn can_present(&self, generation: u64) -> bool {
         !self.closed && !self.ready && self.generation==generation && self.dialog==Some(generation)
     }

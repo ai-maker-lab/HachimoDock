@@ -1,9 +1,4 @@
-/**
- * [Input] Followed Agent Session feed, P4 identity/connection, visibility policy, and dashboard notifications.
- * [Output] Exact visible-card selection, foreground-voice lease reconciliation, temporary routing target, encoder handling, and serialized P4 Session downlinks.
- * [Pos] Dashboard-to-device Session synchronization boundary.
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md` and `pc/src/.folder.md`.
- */
+
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -50,12 +45,18 @@ function normalizeText(value) {
 }
 
 function clampUtf8Text(value, maxBytes) {
-  let output = "";
-  for (const char of String(value || "")) {
-    if (new TextEncoder().encode(output + char).length > maxBytes) break;
-    output += char;
+  const str = String(value || "");
+  if (!str || maxBytes <= 0) return "";
+  let bytes = 0;
+  let end = 0;
+  for (const char of str) {
+    const cp = char.codePointAt(0);
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    end += char.length;
   }
-  return output;
+  return end === str.length ? str : str.slice(0, end);
 }
 
 export function cycleVoiceSessionId(currentSessionId, sessions, direction) {

@@ -1,8 +1,4 @@
-/*
- * [Input] A validated preset or declarative scene, bounded tick rate, and semantic controls.
- * [Output] A deterministic fixed-grid frame retaining semantic shapes and sprite references.
- * [Pos] Heap-free, script-free gameplay engine used by the declarative mini-app runtime.
- */
+
 
 #include "pet_p4_game.h"
 

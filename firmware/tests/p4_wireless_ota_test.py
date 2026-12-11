@@ -35,6 +35,7 @@ typedef struct {uint32_t address; const char *label;} esp_partition_t;
 typedef struct {char project_name[32]; char version[32];} esp_app_desc_t;
 static const esp_partition_t prior = {0x10000, "ota_0"}, next = {0xa0000, "ota_1"};
 static const esp_app_desc_t descriptor = {"wifi6", "0.7.103-p4-r279-wifi6"};
+static esp_app_desc_t partition_descriptor = {"wifi6", "0.7.103-p4-r279-wifi6"};
 static const esp_partition_t *g_update_partition = &next;
 static bool g_active, g_pending_verify, g_sha256_initialized;
 static bool g_initialized = true, locked, wifi6 = true;
@@ -69,6 +70,7 @@ static int esp_partition_get_sha256(const esp_partition_t *part, uint8_t *out) {
 static void digest_hex(const uint8_t *d, char *out) {
   for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
 }
+static void ota_publish_state_locked(void) {}
 static void clear_transfer(bool abort) {
   assert(locked);
   aborts += abort;
@@ -86,7 +88,7 @@ static int mbedtls_sha256_finish(unsigned *sha, uint8_t *digest) {
 static void mbedtls_sha256_free(unsigned *sha) {assert(sha == &g_sha256);}
 static int esp_ota_end(unsigned handle) {assert(locked && handle == 1); return ESP_OK;}
 static int esp_ota_get_partition_description(const esp_partition_t *part, esp_app_desc_t *out) {
-  assert(locked && part == &next); *out = descriptor; return ESP_OK;
+  assert(locked && part == &next); *out = partition_descriptor; return ESP_OK;
 }
 static int esp_ota_set_boot_partition(const esp_partition_t *part) {
   assert(locked && part == &next); boot_switches++; return ESP_OK;
@@ -166,6 +168,20 @@ int main(void) {
   assert(pet_p4_wireless_ota_commit(&peer, offer.transfer_id, &receipt));
   assert(!receipt.address && !g_active && boot_switches == 0);
   offer.installed_digest[0] ^= 1;
+
+  // Wired OTA must also reject cross-board (-pico on Wi-Fi 6) images before boot switch.
+  strcpy(partition_descriptor.version, "0.7.103-p4-r279-pico");
+  locked = true;
+  assert(!begin_transfer("wired-1", "5555555555555555555555555555555555555555555555555555555555555555",
+                         sizeof(data), true, 300, 399));
+  assert(!write_chunk(0, data, sizeof(data)));
+  {
+    const char *wired_err = commit_transfer(false, NULL);
+    assert(wired_err && strstr(wired_err, "Wi-Fi 6 image"));
+    assert(!g_active && boot_switches == 0);
+  }
+  locked = false;
+  strcpy(partition_descriptor.version, "0.7.103-p4-r279-wifi6");
 
   assert(!pet_p4_wireless_ota_begin(&peer, &offer));
   assert(!pet_p4_wireless_ota_chunk(&peer, offer.transfer_id, 0, data, sizeof(data)));

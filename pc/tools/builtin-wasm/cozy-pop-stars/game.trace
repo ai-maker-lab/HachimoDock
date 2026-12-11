@@ -8,7 +8,8 @@ changed
 text 20
 frame 80
 frame 80
+observe
 event 1 48 352
 event 3 48 352
 frame 33
-text +20
+appeared +20

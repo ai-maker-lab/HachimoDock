@@ -1,9 +1,4 @@
-/**
- * [Input] Read VoiceAssistantPanel.jsx source.
- * [Output] Static coverage for compact voice controls, immediate ASR-change rearming, ChatGPT（Codex）/Claude-visible and MiMoCode-caret labels, macOS/Windows recovery paths, trust checks, diagnostics, and summaries.
- * [Pos] test node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -75,8 +70,8 @@ test("Shows mock text injection and board voice action result status", () => {
 test("Shows live P4 device microphone relay and recognition status", () => {
   const dashboard = readFileSync(join(here, "useDeviceVoiceRouter.js"), "utf8");
 
-  assert.match(dashboard, /listen\("usb-audio-stream"/);
-  assert.match(dashboard, /listen\("voice-transcript"/);
+  assert.match(dashboard, /subscribe\("usb-audio-stream"/);
+  assert.match(dashboard, /subscribe\("voice-transcript"/);
   assert.match(dashboard, /type: "transcript"/);
   assert.match(dashboard, /composerMode/);
   assert.match(dashboard, /设备麦克风录音中/);

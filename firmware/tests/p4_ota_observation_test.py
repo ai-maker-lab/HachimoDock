@@ -76,6 +76,7 @@ static void esp_restart(void){assert(!ota_held&&!meta_held);restart_calls++;}
 static int64_t esp_timer_get_time(void){assert(!meta_held);return 1000000;}
 static const char *esp_err_to_name(int n){(void)n;assert(!meta_held);return "error";}
 static void clear_transfer(bool abort){(void)abort;assert(false);}
+static void ota_publish_state_locked(void){}
 static cJSON object;
 static const char *image_name;
 static bool boot_available;
@@ -176,3 +177,198 @@ def test_ota_cache_is_default_off_not_a_validation_or_flash_authority():
     assert commit.index('esp_ota_end(')<commit.index('esp_ota_get_partition_description(')<commit.index('esp_ota_set_boot_partition(')<commit.index('observe_boot_result(')
     assert '#define PET_P4_OTA_METADATA_CACHED 0' in (ROOT/'main/pet_p4_ota.h').read_text()
     assert (ROOT/'platformio.ini').read_text().count('-DPET_P4_OTA_METADATA_CACHED=1')==1
+
+
+def test_ota_io_lending_never_inverts_state_and_ota_mutexes(tmp_path):
+    text=(ROOT/'main/pet_p4_ota.c').read_text()
+    functions='\n'.join(_c_function(text,name) for name in (
+        'ota_buffer_reply_line','ota_lend_io_once','pet_p4_ota_io_configure',
+        'pet_p4_ota_handle_topic','pet_p4_ota_runtime_ready','pet_p4_ota_process',
+        'pet_p4_ota_active','pet_p4_ota_transfer_active'))
+    source=tmp_path/'lock_order.c';binary=tmp_path/'lock_order'
+    source.write_text(r'''
+#include <assert.h>
+#include <limits.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int esp_err_t;
+enum {ESP_OK=0, pdTRUE=1, pdFALSE=0, portMAX_DELAY=999};
+typedef struct {int unused;} cJSON;
+typedef void (*pet_p4_send_line_fn)(const char*,void*);
+typedef bool (*pet_p4_ota_io_begin_fn)(void*);
+typedef void (*pet_p4_ota_io_end_fn)(void*);
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+#define PET_P4_OTA_VALIDATE_MIN_SAMPLES 20U
+#define PET_P4_OTA_VALIDATE_STABLE_MS 8000ULL
+#define PET_P4_OTA_VALIDATE_SAMPLE_GAP_MS 1000ULL
+#define PET_P4_OTA_TRANSFER_IDLE_TIMEOUT_MS 30000ULL
+#define PET_P4_OTA_FAILED_BOOT_RESTART_MS 20000ULL
+static int g_ota_mutex=1;
+static bool ota_held, state_held=true;
+static unsigned main_loop_checks, sent_replies;
+static char last_reply[128];
+static pet_p4_ota_io_begin_fn g_ota_io_begin;
+static pet_p4_ota_io_end_fn g_ota_io_end;
+static void *g_ota_io_ctx;
+static bool g_ota_io_lent, g_active, g_pending_verify, g_runtime_ready, g_initialized=true;
+static _Atomic bool g_ota_io_in_flight, g_transfer_mirror, g_busy_mirror;
+static unsigned g_runtime_healthy_samples;
+static unsigned long long g_runtime_first_healthy_ms, g_runtime_last_healthy_ms, g_last_activity_ms, g_initialized_ms, g_restart_at_ms;
+static char g_transfer_id[64]="tx-1";
+typedef struct { char *line; } ota_buffered_reply_t;
+static int xSemaphoreTake(int m, int wait) {
+  assert(m==1 && g_transfer_id[0]);
+  if (ota_held) {
+    /* Non-blocking main-loop / renderer checks must never block when g_ota_mutex is busy! */
+    assert(wait==0);
+    return pdFALSE;
+  }
+  ota_held=true;
+  return pdTRUE;
+}
+static void xSemaphoreGive(int m) { assert(m==1 && ota_held); ota_held=false; }
+static const char *json_string(const cJSON *o,const char *k){(void)o;(void)k;return "tx-1";}
+static unsigned long long json_u64(const cJSON *o,const char *k,unsigned long long f){(void)o;(void)k;(void)f;return 0;}
+static void send_status_locked(const cJSON *r,pet_p4_send_line_fn s,void *c){(void)r;if(s)s("{\"topic\":\"firmware/status\"}",c);}
+static void send_chunk_ack(pet_p4_send_line_fn s,void *c,const char *t,bool ok,const char *e,unsigned long long seq,size_t b,bool d){
+  (void)t;(void)ok;(void)e;(void)seq;(void)b;(void)d;if(s)s("{\"topic\":\"firmware/ack\",\"phase\":\"chunk\"}",c);
+}
+static void send_ack(pet_p4_send_line_fn s,void *c,const char *t,const char *p,bool ok,const char *e){
+  (void)t;(void)p;(void)ok;(void)e;if(s)s("{\"topic\":\"firmware/ack\"}",c);
+}
+static int esp_ota_mark_app_valid_cancel_rollback(void){return ESP_OK;}
+static void esp_ota_mark_app_invalid_rollback_and_reboot(void){}
+static void esp_restart(void){}
+static void ota_publish_state_locked(void){
+  atomic_store(&g_transfer_mirror,g_active);
+  atomic_store(&g_busy_mirror,g_active||g_pending_verify||g_restart_at_ms!=0);
+}
+static void clear_transfer(bool a){(void)a;g_active=false;ota_publish_state_locked();}
+static void ota_lend_io_once(void);
+bool pet_p4_ota_active(void);
+bool pet_p4_ota_transfer_active(void);
+void pet_p4_ota_process(unsigned long long now_ms);
+void pet_p4_ota_runtime_ready(unsigned long long now_ms);
+
+static void simulate_concurrent_main_loop_while_writing_flash(void) {
+  /* Protocol task lent g_state_mutex while holding g_ota_mutex; main loop now holds g_state_mutex! */
+  assert(ota_held && !state_held);
+  assert(pet_p4_ota_active());
+  assert(pet_p4_ota_transfer_active());
+  pet_p4_ota_process(5000);
+  pet_p4_ota_runtime_ready(5000);
+  main_loop_checks++;
+}
+static void handle_begin(const cJSON *p,pet_p4_send_line_fn s,void *c){
+  (void)p; ota_lend_io_once(); g_active=true; ota_publish_state_locked(); simulate_concurrent_main_loop_while_writing_flash();
+  if(s)s("{\"topic\":\"firmware/ack\",\"phase\":\"begin\"}",c);
+}
+static void handle_chunk(const cJSON *p,pet_p4_send_line_fn s,void *c){
+  (void)p; ota_lend_io_once(); simulate_concurrent_main_loop_while_writing_flash();
+  send_chunk_ack(s,c,"tx-1",true,NULL,0,4092,false);
+}
+static void handle_commit(const cJSON *p,pet_p4_send_line_fn s,void *c){
+  (void)p; ota_lend_io_once(); simulate_concurrent_main_loop_while_writing_flash(); g_active=false; ota_publish_state_locked();
+  if(s)s("{\"topic\":\"firmware/ack\",\"phase\":\"commit\"}",c);
+}
+static void handle_abort(const cJSON *p,pet_p4_send_line_fn s,void *c){
+  (void)p; ota_lend_io_once(); simulate_concurrent_main_loop_while_writing_flash(); g_active=false; ota_publish_state_locked();
+  if(s)s("{\"topic\":\"firmware/ack\",\"phase\":\"abort\"}",c);
+}
+static bool io_begin(void *ctx) {
+  (void)ctx; assert(state_held && ota_held); state_held=false; return true;
+}
+static void io_end(void *ctx) {
+  (void)ctx;
+  /* CRITICAL: g_ota_mutex MUST ALREADY BE RELEASED before re-acquiring g_state_mutex! */
+  assert(!ota_held && !state_held);
+  state_held=true;
+}
+static void capture_reply(const char *line, void *ctx) {
+  (void)ctx;
+  assert(!ota_held && state_held);
+  sent_replies++;
+  snprintf(last_reply, sizeof(last_reply), "%s", line);
+}
+'''+functions+r'''
+int main(void) {
+  cJSON dummy={0};
+  assert(pet_p4_ota_io_configure(io_begin, io_end, NULL));
+  assert(pet_p4_ota_handle_topic("firmware/begin", &dummy, capture_reply, NULL));
+  assert(state_held && !ota_held && pet_p4_ota_active() && pet_p4_ota_transfer_active());
+  assert(strstr(last_reply, "\"begin\"") != NULL);
+  assert(pet_p4_ota_handle_topic("firmware/chunk", &dummy, capture_reply, NULL));
+  assert(state_held && !ota_held && strstr(last_reply, "\"chunk\"") != NULL);
+  assert(pet_p4_ota_handle_topic("firmware/commit", &dummy, capture_reply, NULL));
+  assert(state_held && !ota_held && !pet_p4_ota_transfer_active() && strstr(last_reply, "\"commit\"") != NULL);
+  assert(pet_p4_ota_handle_topic("firmware/abort", &dummy, capture_reply, NULL));
+  assert(state_held && !ota_held && main_loop_checks==4 && sent_replies==4);
+  return 0;
+}
+''')
+    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
+        str(source),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True,timeout=10)
+
+
+@pytest.mark.parametrize('wifi6', [0, 1])
+def test_ota_max_image_bytes_reports_inactive_slot_with_board_fallback(tmp_path, wifi6):
+    ota_c = (ROOT / 'main/pet_p4_ota.c').read_text()
+    ota_h = (ROOT / 'main/pet_p4_ota.h').read_text()
+    protocol = (ROOT / 'main/pet_p4_protocol.c').read_text()
+    hello = _c_function(protocol, 'pet_p4_send_hello_for_board')
+    assert 'cJSON_AddNumberToObject(firmware_update, "maxImageBytes", pet_p4_ota_max_image_bytes());' in hello
+    fallback_start = ota_h.index('#if defined(PET_P4_SYSTEM_WIFI)')
+    fallback_macro = ota_h[fallback_start:ota_h.index('#endif', fallback_start) + len('#endif')]
+    fn = _c_function(ota_c, 'pet_p4_ota_max_image_bytes')
+    source = tmp_path / f'max_image_{wifi6}.c'
+    binary = tmp_path / f'max_image_{wifi6}'
+    source.write_text(r'''
+#include <assert.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef struct { uint32_t size; } esp_partition_t;
+static atomic_uint_fast32_t g_next_slot_bytes;
+static const esp_partition_t *fake_next;
+static unsigned next_calls;
+static const esp_partition_t *esp_ota_get_next_update_partition(const void *p) {
+  assert(!p);
+  ++next_calls;
+  return fake_next;
+}
+''' + fallback_macro + '\n' + fn + r'''
+int main(void) {
+  const uint32_t expected_fallback = PET_P4_SYSTEM_WIFI ? 0x300000u : 0x280000u;
+  /* Missing or zero-size partition falls back safely without caching zero. */
+  fake_next = NULL;
+  assert(pet_p4_ota_max_image_bytes() == expected_fallback && next_calls == 1);
+  esp_partition_t zero = { .size = 0 };
+  fake_next = &zero;
+  assert(pet_p4_ota_max_image_bytes() == expected_fallback && next_calls == 2);
+
+  /* Actual inactive partition size is reported and cached for subsequent hello frames. */
+  esp_partition_t wifi_slot = { .size = 0x300000u };
+  fake_next = &wifi_slot;
+  assert(pet_p4_ota_max_image_bytes() == 0x300000u && next_calls == 3);
+  fake_next = NULL;
+  assert(pet_p4_ota_max_image_bytes() == 0x300000u && next_calls == 3);
+
+  /* Resetting cache observes a smaller Pico slot accurately. */
+  atomic_store(&g_next_slot_bytes, 0);
+  esp_partition_t pico_slot = { .size = 0x280000u };
+  fake_next = &pico_slot;
+  assert(pet_p4_ota_max_image_bytes() == 0x280000u && next_calls == 4);
+  return 0;
+}
+''')
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    f'-DPET_P4_SYSTEM_WIFI={wifi6}', str(source), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)

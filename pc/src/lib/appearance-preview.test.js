@@ -1,9 +1,4 @@
-/**
- * [Input] Appearance manifest preview helper fixtures.
- * [Output] Node test coverage for gallery and family thumbnail media selection.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

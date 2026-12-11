@@ -1,18 +1,4 @@
-/*
- * [Input] A start request from the UI (board id, appearance id, persona system prompt, greeting,
- *         voice spec), global saved volume, targeted saved-persona updates, continuous 16 kHz PCM frames from the board's `audio/chunk` stream while a
- *         session is live, `realtime_chat` button events, and stop requests.
- * [Output] The realtime persona conversation loop: energy VAD → Doubao streaming ASR → persona LLM
- *          (streamed) → Doubao TTS sentences → paced `audio/play_*` playback on the board, plus
- *          `ui/conversation` HUD updates, `realtime-chat-state` events for the UI, and the
- *          `realtime-chat-request` event that lets the UI resolve the active appearance when the
- *          board key is pressed. AEC/VAD-capable boards stay listening during replies;
- *          candidate speech is checked by streaming ASR before barge-in cancels generation,
- *          TTS and queued playback. Empty/noise candidates leave the reply intact. Global gain applies once at the output boundary.
- * [Pos] Tauri-side orchestrator for 实时对话, with current-window Codex delegation,
- *       bounded session-local handoff history and isolated result announcements.
- * [Sync] Update `pc/.folder.md` and `pc/docs/realtime-chat.md`; wire changes also update `firmware/protocol.md`.
- */
+
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -253,6 +239,34 @@ fn retire_stop_after_device_reboot(session: &Session, previous_boot: &str, curre
     true
 }
 
+fn retire_stop_after_reconnect_idle(
+    session: &Session,
+    scope: &CaptureTransport,
+    current: &UsbConnectionStatus,
+) -> bool {
+    let Ok(prev_conn_id) = scope.connection.parse::<u64>() else { return false; };
+    let Ok(curr_conn_id) = current.connection_id.parse::<u64>() else { return false; };
+    if prev_conn_id == 0
+        || curr_conn_id <= prev_conn_id
+        || !current.connected
+        || current.board_device_id != session.board_device_id
+        || current.runtime != "esp-p4"
+        || current.boot_id.len() != 16
+        || !current.capabilities.is_object()
+        || scope.usb.is_capture_active()
+        || !session.cancelled.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let Ok(mut status) = session.status.lock() else { return false; };
+    if !status.active || status.state != "stop_unconfirmed" { return false; }
+    status.active = false;
+    status.state = "ended".into();
+    status.device_stop_state = "usb_reconnected_idle_verified".into();
+    status.error.clear();
+    true
+}
+
 fn refresh_device_stop_metadata(session: &Session) {
     if !session.cancelled.load(Ordering::Acquire) { return; }
     if let Some(wifi) = &session.wifi {
@@ -276,8 +290,11 @@ fn refresh_device_stop_metadata(session: &Session) {
         }
     } else if session.status.lock().is_ok_and(|s| s.active && s.state == "stop_unconfirmed") {
         if let Some(scope) = &session.transport {
-            if retire_stop_after_device_reboot(session, &scope.boot, &scope.usb.status()) {
+            let current_usb = scope.usb.status();
+            if retire_stop_after_device_reboot(session, &scope.boot, &current_usb) {
                 diagnostics::record(&session.id, "device_reboot_recovered", json!({"ok": true}));
+            } else if retire_stop_after_reconnect_idle(session, scope, &current_usb) {
+                diagnostics::record(&session.id, "usb_reconnect_idle_recovered", json!({"ok": true}));
             }
         }
     }
@@ -752,6 +769,17 @@ pub fn handle_input_event(app: &AppHandle, payload: &Value) -> bool {
 
 pub fn stop(reason: &str) -> RealtimeChatStatus {
     if let Some(session) = active_session() {
+        if reason == "user" && session.cancelled.load(Ordering::Acquire) {
+            if let Ok(mut status) = session.status.lock() {
+                if status.active && status.state == "stop_unconfirmed" {
+                    status.active = false;
+                    status.state = "ended".into();
+                    status.device_stop_state = "user_dismissed_unconfirmed".into();
+                    status.error.clear();
+                    return status.clone();
+                }
+            }
+        }
         request_stop(&session, reason);
         return session.status.lock().map(|s| s.clone()).unwrap_or_default();
     }
@@ -819,11 +847,27 @@ fn start_with_target(app: &AppHandle, mut input: RealtimeChatStartInput, lan_tar
     }
     let usb = app.state::<UsbSerialManager>().inner().clone();
     let usb_status = usb.status();
-    if lan_target.is_some() && usb_status.connected { return Err("USB 已接管，未启动旧 Wi-Fi 按键请求".into()); }
+    if let Some(ref target) = lan_target {
+        if usb_status.connected
+            && (usb_status.board_device_id.is_empty() || usb_status.board_device_id == target.board_id())
+        {
+            return Err("USB 已接管，未启动旧 Wi-Fi 按键请求".into());
+        }
+    }
     if let Some(previous) = active_session() {
         let stopped_wifi = previous.cancelled.load(Ordering::Acquire)
             && previous.wifi.as_ref().is_some_and(wifi::Link::observe_idle);
-        if !stopped_wifi {
+        let superseded_unconfirmed = previous.cancelled.load(Ordering::Acquire)
+            && previous.status.lock().is_ok_and(|s| s.active && s.state == "stop_unconfirmed")
+            && (!usb_status.connected || usb_status.board_device_id != previous.board_device_id);
+        if superseded_unconfirmed {
+            if let Ok(mut status) = previous.status.lock() {
+                status.active = false;
+                status.state = "ended".into();
+                status.device_stop_state = "superseded_after_disconnect".into();
+                status.error.clear();
+            }
+        } else if !stopped_wifi {
             return Err("已有实时对话，请先结束后再开始".into());
         }
         refresh_device_stop_metadata(&previous);
@@ -1000,6 +1044,7 @@ impl Vad {
         if n == 0 { 0.0 } else { (acc / n as f64).sqrt() as f32 }
     }
 
+    #[cfg(test)]
     fn step(&mut self, frame: &[u8]) -> VadStep {
         self.step_with_hint(frame, None)
     }
@@ -1217,7 +1262,7 @@ impl Player {
 
 /// Dedicated thread: packs PCM into 100 ms `audio/play_chunk` frames and paces them so the board
 /// never holds more than ~1.2 s of audio ahead of real time.
-fn spawn_player(usb: UsbSerialManager, board: String, session: Arc<Session>) -> Player {
+fn spawn_player(usb: UsbSerialManager, _board: String, session: Arc<Session>) -> Player {
     let subtitles = session.wifi.as_ref().map_or_else(
         || usb.status().capabilities.pointer("/features/conversationSubtitles").and_then(Value::as_bool) == Some(true),
         wifi::Link::timed_captions,
@@ -2568,7 +2613,9 @@ pub async fn persona_voice_preview(input: PersonaVoicePreviewInput, preview_id: 
 
 #[tauri::command]
 pub async fn load_voice_chat_settings() -> Result<voice_chat_settings::VoiceChatSettingsStatus, String> {
-    voice_chat_settings::status()
+    tauri::async_runtime::spawn_blocking(voice_chat_settings::status)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -2585,12 +2632,16 @@ pub async fn list_voice_chat_models(input: voice_chat_settings::VoiceChatSetting
 pub async fn save_voice_chat_settings(
     input: voice_chat_settings::VoiceChatSettingsInput,
 ) -> Result<voice_chat_settings::VoiceChatSettingsStatus, String> {
-    voice_chat_settings::save(input)
+    tauri::async_runtime::spawn_blocking(move || voice_chat_settings::save(input))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn clear_voice_chat_secret(which: String, scope: Option<String>) -> Result<voice_chat_settings::VoiceChatSettingsStatus, String> {
-    voice_chat_settings::clear_secret(&which, scope.as_deref())
+    tauri::async_runtime::spawn_blocking(move || voice_chat_settings::clear_secret(&which, scope.as_deref()))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]

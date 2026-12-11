@@ -13,6 +13,8 @@ static int32_t offset_saved = 480, timezone_saved = 345;
 static bool fail_write;
 static struct timeval wall_clock;
 static void (*sync_callback)(struct timeval *);
+static const char *sntp_server;
+static unsigned sntp_inits, sntp_deinits;
 static struct record { char bytes[6144]; size_t length; } stocks, news;
 
 int64_t esp_timer_get_time(void) { return time_ms * 1000; }
@@ -24,9 +26,15 @@ int fixture_gettimeofday(struct timeval *value, void *timezone) {
 void simulate_clock_reset(void);
 int esp_netif_sntp_init(const esp_sntp_config_t *config) {
   sync_callback = config->sync_cb;
+  sntp_server = config->server;
+  ++sntp_inits;
   return ESP_OK;
 }
-void esp_netif_sntp_deinit(void) { sync_callback = NULL; }
+void esp_netif_sntp_deinit(void) {
+  sync_callback = NULL;
+  sntp_server = NULL;
+  ++sntp_deinits;
+}
 int nvs_open(const char *name, int mode, nvs_handle_t *handle) {
   (void)mode;
   *handle = !strcmp(name, "pet_wifi_clock") ? 1 : 2;
@@ -77,9 +85,28 @@ static void test_clock(void) {
   assert(!pet_wifi_clock_read(time_ms, &utc, &offset, &age));
   pet_wifi_clock_note_offset(-300);
   pet_wifi_clock_service(true);
-  assert(sync_callback);
+  assert(sync_callback && sntp_server && !strcmp(sntp_server, "ntp.aliyun.com"));
+  /* Rotate servers every 15s while unsynced. */
+  time_ms += 14999;
+  pet_wifi_clock_service(true);
+  assert(!strcmp(sntp_server, "ntp.aliyun.com"));
+  time_ms += 1;
+  pet_wifi_clock_service(true);
+  assert(sync_callback && sntp_server && !strcmp(sntp_server, "ntp.tencent.com"));
+  time_ms += 15000;
+  pet_wifi_clock_service(true);
+  assert(sync_callback && sntp_server && !strcmp(sntp_server, "cn.pool.ntp.org"));
+  time_ms += 15000;
+  pet_wifi_clock_service(true);
+  assert(sync_callback && sntp_server && !strcmp(sntp_server, "pool.ntp.org"));
   struct timeval synced = {.tv_sec = 1794384000, .tv_usec = 250000};
   sync_callback(&synced);
+  unsigned inits_after_sync = sntp_inits;
+  uint64_t synced_time_ms = time_ms;
+  time_ms += 30000;
+  pet_wifi_clock_service(true);
+  assert(sntp_inits == inits_after_sync); /* Stay on synced server. */
+  time_ms = synced_time_ms;
   pet_wifi_clock_service(false);
   assert(!sync_callback);
   assert(pet_wifi_clock_read(time_ms + 1000, &utc, &offset, &age));
@@ -108,7 +135,7 @@ static void test_clock(void) {
   pet_wifi_clock_service(false);
   assert(!sync_callback);
   pet_wifi_clock_service(true);
-  assert(sync_callback);
+  assert(sync_callback && sntp_server && !strcmp(sntp_server, "ntp.aliyun.com"));
   struct timeval reconnected = {.tv_sec = synced.tv_sec + 300};
   sync_callback(&reconnected);
   assert(pet_wifi_clock_read(time_ms, &utc, &offset, &age));

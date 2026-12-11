@@ -18,7 +18,7 @@
 - 旋律用 [sequence](component-media-events.md#合成音序)；原生 WASM 的短单音可使用 SDK `hachi_tone`。不要求额外安装 Python。
 - 自定义短采样：声明式组件核验 `widgetSamples=p4-samples-v1` 并用 `runtime.samples` 引用 WAV；WASM 核验 `widgetWasmAudio=hachi-audio-v2`，将 HAB 音频库绑定 `hachi_sample(cue)`。按用户描述设计频率、波形、节奏与触发事件，不能只换预设名称。
 - 真实动物叫声、语言或复杂拟音需要实际可用的音频生成能力或可合法使用的素材。程序波形只能做相符的合成音效，不冒称真实录音，不编造下载地址。
-- URL 适合已支持的[设备联网音频](wifi-data.md#组件自定义网络音频)组件：真实设备宣告 `widgetWifiAudio=p4-wifi-audio-v1` 后，用 `media.source=wifi.audio` 与公开 HTTPS MP3/PCM WAV 曲目。保留用户发起播放、缓冲/失败状态、录音与实时对话优先、退出停止。它是媒体播放路径，不能把 URL 填进 `sfx`、`samples` 或 `hachi_sample`，也不能声称已有小游戏可直接把任意 URL 当按键音效。
+- URL 适合已支持的[设备联网音频](wifi-data.md#组件自定义网络音频)组件：真实设备宣告 `widgetWifiAudio=p4-wifi-audio-v1` 后，用 `media.source=wifi.audio` 播放公开 HTTPS MP3/PCM WAV；同时宣告 `widgetWifiAudioHls=p4-wifi-audio-hls-v1` 时，还可使用公开 HTTPS ADTS AAC 与 HTTPS HLS（`.m3u8`，支持 `.aac` 与 MPEG-TS `.ts` 音频分片）。保留用户发起播放、缓冲/失败状态、录音与实时对话优先、退出停止。它是媒体播放路径，不能把 URL 填进 `sfx`、`samples` 或 `hachi_sample`，也不能声称已有小游戏可直接把任意 URL 当按键音效。
 
 URL 不随包内置音频文件，但仍消耗网络、缓存和播放内存，并非完全不占空间。需即时响应或离线可用的交互音效优先本地合成或小采样；远程播放失败时给出真实状态，不阻塞组件主要操作。没有相应宿主时说明限制并选可用路径，不静默改变组件用途。
 

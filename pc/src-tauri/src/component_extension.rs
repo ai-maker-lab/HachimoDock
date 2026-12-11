@@ -476,6 +476,7 @@ mod navigation_tests {
 
 /// The historical quota/maxLocalItems advertisement does not prove mask safety.
 /// Require the explicit repaired-mask contract before installing any deck >16.
+#[allow(dead_code)]
 pub fn require_local_tools_capability(r: &Value, capabilities: &Value) -> Result<(), String> {
     let Some(local) = r.get("local") else { return Ok(()); };
     if capabilities["widgetLocalTools"] != "p4-local-tools-v1" {

@@ -1,9 +1,4 @@
-/*
- * [Input] Persisted/embedded component packages, bounded sprite packs, and runtime input actions.
- * [Output] Bounded component catalog, builtin synchronization, active views, and sprite snapshots.
- * [Pos] Public contract for the ESP32-P4 component runtime.
- * [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
- */
+
 
 #pragma once
 #include "pet_p4_component_metadata.h"
@@ -274,7 +269,7 @@ bool pet_p4_miniapp_render_snapshot(pet_p4_miniapp_render_snapshot_t *out,
   pet_p4_miniapp_sprite_pack_t *images,uint32_t *cached_image_revision);
 bool pet_p4_miniapp_side_snapshot(pet_side_scene_t *scene,pet_side_art_t *art);
 bool pet_p4_miniapp_side_axis(int horizontal);
-void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool pc_connected,bool usb_client_online);
+void pet_p4_miniapp_host_process(uint64_t now_ms,bool visible,bool lan_connected,bool usb_client_online);
 bool pet_p4_miniapp_host_source(const char *source);
 #if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
 #include "pet_p4_private_feed.h"

@@ -1,9 +1,4 @@
-/**
- * [Input] none or a provider config object.
- * [Output] 768/1024px video references, separate 400px vision-analysis input, and 5-second fast video defaults; these are not retried/changed to address image moderation.
- * [Pos] lib node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update run.js, image-processing.js headers.
- */
+
 
 /** Preserve video-reference detail; vision analysis uses a separate smaller copy. */
 export const PIPELINE_MAX_IMAGE_DIMENSION = 768;

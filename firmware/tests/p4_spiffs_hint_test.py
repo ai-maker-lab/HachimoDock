@@ -1,12 +1,13 @@
 """Private cursor hints: real installed SDK on simulated RAM flash, no device."""
 from pathlib import Path
 import configparser
+import os
 import subprocess
 import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
 STUBS=ROOT/'tests/spiffs_hint_stubs'
-SDK=Path.home()/'.platformio/packages/framework-espidf/components/spiffs'
+SDK=Path(os.environ.get('PLATFORMIO_CORE_DIR', Path.home()/'.platformio'))/'packages/framework-espidf/components/spiffs'
 
 @pytest.mark.parametrize('apply',(0,1))
 def test_unmodified_sdk_lookup_cow_rename_delete_remount_and_io_errors(tmp_path,apply):

@@ -44,9 +44,19 @@ impl Supervisor {
             let notice={
                 let Ok(mut s)=this.shared.state.lock() else {break;};
                 if s.policy.closed(){break;}
-                let notice=s.policy.poll(this.now());
+                let now = this.now();
+                let notice=s.policy.poll(now);
                 if notice.is_none(){
-                    let Ok((s,_))=this.shared.changed.wait_timeout(s,Duration::from_millis(500)) else {break;};
+                    let s = match s.policy.next_timeout_ms(now) {
+                        Some(wait_ms) => match this.shared.changed.wait_timeout(s, Duration::from_millis(wait_ms.max(1))) {
+                            Ok((guard, _)) => guard,
+                            Err(_) => break,
+                        },
+                        None => match this.shared.changed.wait(s) {
+                            Ok(guard) => guard,
+                            Err(_) => break,
+                        },
+                    };
                     if s.policy.closed(){break;}
                 }
                 notice

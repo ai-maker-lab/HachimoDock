@@ -30,6 +30,29 @@ static int pet_net_device_provision_target(const char *owner,const char *name,co
   assert(locked && !strcmp(owner,"test-app") && !strcmp(name,"session") && *value);
   assert(!target || !strcmp(target,"https://api.example.org")); writes++; return 79;
 }
+#define PET_VAULT_SLOTS 8
+#define PET_VAULT_BYTES 512
+#define PET_VAULT_MISSING (-2)
+static char fake_vault[PET_VAULT_SLOTS][PET_VAULT_BYTES + 1];
+static int pet_component_vault_read(const char *owner, int slot, void *value, size_t capacity) {
+  assert(locked && owner && *owner && slot >= 0 && slot < PET_VAULT_SLOTS);
+  size_t len = strlen(fake_vault[slot]);
+  if (!len) return PET_VAULT_MISSING;
+  if (len > capacity) return -1;
+  memcpy(value, fake_vault[slot], len);
+  return (int)len;
+}
+static int pet_component_vault_write(const char *owner, int slot, const void *value, size_t size) {
+  assert(locked && owner && *owner && slot >= 0 && slot < PET_VAULT_SLOTS && size <= PET_VAULT_BYTES);
+  memcpy(fake_vault[slot], value, size);
+  fake_vault[slot][size] = '\0';
+  return 0;
+}
+static int pet_component_vault_erase(const char *owner, int slot) {
+  assert(locked && owner && *owner && slot >= 0 && slot < PET_VAULT_SLOTS);
+  fake_vault[slot][0] = '\0';
+  return 0;
+}
 #include "../main/pet_p4_lan_component_network.inc"
 static uint8_t buffer[LAN_NET_MAX+2];
 static size_t frame(unsigned op) {
@@ -39,6 +62,23 @@ static size_t frame(unsigned op) {
   const char data[]="test-app\0session\0https://api.example.org\0SYNTHETIC-SENSITIVE-MARKER";
   memcpy(buffer+LAN_NET_PREFIX,data,sizeof data);
   return LAN_NET_PREFIX+sizeof data;
+}
+static size_t vault_set_frame(const char *owner, uint8_t slot, const char *val) {
+  memset(buffer, 0, sizeof buffer); memcpy(buffer, pet_p4_boot_identity(), 16);
+  buffer[19] = 3; buffer[20] = LAN_NET_VAULT_SET;
+  size_t pos = LAN_NET_PREFIX;
+  size_t olen = strlen(owner) + 1; memcpy(buffer + pos, owner, olen); pos += olen;
+  buffer[pos++] = slot;
+  size_t vlen = strlen(val) + 1; memcpy(buffer + pos, val, vlen); pos += vlen;
+  return pos;
+}
+static size_t vault_get_frame(const char *owner, uint8_t mask) {
+  memset(buffer, 0, sizeof buffer); memcpy(buffer, pet_p4_boot_identity(), 16);
+  buffer[19] = 3; buffer[20] = LAN_NET_VAULT_GET;
+  size_t pos = LAN_NET_PREFIX;
+  size_t olen = strlen(owner) + 1; memcpy(buffer + pos, owner, olen); pos += olen;
+  buffer[pos++] = mask;
+  return pos;
 }
 static void check(size_t n,unsigned gen,bool accepted) {
   size_t len=lan_component_net_request(buffer,n,gen);
@@ -68,5 +108,25 @@ int main(void) {
   }
   bool *block[]={&wired,&ota,&rebooting};
   for(unsigned i=0;i<3;i++){*block[i]=true;check(frame(LAN_NET_SET),generation,false);*block[i]=false;}
+  /* Verify LAN_NET_VAULT_SET / LAN_NET_VAULT_GET / erase and gate rejections. */
+  check(vault_set_frame("xindong-mailbox", 0, "小橘子"), generation, true);
+  check(vault_set_frame("xindong-mailbox", 1, "0,1,2,3,4,5"), generation, true);
+  check(vault_set_frame("xindong-mailbox", 8, "bad"), generation, false);
+  for(unsigned i=0;i<3;i++){*block[i]=true;check(vault_set_frame("xindong-mailbox",0,"nope"),generation,false);*block[i]=false;}
+  size_t vn = lan_component_net_request(buffer, vault_get_frame("xindong-mailbox", 0x03), generation);
+  assert(vn < LAN_VAULT_REPLY && vn == strlen((char*)buffer));
+  cJSON *vr = cJSON_Parse((char*)buffer);
+  assert(vr && cJSON_IsTrue(cJSON_GetObjectItem(vr, "ok")));
+  cJSON *vs = cJSON_GetObjectItem(vr, "slots");
+  assert(vs && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(vs, "0")), "小橘子"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(vs, "1")), "0,1,2,3,4,5"));
+  cJSON_Delete(vr);
+  check(vault_set_frame("xindong-mailbox", 0, ""), generation, true);
+  vn = lan_component_net_request(buffer, vault_get_frame("xindong-mailbox", 0x03), generation);
+  vr = cJSON_Parse((char*)buffer);
+  assert(vr && cJSON_IsTrue(cJSON_GetObjectItem(vr, "ok")));
+  vs = cJSON_GetObjectItem(vr, "slots");
+  assert(vs && !cJSON_GetObjectItem(vs, "0") && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(vs, "1")), "0,1,2,3,4,5"));
+  cJSON_Delete(vr);
   assert(writes==1 && queries==1 && !locked);
 }

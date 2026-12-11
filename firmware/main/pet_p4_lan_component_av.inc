@@ -72,6 +72,17 @@ static cJSON *av_ok(void) {
   return result;
 }
 
+static bool av_reply_idle(const cJSON *reply) {
+  if (!reply) return false;
+  const cJSON *buf=cJSON_GetObjectItemCaseSensitive(reply,"bufferedMs");
+  if (!cJSON_IsNumber(buf) || buf->valuedouble!=0) return false;
+  const char *st=av_string(reply,"state");
+  if (strcmp(st,"idle") && strcmp(st,"ended") && strcmp(st,"interrupted") && strcmp(st,"error"))
+    return false;
+  const cJSON *sid=cJSON_GetObjectItemCaseSensitive(reply,"sessionId");
+  return cJSON_IsString(sid) && (!sid->valuestring[0] || !strcmp(sid->valuestring,av.session));
+}
+
 static cJSON *av_command(cJSON *request,uint32_t gen,uint32_t assoc) {
   const char *source=av_string(request,"source"), *instance=av_string(request,"instance");
   const char *topic=av_string(request,"topic");
@@ -80,6 +91,25 @@ static cJSON *av_command(cJSON *request,uint32_t gen,uint32_t assoc) {
   if (!av.session[0] && av.note && av.retired[0] && gen==av.generation && assoc==av.association &&
       !strcmp(source,av.source) && !strcmp(instance,av.instance) && !strcmp(av.retired,av_string(p,"captureOwner")) &&
       (!strcmp(topic,"notes/stop") || !strcmp(topic,"notes/close"))) return av_ok();
+  /* An in-flight radio chunk/query/stop can arrive right after exiting the
+   * radio view cleared av.session. Return a typed stopped-state proof when the
+   * device music path is genuinely idle so PC retires the lease cleanly. */
+  if (!av.session[0] && !av.note && av.retired[0] && !strncmp(source,"pc.",3) &&
+      gen==av.generation && assoc==av.association &&
+      !strcmp(source,av.source) && !strcmp(instance,av.instance) &&
+      !strcmp(av.retired,av_string(p,"sessionId")) && !pet_p4_audio_music_active() &&
+      (!strcmp(topic,"media/chunk") || !strcmp(topic,"media/query") || !strcmp(topic,"media/stop"))) {
+    cJSON *r=cJSON_CreateObject();
+    if (r) {
+      const bool is_stop=!strcmp(topic,"media/stop");
+      cJSON_AddBoolToObject(r,"ok",is_stop);
+      cJSON_AddStringToObject(r,"sessionId","");
+      cJSON_AddStringToObject(r,"state","idle");
+      cJSON_AddNumberToObject(r,"bufferedMs",0);
+      cJSON_AddStringToObject(r,"message",is_stop?"已停止播放":"音乐会话已结束");
+    }
+    return r;
+  }
   if (!strcmp(topic,"media/poll") && !*source && !*instance) return pet_p4_media_radio_poll(gen,assoc);
   if (!cJSON_IsObject(p) || strlen(source)>=sizeof(av.source) ||
       !*instance || strlen(instance)>=sizeof(av.instance) ||
@@ -105,6 +135,12 @@ static cJSON *av_command(cJSON *request,uint32_t gen,uint32_t assoc) {
   if (!*session || strlen(session)>=sizeof(av.session) ||
       (note ? strncmp(session,PET_NOTE_PREFIX,sizeof(PET_NOTE_PREFIX)-1) : strncmp(session,"music-",6))) return NULL;
   bool begin=!strcmp(topic,"notes/start") || !strcmp(topic,"media/begin");
+  if (begin && !note && av.session[0] && !av.note && av.stopped &&
+      strcmp(av.session,session) && strcmp(av.retired,session)) {
+    strcpy(av.retired,av.session);
+    av.session[0]=0;
+    av.stopped=false;
+  }
   bool matches=av.note==note && av.generation==gen && av.association==assoc &&
     !strcmp(av.session,session) && !strcmp(source,av.source) && !strcmp(instance,av.instance);
   if (begin ? (av.session[0] || !strcmp(av.retired,session)) : !matches) return NULL;
@@ -133,7 +169,18 @@ static cJSON *av_command(cJSON *request,uint32_t gen,uint32_t assoc) {
       av.note=note; av.stopped=false; av.generation=gen; av.association=assoc; av.started=esp_timer_get_time();
     }
     av.touched=esp_timer_get_time();
-    if (!strcmp(topic,"media/stop")) { strcpy(av.retired,av.session); av.session[0]=0; }
+    if (!strcmp(topic,"media/stop")) { strcpy(av.retired,av.session); av.session[0]=0; av.stopped=false; }
+  }
+  if (!note && av.session[0] &&
+      (!strcmp(topic,"media/query") || (!strcmp(topic,"media/chunk") && !av_string(reply,"sessionId")[0])) &&
+      av_reply_idle(reply)) {
+    if (!av_string(reply,"sessionId")[0]) {
+      strcpy(av.retired,av.session);
+      av.session[0]=0;
+      av.stopped=false;
+    } else {
+      av.stopped=true;
+    }
   }
   return reply;
 }

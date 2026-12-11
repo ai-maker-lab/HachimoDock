@@ -2,6 +2,7 @@
 //! firmware/main/pet_p4_text_flow.h) plus the surface.texts / longtext / figure
 //! declarations. The metric model is normative: scalars >= U+2E80 advance one
 //! font size, everything else half a font size rounded up.
+#![allow(dead_code)]
 use serde_json::Value;
 pub const ENGINE: &str = "p4-longtext-v1";
 pub const CAPABILITY: &str = "widgetLongText";

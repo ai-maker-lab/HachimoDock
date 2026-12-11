@@ -32,9 +32,13 @@ body,.app-shell,.app-main,.app-content {
   color:var(--text);
 }
 .app-sidebar {
-  padding:23px 13px 14px!important;
   background:var(--bg-soft)!important;
   border-right: 0;
+}
+@media (min-width: 1081px) {
+  .app-sidebar {
+    padding: 23px 13px 14px;
+  }
 }
 .sidebar-head {
   padding:0 0 17px;
@@ -67,7 +71,7 @@ body,.app-shell,.app-main,.app-content {
 }
 /* The firmware icon and label use the same spacing as the other nav items. */
 .sidebar-firmware-update > svg { flex-shrink: 0; }
-.sidebar-firmware-update .sidebar-nav-label { flex-shrink: 0; }
+.sidebar-firmware-update .sidebar-nav-label { flex: 1 0 auto; min-width: 0; }
 html, body, .app-content, .app-sidebar {
   scrollbar-width: thin;
   scrollbar-color: #bababa transparent;
@@ -154,14 +158,17 @@ button,input,select,textarea {
   display:grid;
   grid-template-columns:1fr auto;
   gap:5px 10px;
-  padding:12px 4px;
+  padding:10px 8px;
   align-items:center;
   min-width:0;
-  border:0;
-  border-bottom: 0;
-  border-radius:0;
+  border:1px solid transparent;
+  border-radius:var(--radius-md);
   background:transparent;
   box-shadow:none;
+}
+.channel-matrix__rows .channel-row[aria-current="true"] {
+  background:var(--accent-soft, rgba(59, 130, 246, 0.08));
+  border-color:var(--accent-border, rgba(59, 130, 246, 0.28));
 }
 .channel-row__channel {
   grid-column:1;
@@ -170,6 +177,9 @@ button,input,select,textarea {
 .channel-row__follow {
   grid-column:2;
   grid-row:1;
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
 }
 .channel-row__follow > :is(button, span) {
   display: inline-flex;
@@ -384,7 +394,7 @@ button,input,select,textarea {
     max-width:400px;
   }
   .app-sidebar {
-    padding:8px!important;
+    padding: 8px;
   }
   .sidebar-head {
     margin-bottom:0;
@@ -618,3 +628,67 @@ dialog.devin-config-dialog {
   border-color:var(--accent-action);
 }
 .companion-hero__switch:disabled { opacity:.55; }
+
+/* Agent 跟随列表：整表保持中性色，只用一个强调色信号——「当前操控目标」前的小圆点。
+   跟随/取消跟随统一为次级按钮；达到 3 个上限时禁用态是淡灰描边而不是褪色的橙色块；
+   「不可用」只是一行弱化文字，不再做成按钮外观。 */
+.app-shell .channel-matrix__rows .channel-row.is-active,
+.app-shell .channel-matrix__rows .channel-row[aria-current="true"] {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+.app-shell .channel-matrix__rows .channel-row.is-current-target {
+  border-color: var(--line-soft);
+  background: var(--surface-muted);
+}
+.app-shell .channel-matrix__rows .channel-row.is-active .channel-row__icon {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+.app-shell .channel-matrix__rows .channel-row.is-current-target .channel-row__icon {
+  background: var(--surface);
+}
+.app-shell .channel-matrix__rows .channel-row.is-active .channel-row__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+}
+.app-shell .channel-matrix__rows .channel-row.is-active .channel-row__status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex-shrink: 0;
+}
+.app-shell .channel-matrix__rows .channel-row.is-current-target .channel-row__status::before {
+  background: var(--accent);
+}
+.app-shell .channel-row__follow > .channel-row__unavailable {
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 12px;
+  font-weight: 500;
+}
+.app-shell .channel-row__follow > .channel-row__follow-button:disabled {
+  opacity: 1;
+  border-color: var(--line-soft);
+  background: transparent;
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+/* Disabled primary actions are neutral: a faded orange block reads as an error or a broken button. */
+.app-shell :is(.btn-primary, .button--primary, .btn--primary):disabled,
+.modal-backdrop :is(.btn-primary, .button--primary):disabled {
+  opacity: 1;
+  border-color: var(--line);
+  background: var(--surface-muted);
+  color: var(--text-faint);
+  box-shadow: none;
+  cursor: not-allowed;
+}

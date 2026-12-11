@@ -1,10 +1,4 @@
-/**
- * [Input] FirmwareUpdateModal.jsx and shared styles source.
- * [Output] Static coverage for native .bin selection, ACK-gated Tauri update,
- *          progress stages, reboot result, and stable modal geometry.
- * [Pos] test node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -36,6 +30,22 @@ test("firmware modal exposes only backend-validated version, partition and image
   assert.match(source, /result\.imageState/);
   assert.match(source, /设备已重连/);
   assert.match(source, /确认有效/);
+});
+
+test("firmware modal asks for an explicit board choice instead of guessing", () => {
+  assert.match(source, /firmware_board_selection_required/);
+  assert.match(source, /setBoardChoiceRequired\(true\)/);
+  assert.match(source, /confirmedBoardModel: boardModel/);
+  assert.match(source, /\["wifi6", "WiFi6"\], \["pico", "Pico"\]/);
+  // No default board: the start button stays disabled until the user picks one.
+  assert.match(source, /\[confirmedBoardModel, setConfirmedBoardModel\] = useState\(""\)/);
+  assert.match(source, /boardChoicePending = !wireless && boardChoiceRequired && !confirmedBoardModel/);
+  assert.match(source, /disabled=\{[^}]*boardChoicePending\}/);
+});
+
+test("firmware modal shows friendly update errors instead of raw codes", () => {
+  assert.match(source, /import \{ firmwareUpdateFailureMessage \} from "..\/lib\/firmware-update-error.js"/);
+  assert.match(source, /setError\(firmwareUpdateFailureMessage\(raw, \{ wireless \}\)\)/);
 });
 
 test("firmware modal describes integrity validation without claiming a signature", () => {

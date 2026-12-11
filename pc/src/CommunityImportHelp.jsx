@@ -1,9 +1,4 @@
-/**
- * [Input] Return callback for the app-level community import help surface.
- * [Output] In-app standalone explanation page for community/Codex pet imports, using user-relative platform paths.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import React from "react";
 import { ArrowLeft, ExternalLink } from "lucide-react";

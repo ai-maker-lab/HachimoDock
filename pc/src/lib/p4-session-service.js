@@ -1,9 +1,4 @@
-/**
- * [Input] Ordered Agent session snapshots/events and the previous device-visible queue.
- * [Output] Agent-isolated P4 routing sessions, stable 60-second terminal cards, and bounded transport payloads.
- * [Pos] Pure P4 Session service shared by the persistent dashboard orchestrator.
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import { isInternalCodexSession } from "../../src-tauri/bridge/packages/agent-session-bus/src/util/codex-session-filter.mjs";
 import {

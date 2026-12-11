@@ -1,14 +1,5 @@
 #!/usr/bin/env node
-/**
- * [Input] Kiro IDE / Kiro CLI V3 command-hook stdin JSON (`hook_event_name`, `session_id`, `cwd`, `tool_name`) plus the trigger name in argv[2].
- * [Output] One best-effort POST to the local HachimiDock bridge `/state` endpoint with `agent_id: "kiro"`.
- * [Pos] Kiro status hook registered in `~/.kiro/hooks/hachimodock-status.json` by hooks/kiro-install.js.
- * [Sync] If the trigger list changes, update KIRO_HOOK_TRIGGERS in hooks/kiro-install.js.
- *
- * Kiro feeds command-hook stdout back into the agent context, and a non-zero
- * exit on `Stop` can start another agent turn. This script therefore never
- * writes to stdout and always exits 0, including when the bridge is offline.
- */
+
 "use strict";
 const fs = require("fs");
 const os = require("os");
@@ -161,7 +152,7 @@ function runWithPayload(payload) {
   const guard = setTimeout(finish, 1500);
   guard.unref?.();
   try {
-    postStateToRunningServer(JSON.stringify(body), { timeoutMs: 150 }, finish);
+    postStateToRunningServer(JSON.stringify(body), { timeoutMs: 750 }, finish);
   } catch {
     finish();
   }

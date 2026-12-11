@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const { findExecutable, compareVersions, _internal } = require("../src/util/binary-resolver");
+const { findExecutable, readVersion, compareVersions, _internal } = require("../src/util/binary-resolver");
 
 function makeFakeBin(dir, name) {
   fs.mkdirSync(dir, { recursive: true });
@@ -172,4 +172,11 @@ test("Windows lookup does not append PATHEXT when binName already has an extensi
     });
     assert.equal(found, exe);
   });
+});
+
+test("version probe terminates an unresponsive executable", async () => {
+  const version = await readVersion(process.execPath, {
+    args: ["-e", "setInterval(() => {}, 1000)"], timeoutMs: 80,
+  });
+  assert.equal(version, null);
 });

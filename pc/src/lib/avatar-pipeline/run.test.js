@@ -1,10 +1,4 @@
-/**
- * [Input] provider config fragments used by the avatar pipeline runner.
- * [Output] Node regression coverage for choosing a valid thinking-model name, custom-generation family filtering,
- *          single-state retries, shared-image submission stopping, partial success and cancellation.
- * [Pos] test node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

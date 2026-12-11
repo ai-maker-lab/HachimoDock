@@ -142,6 +142,7 @@ static void touch_task(void *arg) {
     esp_err_t err = ESP_OK;
     bool pressed = false;
     bool contact_ambiguous = false;
+    bool finger_switched = false;
     int ui_x = decoder.current_x;
     int ui_y = decoder.current_y;
 #if BSP_LCD_PANEL_AUTO
@@ -179,7 +180,7 @@ static void touch_task(void *arg) {
         }
       }
       if (pressed) {
-        contact_ambiguous = pointer.down && track_id != slot;
+        finger_switched = pointer.down && track_id != slot;
         track_id = slot;
         last_contact_ms = monotonic_ms();
         if (nv3049) {
@@ -200,7 +201,7 @@ static void touch_task(void *arg) {
         contact_ambiguous = frame.count > 1;
         pressed = frame.count == 1;
         if (pressed) {
-          contact_ambiguous = pointer.down && track_id != frame.track_id;
+          finger_switched = pointer.down && track_id != frame.track_id;
           track_id = frame.track_id;
           if (g_cst826) pet_p4_touch_cst826_to_ui(frame.x, frame.y, &ui_x, &ui_y);
           else pet_p4_touch_panel_to_ui(frame.x, frame.y, &ui_x, &ui_y);
@@ -214,7 +215,7 @@ static void touch_task(void *arg) {
       contact_ambiguous = point_count > 1;
       if (err == ESP_OK && point_count == 1) {
         pressed = true;
-        contact_ambiguous = pointer.down && track_id != points[0].track_id;
+        finger_switched = pointer.down && track_id != points[0].track_id;
         track_id = points[0].track_id;
         pet_p4_touch_panel_to_ui((int) points[0].x, (int) points[0].y, &ui_x, &ui_y);
         atomic_store(&g_panel_x, points[0].x); atomic_store(&g_panel_y, points[0].y);
@@ -243,8 +244,17 @@ static void touch_task(void *arg) {
       atomic_fetch_add(&g_contacts, 1);
       atomic_store(&g_ui_x, ui_x); atomic_store(&g_ui_y, ui_y);
     }
-    touch_sample_t sample = {0};
     uint64_t now = monotonic_ms();
+    if (finger_switched && !contact_ambiguous) {
+      /* Rapid single-finger replacement (e.g. alternating piano keys within one
+       * poll period): cancel the previous stroke cleanly, then start the new
+       * contact immediately instead of swallowing the fresh press. */
+      touch_sample_t cancel_sample = {0};
+      cancel_sample.has_pointer = pet_p4_pointer_update(&pointer, false, false, ui_x, ui_y, now, &cancel_sample.pointer);
+      pet_p4_touch_decoder_init(&decoder, PET_P4_TOUCH_SWIPE_THRESHOLD, PET_P4_TOUCH_LONG_PRESS_MS);
+      queue_sample(&cancel_sample, &decoder, &pointer);
+    }
+    touch_sample_t sample = {0};
     sample.has_pointer = pet_p4_pointer_update(&pointer, !contact_ambiguous, pressed, ui_x, ui_y, now, &sample.pointer);
     if (contact_ambiguous) {
       pet_p4_touch_decoder_init(&decoder, PET_P4_TOUCH_SWIPE_THRESHOLD, PET_P4_TOUCH_LONG_PRESS_MS);
@@ -815,14 +825,24 @@ void pet_p4_touch_process(
       if (sample.pointer.kind == PET_P4_POINTER_DOWN) g_app_stroke = application;
       captured = g_test_stroke;
       if(g_component_stroke) {
-        if(!component || monotonic_ms()-sample.pointer.ts_ms>150)sample.pointer.kind=PET_P4_POINTER_CANCEL;
+        uint64_t age = monotonic_ms() - sample.pointer.ts_ms;
+        if(!component || age > 150) {
+          if (component && age > 150) atomic_fetch_add(&g_stale_events, 1);
+          sample.pointer.kind = PET_P4_POINTER_CANCEL;
+        }
         pet_p4_miniapp_pointer(&sample.pointer);
         captured=true;
       }
       if(g_app_stroke) {
         pet_p4_pointer_event_t event=sample.pointer;
-        if(!application || monotonic_ms()-event.ts_ms>150)event.kind=PET_P4_POINTER_CANCEL;
+        uint64_t age = monotonic_ms() - event.ts_ms;
+        if(!application || age > 400) {
+          if (application && age > 400) atomic_fetch_add(&g_stale_events, 1);
+          event.kind = PET_P4_POINTER_CANCEL;
+        }
         pet_p4_miniapp_pointer(&event);
+        if (event.kind == PET_P4_POINTER_UP || event.kind == PET_P4_POINTER_CANCEL)
+          g_app_stroke = false;
         captured=true;
       }
       if (g_test_stroke && test) {

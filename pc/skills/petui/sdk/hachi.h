@@ -108,8 +108,10 @@ typedef struct {
 
 /* Textures are 16×16 indices into 16 RGBA8888 colors. Map cells are 0 (empty)
  * or a one-based opaque texture. Billboard index zero is transparent.
- * Scene geometry and camera parameters use Q8. Pass HACHI_WIDTH and HACHI_HEIGHT for native rendering.
- * Submit HUD and text afterward. */
+ * Scene geometry and camera parameters use Q8. Prefer HACHI_WIDTH x HACHI_HEIGHT
+ * (640x480) for native rendering; 320x240, 240x180, and 160x120 are also supported
+ * (nearest-neighbor upscaled to 640x480) for frame-budgeted or legacy 3D scenes.
+ * Submit native 640x480 HUD and text afterward. */
 HACHI_IMPORT(scene_draw) int hachi_scene_draw(const hachi_scene_t *scene,
                                               unsigned render_width, unsigned render_height);
 /* Text, graphics, and input all use native 640x480 screen pixels. */
@@ -196,6 +198,33 @@ HACHI_IMPORT(media_cmd) void hachi_media_cmd(int command);
 HACHI_EXPORT(hachi_init) void hachi_init(void);
 HACHI_EXPORT(hachi_event) void hachi_event(int type, int a, int b);
 HACHI_EXPORT(hachi_frame) void hachi_frame(int elapsed_ms);
+
+#if defined(__wasm__) && !defined(HACHI_NO_FREESTANDING_MEM) && !defined(__cplusplus)
+__attribute__((weak, visibility("hidden"))) void *memcpy(void *dst, const void *src, __SIZE_TYPE__ n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+__attribute__((weak, visibility("hidden"))) void *memset(void *dst, int c, __SIZE_TYPE__ n) {
+    unsigned char *d = (unsigned char *)dst;
+    unsigned char v = (unsigned char)c;
+    while (n--) *d++ = v;
+    return dst;
+}
+__attribute__((weak, visibility("hidden"))) void *memmove(void *dst, const void *src, __SIZE_TYPE__ n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (d < s || d >= s + n) {
+        while (n--) *d++ = *s++;
+    } else {
+        d += n;
+        s += n;
+        while (n--) *--d = *--s;
+    }
+    return dst;
+}
+#endif
 
 #ifdef __cplusplus
 }

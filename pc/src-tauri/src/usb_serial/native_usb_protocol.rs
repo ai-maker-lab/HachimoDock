@@ -1,9 +1,4 @@
-/*
- * [Input] Native USB frame bytes and nonce-bound ESP32-P4 identity responses.
- * [Output] Bounded frame codec plus exact boardDeviceId candidate selection.
- * [Pos] Pure native USB protocol boundary beneath usb_serial.rs.
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 use super::validate_expected_board_device_id;
 

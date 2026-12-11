@@ -473,7 +473,7 @@ enum Fault {
 mod tests {
     use super::super::{
         reconcile_only, submit_once, AccessKind, Admission, AdmissionResult, Connector, Decision,
-        Rejection, Resolution, Submission,
+        Resolution, Submission,
     };
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};

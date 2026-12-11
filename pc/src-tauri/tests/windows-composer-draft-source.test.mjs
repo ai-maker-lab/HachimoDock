@@ -53,3 +53,35 @@ test('Windows bridge never resolves the nonexistent managed LegacyIAccessiblePat
   assert.ok(lookup.includes('[WorkBuddyUiaElement]'));
   assert.ok(lookup.includes('AutomationPattern]::LookupById($id)'));
 });
+
+test('Windows voice append propagates readback failures and handles DoubaoWork window, UIA -25 wakeup, and icon send',()=>{
+  const append=between('function Append-ComposerVoiceText(', 'function Test-AllowedComposerValue(');
+  // Readback verification must run outside the SendInput catch block so real readback failures are not masked as partial sends.
+  assert.ok(append.indexOf('Native append may be partial') < append.indexOf('Read-NativeVoiceOwnedDraft $state'));
+
+  const readDraft=between('function Read-NativeVoiceOwnedDraft(', 'function Assert-NativeVoiceOwnedDraft(');
+  assert.ok(readDraft.includes('[int]$budgetMs = 1400'));
+  assert.ok(readDraft.includes("[\\u200B\\u200C\\u200D\\uFEFF\\r\\n \\t]+$'"));
+  assert.ok(!readDraft.includes('.TrimEnd("`n", " ", "`t")'), 'multi-string TrimEnd throws MethodException in Windows PowerShell 5.1');
+
+  const requestAcc=between('public static int RequestClientAccessibility(', 'public static IntPtr[] FindChildWindowsByClass(');
+  assert.ok(requestAcc.includes('new IntPtr(1)'));
+  assert.ok(requestAcc.includes('new IntPtr(-25)'));
+
+  const findBest=between('public static IntPtr FindBestAgentWindow(', 'public static int GetWindowProcessId(');
+  assert.ok(findBest.includes('IsIconic(hWnd)'));
+  assert.ok(findBest.includes('Chrome_WidgetWin'));
+
+  const wbTarget=between('function Get-WorkBuddyTarget(', 'function Get-CurrentVisibleTarget(');
+  assert.ok(wbTarget.includes('FindBestAgentWindow'));
+  assert.ok(wbTarget.includes("($agent -ne 'doubao-work' -and [IntPtr]$process.MainWindowHandle -ne $handle)"));
+
+  const sendBtn=between('function Invoke-SendButton(', '$state = $null');
+  assert.ok(sendBtn.includes("FindByAutomationId([IntPtr]$state.WindowHandle, 'flow-end-msg-send'"));
+  assert.ok(sendBtn.includes("$autoId -ceq 'flow-end-msg-send'"));
+
+  const waitClear=between('function Wait-NativeVoiceSubmitClear(', 'function Invoke-SendButton(');
+  assert.ok(waitClear.includes("FindByAutomationId([IntPtr]$state.RootHandle, 'flow-end-msg-send'"));
+  assert.ok(waitClear.includes("elseif ($state.Agent -eq 'doubao-work' -and $buttons.Count -eq 0)"));
+  assert.ok(waitClear.includes('if ($buttons.Count -eq 1) {'));
+});

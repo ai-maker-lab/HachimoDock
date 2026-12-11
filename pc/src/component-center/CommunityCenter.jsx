@@ -1,6 +1,4 @@
-/** [Input] Formal local library, real device inventory and existing configuration actions.
- * [Output] Community discovery, local/favorite/creator tabs, moderated publication and verified download.
- * [Sync] Update component-center/.folder.md and server API tests for behavior changes. */
+
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useExitProtection } from "../lib/exit-protection.js";
@@ -39,7 +37,15 @@ import {
   readFavorites,
   updateFavorites,
   versionState,
+  canUnlistPublication,
+  isAuthorUnlistedPublication,
+  isAdminUnlistedPublication,
   publicationStatus,
+  publicationStatusTone,
+  publicationDisplayVersion,
+  publicationSubtitle,
+  publicationReviewFeedback,
+  unlistConfirmDescription,
   publicationCandidates,
   publicationReceiptError,
   readableBytes,
@@ -482,7 +488,7 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
         {publishBlocker && !prepareError && provenance.data && <p role="status">{!path && !localItems.length ? "还没有可发布的本地作品。请先在组件中心创建或导入自己的组件。" : publishBlocker}</p>}
         <footer>
           <small>
-            需要下架或删除社区作品，请联系开发者。更新不会自动覆盖用户设备。
+            上架后可在「我的创作」随时自行下架；更新或下架不会影响其他用户已下载的本地副本。
           </small>
           <Button
             type="submit"
@@ -522,7 +528,12 @@ export default function CommunityCenter({
   const [revision, setRevision] = useState(0),
     [detail, setDetail] = useState(""),
     [publish, setPublish] = useState(null),
-    [notice, setNotice] = useState("");
+    [notice, setNotice] = useState(""),
+    [unlistTarget, setUnlistTarget] = useState(null),
+    [unlistingId, setUnlistingId] = useState(""),
+    [unlistError, setUnlistError] = useState("");
+  const unlistingRef = useRef(false);
+  useExitProtection(unlistingId ? "正在下架社区作品，请勿离开" : "");
   const provenance = useResource(() => request("local"), [revision], []);
   const [createdOffset, setCreatedOffset] = useState(0);
   const created = useResource(
@@ -531,6 +542,30 @@ export default function CommunityCenter({
     [tab, createdOffset],
   );
   const changed = useCallback(() => setRevision((v) => v + 1), []);
+  async function confirmUnlist() {
+    const target = unlistTarget;
+    if (!target || unlistingRef.current || !canUnlistPublication(target)) return;
+    unlistingRef.current = true;
+    setUnlistingId(target.id);
+    setUnlistError("");
+    try {
+      const result = await request("unlist", { id: target.id });
+      setUnlistTarget(null);
+      setNotice(
+        result?.cancelledPending
+          ? `「${target.name}」已从社区下架，待审核更新已一并取消。如需重新上架，可提交更高版本重新审核。`
+          : `「${target.name}」已从社区下架。如需重新上架，可提交更高版本重新审核。`,
+      );
+      changed();
+    } catch (error) {
+      const text = errorText(error);
+      setUnlistError(text);
+      if (text.includes("已下架")) changed();
+    } finally {
+      unlistingRef.current = false;
+      setUnlistingId("");
+    }
+  }
   const refreshClock = useRef(null);
   if(!refreshClock.current)refreshClock.current=refreshGate();
   useEffect(()=>{
@@ -617,35 +652,58 @@ export default function CommunityCenter({
                 const local = publicationItems.find(
                   (item) => item.id === work.id && item.libraryPath,
                 );
+                const canUnlist = canUnlistPublication(work);
+                const authorUnlisted = isAuthorUnlistedPublication(work);
+                const adminUnlisted = isAdminUnlistedPublication(work);
+                const feedback = publicationReviewFeedback(work);
                 return (
                   <article key={work.id}>
                     <div>
                       <h3>
                         {work.name}
                         <span
-                          className={`community-status community-status--${work.status}`}
+                          className={`community-status community-status--${publicationStatusTone(work)}`}
                         >
                           {publicationStatus(work)}
                         </span>
                       </h3>
                       <p>
-                        {work.version} ·{" "}
-                        {work.published && work.status !== "approved"
-                          ? `公开版本仍为 ${work.published.version}`
-                          : work.summary}
+                        {publicationDisplayVersion(work)} · {publicationSubtitle(work)}
                       </p>
-                      {work.reviewReason && (
+                      {feedback && (
                         <p className="community-fine">
-                          审核反馈：{work.reviewReason}
+                          审核反馈：{feedback}
                         </p>
                       )}
                     </div>
-                    <Button
-                      disabled={!local || work.status === "pending"}
-                      onClick={() => setPublish({ path: local?.libraryPath })}
-                    >
-                      {work.status === "pending" ? "等待审核" : "提交更新"}
-                    </Button>
+                    <div className="community-creation-actions">
+                      {canUnlist && (
+                        <Button
+                          variant="danger"
+                          disabled={Boolean(unlistingId)}
+                          loading={unlistingId === work.id}
+                          loadingLabel="下架中…"
+                          onClick={() => {
+                            setUnlistError("");
+                            setUnlistTarget(work);
+                          }}
+                        >
+                          下架
+                        </Button>
+                      )}
+                      <Button
+                        disabled={!local || work.status === "pending" || adminUnlisted || Boolean(unlistingId)}
+                        onClick={() => setPublish({ path: local?.libraryPath })}
+                      >
+                        {work.status === "pending"
+                          ? "等待审核"
+                          : adminUnlisted
+                            ? "已下架"
+                            : authorUnlisted
+                              ? "提交新版本"
+                              : "提交更新"}
+                      </Button>
+                    </div>
                   </article>
                 );
               })}
@@ -681,7 +739,7 @@ export default function CommunityCenter({
             )}
           </Notice>
           <p className="community-fine">
-            作品所有权由本机安全凭据识别，改显示名不会转移所有权。不提供权限导入导出；换机、凭据丢失或申请下架请联系开发者。
+            作品所有权由本机安全凭据识别，改显示名不会转移所有权。不提供权限导入导出；自行下架的作品可提交更高版本重新审核上架，换机或凭据丢失请联系开发者。
           </p>
           <Button
             variant="ghost"
@@ -697,6 +755,24 @@ export default function CommunityCenter({
             刷新审核状态
           </Button>
         </section>
+      )}
+      {unlistTarget && (
+        <WorkflowConfirm
+          title={`下架「${unlistTarget.name}」？`}
+          description={unlistConfirmDescription(unlistTarget)}
+          confirmLabel="确认下架"
+          cancelLabel="取消"
+          busy={Boolean(unlistingId)}
+          busyLabel="正在下架…"
+          error={unlistError}
+          onCancel={() => {
+            if (!unlistingRef.current) {
+              setUnlistTarget(null);
+              setUnlistError("");
+            }
+          }}
+          onConfirm={confirmUnlist}
+        />
       )}
       {publish && (
         <Publish

@@ -1,9 +1,4 @@
-/**
- * [Input] A locally bundled macOS Hachimodock.app, optionally supplied as a positional argument, plus optional --verify-only.
- * [Output] A fixed Developer ID signed app with certificate-bound default DR and verified receipts.
- * [Pos] Local macOS signing only; no notarization, timestamp service or ad-hoc fallback.
- * [Sync] If this file changes, update `scripts/.folder.md`.
- */
+
 
 import { existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";

@@ -1,6 +1,7 @@
 #include "pet_p4_lan.h"
 #include "pet_p4_private_feed.h"
 #include "pet_component_network_device.h"
+#include "pet_component_vault.h"
 
 #if PET_P4_SYSTEM_WIFI
 // Network control only: keep the renderer and interpreter optimization unchanged.
@@ -381,6 +382,15 @@ static bool send_sealed_response(int fd, mbedtls_gcm_context *gcm, const uint8_t
   return sealed && socket_io(fd, cipher, 2 + length + LAN_TAG_SIZE, true, deadline);
 }
 
+static void lan_touch_client_seen(uint32_t request_generation) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (request_generation == generation && volume_available() &&
+      atomic_load(&control_trusted) && !atomic_load(&usb_client_active)) {
+    client_seen_ms = clock_ms();
+  }
+  xSemaphoreGive(lock);
+}
+
 #include "pet_p4_lan_ota.inc"
 #include "pet_p4_lan_voice.inc"
 #include "pet_p4_lan_realtime.inc"
@@ -471,6 +481,8 @@ static bool send_component_capabilities(int fd, mbedtls_gcm_context *gcm, const 
     cJSON_AddStringToObject(caps, "widgetComponentAv", "paired-component-av-v1");
     if (full) cJSON_AddStringToObject(caps, "widgetLanCommitReason", "commit-reason-v1");
     if (full) cJSON_AddStringToObject(caps, "widgetMaintenance", "paired-component-maintenance-v1");
+    cJSON_AddStringToObject(caps, "bubbleOpacity", "p4-bubble-opacity-v1");
+    cJSON_AddNumberToObject(caps, "bubbleOpacityValue", pet_p4_bubble_opacity_get());
 #if PET_COMPONENT_NETWORK_ENABLED
     cJSON_AddStringToObject(caps, "widgetComponentNetworkControl", "paired-network-control-v1");
 #endif
@@ -575,7 +587,14 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
     ok = request_generation == generation && !atomic_load(&forget_pending) && pet_device_wifi_online();
     if (!ok) atomic_fetch_add(&session_changed, 1);
     const bool usb_active = atomic_load(&usb_client_active);
-    if (ok && !usb_active && (mode == 0 || mode == 2)) client_seen_ms = clock_ms();
+    const bool active_control_mode = mode == LAN_COMPONENT_AV_MODE || mode == LAN_MAINTENANCE_MODE ||
+      mode == LAN_RUNTIME_EVENTS_MODE || mode == LAN_BUNDLE_MODE || mode == LAN_OTA_MODE ||
+      mode == LAN_VOICE_MODE || mode == PET_LAN_CONTROL_COMPONENT || mode == PET_LAN_CONTROL_REBOOT ||
+      mode == PET_LAN_CONTROL_KEYBOARD || mode == PET_LAN_CONTROL_PANEL ||
+      mode == PET_LAN_CONTROL_APPEARANCE || mode == PET_LAN_CONTROL_WIDGET_DATA ||
+      mode == PET_LAN_CONTROL_APP_HOST;
+    if (ok && !usb_active && (mode == 0 || mode == 2 || (atomic_load(&control_trusted) && active_control_mode)))
+      client_seen_ms = clock_ms();
     if (ok && mode == 2) {
       cJSON_Delete(mailbox.root);
       update.received = clock_ms();
@@ -781,7 +800,7 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
   } else if (ok && mode == PET_LAN_CONTROL_PANEL) {
     const unsigned action = plain[16];
     cJSON *request = NULL, *reply = NULL;
-    if ((action == PET_LAN_PANEL_WRITE_INPUT || action == PET_LAN_PANEL_REMOVE_COMPONENT || action == PET_LAN_PANEL_TEXT_PIXELS || action == PET_LAN_PANEL_BUBBLE_FONT || (action == PET_LAN_PANEL_TEST_MESSAGE && size <= 273)) && size > 17 &&
+    if ((action == PET_LAN_PANEL_WRITE_INPUT || action == PET_LAN_PANEL_REMOVE_COMPONENT || action == PET_LAN_PANEL_TEXT_PIXELS || action == PET_LAN_PANEL_BUBBLE_FONT || (action == PET_LAN_PANEL_TEST_MESSAGE && size <= 273) || (action == PET_LAN_PANEL_BUBBLE_OPACITY && size <= 64)) && size > 17 &&
         pet_json_source_text_limit_bytes(plain + 17, size - 17, 4)) {
       plain[size] = 0;
       request = cJSON_ParseWithLengthOpts((const char *)plain + 17, size - 17 + 1, NULL, true);
@@ -789,6 +808,7 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
     const bool valid = action == PET_LAN_PANEL_WRITE_INPUT ? lan_panel_valid_input(request)
       : action == PET_LAN_PANEL_REMOVE_COMPONENT ? lan_panel_remove_valid(request)
       : action == PET_LAN_PANEL_TEST_MESSAGE ? size <= 273 && cJSON_IsObject(request)
+      : action == PET_LAN_PANEL_BUBBLE_OPACITY ? size <= 64 && cJSON_IsObject(request) && cJSON_GetArraySize(request) <= 1
       : action == PET_LAN_PANEL_BUBBLE_FONT ? size <= 4608 && cJSON_IsObject(request)
       : action == PET_LAN_PANEL_TEXT_PIXELS ? size <= 1553 && lan_bubble_valid(request)
       : size == 17 && action >= PET_LAN_PANEL_READ_INPUT && action <= PET_LAN_PANEL_DISABLE_MICROPHONE;
@@ -848,7 +868,7 @@ static int listener_for(uint32_t ip) {
   const int reuse = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
   if (bind(fd, (struct sockaddr *)&local, sizeof(local)) ||
-      listen(fd, 4) || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+      listen(fd, 8) || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
     close(fd);
     return -1;
   }
@@ -878,9 +898,7 @@ static void lan_worker(void *unused) {
 
   uint32_t bound_ip = 0;
   int listener = -1;
-  int discovery=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
-  if(discovery>=0){struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(29462),.sin_addr.s_addr=htonl(INADDR_ANY)};
-    if(bind(discovery,(struct sockaddr *)&a,sizeof(a)) || fcntl(discovery,F_SETFL,O_NONBLOCK)<0){close(discovery);discovery=-1;}}
+  int discovery = -1;
   // Match the USB board identity: ESP32-P4 uses a hosted Wi-Fi coprocessor.
   uint8_t mac[6]={0};const bool identity_ok=esp_read_mac(mac,ESP_MAC_BASE)==ESP_OK;
   for (;;) {
@@ -922,34 +940,84 @@ static void lan_worker(void *unused) {
       bound_ip = listen_ip;
       listener = bound_ip ? listener_for(bound_ip) : -1;
     }
-
-    if(discovery>=0 && info.ip.addr && identity_ok){
-      char query[80];struct sockaddr_in from;socklen_t n=sizeof(from);
-      int got=recvfrom(discovery,query,sizeof(query)-1,0,(struct sockaddr *)&from,&n);
-      if(got>0 && info.netmask.addr && ((from.sin_addr.s_addr^info.ip.addr)&info.netmask.addr)==0){
-        query[got]=0;const char *discovery_nonce=pet_p4_lan_discovery_nonce(query,(size_t)got);
-        if(discovery_nonce){char answer[256];int len=snprintf(answer,sizeof(answer),"{\"protocol\":2,\"pairing\":\"auto-unpaired-v1\",\"nonce\":\"%s\",\"id\":\"p4-%02x%02x%02x%02x%02x%02x\",\"ready\":%s,\"paired\":%s}",discovery_nonce,mac[0],mac[1],mac[2],mac[3],mac[4],mac[5],discovery_ready?"true":"false",discovery_paired?"true":"false");
-          if(len>0 && len<(int)sizeof(answer))sendto(discovery,answer,len,0,(struct sockaddr *)&from,n);}
+    if (discovery < 0 && info.ip.addr && identity_ok) {
+      int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      if (fd >= 0) {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(29462),
+                                .sin_addr.s_addr = htonl(INADDR_ANY)};
+        const int reuse = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        if (bind(fd, (struct sockaddr *)&a, sizeof(a)) || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) close(fd);
+        else discovery = fd;
       }
     }
+
+    const bool watch_discovery = discovery >= 0 && info.ip.addr && identity_ok;
+    fd_set readable;
+    FD_ZERO(&readable);
+    int max_fd = -1;
     if (listener >= 0) {
-      struct sockaddr_in peer;
-      socklen_t size = sizeof(peer);
-      const int fd = accept(listener, (struct sockaddr *)&peer, &size);
-      if (fd >= 0) {
+      FD_SET(listener, &readable);
+      if (listener > max_fd) max_fd = listener;
+    }
+    if (watch_discovery) {
+      FD_SET(discovery, &readable);
+      if (discovery > max_fd) max_fd = discovery;
+    }
+    if (max_fd < 0) {
+      vTaskDelay(pdMS_TO_TICKS(80));
+      continue;
+    }
+    struct timeval timeout = {0, 80000};
+    const int ready = select(max_fd + 1, &readable, NULL, NULL, &timeout);
+    if (ready < 0) {
+      if (errno != EINTR) vTaskDelay(pdMS_TO_TICKS(80));
+      continue;
+    }
+    if (ready == 0) continue;
+
+    if (watch_discovery && FD_ISSET(discovery, &readable)) {
+      for (unsigned udp = 0; udp < 4; ++udp) {
+        char query[80];
+        struct sockaddr_in from;
+        socklen_t n = sizeof(from);
+        int got = recvfrom(discovery, query, sizeof(query) - 1, 0, (struct sockaddr *)&from, &n);
+        if (got <= 0) break;
+        if (info.netmask.addr && ((from.sin_addr.s_addr ^ info.ip.addr) & info.netmask.addr) == 0) {
+          query[got] = 0;
+          const char *discovery_nonce = pet_p4_lan_discovery_nonce(query, (size_t)got);
+          if (discovery_nonce) {
+            char answer[256];
+            int len = snprintf(answer, sizeof(answer), "{\"protocol\":2,\"pairing\":\"auto-unpaired-v1\",\"nonce\":\"%s\",\"id\":\"p4-%02x%02x%02x%02x%02x%02x\",\"ready\":%s,\"paired\":%s}",
+              discovery_nonce, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+              discovery_ready ? "true" : "false", discovery_paired ? "true" : "false");
+            if (len > 0 && len < (int)sizeof(answer))
+              sendto(discovery, answer, len, 0, (struct sockaddr *)&from, n);
+          }
+        }
+      }
+    }
+    if (listener >= 0 && FD_ISSET(listener, &readable)) {
+      unsigned handled = 0;
+      while (handled < 4 && !atomic_load(&forget_pending) && pet_device_wifi_online()) {
+        struct sockaddr_in peer;
+        socklen_t size = sizeof(peer);
+        const int fd = accept(listener, (struct sockaddr *)&peer, &size);
+        if (fd < 0) break;
         bool handed_off = false;
         if (info.netmask.addr && ((peer.sin_addr.s_addr ^ bound_ip) & info.netmask.addr) == 0 &&
             fcntl(fd, F_SETFL, O_NONBLOCK) == 0)
           handle_peer(fd, buffers, buffers + LAN_MAX_BODY + LAN_TAG_SIZE, &handed_off);
         if (!handed_off) close(fd);
+        ++handled;
       }
+      if (handled >= 4) vTaskDelay(1);
     }
-    vTaskDelay(pdMS_TO_TICKS(80));
   }
 }
 
 void pet_p4_lan_start(void) {
-  if (worker || !pet_p4_is_wifi6_hardware() || !pet_device_wifi_online()) return;
+  if (worker || !pet_p4_is_wifi6_hardware()) return;
   if (!lock) lock = xSemaphoreCreateMutex();
   if (lock) xTaskCreate(lan_worker, "pet_agent_lan", 6144, NULL, tskIDLE_PRIORITY + 1, &worker);
 }
@@ -963,12 +1031,18 @@ void pet_p4_lan_process(pet_p4_runtime_state_t *state, uint64_t now_ms) {
   const bool usb = pet_p4_state_usb_client_connected(state, now_ms);
   if (usb) pet_p4_lan_usb_active(); else atomic_store(&usb_client_active,false);
   if (usb || state->approval_active) pet_p4_lan_voice_cancel();
+  if (state->session_voice_lan_button && !lan_voice_held()) {
+    state->session_voice_lan_button = 0;
+    state->session_voice_active = false;
+    state->last_update_ms += 1;
+  }
   if (!lock || xSemaphoreTake(lock, 0) != pdTRUE) return;
   const lan_update_t update = mailbox;
   mailbox.root = NULL;
   const uint32_t current_generation = generation;
   const bool enabled = paired && !atomic_load(&forget_pending);
   const bool online = pet_device_wifi_online();
+  if (!enabled || !online || !atomic_load(&control_trusted)) pet_p4_lan_voice_cancel();
   if (app_channel.token && (usb || !enabled || !online || !atomic_load(&control_trusted) ||
       now_ms >= app_channel.until || generation != app_channel.pairing)) app_retire();
   rtc_hud_process(state, now_ms, enabled && online && !usb && atomic_load(&control_trusted), current_generation);
@@ -982,6 +1056,12 @@ void pet_p4_lan_process(pet_p4_runtime_state_t *state, uint64_t now_ms) {
       || now_ms - last_pixel_manifest >= LAN_LEASE_MS || !atomic_load(&control_trusted))
     pet_bubble_pixels_retire_route(PET_BUBBLE_LAN_ROUTE);
   xSemaphoreGive(lock);
+
+  if (state->session_voice_lan_button && !lan_voice_held()) {
+    state->session_voice_lan_button = 0;
+    state->session_voice_active = false;
+    state->last_update_ms += 1;
+  }
 
   if (state->lan_client_connected != client_connected) {
     state->lan_client_connected = client_connected;

@@ -1,11 +1,4 @@
-/**
- * [Input] Read BoardButtonPanel.jsx source.
- * [Output] Static coverage for the image-first hardware workspace, all-visible
- *          ten-gesture P4 groups, physical order, shared voice/prompt switches,
- *          bounded prompts, PTT state, and USB apply wiring.
- * [Pos] test node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -1,9 +1,5 @@
 "use strict";
-/*
- * [Input] Authenticated live DSH snapshots, never transcripts or approval SSE.
- * [Output] Bounded, sanitized per-session transitions and active-only heartbeats.
- * [Pos] DSH follow lifecycle. ACL/network polling lives off the hook event loop.
- */
+
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
 const SOURCE = "deepseek-harness";
 const labels = { working: "正在思考", thinking: "正在思考", tool_running: "正在执行工具",

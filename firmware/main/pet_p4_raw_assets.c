@@ -1,9 +1,4 @@
-/*
- * [Input] P4 MJPEG/H.264 transaction chunks plus the `appearance` data partition.
- * [Output] Sequential raw-flash writes and a commit-last 4KiB lookup header for slot 1.
- * [Pos] High-throughput appearance storage backend for ESP32-P4.
- * [Sync] If this file changes, update protocol.md and firmware/.folder.md.
- */
+
 
 #include "pet_p4_raw_assets.h"
 

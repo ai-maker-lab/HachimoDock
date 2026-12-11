@@ -1,15 +1,4 @@
-/**
- * [Input] pipeline output or direct uploaded video bytes plus per-family manifest metadata.
- * [Output] cached local filesystem persistence, synchronous cached list reads, direct uploaded-video appearances,
- *          built-in appearance fallback/override merging, immediate P4-ready preparation after media mutations,
- *          source-preview/audio cue asset URLs, blob URL readers, and the per-appearance 人设与声音 document
- *          (`persona-voice.json`, normalized onto every record as `personaVoice`; new appearances are
- *          marked "persona setup pending" until saved). Successful saves refresh device-context
- *          consumers immediately and queue the saved persona/voice for an active conversation.
- *          Saved community profiles supply the local title and introduction. New documents omit volume; realtime volume is persisted globally by the native layer.
- * [Pos] lib node in pc/src/lib
- * [Sync] If this file changes, update this header and any UI components that consume the appearance manifest shape.
- */
+
 
 import {saveGlobalAudioCue,removeGlobalAudioCue} from "./global-audio-cues.js";
 import {
@@ -393,19 +382,28 @@ async function readAppearanceRecords() {
     await ensureRoot();
     const entries = await readDir(ROOT_DIR, { baseDir: BaseDirectory.AppLocalData });
     const root = await getRoot();
-    for (const entry of entries) {
-      if (!entry.isDirectory) continue;
-      if (entry.name === "builtin-terrier") continue;
-      const rel = `${ROOT_DIR}/${entry.name}/${MANIFEST_FILE}`;
-      try {
-        const text = await readTextFile(rel, { baseDir: BaseDirectory.AppLocalData });
-        const manifest = JSON.parse(text);
-        const absDir = await absolutePathFor(`${ROOT_DIR}/${entry.name}`);
-        results.push(attachPersonaVoice(toRecord(manifest, absDir, root), await readPersonaVoiceDocument(entry.name)));
-      } catch (err) {
-        // ignore broken manifest dirs
-        console.warn("Failed to load appearance manifest:", rel, err);
-      }
+    const loaded = await Promise.all(
+      entries
+        .filter((entry) => entry.isDirectory && entry.name !== "builtin-terrier")
+        .map(async (entry) => {
+          const rel = `${ROOT_DIR}/${entry.name}/${MANIFEST_FILE}`;
+          try {
+            const [text, absDir, personaDoc] = await Promise.all([
+              readTextFile(rel, { baseDir: BaseDirectory.AppLocalData }),
+              absolutePathFor(`${ROOT_DIR}/${entry.name}`),
+              readPersonaVoiceDocument(entry.name),
+            ]);
+            const manifest = JSON.parse(text);
+            return attachPersonaVoice(toRecord(manifest, absDir, root), personaDoc);
+          } catch (err) {
+            // ignore broken manifest dirs
+            console.warn("Failed to load appearance manifest:", rel, err);
+            return null;
+          }
+        }),
+    );
+    for (const item of loaded) {
+      if (item) results.push(item);
     }
   } catch (err) {
     console.warn("Failed to read app-local appearances; using built-ins only:", err);

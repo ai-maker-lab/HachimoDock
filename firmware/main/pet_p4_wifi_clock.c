@@ -17,8 +17,16 @@
 #define OFFSET_KEY "utc_offset"
 #define TIMEZONE_KEY "timezone"
 #define CLOCK_RETRY_MS 30000
+#define CLOCK_ROTATE_MS 15000
 #define CLOCK_EPOCH_MIN 1577836800LL
 #define CLOCK_EPOCH_MAX 4102444799LL
+
+static const char *const sntp_servers[] = {
+  "ntp.aliyun.com",
+  "ntp.tencent.com",
+  "cn.pool.ntp.org",
+  "pool.ntp.org",
+};
 
 static portMUX_TYPE clock_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint64_t synced_utc_ms;
@@ -35,6 +43,9 @@ static int32_t timezone_minutes = PET_WIFI_TZ_AUTO;
 static bool timezone_dirty;
 static uint64_t timezone_save_after_ms;
 static bool sntp_running;
+static bool sntp_synced_session;
+static unsigned sntp_server_index;
+static uint64_t sntp_started_ms;
 static uint64_t retry_after_ms;
 static uint64_t save_after_ms;
 
@@ -159,6 +170,7 @@ static void time_synced(struct timeval *time) {
   synced_utc_ms = utc_ms;
   synced_at_ms = now_ms;
   age_at_anchor_ms = 0;
+  sntp_synced_session = true;
   retained_sync_sec = (uint32_t)time->tv_sec;
   retained_sync_check = ~retained_sync_sec;
   portEXIT_CRITICAL(&clock_lock);
@@ -173,14 +185,30 @@ void pet_wifi_clock_service(bool online) {
       esp_netif_sntp_deinit();
       sntp_running = false;
     }
+    portENTER_CRITICAL(&clock_lock);
+    sntp_synced_session = false;
+    portEXIT_CRITICAL(&clock_lock);
+    sntp_server_index = 0;
     retry_after_ms = 0;
     return;
   }
-  if (sntp_running || now_ms < retry_after_ms) return;
-  esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+  portENTER_CRITICAL(&clock_lock);
+  const bool synced = sntp_synced_session;
+  portEXIT_CRITICAL(&clock_lock);
+  if (sntp_running) {
+    if (synced || now_ms < sntp_started_ms || now_ms - sntp_started_ms < CLOCK_ROTATE_MS)
+      return;
+    esp_netif_sntp_deinit();
+    sntp_running = false;
+    sntp_server_index = (sntp_server_index + 1) % (sizeof(sntp_servers) / sizeof(sntp_servers[0]));
+    retry_after_ms = 0;
+  }
+  if (now_ms < retry_after_ms) return;
+  esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(sntp_servers[sntp_server_index]);
   config.wait_for_sync = false;
   config.sync_cb = time_synced;
   sntp_running = esp_netif_sntp_init(&config) == ESP_OK;
+  sntp_started_ms = now_ms;
   retry_after_ms = now_ms + CLOCK_RETRY_MS;
 }
 

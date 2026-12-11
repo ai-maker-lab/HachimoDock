@@ -104,7 +104,7 @@ int main(void){
 @pytest.mark.parametrize('profile',[1,2,3])
 def test_shared_branch_recipes_use_the_real_profile_parser(parsers,profile):
     import re
-    suite=json.loads((ROOT/'pc/skills/petui/contracts/phase2-pc-contracts-v1.json').read_text())
+    suite=json.loads((ROOT/'pc/test-fixtures/petui/component-form-cases.json').read_text())
     base=f'app-form-v{profile}'
     buttons=json.dumps(json.loads((ROOT/f'pc/skills/petui/contracts/{base}.json').read_text())['buttons']).encode()
     checked=0

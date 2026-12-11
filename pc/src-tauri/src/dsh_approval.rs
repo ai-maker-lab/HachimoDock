@@ -1,12 +1,4 @@
-/*
- * [Input] DSH bridge plugin approval SSE events and ESP32-P4 USB approval decisions.
- * [Output] Single-request approval relay: plugin -> USB approval/request -> device
- *          decision -> plugin /approval/decision, with bounded timeout and no
- *          no competing native UI after a request has been claimed.
- * [Pos] Host-side R5 approval relay for the DeepSeek Harness channel.
- * [Sync] If this contract changes, update docs/dsh-integration-contract.md and
- *         firmware/protocol.md.
- */
+
 
 use crate::dsh_auth::{self, Capability};
 use std::collections::HashMap;
@@ -141,6 +133,7 @@ fn parse_sse_block(_event: &str, data: &str) -> Option<Value> {
 /// Map compact DSH session events to the same `state/<agent>` topic the other
 /// agents publish, so the P4 can follow DSH status without a second channel.
 /// Approval events are handled separately and must not be sent as state.
+#[allow(dead_code)]
 fn device_state_payload(event: &str, payload: &Value) -> Option<Value> {
     let session_id = payload
         .get("sessionId")
@@ -210,6 +203,7 @@ fn device_state_payload(event: &str, payload: &Value) -> Option<Value> {
     Some(Value::Object(output))
 }
 
+#[allow(dead_code)]
 fn forward_state_event(usb: &UsbSerialManager, event: &str, payload: &Value) {
     // Approval audit events are not device status; the answerer/relay owns them.
     if event.starts_with("approval") {

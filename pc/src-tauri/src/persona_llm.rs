@@ -1,14 +1,4 @@
-/*
- * [Input] OpenAI-compatible chat endpoint settings (base URL, model, API key), a persona system
- *         prompt, bounded conversation history, and the latest user utterance.
- * [Output] Streamed assistant text (SSE `data:` deltas) delivered token by token, plus a
- *          sentence splitter that turns the stream into TTS-sized spoken sentences;
- *          bounded tool rounds with native policy/confirmation gates and a typed
- *          reply-or-action contract for device conversations.
- * [Pos] Tauri-side persona brain for realtime chat; deliberately separate from the Agent
- *       Session Bus; model-selected desktop work uses the current-conversation Agent tool.
- * [Sync] If this file changes, update `pc/.folder.md` and `pc/docs/realtime-chat.md`.
- */
+
 
 mod spoken_failure;
 use crate::model_issue::{self, LLM};
@@ -163,7 +153,7 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
             if matches!(decision,VoiceDecision::Confirm|VoiceDecision::Cancel) {
                 let generation = crate::smart_home::cancellation_generation();
                 let result=crate::smart_home::resolve_voice_pending(session,pending["id"].as_str().unwrap_or(""),decision==VoiceDecision::Confirm).await?;
-                let text=spoken_home_receipt(cfg, system_prompt, &result).await.unwrap_or_else(||"没有执行，请重新说出你的需求。".into());
+                let text=home_receipt(&result).unwrap_or_else(||"没有执行，请重新说出你的需求。".into());
                 if generation != crate::smart_home::cancellation_generation() { return Err("对话任务已取消".into()); }
                 on_delta(&text); return Ok(text);
             }
@@ -300,7 +290,6 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
         let read_only_batch=read_only_tool_batch(read_only_results,&calls);
         let single_call = calls.len() == 1;
         let mut native_local_receipts = Vec::new();
-        let mut local_write_failed = false;
         let mut grouped_result: Option<Result<Value,String>> = None;
         for (index, call) in calls.into_iter().enumerate() {
             if generation!=crate::smart_home::cancellation_generation() {return Err("对话任务已取消".into());}
@@ -342,7 +331,6 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
                 let selected_track=receipt["current"]["key"].as_str().map(crate::music_player::diagnostic_track_ref);
                 crate::realtime_chat_log::record(session.unwrap_or(""),"local_tool_result",json!({"tool":tool_name,"operation":operation,"count":value["total"],"ok":value.get("error").is_none(),"elapsedMs":tool_started.elapsed().as_millis(),"generation":receipt["generation"],"requestedTrackRef":requested_track,"trackRef":selected_track}));
                 if let Some(receipt)=local_write_receipt(tool_name,&operation,&value) {
-                    local_write_failed |= value["ok"] != true || value["mutated"] != true;
                     native_local_receipts.push(receipt);
                 }
                 messages.push(json!({"role":"tool","tool_call_id":call["id"],"content":value.to_string()}));
@@ -394,8 +382,9 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
                     Err(error)=>{
                         on_search(crate::web_search::Event::Failed(error.clone()));
                         // Do not ask the model to invent a fresh answer after failed search.
-                        let text = spoken_failure::for_turn(cfg, system_prompt, spoken_failure::search_fact(&error), generation).await?;
-                        on_delta(&text); return Ok(text);
+                        if generation != crate::smart_home::cancellation_generation() { return Err("对话任务已取消".into()); }
+                        let text = spoken_failure::search_fact(&error);
+                        on_delta(text); return Ok(text.into());
                     },
                 };
                 read_only_results=true;
@@ -443,8 +432,8 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
             messages.push(json!({"role":"tool","tool_call_id":call["id"],"content":content}));
         }
         if !native_local_receipts.is_empty() {
-            let fact = native_local_receipts.join(" ");
-            let reply = if local_write_failed { spoken_failure::for_turn(cfg, system_prompt, &fact, generation).await? } else { fact };
+            if generation != crate::smart_home::cancellation_generation() { return Err("对话任务已取消".into()); }
+            let reply = native_local_receipts.join(" ");
             on_delta(&reply); return Ok(reply);
         }
         if let Some(reply)=local_turn.grounded_media_reply() {
@@ -464,7 +453,7 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
                     result=crate::smart_home::bind_voice_pending(session,&result,generation).await?;
                 }
             }
-            if let Some(reply)=spoken_home_receipt(cfg, system_prompt, &result).await {
+            if let Some(reply)=home_receipt(&result) {
                 if generation != crate::smart_home::cancellation_generation() { return Err("对话任务已取消".into()); }
                 on_delta(&reply); full.push_str(&reply); return Ok(full);
             }
@@ -555,9 +544,9 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
         }
         // A failed read-only lookup ends this answer; the microphone can keep listening.
         let notice = if spoken.is_empty() { "这次没能核实最新信息，可以再问我一次。" } else { "刚才的联网回答没有完整返回。" };
-        let notice = spoken_failure::for_turn(cfg, system_prompt, notice, generation).await?;
-        on_delta(&notice);
-        spoken.push_str(&notice);
+        if generation != crate::smart_home::cancellation_generation() { return Err("对话任务已取消".into()); }
+        on_delta(notice);
+        spoken.push_str(notice);
         return Ok(spoken);
     }
     let result = crate::web_search::search(cfg, query).await;
@@ -571,11 +560,9 @@ where F: FnMut(&str), E: FnMut(crate::web_search::Event) {
         Err(error) => {
             let fact = spoken_failure::search_fact(&error);
             on_search(Event::Failed(error));
-            let reply = if crate::web_search::available(cfg) {
-                spoken_failure::for_turn(cfg, system_prompt, fact, generation).await?
-            } else { fact.to_owned() };
-            on_delta(&reply);
-            return Ok(reply);
+            if generation != crate::smart_home::cancellation_generation() { return Err("对话任务已取消".into()); }
+            on_delta(fact);
+            return Ok(fact.into());
         }
     };
     answer_search_evidence(cfg, system_prompt, history, user_text, evidence, session, generation,
@@ -635,17 +622,14 @@ impl SearchSpeech {
         let mut parts = Vec::new();
         loop {
             let mut in_url = false;
-            let mut brackets = 0usize;
             let end = self.pending.char_indices().find_map(|(at, ch)| {
                 let rest = &self.pending[at..];
                 if rest.starts_with("https://") || rest.starts_with("http://") { in_url = true; }
                 if in_url && (ch.is_whitespace() || "。，！？；)）]】\"<>".contains(ch)) { in_url = false; }
-                if ch == '[' { brackets += 1; }
-                if ch == ']' { brackets = brackets.saturating_sub(1); }
                 let hard = "。！？；\n".contains(ch)
                     || (!in_url && matches!(ch, '!' | '?'))
                     || (!in_url && ch == '.' && rest.chars().nth(1).is_some_and(char::is_whitespace));
-                (hard && brackets == 0).then_some(at + ch.len_utf8())
+                hard.then_some(at + ch.len_utf8())
             });
             let Some(end) = end else { break };
             let part: String = self.pending.drain(..end).collect();
@@ -764,14 +748,6 @@ fn home_receipt(result: &Value) -> Option<String> {
         "stopped" | "unconfirmed" | "interrupted" => spoken_failure::home_fact(result),
         _ => return None,
     })
-}
-
-async fn spoken_home_receipt(cfg: &LlmConfig, persona: &str, result: &Value) -> Option<String> {
-    let fact = home_receipt(result)?;
-    if matches!(result["status"].as_str(), Some("stopped" | "unconfirmed" | "interrupted" | "needs_simplification"))
-        || (result["status"] == "cancelled" && result["results"].as_array().is_some_and(|r| !r.is_empty())) {
-        Some(spoken_failure::say(cfg, persona, &fact).await)
-    } else { Some(fact) }
 }
 
 #[derive(Debug,PartialEq)]
@@ -1022,7 +998,11 @@ fn strip_web_references(text: &str) -> String {
         if rest.starts_with('[') {
             if let Some(end)=rest.find(']') {
                 let marker=&rest[1..end];
-                if !marker.is_empty() && (marker.chars().all(|ch|ch.is_ascii_digit() || matches!(ch,','|' '|'，')) || marker.starts_with("citation:")) {
+                let numbered = marker.chars().any(|ch| ch.is_ascii_digit())
+                    && marker.chars().all(|ch| ch.is_ascii_digit() || matches!(ch,','|' '|'，'));
+                let citation = marker.strip_prefix("citation:").is_some_and(|id|
+                    !id.trim().is_empty() && id.chars().all(|ch| ch.is_ascii_alphanumeric() || "_-, ".contains(ch)));
+                if numbered || citation {
                     rest=&rest[end+1..]; continue;
                 }
             }
@@ -1068,7 +1048,7 @@ mod tests {
     #[test]
     fn search_speech_removes_split_citations_and_urls_without_altering_facts() {
         use super::*;
-        let text = "公告于11月22日发布[12]。尚未确认实施日期。来源 https://example.org/a?key=public 。Next fact. Final fact!";
+        let text = "公告于11月22日发布[12]。尚未确认实施日期[citation:ref_2]。符号 [ 单独出现。来源 https://example.org/a?key=public 。Next fact. Final fact!";
         for split in text.char_indices().map(|(at, _)| at).chain(std::iter::once(text.len())) {
             let mut stream = SearchSpeech::default();
             let mut output = stream.push(&text[..split]).concat();
@@ -1123,7 +1103,7 @@ mod tests {
                         }
                     }
                 }
-                let first = json!({"choices":[{"delta":{"content":"已核实公告[1]。"}}]});
+                let first = json!({"choices":[{"delta":{"content":"文中写有 [ 符号[1]。"}}]});
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {first}\n\n").as_bytes()).await.unwrap();
                 // Hold the rest until the caller has actually received the first sentence.
                 tokio::time::timeout(Duration::from_secs(3), continue_rx).await.unwrap().unwrap();
@@ -1134,12 +1114,19 @@ mod tests {
             let answer = answer_search_evidence(&cfg, "宠物", &[], "公告", cited_search(provider, "公告已发布。日期待确认。"),
                 None, generation, |part| { spoken.push_str(part); if let Some(tx) = first_tx.take() { let _ = tx.send(part.to_string()); } }, |_| {});
             let observe = async move {
-                assert_eq!(tokio::time::timeout(Duration::from_secs(3), first_rx).await.unwrap().unwrap(), "已核实公告。");
+                assert_eq!(tokio::time::timeout(Duration::from_secs(3), first_rx).await.unwrap().unwrap(), "文中写有 [ 符号。");
                 continue_tx.send(()).unwrap();
             };
             let (reply, ()) = tokio::join!(answer, observe); server.await.unwrap();
-            assert_eq!(reply.unwrap(), "已核实公告。尚未确认实施日期。"); assert_eq!(spoken, "已核实公告。尚未确认实施日期。");
+            assert_eq!(reply.unwrap(), "文中写有 [ 符号。尚未确认实施日期。"); assert_eq!(spoken, "文中写有 [ 符号。尚未确认实施日期。");
         }
+        let cancelled = stream_chat_with_search(&cfg, "宠物", &[], "联网搜新闻", None,
+            |_| panic!("cancelled failure was spoken"), |event| {
+                if matches!(event, crate::web_search::Event::Failed(_)) {
+                    crate::smart_home::cancel_voice_session("cancelled-search-fixture");
+                }
+            }).await;
+        assert_eq!(cancelled.unwrap_err(), "对话任务已取消");
     }
 
     #[test]
@@ -1537,6 +1524,29 @@ mod tests {
         assert_eq!(spoken, reply);
         assert!(reply.contains("无法联网检索"));
         assert!(matches!(events.as_slice(), [crate::web_search::Event::Started, crate::web_search::Event::Failed(_)]));
+    }
+
+    #[tokio::test]
+    async fn configured_search_failure_emits_local_receipt_without_a_chat_request() {
+        use super::*;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let cfg = LlmConfig {
+            search: crate::web_search::Settings { mode: crate::web_search::Mode::DeepSeek, api_key: "fixture".into() },
+            web_search: true, base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "test".into(), api_key: "fixture".into(),
+        };
+        // The configured provider rejects an oversized public query before sending it.
+        let query = format!("联网搜{}", "山".repeat(129));
+        let mut spoken = Vec::new();
+        let mut failed = false;
+        let reply = stream_chat_with_search(&cfg, "宠物", &[], &query, None,
+            |part| spoken.push(part.to_owned()), |event| {
+                if let crate::web_search::Event::Failed(message) = event { failed = message.contains("128"); }
+            }).await.unwrap();
+        assert!(failed);
+        assert_eq!(spoken, [reply]);
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]

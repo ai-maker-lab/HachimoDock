@@ -14,7 +14,7 @@ sys.path.insert(0,str(ROOT/'pc/skills/petui/scripts'))
 from capability_ext import internal_actions
 from validate_generated_widget import validate_widget,DEFAULT_CAPABILITIES
 
-SUITE=json.loads((ROOT/'pc/skills/petui/contracts/internal-actions-v1.json').read_text())
+SUITE=json.loads((ROOT/'pc/test-fixtures/petui/component-event-cases.json').read_text())
 CAPS={**DEFAULT_CAPABILITIES,'widgetSequence':'p4-sequence-v1','widgetSamples':'p4-samples-v1','widgetClip':'p4-clip-v1','widgetBigImage':'p4-big-image-v1','widgetEvents':'p4-events-v1'}
 
 

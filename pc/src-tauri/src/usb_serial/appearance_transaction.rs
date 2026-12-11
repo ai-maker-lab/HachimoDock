@@ -1,9 +1,4 @@
-/*
- * [Input] Prepared appearance assets, remote stats/slots, and asset OTA errors.
- * [Output] Integrity digests, sync plans, slot fallback, ACK policy, and stable pack IDs.
- * [Pos] Pure appearance transaction contract beneath usb_serial.rs.
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -65,12 +60,14 @@ pub(super) enum AppearanceSyncPlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(super) enum AppearanceFullSyncMode {
     Verified,
     LegacyCommitOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(super) enum AppearanceAssetAckPhase {
     Begin,
     Stat,
@@ -241,6 +238,7 @@ pub(crate) fn p4_builtin_slot(state: &P4AppearanceSlotState) -> Result<&P4Appear
         .ok_or_else(|| "设备内置形象不可用；请修复出厂素材。未覆盖自定义形象，也未自动重传。".to_string())
 }
 
+#[allow(dead_code)]
 pub(super) fn parse_missing_asset_ack_phase(error: &str) -> Option<AppearanceAssetAckPhase> {
     if !error.contains("未收到板端素材 OTA 确认:") {
         return None;
@@ -263,6 +261,7 @@ pub(super) fn parse_missing_asset_ack_phase(error: &str) -> Option<AppearanceAss
     None
 }
 
+#[allow(dead_code)]
 pub(super) fn should_retry_appearance_with_legacy_full_sync(error: &str) -> bool {
     matches!(
         parse_missing_asset_ack_phase(error),

@@ -76,6 +76,7 @@ async function measure(scenario, hidden) {
             case "lan_realtime_toggle":return {active:false};
             case "usb_bluetooth_keyboard_config":return {ok:true,enabled:false,boardDeviceId:board,keys:Array(20).fill(0)};
             case "smart_home_request":return {connected:false,devices:[],scenes:[],pending:[],tasks:[],records:[]};
+            case "load_bridge_profile":return {enabledAgents:["codex"],selectedAgentId:"codex"};
             case "load_device_bindings":return [{boardDeviceId:board}];
             case "list_appearances":return [];
             case "detect_local_agents":return {agents:[]};
@@ -105,7 +106,8 @@ async function measure(scenario, hidden) {
     const steady=await page.evaluate(()=>window.trayBench.snapshot());
     assert.deepEqual(errors,[]);
     for(const name of requiredListeners) assert.ok(steady.subscriptions.includes(name),name);
-    assert.ok(steady.counts.usb_get_status>0);
+    if(hidden) assert.equal(steady.counts.usb_get_status||0,0);
+    else assert.ok(steady.counts.usb_get_status>0);
     if(scenario==="unplugged-smart-home") assert.ok(steady.counts.lan_connection_snapshot>0);
     // Separate windows keep probe and restoration calls out of the idle totals.
     const presses=await page.evaluate(async()=>{
@@ -145,7 +147,8 @@ try {
       const [shown,tray]=samples.filter(s=>s.scenario===scenario);
       assert.ok(shown.managementCalls>0);
       assert.equal(tray.managementCalls,0);
-      assert.equal(tray.heartbeatCalls,shown.heartbeatCalls);
+      assert.ok(tray.heartbeatCalls<shown.heartbeatCalls);
+      assert.equal(tray.restoreFirstInvokeVirtualMs.usb_get_status,0);
       for (const key of ["local_bridge_request /agent/session-events","local_bridge_request /agent/sessions"]) {
         assert.ok(shown.counts[key]>0);
         assert.equal(tray.counts[key],shown.counts[key]);

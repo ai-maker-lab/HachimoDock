@@ -1,10 +1,4 @@
-/*
- * [Input] Deterministic centered and directional joystick samples.
- * [Output] Assertions for center-aware four-way hysteresis, limited-travel
- *          direction recognition, dominant-axis resolution, and held repeat.
- * [Pos] Native C regression executable for P4 input logic.
- * [Sync] If this file changes, update `p4_input_logic_test.py` and the decoder.
- */
+
 
 #include "pet_p4_input_core.h"
 

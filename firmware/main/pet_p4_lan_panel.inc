@@ -40,9 +40,10 @@ static bool lan_panel_remove_valid(const cJSON *request) {
 }
 
 __attribute__((optimize("Oz"), noinline))
-static cJSON *lan_panel_run(unsigned action, const cJSON *request, pet_p4_runtime_state_t *state, bool admitted) {
+static cJSON *lan_panel_run(unsigned action, const cJSON *request, pet_p4_runtime_state_t *state, bool admitted, bool audio_idle) {
   const char *error = NULL;
   char storage_error[160] = {0};
+  const bool storage_admitted = admitted && audio_idle;
   switch (action) {
 #ifdef ESP_PLATFORM
     case PET_LAN_PANEL_TEST_MESSAGE: {
@@ -52,20 +53,20 @@ static cJSON *lan_panel_run(unsigned action, const cJSON *request, pet_p4_runtim
     }
     case PET_LAN_PANEL_BUBBLE_FONT: {
       return pet_p4_font_delivery(request, lan_panel_font_route(), state->board_device_id,
-          admitted && !state->asset_transfer_active && !pet_p4_ota_active() && !pet_p4_audio_conversation_active());
+          storage_admitted && !state->asset_transfer_active && !pet_p4_ota_active() && !pet_p4_audio_conversation_active());
     }
 #endif
     case PET_LAN_PANEL_TEXT_PIXELS:
       return lan_bubble_run(request, state, admitted);
     case PET_LAN_PANEL_WRITE_INPUT:
-      if (!admitted) error = "device busy; input configuration was not written";
+      if (!storage_admitted) error = "device busy; input configuration was not written";
       else if (!pet_p4_input_handle_config(request, false, NULL, NULL)) error = "device rejected input configuration";
       else return pet_p4_input_config_state(NULL, state->board_device_id);
       break;
     case PET_LAN_PANEL_READ_INPUT:
       return pet_p4_input_config_state(NULL, state->board_device_id);
     case PET_LAN_PANEL_RESET_INPUT:
-      if (!admitted) error = "device busy; input configuration was not reset";
+      if (!storage_admitted) error = "device busy; input configuration was not reset";
       else if (pet_p4_input_reset_config() != ESP_OK) error = "could not restore default input configuration";
       else return pet_p4_input_config_state(NULL, state->board_device_id);
       break;
@@ -103,10 +104,38 @@ static cJSON *lan_panel_run(unsigned action, const cJSON *request, pet_p4_runtim
         ++state->last_update_ms;
       }
       break;
+    case PET_LAN_PANEL_BUBBLE_OPACITY: {
+      const cJSON *op = cJSON_GetObjectItemCaseSensitive(request, "opacity");
+      if (op) {
+        if (!storage_admitted) {
+          error = "device busy; bubble opacity was not changed";
+          break;
+        }
+        if (!cJSON_IsNumber(op) || !isfinite(op->valuedouble)
+            || op->valuedouble < PET_P4_BUBBLE_OPACITY_MIN
+            || op->valuedouble > PET_P4_BUBBLE_OPACITY_MAX
+            || op->valuedouble != (double)(int)op->valuedouble) {
+          error = "bubble opacity must be an integer between 40 and 100";
+          break;
+        }
+        if (!pet_p4_bubble_opacity_set(state, (uint8_t)(int)op->valuedouble)) {
+          error = "could not persist bubble opacity";
+          break;
+        }
+      }
+      cJSON *reply = cJSON_CreateObject();
+      if (reply) {
+        cJSON_AddStringToObject(reply, "boardDeviceId", state->board_device_id);
+        cJSON_AddBoolToObject(reply, "ok", true);
+        cJSON_AddNumberToObject(reply, "opacity", pet_p4_bubble_opacity_get());
+        cJSON_AddBoolToObject(reply, "persisted", true);
+      }
+      return reply;
+    }
     case PET_LAN_PANEL_READ_COMPONENTS:
       return pet_p4_widget_inventory(state, "lan");
     case PET_LAN_PANEL_REMOVE_COMPONENT: {
-      if (!admitted) {
+      if (!storage_admitted) {
         error = "device busy; component was not removed";
         break;
       }

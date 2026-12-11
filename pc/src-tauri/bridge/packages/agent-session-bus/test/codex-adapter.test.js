@@ -1,11 +1,6 @@
 "use strict";
 
-/*
- * [Input] Fake Codex homes, JSONL session trees, and shimmed Codex CLI processes.
- * [Output] Regression coverage for Codex adapter session selection, resume handling, and metadata-less rollout skipping.
- * [Pos] Node tests for the agent-session-bus Codex adapter.
- * [Sync] If Codex session filtering or resume behavior changes, update `pc/.folder.md`.
- */
+
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
@@ -183,6 +178,26 @@ test("default resolver paths include user-relative macOS desktop runtimes", asyn
   });
 });
 
+test("concurrent Codex and Claude availability checks leave the event loop free and share one probe per adapter", async () => {
+  const { ClaudeCodeAdapter } = require("../src/adapters/claude-code");
+  await withFakeHome(null, async home => {
+    const count = path.join(home, "calls");
+    const bin = fakeCodexEntryForHost(home);
+    const env = { HOME: home, PATH: process.env.PATH, FAKE_CODEX_VERSION: "2.0.0",
+      CLAUDE_CLI_PATH: bin, CODEX_CLI_PATH: bin, FAKE_VERSION_DELAY_MS: "150", FAKE_VERSION_COUNT: count };
+    for (const Adapter of [CodexAdapter, ClaudeCodeAdapter]) {
+      fs.writeFileSync(count, "");
+      const adapter = new Adapter({ env, cwd: home });
+      const calls = Promise.all([adapter.isAvailable(), adapter.isAvailable()]);
+      const first = await Promise.race([calls.then(() => "version"), new Promise(resolve => setTimeout(() => resolve("timer"), 10))]);
+      assert.equal(first, "timer");
+      const result = await calls;
+      assert.ok(result.every(row => row.ready));
+      assert.equal(fs.readFileSync(count, "utf8"), "1\n");
+    }
+  });
+});
+
 test("availability cache keeps the established refresh cadence outside Windows", async () => {
   await withFakeHome(null, async (home) => {
     const adapter = makeAdapter(home);
@@ -198,6 +213,23 @@ test("listSessions returns [] when ~/.codex/sessions does not exist", async () =
     const a = makeAdapter(home);
     const sessions = await a.listSessions();
     assert.deepEqual(sessions, []);
+  });
+});
+
+test("custom Codex home keeps named sessions when the rollout directory is moved", async () => {
+  await withFakeHome({
+    sessions: { date: { thread: 0 } },
+    sessionIndex: [{ id: "thread", thread_name: "客户会话" }],
+  }, async (home) => {
+    const custom = path.join(home, "codex data");
+    fs.renameSync(path.join(home, ".codex"), custom);
+    const env = { CODEX_HOME: custom };
+    const sessions = await makeAdapter(home, { env }).listSessions();
+    assert.deepEqual(sessions.map(s => [s.id, s.name]), [["thread", "客户会话"]]);
+    const moved = path.join(home, "other sessions");
+    fs.renameSync(path.join(custom, "sessions"), moved);
+    const alternate = await makeAdapter(home, { env: { ...env, CODEX_SESSION_DIR: moved } }).listSessions();
+    assert.deepEqual(alternate, sessions);
   });
 });
 

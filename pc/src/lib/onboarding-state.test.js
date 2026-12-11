@@ -1,10 +1,4 @@
-/**
- * [Input] onboarding-state.js public helpers.
- * [Output] Runtime coverage for independent first-visit state, stable legacy
- *          device storage, and failure-safe storage access.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

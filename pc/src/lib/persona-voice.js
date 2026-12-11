@@ -1,11 +1,4 @@
-/**
- * [Input] Appearance name/description, stored `persona-voice.json` documents, Doubao speaker IDs and active native TTS settings.
- * [Output] Normalized per-appearance persona + voice model (defaults, factory Terrier persona, templates,
- *          validation, realtime system prompt assembly, human labels) plus the "persona setup pending" marker
- *          that forces the persona step right after a new appearance is created, and saved-persona events.
- * [Pos] lib node in pc/src/lib — single source of truth for the 人设与声音 data shape.
- * [Sync] Update this header, `pc/src/.folder.md`, and `pc/docs/realtime-chat.md`.
- */
+
 
 import voiceCatalog from "./tts-voices.json" with { type: "json" };
 import { speechRequestUrl } from "./custom-speech-settings.js";

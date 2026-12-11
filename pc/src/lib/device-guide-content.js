@@ -1,14 +1,4 @@
-/**
- * [Input] Static device-control guide content for the first-launch + re-openable
- *         modal in DeviceDashboard.
- * [Output] Card data + storage key + canonical labels used by DeviceGuideModal,
- *          including compact screen/physical-control labels, all twelve P4
- *          gestures, SW1-confirm/SW2-page-toggle/SW3-back defaults, and
- *          install-time widget button functions.
- * [Pos] lib helper for pc/src/DeviceGuideModal.jsx
- * [Sync] If `firmware/main/pet_p4_input.c` or legacy device input maps
- *        change meaning, update CARDS here. No hardcoded copy in the JSX.
- */
+
 
 import {
   ONBOARDING_PAGE_IDS,

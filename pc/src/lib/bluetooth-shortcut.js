@@ -90,6 +90,15 @@ export function storeKeyboardSnapshot(board, keys) {
   }
 }
 
+export const DEFAULT_CUSTOM_VOICE_SHORTCUT = "hid-05-07";
+
+export function isDangerousVoiceShortcutChord(mask, usage) {
+  return (mask === 0x05 && usage === 0x4c) /* Ctrl+Alt+Del */
+    || (mask === 0x0c && usage === 0x29)   /* Cmd+Option+Esc */
+    || (mask === 0x04 && usage === 0x3d)   /* Alt+F4 */
+    || (mask === 0x08 && usage === 0x14);  /* Cmd+Q */
+}
+
 export function encodeBluetoothShortcut(mask, usage) {
   if (!Number.isInteger(mask) || mask < 1 || mask > 15 ||
       !BLUETOOTH_SHORTCUT_KEYS.some(key => key.usage === usage)) return "";
@@ -102,6 +111,16 @@ export function decodeBluetoothShortcut(value) {
   const mask = parseInt(match[1], 16);
   const usage = parseInt(match[2], 16);
   return encodeBluetoothShortcut(mask, usage) ? { mask, usage } : null;
+}
+
+export function formatBluetoothShortcut(value) {
+  const decoded = decodeBluetoothShortcut(value);
+  if (!decoded) return "";
+  const mods = BLUETOOTH_SHORTCUT_MODIFIERS
+    .filter(modifier => Boolean(decoded.mask & modifier.mask))
+    .map(modifier => modifier.label);
+  const key = BLUETOOTH_SHORTCUT_KEYS.find(item => item.usage === decoded.usage)?.label || "";
+  return key ? [...mods, key].join(" + ") : "";
 }
 
 export function bluetoothShortcutBindings(bindings, rows, row = null, value = "") {

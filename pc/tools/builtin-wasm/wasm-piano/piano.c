@@ -17,7 +17,7 @@ static unsigned clock_ms;
 static void play(int note) {
     selection = active = note;
     flash_ms = 240;
-    hachi_tone(notes[note] << octave, 170, 48);
+    hachi_tone(notes[note] << octave, 170, 80);
 }
 
 static void change_octave(void) {

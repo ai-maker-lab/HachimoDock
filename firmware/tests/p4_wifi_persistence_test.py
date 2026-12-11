@@ -13,10 +13,11 @@ def test_wifi_persistence(tmp_path):
 #include <stdbool.h>
 #include <sys/time.h>
 typedef struct {
+  const char *server;
   bool wait_for_sync;
   void (*sync_cb)(struct timeval *);
 } esp_sntp_config_t;
-#define ESP_NETIF_SNTP_DEFAULT_CONFIG(server) ((esp_sntp_config_t){0})
+#define ESP_NETIF_SNTP_DEFAULT_CONFIG(s) ((esp_sntp_config_t){.server = (s)})
 int esp_netif_sntp_init(const esp_sntp_config_t *config);
 void esp_netif_sntp_deinit(void);
 """)

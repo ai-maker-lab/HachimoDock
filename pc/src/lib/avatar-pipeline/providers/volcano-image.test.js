@@ -1,9 +1,4 @@
-/**
- * [Input] Ark Seedream image-edit model configuration and representative API envelopes.
- * [Output] Node regression coverage for black-background payloads, actual submitted model IDs in errors, compatibility, and response extraction.
- * [Pos] test node in pc/src/lib/avatar-pipeline/providers
- * [Sync] If this file changes, update pc/src/.folder.md.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

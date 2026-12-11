@@ -1,9 +1,4 @@
-/**
- * [Input] DeviceSetup.jsx and App.jsx first-run routing sources.
- * [Output] Static Node coverage for USB-only automatic discovery, binding persistence, shared-context refresh/snapshot consumption, manual rescan, and removal of the legacy Ethernet/Wi-Fi wizard.
- * [Pos] test node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

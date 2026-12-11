@@ -1,6 +1,4 @@
-/* [Input] ESP application header and actual chip revision (major * 100 + minor).
- * [Output] Fail-closed v1/v3 image compatibility checks, shared with host tests.
- * [Pos] Pure OTA guard; no UI or transport behavior. */
+
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>

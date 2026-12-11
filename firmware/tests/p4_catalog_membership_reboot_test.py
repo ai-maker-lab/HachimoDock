@@ -113,6 +113,12 @@ static miniapp_catalog_item_t g_catalog[PET_P4_MINIAPP_CATALOG_MAX];
 static size_t g_catalog_count,g_catalog_selected;
 static int g_catalog_file_generation=-1;static uint32_t g_catalog_sequence;
 static bool g_catalog_seed_pending,g_catalog_recovery_blocked,g_builtin_sync_in_progress;
+static char g_builtin_sync_version[48];
+static const uint8_t fake_wasm_blob[]={0x78,0x9c};
+static const uint8_t *pet_p4_builtin_wasm(const char *id,size_t *size,size_t *decoded){
+ if(id&&!strcmp(id,"seed-two")){if(size)*size=sizeof(fake_wasm_blob);if(decoded)*decoded=8;return fake_wasm_blob;}
+ return NULL;
+}
 static char g_storage_failure[128];
 typedef bool (*pet_p4_miniapp_catalog_cursor_schedule_fn)(uint64_t,void *);
 static pet_p4_miniapp_catalog_cursor_schedule_fn g_catalog_cursor_schedule;
@@ -447,6 +453,18 @@ int main(int argc,char **argv){
   assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==2&&g_catalog_count==2&&!g_catalog_seed_pending);
   miniapp_catalog_snapshot_t s;readback(&s);assert(!s.seed_pending&&s.count==2);
   assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==2);
+ }else if(!strcmp(test,"repair-damaged-wasm")){
+  g_catalog_count=2;g_catalog_selected=0;g_catalog_seed_pending=false;g_runtime.active=false;
+  copy_utf8(g_catalog[0].widget_id,48,"seed-one");g_catalog[0].slot=0;g_catalog[0].resource_state=3;
+  copy_utf8(g_catalog[1].widget_id,48,"seed-two");g_catalog[1].slot=1;g_catalog[1].resource_state=3;
+  assert(persist_catalog_snapshot(g_catalog,2,NULL));
+  /* Even if the build marker already exists, damaged embedded-WASM built-in repairs while artwork resourcePackage stays untouched. */
+  char marker[128];snprintf(marker,sizeof(marker),"%s:%08lx",PET_P4_BUILD_ID,(unsigned long)miniapp_checksum((const char*)pet_p4_builtin_components_zlib,pet_p4_builtin_components_zlib_size));
+  assert(write_bytes(MINIAPP_BUILTIN_MARKER_PATH,marker,strlen(marker)));
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK);
+  assert(materialized==1&&g_catalog[0].resource_state==3&&g_catalog[1].resource_state==1);
+  /* Healthy embedded-WASM built-in is not overwritten again. */
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==1);
  }else abort();
  return 0;
 }
@@ -457,7 +475,7 @@ int main(int argc,char **argv){
     subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-error=deprecated-declarations','-fsanitize=address,undefined','-I',str(vendor),'-I',str(ROOT/'main'),str(src),str(vendor/'cJSON.c'),str(ROOT/'main/pet_p4_storage_lane.c'),'-lz','-o',str(exe)],check=True,capture_output=True,text=True)
     return exe
 
-@pytest.mark.parametrize('scenario',['atomic','invalid','stale','unknown','noop','inspect','cursor','old-schema','empty','fresh','navigation','wire','sequence-upgrade','seventeen-ab','twentyeight-ab','seed-interrupted','dispatcher-unlocked','background-protect'])
+@pytest.mark.parametrize('scenario',['atomic','invalid','stale','unknown','noop','inspect','cursor','old-schema','empty','fresh','repair-damaged-wasm','navigation','wire','sequence-upgrade','seventeen-ab','twentyeight-ab','seed-interrupted','dispatcher-unlocked','background-protect'])
 def test_production_catalog_persistence_and_reconcile(binary,tmp_path,scenario):
     subprocess.run([str(binary),scenario],cwd=tmp_path,check=True,capture_output=True,text=True)
 

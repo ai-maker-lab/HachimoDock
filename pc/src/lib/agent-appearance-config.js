@@ -1,9 +1,4 @@
-/**
- * [Input] Detected local coding agents, persisted appearance records, and localStorage bridge assignment state.
- * [Output] Fixed Agent display ordering including Cursor Agent and read-only Antigravity, explicit first-run selection, shared per-channel appearance mapping, and single active desktop-channel helpers used by setup, dashboard, and gallery.
- * [Pos] lib node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md` and consumers that persist agent assignments.
- */
+
 
 import linuxExclusions from "./linux-agent-exclusions.json" with { type: "json" };
 import { BUILTIN_TERRIER_APPEARANCE_ID } from "./builtin-appearances.js";
@@ -45,7 +40,9 @@ const AGENT_OPTIONS = [
     detail: "Claude 客户端与本地 CLI 渠道",
   },
   { id: "doubao-work", label: "豆包工作", detail: "跟随当前工作会话，长按 1 键向对话输入语音" },
+  { id: "qianwen-work", label: "千问办公", detail: "跟随当前工作会话，长按 1 键向对话输入语音" },
   { id: "trae", label: "TRAE", detail: "跟随 TRAE 会话与工具状态，长按 1 键向聊天框输入语音" },
+  { id: "qoder", label: "Qoder", detail: "跟随 Qoder 会话与工具状态，长按 1 键向聊天框输入语音" },
   {
     id: "cursor-agent",
     label: "Cursor",
@@ -70,6 +67,11 @@ const AGENT_OPTIONS = [
     id: "kiro",
     label: "Kiro",
     detail: "通过 Kiro hooks 跟随 Kiro IDE / CLI 会话状态与气泡；暂不支持语音输入",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    detail: "通过 OpenCode V2 事件流跟随本地或远程会话状态；暂不支持语音输入",
   },
 ];
 

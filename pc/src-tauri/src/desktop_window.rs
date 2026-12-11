@@ -1,10 +1,4 @@
-/*
- * [Input] Desktop window, system tray, and explicit quit requests.
- * [Output] Close-to-background, restore/quit menu, bounded window sizing and
- *          existing transfer/unsaved-task protection on actual application exit.
- * [Pos] Desktop window and tray lifecycle shared by the Tauri event loop.
- * [Sync] If this file changes, update `pc/.folder.md` and background usage docs.
- */
+
 use std::sync::{Mutex,atomic::{AtomicBool,Ordering}};
 use tauri::{Manager, AppHandle};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};

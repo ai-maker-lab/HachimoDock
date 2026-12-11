@@ -1,0 +1,101 @@
+
+
+import React, { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Layers } from "lucide-react";
+import Button from "../shell/Button";
+import {
+  BUBBLE_OPACITY_PRESETS,
+  deviceReportedBubbleOpacity,
+  deviceSupportsBubbleOpacity,
+  loadBubbleOpacity,
+  saveBubbleOpacity,
+} from "../lib/bubble-opacity.js";
+import { wifiDeviceControl, wifiDeviceControlReady } from "../lib/wifi-device-control.js";
+import "./device-volume.css";
+
+export default function BubbleOpacityPanel({ usb, wifi }) {
+  const wifiControlReady = wifiDeviceControlReady(wifi);
+  const connected = Boolean(usb?.connected || wifiControlReady);
+  const supported = deviceSupportsBubbleOpacity(usb, wifi, wifiControlReady);
+  const reported = deviceReportedBubbleOpacity(usb, wifi, wifiControlReady);
+  const [opacity, setOpacity] = useState(() => reported ?? loadBubbleOpacity());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    if (reported !== null) {
+      setOpacity(reported);
+      saveBubbleOpacity(reported);
+    }
+  }, [reported]);
+
+  const onSelect = useCallback(async (nextOpacity) => {
+    if (!supported || busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      if (!usb?.connected && wifiControlReady) {
+        await wifiDeviceControl(invoke, wifi, "setBubbleOpacity", { opacity: nextOpacity });
+      } else {
+        await invoke("usb_set_bubble_opacity", {
+          opacity: nextOpacity,
+          expectedBoardDeviceId: usb?.boardDeviceId || undefined,
+        });
+      }
+      const saved = saveBubbleOpacity(nextOpacity);
+      setOpacity(saved);
+      setNotice(
+        saved >= 100
+          ? "已保存为 100% 实心浅色气泡。"
+          : `已保存为 ${saved}% 深色磨砂透明气泡。`,
+      );
+    } catch (err) {
+      setError(typeof err === "string" ? err : String(err?.message || err));
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, supported, usb?.boardDeviceId, usb?.connected, wifi, wifiControlReady]);
+
+  const statusText = error
+    || (busy
+      ? "正在应用，请等待设备确认…"
+      : !connected
+        ? "请先通过 USB 或已配对 Wi-Fi 连接设备。"
+        : !supported
+          ? "当前设备固件暂不支持气泡背景透明度调节，请先升级固件。"
+          : notice || (opacity >= 100
+            ? "当前为 100% 实心浅色气泡（已同步到设备）。"
+            : `当前为 ${opacity}% 深色磨砂透明气泡（默认 70%）。`));
+
+  return (
+    <div className="device-volume">
+      <div className="device-volume__presets" role="radiogroup" aria-label="气泡背景透明度">
+        <span className="device-volume__preset-icon" aria-hidden="true">
+          <Layers size={16} />
+        </span>
+        {BUBBLE_OPACITY_PRESETS.map((preset) => {
+          const active = supported && opacity === preset.value;
+          return (
+            <Button
+              key={preset.value}
+              variant={active ? "primary" : "ghost"}
+              size="small"
+              role="radio"
+              aria-checked={active}
+              disabled={!supported || busy}
+              onClick={() => { void onSelect(preset.value); }}
+            >
+              {preset.label}
+            </Button>
+          );
+        })}
+      </div>
+      <p className="device-volume__message" role={error ? "alert" : undefined}>
+        {statusText}
+      </p>
+    </div>
+  );
+}

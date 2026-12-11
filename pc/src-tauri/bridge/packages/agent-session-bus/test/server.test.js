@@ -1,10 +1,6 @@
 "use strict";
 
-/*
- * [Input] Mock Agent adapters, hook-backed session status fixtures, and HTTP requests.
- * [Output] Agent Session Bus route coverage for cursor lifecycle events, desktop-only discovery, duplicate rejection, and terminal-stream cleanup.
- * [Pos] HTTP integration tests for Agent Session Bus.
- */
+
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");

@@ -79,11 +79,63 @@ impl Binding {
         let reply:Value=serde_json::from_slice(&link.reply).map_err(|_|"无线组件回执格式无效")?;
         Ok(reply)
     }
+    pub fn status_reconciled(&self, usb: &UsbSerialManager, topic: &str, payload: Value) -> Result<Value, String> {
+        let first = self.status(usb, topic, payload.clone());
+        let Err(err) = first else {
+            return first;
+        };
+        if !self.is_wifi() || !self.local(usb) {
+            return Err(err);
+        }
+        if topic == "media/query" {
+            std::thread::sleep(Duration::from_millis(40));
+            return self.status(usb, topic, payload).map_err(|_| err);
+        }
+        if topic != "media/chunk" {
+            return Err(err);
+        }
+        let Some(seq) = payload["seq"].as_u64() else {
+            return Err(err);
+        };
+        let Some(session_id) = payload["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+            return Err(err);
+        };
+        let Ok(receipt) = self.status(usb, "media/query", json!({"sessionId": session_id})) else {
+            return Err(err);
+        };
+        if receipt["ok"] == true && receipt["sessionId"].as_str() == Some(session_id) {
+            let next = receipt["nextSeq"].as_u64();
+            if seq < u32::MAX as u64 && next == Some(seq + 1) {
+                return Ok(receipt);
+            }
+            if next == Some(seq) {
+                return self.status(usb, topic, payload);
+            }
+        }
+        if receipt["ok"] == false
+            && receipt["bufferedMs"].as_u64() == Some(0)
+            && receipt["sessionId"].as_str() == Some("")
+            && matches!(
+                receipt["state"].as_str(),
+                Some("idle" | "ended" | "interrupted" | "error")
+            )
+        {
+            return Ok(receipt);
+        }
+        Err(err)
+    }
     pub fn media(&self,usb:&UsbSerialManager,topic:&str,payload:Value)->Result<Value,String> {
+        if self.is_wifi() && topic == "media/query" {
+            let reply = self.status_reconciled(usb, topic, payload)?;
+            if reply["ok"] != true {
+                return Err("设备拒绝请求，请检查组件视图、会话、顺序及容量".into());
+            }
+            return Ok(reply);
+        }
         let first=self.request(usb,topic,payload.clone());
         if first.is_ok() || !self.is_wifi() || topic!="media/chunk" {return first;}
         let seq=payload["seq"].as_u64().ok_or("音频序号无效")?;
-        let receipt=self.request(usb,"media/query",json!({"sessionId":payload["sessionId"]}))?;
+        let receipt=self.media(usb,"media/query",json!({"sessionId":payload["sessionId"]}))?;
         if receipt["sessionId"]!=payload["sessionId"] {return Err("媒体会话已更换".into());}
         let next=receipt["nextSeq"].as_u64();
         if seq<u32::MAX as u64 && next==Some(seq+1) {return Ok(receipt);}
@@ -112,50 +164,208 @@ pub fn board_status(usb:&UsbSerialManager,binding:Option<&Binding>)->Board{
 }
 
 use std::sync::Mutex;
+const RADIO_CACHE_TTL: Duration = Duration::from_secs(3);
+const RADIO_RETIRED_TTL: Duration = Duration::from_secs(5);
+const RADIO_IDLE_REFRESH: Duration = Duration::from_secs(6);
+const RADIO_MAX_CONSECUTIVE_ERRORS: u32 = 3;
 static RADIO:Mutex<Option<(Binding,Instant)>>=Mutex::new(None);
+static RETIRED_RADIO:Mutex<Option<(Binding,Instant)>>=Mutex::new(None);
 
 pub fn radio(id:&str,usb:&UsbSerialManager)->Option<Binding>{
     let cached=RADIO.lock().ok()?;
     let (b,seen)=cached.as_ref()?;
-    (seen.elapsed()<Duration::from_secs(3) && b.source.strip_prefix("pc.")==Some(id) && b.local(usb)).then(||b.clone())
+    (seen.elapsed()<RADIO_CACHE_TTL && b.source.strip_prefix("pc.")==Some(id) && b.local(usb)).then(||b.clone())
+}
+/// Resolve an active or recently retired Wi-Fi radio binding for an exact
+/// connection key so an in-flight chunk/query/stop can still obtain a real
+/// hardware stopped-state proof even if the 350ms poll cleared RADIO first.
+pub fn radio_for_connection(id:&str,usb:&UsbSerialManager,connection:&str)->Option<Binding>{
+    if let Some(b)=radio(id,usb) {
+        if b.radio_key()==connection {return Some(b);}
+    }
+    let retired=RETIRED_RADIO.lock().ok()?;
+    let (b,at)=retired.as_ref()?;
+    (at.elapsed()<RADIO_RETIRED_TTL && b.source.strip_prefix("pc.")==Some(id) && b.radio_key()==connection && b.local(usb)).then(||b.clone())
 }
 impl Binding {
     pub fn radio_key(&self)->String{
         format!("wifi-{}-{}-{}",self.pairing,self.generation(),self.instance)
     }
 }
+#[derive(Default)]
+struct RadioPollState {
+    target: Option<(Binding, Instant)>,
+    visible_before: bool,
+    consecutive_errors: u32,
+}
+fn parse_radio_poll_visible(b: &Binding, r: &Value) -> Option<(Binding, Value)> {
+    let source = r["source"].as_str()?;
+    let instance = r["instance"].as_str()?;
+    if !source
+        .strip_prefix("pc.")
+        .is_some_and(crate::component_extension::valid_id)
+        || instance.len() != 17
+        || !instance
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() || c == b'-')
+        || r["event"]["source"] != source
+    {
+        return None;
+    }
+    let mut view = b.clone();
+    view.source = source.into();
+    view.instance = instance.into();
+    Some((view, r["event"].clone()))
+}
+fn radio_cache_fresh(
+    cache: &Option<(Binding, Instant)>,
+    usb: &UsbSerialManager,
+    now: Instant,
+) -> bool {
+    cache.as_ref().is_some_and(|(b, seen)| {
+        now.saturating_duration_since(*seen) < RADIO_CACHE_TTL && b.local(usb)
+    })
+}
+fn radio_needs_refresh(state: &RadioPollState, usb: &UsbSerialManager, now: Instant) -> bool {
+    match &state.target {
+        None => true,
+        Some((b, seen)) => {
+            !b.local(usb)
+                || state.consecutive_errors >= RADIO_MAX_CONSECUTIVE_ERRORS
+                || (!state.visible_before
+                    && now.saturating_duration_since(*seen) > RADIO_IDLE_REFRESH)
+        }
+    }
+}
+fn apply_radio_poll_reply(
+    state: &mut RadioPollState,
+    cache: &mut Option<(Binding, Instant)>,
+    usb: &UsbSerialManager,
+    b: &Binding,
+    reply: Result<Value, String>,
+    now: Instant,
+) -> Option<(Binding, Value)> {
+    match reply {
+        Ok(r) => {
+            state.consecutive_errors = 0;
+            if let Some((view, event)) = parse_radio_poll_visible(b, &r) {
+                if let Some((prev, _)) = cache.as_ref() {
+                    if prev.radio_key() != view.radio_key() {
+                        if let Ok(mut retired) = RETIRED_RADIO.lock() {
+                            *retired = Some((prev.clone(), now));
+                        }
+                    }
+                }
+                *cache = Some((view.clone(), now));
+                state.visible_before = true;
+                Some((view, event))
+            } else {
+                if let Some((prev, _)) = cache.take() {
+                    if let Ok(mut retired) = RETIRED_RADIO.lock() {
+                        *retired = Some((prev, now));
+                    }
+                }
+                state.visible_before = false;
+                None
+            }
+        }
+        Err(_) => {
+            state.consecutive_errors = state.consecutive_errors.saturating_add(1);
+            state.visible_before = radio_cache_fresh(cache, usb, now);
+            None
+        }
+    }
+}
+fn probe_radio_target_with(
+    usb: &UsbSerialManager,
+    visible: bool,
+    load: impl FnOnce() -> Option<Peer>,
+    query: impl FnOnce(&Peer) -> std::io::Result<super::LanDeviceStatus>,
+) -> Option<Binding> {
+    let pairing = pairing_revision();
+    let (peer, status) = if visible {
+        let _lane = super::widget_data::foreground().ok()?;
+        super::require_no_usb(usb).ok()?;
+        let peer = load()?;
+        let status = query(&peer).ok()?;
+        (peer, status)
+    } else {
+        let _lane = super::widget_data::background(usb)?;
+        let peer = load()?;
+        let status = query(&peer).ok()?;
+        (peer, status)
+    };
+    let t = status.component_target?;
+    if t.capabilities["widgetComponentAv"] != "paired-component-av-v1" {
+        return None;
+    }
+    Some(Binding {
+        route: Route::Wifi {
+            board: t.board_device_id,
+            boot: t.boot_id.clone(),
+        },
+        boot: t.boot_id,
+        pairing,
+        source: String::new(),
+        instance: String::new(),
+        capabilities: t.capabilities.into(),
+        wifi: Some((peer, t.association)),
+    })
+}
+fn probe_radio_target(usb: &UsbSerialManager, visible: bool) -> Option<Binding> {
+    probe_radio_target_with(usb, visible, super::load_peer, query_component_status)
+}
+fn radio_worker_step(
+    state: &mut RadioPollState,
+    cache: &Mutex<Option<(Binding, Instant)>>,
+    usb: &UsbSerialManager,
+    clock: impl Fn() -> Instant,
+    probe: impl FnOnce(bool) -> Option<Binding>,
+    poll: impl FnOnce(&Binding) -> Result<Value, String>,
+) -> Option<(Binding, Value)> {
+    if state.target.as_ref().is_some_and(|(b, _)| !b.local(usb)) {
+        state.target = None;
+        state.consecutive_errors = 0;
+        state.visible_before = false;
+        let mut guard = cache.lock().unwrap();
+        if guard.as_ref().is_some_and(|(b, _)| !b.local(usb)) {
+            *guard = None;
+        }
+    }
+    let now = clock();
+    if radio_needs_refresh(state, usb, now) {
+        if let Some(fresh) = probe(state.visible_before) {
+            state.target = Some((fresh, clock()));
+            state.consecutive_errors = 0;
+        } else if state.target.is_none()
+            || state.consecutive_errors >= RADIO_MAX_CONSECUTIVE_ERRORS
+            || !state.visible_before
+        {
+            let guard = cache.lock().unwrap();
+            state.visible_before = radio_cache_fresh(&guard, usb, clock());
+            return None;
+        }
+    }
+    let b = state.target.as_ref()?.0.clone();
+    let reply = poll(&b);
+    let mut guard = cache.lock().unwrap();
+    apply_radio_poll_reply(state, &mut guard, usb, &b, reply, clock())
+}
 pub fn radio_worker(usb:UsbSerialManager){
     std::thread::spawn(move||{
-        let mut target:Option<(Binding,Instant)>=None;
-        let mut visible_before=false;
+        let mut state = RadioPollState::default();
         loop {
-            std::thread::sleep(Duration::from_millis(if visible_before{350}else{1800}));
-            if target.as_ref().is_none_or(|(b,seen)|!b.local(&usb)||seen.elapsed()>Duration::from_secs(6)){
-                target=None;
-                let pairing=pairing_revision();
-                let Some(_lane)=super::widget_data::background(&usb)else{continue;};
-                let Some(peer)=super::load_peer()else{continue;};
-                let Ok(status)=query_component_status(&peer)else{continue;};
-                let Some(t)=status.component_target else{continue;};
-                if t.capabilities["widgetComponentAv"]!="paired-component-av-v1" {continue;}
-                target=Some((Binding{route:Route::Wifi{board:t.board_device_id,boot:t.boot_id.clone()},boot:t.boot_id,
-                    pairing,source:String::new(),instance:String::new(),capabilities:t.capabilities.into(),wifi:Some((peer,t.association))},Instant::now()));
+            std::thread::sleep(Duration::from_millis(if state.visible_before{350}else{1800}));
+            if let Some((view,event)) = radio_worker_step(
+                &mut state,
+                &RADIO,
+                &usb,
+                Instant::now,
+                |visible| probe_radio_target(&usb, visible),
+                |b| b.request(&usb, "media/poll", json!({})),
+            ) {
+                crate::component_media::radio_event(&view,event);
             }
-            let b=&target.as_ref().unwrap().0;
-            let reply=b.request(&usb,"media/poll",json!({}));
-            let visible=reply.ok().and_then(|r|{
-                let source=r["source"].as_str()?;
-                let instance=r["instance"].as_str()?;
-                if !source.strip_prefix("pc.").is_some_and(crate::component_extension::valid_id) ||
-                    instance.len()!=17 || !instance.bytes().all(|c|c.is_ascii_hexdigit()||c==b'-') || r["event"]["source"]!=source { return None; }
-                let mut view=b.clone();view.source=source.into();view.instance=instance.into();
-                Some((view,r["event"].clone()))
-            });
-            visible_before=visible.is_some();
-            let mut cache=RADIO.lock().unwrap();
-            *cache=visible.as_ref().map(|(v,_)|(v.clone(),Instant::now()));
-            drop(cache);
-            if let Some((view,event))=visible {crate::component_media::radio_event(&view,event);}
         }
     });
 }
@@ -234,5 +444,353 @@ mod tests{
         b.pairing=b.pairing.wrapping_sub(1);
         assert!(b.request(&usb,"notes/stop",token).is_err());
         assert_no_replay(worker.join().unwrap());
+    }
+
+    #[test]
+    fn status_reconciled_handles_ack_loss_single_replay_explicit_rejection_and_terminal_stop() {
+        let usb = UsbSerialManager::new();
+        let chunk = json!({"sessionId":"music-radio","seq":4,"data":"synthetic"});
+
+        // 1. nextSeq == seq + 1 => already accepted by device, no replay.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = paired(&listener);
+            let worker = std::thread::spawn(move || {
+                receive(&listener, "media/chunk", Some(4), None);
+                receive(
+                    &listener,
+                    "media/query",
+                    None,
+                    Some(json!({"ok":true,"sessionId":"music-radio","nextSeq":5,"bufferedMs":320,"state":"playing"})),
+                );
+                listener
+            });
+            let reply = b.status_reconciled(&usb, "media/chunk", chunk.clone()).unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["nextSeq"], 5);
+            assert_no_replay(worker.join().unwrap());
+        }
+
+        // 2. nextSeq == seq => chunk never arrived, replay once and return replay reply.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = paired(&listener);
+            let worker = std::thread::spawn(move || {
+                receive(&listener, "media/chunk", Some(4), None);
+                receive(
+                    &listener,
+                    "media/query",
+                    None,
+                    Some(json!({"ok":true,"sessionId":"music-radio","nextSeq":4,"bufferedMs":240,"state":"playing"})),
+                );
+                receive(
+                    &listener,
+                    "media/chunk",
+                    Some(4),
+                    Some(json!({"ok":true,"sessionId":"music-radio","nextSeq":5,"bufferedMs":320,"state":"playing"})),
+                );
+                listener
+            });
+            let reply = b.status_reconciled(&usb, "media/chunk", chunk.clone()).unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["nextSeq"], 5);
+            assert_no_replay(worker.join().unwrap());
+        }
+
+        // 3. Explicit ok:false response passes through unchanged without query or replay.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = paired(&listener);
+            let worker = std::thread::spawn(move || {
+                receive(
+                    &listener,
+                    "media/chunk",
+                    Some(4),
+                    Some(json!({"ok":false,"sessionId":"music-radio","bufferedMs":640,"state":"playing","message":"音乐缓冲区已满"})),
+                );
+                listener
+            });
+            let reply = b.status_reconciled(&usb, "media/chunk", chunk.clone()).unwrap();
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["message"], "音乐缓冲区已满");
+            assert_no_replay(worker.join().unwrap());
+        }
+
+        // 4. Dropped chunk ACK followed by terminal stopped query returns the stopped receipt.
+        for terminal in ["idle", "ended", "interrupted", "error"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = paired(&listener);
+            let state_name = terminal.to_string();
+            let worker = std::thread::spawn(move || {
+                receive(&listener, "media/chunk", Some(4), None);
+                receive(
+                    &listener,
+                    "media/query",
+                    None,
+                    Some(json!({"ok":false,"sessionId":"","bufferedMs":0,"state":state_name,"message":"音乐会话不匹配"})),
+                );
+                listener
+            });
+            let reply = b.status_reconciled(&usb, "media/chunk", chunk.clone()).unwrap();
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["bufferedMs"], 0);
+            assert_eq!(reply["sessionId"], "");
+            assert_eq!(reply["state"], terminal);
+            assert_no_replay(worker.join().unwrap());
+        }
+
+        // 5. Mismatched sessionId or non-adjacent nextSeq returns Err without replay.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = paired(&listener);
+            let worker = std::thread::spawn(move || {
+                receive(&listener, "media/chunk", Some(4), None);
+                receive(
+                    &listener,
+                    "media/query",
+                    None,
+                    Some(json!({"ok":true,"sessionId":"music-other","nextSeq":5,"bufferedMs":200,"state":"playing"})),
+                );
+                listener
+            });
+            assert!(b.status_reconciled(&usb, "media/chunk", chunk.clone()).is_err());
+            assert_no_replay(worker.join().unwrap());
+        }
+
+        // 6. Non-chunk, non-query topic never reconciles or replays.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = paired(&listener);
+            let worker = std::thread::spawn(move || {
+                receive(&listener, "media/begin", None, None);
+                listener
+            });
+            assert!(b.status_reconciled(&usb, "media/begin", json!({"sessionId":"music-radio"})).is_err());
+            assert_no_replay(worker.join().unwrap());
+        }
+
+        // 7. Read-only media/query retries once on transient Wi-Fi transport drop,
+        //    both in status_reconciled() and in media(), without retrying ok:false.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = paired(&listener);
+            let worker = std::thread::spawn(move || {
+                receive(&listener, "media/query", None, None);
+                receive(
+                    &listener,
+                    "media/query",
+                    None,
+                    Some(json!({"ok":true,"sessionId":"music-radio","bufferedMs":320,"state":"playing"})),
+                );
+                listener
+            });
+            let reply = b.media(&usb, "media/query", json!({"sessionId":"music-radio"})).unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["bufferedMs"], 320);
+            assert_no_replay(worker.join().unwrap());
+        }
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = paired(&listener);
+            let worker = std::thread::spawn(move || {
+                receive(
+                    &listener,
+                    "media/query",
+                    None,
+                    Some(json!({"ok":false,"sessionId":"","bufferedMs":0,"state":"idle","message":"音乐会话不匹配"})),
+                );
+                listener
+            });
+            assert!(b.media(&usb, "media/query", json!({"sessionId":"music-radio"})).is_err());
+            assert_no_replay(worker.join().unwrap());
+        }
+    }
+
+    #[test]
+    fn radio_worker_preserves_fresh_cache_on_transient_error_and_avoids_6s_visible_refresh() {
+        let usb = UsbSerialManager::new();
+        let peer = Peer {
+            address: "127.0.0.1:29461".parse().unwrap(),
+            key: zeroize::Zeroizing::new(KEY),
+        };
+        let make_binding = |assoc: u32| Binding {
+            route: Route::Wifi {
+                board: BOARD.into(),
+                boot: BOOT.into(),
+            },
+            pairing: pairing_revision(),
+            source: String::new(),
+            instance: String::new(),
+            boot: BOOT.into(),
+            capabilities: json!({"widgetComponentAv":"paired-component-av-v1"}).into(),
+            wifi: Some((peer.clone(), assoc)),
+        };
+        let visible_reply = || {
+            Ok(json!({
+                "ok": true,
+                "source": "pc.city-radio",
+                "instance": "00000001-00000002",
+                "event": {"source": "pc.city-radio", "operation": "visibility", "visible": true}
+            }))
+        };
+        let base = Instant::now();
+        let now = std::cell::Cell::new(base);
+        let cache = Mutex::new(None);
+        let mut state = RadioPollState::default();
+
+        // Initial discovery when idle populates target and RADIO cache.
+        let dispatched = radio_worker_step(
+            &mut state,
+            &cache,
+            &usb,
+            || now.get(),
+            |visible| {
+                assert!(!visible);
+                Some(make_binding(7))
+            },
+            |_| visible_reply(),
+        );
+        assert!(dispatched.is_some());
+        assert!(state.visible_before);
+        assert_eq!(state.consecutive_errors, 0);
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().0.source, "pc.city-radio");
+
+        // After > 6s while visible, radio_worker must NOT clear target or re-probe.
+        now.set(base + Duration::from_secs(20));
+        let dispatched = radio_worker_step(
+            &mut state,
+            &cache,
+            &usb,
+            || now.get(),
+            |_| panic!("visible radio target must not be cleared or re-probed after 6s"),
+            |_| visible_reply(),
+        );
+        assert!(dispatched.is_some());
+        assert!(state.visible_before);
+
+        // Single transient Err keeps RADIO cache intact and visible_before true (350ms retry).
+        now.set(base + Duration::from_secs(21));
+        let dispatched = radio_worker_step(
+            &mut state,
+            &cache,
+            &usb,
+            || now.get(),
+            |_| panic!("single transient error must not invalidate target"),
+            |_| Err("无线组件传输未获回执".into()),
+        );
+        assert!(dispatched.is_none());
+        assert_eq!(state.consecutive_errors, 1);
+        assert!(state.visible_before, "fresh cache must keep 350ms cadence");
+        assert!(cache.lock().unwrap().is_some(), "single error must not wipe RADIO cache");
+
+        // Two more errors reach the threshold (3), still keeping cache fresh (< 3s).
+        for expected_err in [2u32, 3u32] {
+            now.set(base + Duration::from_secs(21) + Duration::from_millis(350 * u64::from(expected_err)));
+            let _ = radio_worker_step(
+                &mut state,
+                &cache,
+                &usb,
+                || now.get(),
+                |_| panic!("must not re-probe before 3 consecutive errors complete"),
+                |_| Err("无线组件传输未获回执".into()),
+            );
+            assert_eq!(state.consecutive_errors, expected_err);
+            assert!(state.visible_before);
+            assert!(cache.lock().unwrap().is_some());
+        }
+
+        // Next tick after 3 consecutive errors probes with visible == true (foreground lane).
+        // If probe returns None, old target is retained until a replacement is ready.
+        now.set(base + Duration::from_secs(22));
+        let probed_visible = std::cell::Cell::new(None);
+        let _ = radio_worker_step(
+            &mut state,
+            &cache,
+            &usb,
+            || now.get(),
+            |visible| {
+                probed_visible.set(Some(visible));
+                None
+            },
+            |_| panic!("failed recovery probe skips stale poll"),
+        );
+        assert_eq!(probed_visible.get(), Some(true));
+        assert!(state.target.is_some(), "must not clear old target until replacement is ready");
+        assert!(state.visible_before);
+
+        // Successful recovery probe swaps in new association and resets consecutive_errors.
+        now.set(base + Duration::from_millis(22_400));
+        let dispatched = radio_worker_step(
+            &mut state,
+            &cache,
+            &usb,
+            || now.get(),
+            |visible| {
+                assert!(visible);
+                Some(make_binding(8))
+            },
+            |b| {
+                assert_eq!(b.generation(), 8);
+                visible_reply()
+            },
+        );
+        assert!(dispatched.is_some());
+        assert_eq!(state.consecutive_errors, 0);
+        assert_eq!(state.target.as_ref().unwrap().0.generation(), 8);
+
+        // Explicit Ok({"ok": true}) without source confirms component exited and clears cache,
+        // while preserving the retired binding briefly for in-flight stopped-state proof.
+        let retired_key = cache.lock().unwrap().as_ref().unwrap().0.radio_key();
+        now.set(base + Duration::from_secs(23));
+        let dispatched = radio_worker_step(
+            &mut state,
+            &cache,
+            &usb,
+            || now.get(),
+            |_| panic!("no refresh needed"),
+            |_| Ok(json!({"ok": true})),
+        );
+        assert!(dispatched.is_none());
+        assert!(!state.visible_before);
+        assert!(cache.lock().unwrap().is_none());
+        assert!(
+            radio_for_connection("city-radio", &usb, &retired_key).is_some(),
+            "retired radio binding must remain resolvable briefly for exact connection key"
+        );
+        assert!(
+            radio_for_connection("city-radio", &usb, "wifi-other").is_none(),
+            "retired radio binding must not match unrelated connection keys"
+        );
+
+        // Verify probe_radio_target_with uses foreground() when visible == true and background() when false.
+        let status_json = json!({
+            "firmware": "v1",
+            "bootId": BOOT,
+            "boardDeviceId": BOARD,
+            "wifiConnected": true,
+            "clockSynchronized": true,
+            "httpsSuccesses": 0,
+            "httpsFailures": 0
+        });
+        let make_status = || {
+            let mut st: super::super::LanDeviceStatus =
+                serde_json::from_value(status_json.clone()).unwrap();
+            st.component_target = Some(super::super::ComponentTarget {
+                board_device_id: BOARD.into(),
+                boot_id: BOOT.into(),
+                association: 9,
+                capabilities: json!({"widgetComponentAv": "paired-component-av-v1"}),
+            });
+            Ok(st)
+        };
+        let _fg = super::super::widget_data::foreground().unwrap();
+        assert!(
+            probe_radio_target_with(&usb, false, || Some(peer.clone()), |_| make_status()).is_none(),
+            "idle probe must yield when foreground lane is held"
+        );
+        let recovered =
+            probe_radio_target_with(&usb, true, || Some(peer.clone()), |_| make_status())
+                .expect("visible recovery probe must use foreground() shared read lock");
+        assert_eq!(recovered.generation(), 9);
     }
 }

@@ -1,9 +1,4 @@
-/**
- * [Input] Consume agent discovery fixtures defined by `pc/src/fixtures.js`[Pos].
- * [Output] Provide the stage-one discovery contract, Tauri-aware discovery adapter, and normalization helpers for local agent detection.
- * [Pos] contract node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import { invoke } from "@tauri-apps/api/core";
 import { AGENT_DISCOVERY_FIXTURES } from "./fixtures.js";

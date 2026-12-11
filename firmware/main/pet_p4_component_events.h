@@ -1,12 +1,4 @@
-/*
- * [Input] Package-declared event names, alarm declarations, consistent UTC/uptime clock snapshots and
- *         the component's private save text.
- * [Output] A bounded device-wide event bus (eight queued names per component) and per-component
- *          alarm sets with backward-compatible relative and UTC private saves.
- * [Pos] p4-events-v1 portable core (Track C). No tasks, allocation, files or wire commands;
- *       the miniapp hooks own locking and delivery. Host-tested through ctypes.
- * [Sync] If this file changes, update firmware/protocol.md and pc/skills/petui/references/events.md.
- */
+
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>

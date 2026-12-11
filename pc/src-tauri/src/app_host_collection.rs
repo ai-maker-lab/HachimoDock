@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 pub const ENGINE: &str = "p4-host-collection-v1";
+#[allow(dead_code)]
 pub fn require_capability(runtime: &Value, capabilities: &Value) -> Result<(), String> {
     if runtime["surface"].get("collection_view").is_some() && capabilities["widgetHostCollection"] != ENGINE {
         return Err("设备未开放宿主虚拟列表能力；未安装不兼容资源".into());

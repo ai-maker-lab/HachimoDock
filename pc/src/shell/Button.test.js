@@ -1,10 +1,4 @@
-/**
- * [Input] Read shell/Button.jsx and the shared styles.
- * [Output] Static coverage for semantic variants, sizes, loading/disabled behavior,
- *          and the token-driven shared button contract.
- * [Pos] Test node in pc/src/shell.
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

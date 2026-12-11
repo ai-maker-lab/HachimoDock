@@ -24,6 +24,7 @@ pub(crate) fn validate_node(node:&Value,runtime:Option<&Value>)->Result<(),Strin
         ||!node["text_at"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=31&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))){return Err(bad());}
     if let Some(runtime)=runtime{validate_reference(&node["text_at"],runtime)?;}Ok(())
 }
+#[allow(dead_code)]
 pub(crate) fn require_capability(runtime:&Value,caps:&Value)->Result<(),String>{
     if runtime.get("texts").is_some()&&caps["widgetTexts"]!="p4-texts-v1"{return Err("需要 widgetTexts=p4-texts-v1，未安装不兼容资源".into());}Ok(())
 }

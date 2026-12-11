@@ -1,9 +1,4 @@
-/**
- * [Input] useDeviceContext for binding/usb/rescanUsbDevices; useToast for manual scan result notices.
- * [Output] Dashboard card showing the bound board, its verified desktop connection, and a manual USB serial rescan button.
- * [Pos] component node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import React, { useEffect, useState } from "react";
 import { Bluetooth, Monitor, RefreshCw, Usb, Wifi, WifiOff } from "lucide-react";

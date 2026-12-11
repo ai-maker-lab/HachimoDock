@@ -288,6 +288,7 @@ impl Guard {
         }
     }
     /// Connection loss cannot prove that the last active session was stopped.
+    #[allow(dead_code)]
     pub fn poison_owner(&self, owner: &str) {
         if let Ok(mut inner) = self.inner.lock() {
             for lease in &mut inner.leases {
@@ -319,6 +320,7 @@ impl Guard {
         }
         // The unresolved durable record stays intact; no stop/idle proof is invented.
     }
+    #[allow(dead_code)]
     pub fn request<T>(
         &self,
         scope: &Scope,

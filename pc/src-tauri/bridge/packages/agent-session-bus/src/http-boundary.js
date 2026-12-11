@@ -1,6 +1,5 @@
 "use strict";
-/* [Input] Local HTTP request metadata. [Output] Loopback/Host/browser-origin validation.
- * [Pos] Shared bridge HTTP boundary; native clients share the OS user's trust boundary. */
+
 const APP_ORIGINS = new Set(["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]);
 const DEV_ORIGINS = new Set(["http://localhost:4173", "http://127.0.0.1:4173"]);
 function isLoopback(value) {

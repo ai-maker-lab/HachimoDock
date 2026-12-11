@@ -1,9 +1,4 @@
-/**
- * [Input] A verified ESP32-P4 factory build directory and reviewed distribution notices.
- * [Output] A source-free, no-key ZIP containing the complete factory image, binary segments, resource catalogs, and guided macOS/Windows flashing tools.
- * [Pos] Private firmware-build to public factory-flasher package boundary.
- * [Sync] If this file changes, update `scripts/.folder.md` and `firmware/BUILD.md`.
- */
+
 
 import { createHash } from "node:crypto";
 import {

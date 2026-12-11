@@ -198,10 +198,16 @@ cJSON *pet_wifi_stock_snapshot(char *body, const pet_wifi_watchlist_t *list, uin
     const char *currency = !strncmp(symbol, "hk", 2) ? "HKD" : !strncmp(symbol, "us", 2) ? "USD" : "CNY";
     char meta[64], detail[25] = "--";
     snprintf(meta, sizeof(meta), "%s %s", currency, q->price ? q->time : "等待有效行情");
-    if (q->change && q->change[0]) snprintf(detail, sizeof(detail), "%s%s%%",
-        q->change[0] == '-' || q->change[0] == '+' ? "" : "+", q->change);
-    /* Tencent names are GBK. The stable ticker remains readable on the device. */
-    if (!append_row(root, symbol, symbol, q->price ? q->price : "--", detail, meta, 0)) {
+    int tone = 0;
+    if (q->change && q->change[0]) {
+      snprintf(detail, sizeof(detail), "%s%s%%",
+          q->change[0] == '-' || q->change[0] == '+' ? "" : "+", q->change);
+      double delta = strtod(q->change, NULL);
+      if (delta > 0.0) tone = 1;
+      else if (delta < 0.0) tone = -1;
+    }
+    /* Tencent names are GBK; widget_data overlays cached or default UTF-8 names. */
+    if (!append_row(root, symbol, symbol, q->price ? q->price : "--", detail, meta, tone)) {
       cJSON_Delete(root);
       return NULL;
     }

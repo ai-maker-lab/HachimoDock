@@ -4,7 +4,8 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { resolveNodeBin } = require("./server-config");
+const { resolveNodeBin, isAbsoluteNodeBinPath } = require("./server-config");
+const { normalizeEventHooks, readHookSettingsJson } = require("./hook-settings-json");
 const MARKER = "cursor-hook.js";
 
 /** Extract the existing absolute node path from hook commands containing marker. */
@@ -20,7 +21,7 @@ function extractExistingNodeBin(settings, marker) {
       const qe = entry.command.indexOf('"', qi + 1);
       if (qe === -1) continue;
       const first = entry.command.substring(qi + 1, qe);
-      if (!first.includes(marker) && first.startsWith("/")) return first;
+      if (!first.includes(marker) && isAbsoluteNodeBinPath(first)) return first;
     }
   }
   return null;
@@ -77,14 +78,8 @@ function registerCursorHooks(options = {}) {
   let hookScript = path.resolve(__dirname, "cursor-hook.js").replace(/\\/g, "/");
   hookScript = hookScript.replace("app.asar/", "app.asar.unpacked/");
 
-  let settings = {};
-  try {
-    settings = JSON.parse(fs.readFileSync(hooksPath, "utf-8"));
-  } catch (err) {
-    if (err.code !== "ENOENT") {
-      throw new Error(`Failed to read hooks.json: ${err.message}`);
-    }
-  }
+  // Strips a BOM and refuses (rather than wipes) non-object roots/hooks.
+  const settings = readHookSettingsJson(hooksPath, "hooks.json");
 
   // Resolve node path; if detection fails, preserve existing absolute path
   const resolved = options.nodeBin !== undefined ? options.nodeBin : resolveNodeBin();
@@ -93,7 +88,6 @@ function registerCursorHooks(options = {}) {
     || "node";
   const desiredCommand = `"${nodeBin}" "${hookScript}"`;
 
-  if (!settings.hooks || typeof settings.hooks !== "object") settings.hooks = {};
   if (typeof settings.version !== "number") settings.version = 1;
 
   let added = 0;
@@ -103,7 +97,8 @@ function registerCursorHooks(options = {}) {
 
   for (const event of CURSOR_HOOK_EVENTS) {
     if (!Array.isArray(settings.hooks[event])) {
-      settings.hooks[event] = [];
+      // Preserve an existing single-object hook by wrapping it.
+      settings.hooks[event] = normalizeEventHooks(settings.hooks[event]);
       changed = true;
     }
 

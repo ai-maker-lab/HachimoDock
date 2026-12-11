@@ -1,19 +1,4 @@
-/**
- * [Input] ComponentCenter.jsx, App.jsx, and fixtures.js component-center source.
- * [Output] Static Node coverage for the type-filtered library + modal layout.
- *          Tests assert CandidateCard / ComponentPreviewModal wiring,
- *          session-scoped device-inventory caching and formal-library file watching, while verifying
- *          first-visit component onboarding,
- *          newest-first user components followed by explicitly ordered 双键接球 / 蛙蛙养成 builtins,
- *          global SW3 exit plus SW1/joystick gameplay mappings across every builtin,
- *          per-component buttons.json, editable component bindings, explicit component-scope guidance,
- *          P4 button-map downlink, semantic enabled state, repeatable card-owned device sync,
- *          consolidated device/local deletion, exact target identity, focus-safe confirmation,
- *          concise generated-game descriptions, critical install pipelines, and
- *          bridge-authoritative live Agent following plus cross-page contracts remain.
- * [Pos] test node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -960,4 +945,39 @@ test("component install keeps its button map package-owned without replacing dev
     tauri.indexOf("fn canonical_binding_for_control"),
   );
   assert.doesNotMatch(removeBody, /reset_input_config/);
+});
+
+test("waiting-usb auto-retry waits for the USB handshake and reconciles against the live board", () => {
+  const component = readSource("ComponentCenter.jsx");
+  const poll = component.slice(
+    component.indexOf("otaPendingOptionsRef.current = otaPendingOptions;"),
+    component.indexOf("async function checkUnconfirmedInstall"),
+  );
+  const installBody = component.slice(
+    component.indexOf("async function performOtaInstall"),
+    component.indexOf("async function installBuiltinToDevice"),
+  );
+
+  assert.match(poll, /const ok = Boolean\(status\?\.connected && liveBoardDeviceId\);/);
+  assert.match(poll, /localComponentsRef\.current\.find\(/);
+  assert.match(poll, /const pendingOptions = otaPendingOptionsRef\.current;/);
+  assert.match(poll, /reconcileUsbTarget: true/);
+  assert.match(poll, /await performOtaInstallRef\.current\(/);
+  assert.doesNotMatch(poll, /eslint-disable-next-line react-hooks\/exhaustive-deps/);
+  assert.match(installBody, /if\(options\.target&&!reconcileUsbTarget&&inventoryTargetKey\(options\.target\)!==inventoryTargetKey\(targetRef\.current\)\)/);
+  assert.match(installBody, /throw new Error\(USB_HANDSHAKE_PENDING_ERROR\)/);
+  assert.match(installBody, /msg\.includes\(USB_HANDSHAKE_PENDING_ERROR\)\)\s*\) \{\s*setOtaPhase\("waiting-usb"\)/);
+});
+
+test("Wi-Fi component install modal shows Wi-Fi copy and omits empty byte count when transferredBytes is absent", () => {
+  const component = readSource("ComponentCenter.jsx");
+  assert.match(component, /const isWifiInstall = otaPendingOptions\?\.target\?\.transport === "wifi";/);
+  const modal = component.slice(
+    component.indexOf('<section className="ota-modal">'),
+    component.indexOf("</section>", component.indexOf('<section className="ota-modal">')),
+  );
+  assert.match(modal, /isWifiInstall\s*\?\s*"Wi-Fi 组件安装"\s*:\s*"USB OTA 安装"/);
+  assert.match(modal, /isWifiInstall\s*\?\s*"正在校验资源包并连接设备，请保持 Wi-Fi 连接…"\s*:\s*"正在校验资源包并连接设备，请保持 USB 连接…"/);
+  assert.match(modal, /otaResult\.transferredBytes != null \? \(\s*<>已推送 <strong>\{otaResult\.transferredBytes\}<\/strong> bytes 到设备负一屏。<\/\>[\s\S]*?组件已推送到设备负一屏。/);
+  assert.match(component, /setOtaProgress\(null\);\s*setOtaPhase\("installing"\);/);
 });

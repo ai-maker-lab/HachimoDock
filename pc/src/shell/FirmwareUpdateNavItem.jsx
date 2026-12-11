@@ -1,12 +1,4 @@
-/**
- * [Input] Verified USB and Wi-Fi device snapshots, bundled-firmware metadata/update Tauri
- *         commands, firmware progress events, and toast feedback.
- * [Output] Sidebar-only firmware module: older devices show an inline Update
- *          button, equal/newer devices show non-interactive Up to date copy,
- *          both transports upgrade directly from the sidebar.
- * [Pos] app-shell sidebar node in pc/src/shell.
- * [Sync] If this file changes, update `pc/src/shell/.folder.md` and `pc/src/.folder.md`.
- */
+
 
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -218,7 +210,11 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
           boardModel: confirmedBoardModel || bundledFirmware?.boardModel,
         });
       }
-      push({ tone: "success", title: "设备固件已更新", message: `版本 ${version || "未知"} 已确认有效。` });
+      push({
+        tone: result?.fontSyncPending ? "warning" : "success",
+        title: "设备固件已更新",
+        message: `版本 ${version || "未知"} 已确认有效。${result?.fontSyncPending ? "气泡字库仍待同步。" : ""}`,
+      });
     } catch (error) {
       if (firmwareRollback(error)) {
         setRollbackBoardId(wifiScope?.boardDeviceId || boardDeviceId);
@@ -295,7 +291,9 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
         <button type="button" className="sidebar-firmware-update__action" title={fontCheck.error}
           onClick={() => setFontAttempt(n => n + 1)}>重试字库</button>
       )}
-      {!pending && fontState === "checking" && <span role="status">核对字库中</span>}
+      {!pending && fontState === "checking" && (
+        <span className="sidebar-firmware-update__latest" role="status">核对字库中</span>
+      )}
       {!pending && needsFontCheck && !usb.connected && wifiDisposition === "latest" && !fontBoard && (
         <span className="sidebar-firmware-update__latest" title="固件版本已核对，授权无线控制后可核对字库。">固件已最新</span>
       )}

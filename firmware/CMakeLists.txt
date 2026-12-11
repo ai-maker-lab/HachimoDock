@@ -1,11 +1,16 @@
-# [Input] ESP-IDF environment, project sources, optional target-specific version override, and Git build identity.
-# [Output] Versioned ESP32-P4 firmware project with target-isolated protocol/build metadata.
-# [Pos] Firmware build entry for firmware.
-# [Sync] If this file changes, update `firmware/.folder.md` and README.md.
 
 cmake_minimum_required(VERSION 3.16)
 # Export the real ESP-IDF compilation context for SDK object checks.
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# PlatformIO's espidf.py forces IDF_COMPONENT_OVERWRITE_MANAGED_COMPONENTS=1 at
+# import time, which causes idf-component-manager to ignore staged offline
+# managed_components, hit the component cache/network when ~/Library/Caches is
+# cleared, and overwrite audited local CMake overrides (e.g. pre-v3 esp_h264).
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/managed_components"
+   AND NOT "$ENV{PET_P4_ALLOW_COMPONENT_OVERWRITE}" STREQUAL "1")
+  set(ENV{IDF_COMPONENT_OVERWRITE_MANAGED_COMPONENTS} "0")
+endif()
 
 if("$ENV{PET_P4_CHIP_FAMILY}" STREQUAL "v3")
   set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.v3.defaults")

@@ -38,7 +38,8 @@ pub(crate) struct Route {
 
 impl Route {
     fn active_link(&self) -> bool {
-        self.valid.load(Ordering::Acquire) && !self.usb.link_status().connected
+        self.valid.load(Ordering::Acquire)
+            && !super::link_preempts_board(&self.usb, Some(self.target.board_id()))
             && self.pairing_revision == super::component_events::pairing_revision()
     }
 
@@ -96,7 +97,9 @@ fn capture_selection_matches(
     match pressed {
         Some(pressed) => target.is_some_and(|target| {
             target.agent_id == pressed.agent_id
-                && (queue_empty || (!pressed.session_id.is_empty() && target.session_id == pressed.session_id))
+                && (queue_empty
+                    || crate::agent_uses_current_composer_only(&target.agent_id)
+                    || (!pressed.session_id.is_empty() && target.session_id == pressed.session_id))
         }),
         None => queue_empty,
     }
@@ -171,7 +174,8 @@ fn capture(
 fn probe(peer: &Peer, usb: &UsbSerialManager) -> Option<Route> {
     let pairing_revision = super::component_events::pairing_revision();
     let status = query_status(peer).ok()?;
-    if !status.wireless_voice_input || usb.link_status().connected
+    if !status.wireless_voice_input
+        || super::link_preempts_board(usb, Some(status.board_device_id.as_str()))
         || pairing_revision != super::component_events::pairing_revision() {
         return None;
     }
@@ -204,7 +208,10 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
             if completed.as_ref().is_some_and(|capture| Instant::now() >= capture.until) {
                 completed = None;
             }
-            let Some(peer) = (!usb.link_status().connected).then(load_peer).flatten() else {
+            let Some(peer) = load_peer().filter(|peer| {
+                let known = super::known_board_for_peer(peer);
+                known.is_none() || !super::link_preempts_board(&usb, known.as_deref())
+            }) else {
                 completed = None;
                 if let Some(old) = route.take() {
                     old.retire();
@@ -335,6 +342,19 @@ mod tests {
         assert!(capture_selection_matches(true, Some(&pressed), Some(&target)));
         pressed.agent_id = "claude-code".into();
         assert!(!capture_selection_matches(true, Some(&pressed), Some(&target)));
+
+        // Current-composer-only desktop agents still require the authenticated
+        // agent match over Wi-Fi, without rejecting when cards exist or rotate.
+        let mut desktop_pressed = super::super::LocalSelection {
+            direction: 0, navigation_poll: true, boot_id: "boot".into(), sequence: 2,
+            agent_id: "workbuddy".into(), session_id: "card-1".into(),
+        };
+        let desktop_target = crate::P4SessionBinding {
+            agent_id: "workbuddy".into(), session_id: "card-2".into(), ..Default::default()
+        };
+        assert!(capture_selection_matches(false, Some(&desktop_pressed), Some(&desktop_target)));
+        desktop_pressed.agent_id = "qoder".into();
+        assert!(!capture_selection_matches(false, Some(&desktop_pressed), Some(&desktop_target)));
     }
 
     #[test]

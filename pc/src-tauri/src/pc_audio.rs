@@ -1,10 +1,6 @@
-/*
- * [Input] P4 voice_ptt input events when the board has no microphone codec.
- * [Output] Windows default-input PCM normalized to 16 kHz mono S16LE for UDP
- *          relay and bounded local zh-CN speech recognition with retryable
- *          capability-probe caching.
- * [Pos] Tauri-side capture/STT fallback for P4 boards without ES7210 hardware.
- */
+
+
+#![allow(dead_code)]
 
 use serde_json::{json, Value};
 

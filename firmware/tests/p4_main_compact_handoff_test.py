@@ -45,7 +45,12 @@ def test_main_compact_roi_handoff_uses_real_renderer_functions(tmp_path):
              "scan_session_overlay_cache_runs", "copy_session_overlay_cache"]
     prelude = PRELUDE.replace(
         'static int text_y_in_box(const char *s,int scale,int y,int h){(void)s;(void)scale;(void)h;return y+4;}',
-        'static const pet_bubble_text_view_t *g_bubble_glyph_view;static unsigned g_bubble_glyph_style;',
+        'static const pet_bubble_text_view_t *g_bubble_glyph_view;static unsigned g_bubble_glyph_style;'
+        'static bool bubble_dark_glass_style(void){return false;}'
+        'static bool bubble_translucent_alpha(uint8_t *a){(void)a;return false;}'
+        'static void draw_translucent_card_panel(int x,int y,int w,int h,int r,int t,uint8_t cr,uint8_t cg,uint8_t cb,uint16_t o,uint8_t a)'
+        '{(void)t;(void)cr;(void)cg;(void)cb;(void)a;fill_round_rect(x,y,w,h,r,o);}'
+        'static void draw_bubble_accent_bar(int x,int y,int w,int h,uint16_t c){fill_round_rect(x,y,w,h,2,c);}',
     )
     compile_run(tmp_path, prelude + "\n" + "\n\n".join(function(source, n) for n in names) + "\n" + CASES)
     main = source.split("esp_err_t pet_p4_renderer_render(", 1)[1]

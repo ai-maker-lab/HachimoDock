@@ -103,8 +103,10 @@ static void ota_wire_session(int fd, mbedtls_gcm_context *gcm, uint8_t *cipher,
         mbedtls_gcm_auth_decrypt(gcm, size, nonce, sizeof(nonce), length, sizeof(length),
           cipher + size, LAN_TAG_SIZE, cipher, plain) ||
         !ota_wire_trusted(request_generation)) break;
+    lan_touch_client_seen(request_generation);
     const bool terminal = plain[0] == 4;
     const size_t reply = ota_wire_request(&peer, plain, size);
+    lan_touch_client_seen(request_generation);
     const bool accepted = reply && plain[0] == 1;
     nonce[0] = 3;
     length[0] = reply >> 8;

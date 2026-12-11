@@ -1,9 +1,4 @@
-/**
- * [Input] Read Card.jsx source.
- * [Output] Static Node coverage that Card renders title/subtitle/actions sections, and Card.Collapsible exposes open/close state with summary slot.
- * [Pos] test node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

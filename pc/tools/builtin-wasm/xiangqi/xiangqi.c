@@ -117,7 +117,7 @@ static void complete(int why,int losing_side) {
     has_hint=0;
     clear_selection();
     save_match();
-    hachi_tone(330,120,38);
+    hachi_tone(330,120,80);
 }
 static void play_move(Move move) {
     Entry *entry=&history[HISTORY_INDEX(ply+1)];
@@ -137,7 +137,7 @@ static void play_move(Move move) {
     inspect_turn();
     entry->gave_check=active_check;
     save_match();
-    hachi_tone(move.capture ? 375 : 490,55,35);
+    hachi_tone(move.capture ? 375 : 490,55,80);
 }
 static void undo_turn(void) {
     if(ply<=base) { status(MESSAGE_EMPTY); return; }
@@ -283,10 +283,10 @@ static void pick_square(int square) {
         int count=collect_targets(&board,id,targets);
         for(int i=0;i<count;++i)
             if(legal(&board,square,targets[i])) possible[targets[i]]=1;
-        hachi_tone(620,36,22);
+        hachi_tone(620,36,64);
     } else if(selected>=0) {
         if(possible[square]) play_move((Move){selected,square,id});
-        else { status(MESSAGE_ILLEGAL); hachi_tone(208,48,22); }
+        else { status(MESSAGE_ILLEGAL); hachi_tone(208,48,64); }
     }
 }
 static void menu_action(int item) {

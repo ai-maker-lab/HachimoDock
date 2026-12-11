@@ -1,5 +1,5 @@
 #include "pet_p4_sched_trace_rpc.h"
-#if PET_P4_SCHED_TRACE_ENABLE
+#if PET_P4_SCHED_TRACE_ENABLE && PET_P4_HIL_PROBES
 #include "pet_p4_audio.h"
 #include "pet_p4_json_source.h"
 #include "cJSON.h"

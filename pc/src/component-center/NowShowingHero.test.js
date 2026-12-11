@@ -1,12 +1,4 @@
-/**
- * [Input] Read NowShowingHero.jsx source.
- * [Output] Static Node coverage that NowShowingHero renders the bound hero
- *          (preview + target-verified type/enabled state + complete bindings +
- *          in-component editor + real device removal + 更换 button)
- *          and the passive empty state when component is null.
- * [Pos] test node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

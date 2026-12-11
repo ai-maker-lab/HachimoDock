@@ -1,9 +1,4 @@
-/**
- * [Input] JavaScript assets emitted by the production Vite build.
- * [Output] A failing exit status when eval or Function-constructor execution would violate the release CSP.
- * [Pos] Release build guard shared by desktop targets.
- * [Sync] If this file changes, update scripts/.folder.md and pc/package.json.
- */
+
 
 import { readdir, readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";

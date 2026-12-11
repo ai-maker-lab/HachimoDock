@@ -1,13 +1,4 @@
-/**
- * [Input] open/onClose props, expected board identity, current ESP32-P4
- *         firmware version, native file picker, usb_update_firmware command,
- *         and firmware progress events.
- * [Output] A/B firmware update dialog with .bin selection, acknowledged upload
- *          progress, reboot validation stages, and only reconnect-verified
- *          valid slot/version success.
- * [Pos] component node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import { useDialogFocus } from "../component-center/use-dialog-focus.js";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -17,6 +8,10 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, FileUp, LoaderCircle, X } from "lucide-react";
 
 import { useExitProtection } from "../lib/exit-protection.js";
+import { firmwareUpdateFailureMessage } from "../lib/firmware-update-error.js";
+
+const BOARD_SELECTION_REQUIRED = "firmware_board_selection_required";
+const BOARD_OPTIONS = [["wifi6", "WiFi6"], ["pico", "Pico"]];
 
 const INITIAL_PROGRESS = { stage: "idle", bytesSent: 0, bytesTotal: 0, percent: 0 };
 
@@ -58,6 +53,10 @@ export default function FirmwareUpdateModal({
   const [running, setRunning] = useState(null);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
+  // Set only after the backend reports that the board cannot identify itself;
+  // the user must then pick the physical board explicitly (never guessed).
+  const [boardChoiceRequired, setBoardChoiceRequired] = useState(false);
+  const [confirmedBoardModel, setConfirmedBoardModel] = useState("");
 
   const otherBoard = Boolean(usb?.connected && usb.boardDeviceId && usb.boardDeviceId !== expectedBoardDeviceId);
   const wireless = Boolean(expectedWifiBootId);
@@ -80,6 +79,8 @@ export default function FirmwareUpdateModal({
   useLayoutEffect(() => {
     setChoosing(false);
     setFirmwarePath("");
+    setBoardChoiceRequired(false);
+    setConfirmedBoardModel("");
     return () => { pickerSession.current++; };
   }, [open, expectedBoardDeviceId, usb?.boardDeviceId, usb?.connected, usb?.connectionId, usb?.bootId, expectedWifiBootId, canSelect]);
 
@@ -124,6 +125,8 @@ export default function FirmwareUpdateModal({
       });
       if (session === pickerSession.current && typeof selected === "string") {
         setFirmwarePath(selected);
+        setBoardChoiceRequired(false);
+        setConfirmedBoardModel("");
         setResult(null);
         setProgress(INITIAL_PROGRESS);
       }
@@ -134,8 +137,11 @@ export default function FirmwareUpdateModal({
     }
   };
 
+  const boardChoicePending = !wireless && boardChoiceRequired && !confirmedBoardModel;
+
   const startUpdate = async () => {
-    if (!canSelect || !firmwarePath || choosing || updating.current) return;
+    if (!canSelect || !firmwarePath || choosing || updating.current || boardChoicePending) return;
+    const boardModel = !wireless && boardChoiceRequired ? confirmedBoardModel : "";
     const owner = { session: dialogSession.current, id: crypto.randomUUID(), firmwarePath };
     updating.current = owner;
     setRunning(owner);
@@ -153,12 +159,20 @@ export default function FirmwareUpdateModal({
         expectedBoardDeviceId,
         expectedConnectionId: usb.connectionId,
         updateId: owner.id,
+        ...(boardModel ? { confirmedBoardModel: boardModel } : {}),
       });
       if (owner.session !== dialogSession.current) return;
       setResult(nextResult);
       setProgress((current) => ({ ...current, stage: "reboot", percent: 100 }));
     } catch (updateError) {
-      if (owner.session === dialogSession.current) setError(typeof updateError === "string" ? updateError : String(updateError));
+      if (owner.session !== dialogSession.current) return;
+      const raw = typeof updateError === "string" ? updateError : String(updateError?.message || updateError);
+      if (!wireless && raw === BOARD_SELECTION_REQUIRED) {
+        setBoardChoiceRequired(true);
+        setConfirmedBoardModel("");
+        setProgress(INITIAL_PROGRESS);
+      }
+      setError(firmwareUpdateFailureMessage(raw, { wireless }));
     } finally {
       updating.current = null;
       setRunning(null);
@@ -229,9 +243,27 @@ export default function FirmwareUpdateModal({
             <div className="firmware-update-modal__result" data-tone="success">
               设备已重连，新版本 <code>{result.version || "未知"}</code> 已在
               <code>{result.targetPartition || "备用槽"}</code> 确认为 <code>{result.imageState || "valid"}</code>。
+              {result.fontSyncPending && <p role="status">气泡字库仍待同步。</p>}
             </div>
           )}
           {error && <div className="firmware-update-modal__result" data-tone="error">{error}</div>}
+          {!wireless && boardChoiceRequired && !running && !result && (
+            <fieldset className="firmware-board-dialog__options" aria-label="选择设备板型">
+              <p>暂时无法自动确认板型。请核对开发板上的型号标识后再选择。</p>
+              {BOARD_OPTIONS.map(([value, label]) => (
+                <label key={value}>
+                  <input
+                    type="radio"
+                    name="firmware-modal-board-model"
+                    value={value}
+                    checked={confirmedBoardModel === value}
+                    onChange={() => setConfirmedBoardModel(value)}
+                  />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
+          )}
           {otherBoard && <p role="status">USB 已切换到另一台设备。请关闭弹窗，在目标设备上重新选择固件。</p>}
           {!canSelect && !otherBoard && !pending && !result && <p role="status">请重新连接目标设备，再选择固件。</p>}
           {running && !pending && <p role="status">正在等待上一次升级结束。</p>}
@@ -251,7 +283,7 @@ export default function FirmwareUpdateModal({
               type="button"
               className="btn-primary"
               onClick={startUpdate}
-              disabled={!canSelect || !firmwarePath || Boolean(running) || choosing}
+              disabled={!canSelect || !firmwarePath || Boolean(running) || choosing || boardChoicePending}
             >
               {pending ? "升级中..." : "开始升级"}
             </button>

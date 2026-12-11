@@ -1,9 +1,4 @@
-/**
- * [Input] Pure P4 Session routing, lifecycle merge, dismissal, and transport helpers.
- * [Output] Behavioral regression coverage independent of React page source layout.
- * [Pos] test node for pc/src/lib/p4-session-service.js
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -1,9 +1,3 @@
-"""
-[Input] PlatformIO project/build paths and the requested custom target.
-[Output] Factory targets that bundle firmware, Terrier media, and built-in P4 components.
-[Pos] PlatformIO integration for ESP32-P4 factory provisioning.
-[Sync] If this file changes, update firmware/.folder.md and README.md.
-"""
 
 Import("env")
 

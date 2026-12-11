@@ -34,8 +34,9 @@ const rawArgs = process.argv.slice(2);
 if (rawArgs.length === 1 && rawArgs[0] === "--version") {
   const v = process.env.FAKE_CODEX_VERSION || "0.118.0";
   const stream = process.env.FAKE_CODEX_VERSION_STDERR === "1" ? process.stderr : process.stdout;
-  stream.write(`codex-cli ${v}\n`);
-  process.exit(0);
+  if (process.env.FAKE_VERSION_COUNT) require("node:fs").appendFileSync(process.env.FAKE_VERSION_COUNT, "1\n");
+  setTimeout(() => stream.write(`codex-cli ${v}\n`), Number(process.env.FAKE_VERSION_DELAY_MS) || 0);
+  return;
 }
 
 const args = rawArgs.slice();

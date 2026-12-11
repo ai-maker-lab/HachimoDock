@@ -6,6 +6,14 @@ import {
   readFavorites,
   updateFavorites,
   publicationStatus,
+  publicationStatusTone,
+  publicationDisplayVersion,
+  publicationSubtitle,
+  publicationReviewFeedback,
+  canUnlistPublication,
+  isAuthorUnlistedPublication,
+  isAdminUnlistedPublication,
+  unlistConfirmDescription,
   publicationDescription,
   publicationCandidates,
   publicationReceiptError,
@@ -109,4 +117,60 @@ test("first publication uses authored copy and category; updates use this versio
   assert.deepEqual(publicationFormFields({...fields,kind:"game"}), fields);
   assert.deepEqual(publicationFormFields(fields, {...fields,summary:"作者编辑过的介绍",releaseNotes:"上次更新"}),
     {...fields,summary:"作者编辑过的介绍"});
+});
+
+test("self-unlist eligibility, status labels, subtitles, and review feedback cover all creation states", () => {
+  const firstPending = { id: "a", version: "1.0.0", status: "pending", available: false, summary: "首发待审" };
+  const firstRejected = { id: "a", version: "1.0.0", status: "rejected", available: false, summary: "首发驳回", reviewReason: "补充封面" };
+  const live = { id: "a", version: "1.0.0", status: "approved", available: true, summary: "已上架摘要", published: { version: "1.0.0", available: true, official: false } };
+  const livePending = { id: "a", version: "1.1.0", status: "pending", available: false, summary: "更新", published: { version: "1.0.0", available: true, official: false } };
+  const liveRejected = { id: "a", version: "1.1.0", status: "rejected", available: false, reviewReason: "修正文案", published: { version: "1.0.0", available: true, official: false } };
+  const officialLive = { id: "stock-watchlist", version: "1.0.0", status: "approved", available: true, published: { version: "1.0.0", available: true, official: true } };
+  const authorUnlisted = { id: "a", version: "1.0.0", status: "approved", available: false, afterUnlist: false, published: { version: "1.0.0", available: false, unlistedBy: "author", canRepublish: true } };
+  const authorUnlistedCancelled = { id: "a", version: "1.1.0", status: "withdrawn", available: false, afterUnlist: false, reviewReason: "作者已下架作品，待审核更新已取消", published: { version: "1.0.0", available: false, unlistedBy: "author", canRepublish: true } };
+  const authorUnlistedAfterOldReject = { id: "a", version: "1.1.0", status: "rejected", available: false, afterUnlist: false, reviewReason: "旧驳回意见", published: { version: "1.0.0", available: false, unlistedBy: "author", canRepublish: true } };
+  const authorResubmittedPending = { id: "a", version: "1.2.0", status: "pending", available: false, afterUnlist: true, published: { version: "1.0.0", available: false, unlistedBy: "author", canRepublish: true } };
+  const authorResubmittedRejected = { id: "a", version: "1.2.0", status: "rejected", available: false, afterUnlist: true, reviewReason: "请调整配色", published: { version: "1.0.0", available: false, unlistedBy: "author", canRepublish: true } };
+  const adminUnlisted = { id: "a", version: "1.0.0", status: "approved", available: false, afterUnlist: false, published: { version: "1.0.0", available: false, unlistedBy: "admin", canRepublish: false } };
+  const legacyUnlisted = { id: "a", version: "1.0.0", status: "approved", available: false, published: { version: "1.0.0", available: false } };
+
+  assert.equal(canUnlistPublication(firstPending), false);
+  assert.equal(canUnlistPublication(firstRejected), false);
+  assert.equal(canUnlistPublication(live), true);
+  assert.equal(canUnlistPublication(livePending), true);
+  assert.equal(canUnlistPublication(liveRejected), true);
+  assert.equal(canUnlistPublication(officialLive), false);
+  assert.equal(canUnlistPublication(authorUnlisted), false);
+  assert.equal(canUnlistPublication(adminUnlisted), false);
+
+  assert.equal(isAuthorUnlistedPublication(authorUnlisted), true);
+  assert.equal(isAdminUnlistedPublication(authorUnlisted), false);
+  assert.equal(isAuthorUnlistedPublication(adminUnlisted), false);
+  assert.equal(isAdminUnlistedPublication(adminUnlisted), true);
+  assert.equal(isAdminUnlistedPublication(legacyUnlisted), true);
+
+  assert.equal(publicationStatus(live), "已上架");
+  assert.equal(publicationStatusTone(live), "approved");
+  assert.equal(publicationStatus(authorUnlisted), "已下架");
+  assert.equal(publicationStatusTone(authorUnlisted), "unlisted");
+  assert.equal(publicationStatus(authorUnlistedCancelled), "已下架");
+  assert.equal(publicationDisplayVersion(authorUnlistedCancelled), "1.0.0");
+  assert.equal(publicationReviewFeedback(authorUnlistedCancelled), "");
+  assert.equal(publicationStatus(authorUnlistedAfterOldReject), "已下架");
+  assert.equal(publicationDisplayVersion(authorUnlistedAfterOldReject), "1.0.0");
+  assert.equal(publicationReviewFeedback(authorUnlistedAfterOldReject), "");
+  assert.equal(publicationStatus(authorResubmittedPending), "待审核");
+  assert.equal(publicationDisplayVersion(authorResubmittedPending), "1.2.0");
+  assert.match(publicationSubtitle(authorResubmittedPending), /原版本 1\.0\.0 已下架.*重新上架/);
+  assert.equal(publicationStatus(authorResubmittedRejected), "需修改");
+  assert.equal(publicationStatusTone(authorResubmittedRejected), "rejected");
+  assert.equal(publicationReviewFeedback(authorResubmittedRejected), "请调整配色");
+  assert.match(publicationSubtitle(authorResubmittedRejected), /原版本 1\.0\.0 已下架.*重新提交/);
+  assert.match(publicationSubtitle(authorUnlisted), /高于 1\.0\.0/);
+  assert.match(publicationSubtitle(adminUnlisted), /联系开发者/);
+  assert.equal(publicationSubtitle(livePending), "公开版本仍为 1.0.0");
+  assert.equal(publicationReviewFeedback(liveRejected), "修正文案");
+  assert.equal(publicationReviewFeedback(firstRejected), "补充封面");
+  assert.match(unlistConfirmDescription(live), /从社区广场和设备目录移除.*提交更高版本重新审核/);
+  assert.match(unlistConfirmDescription(livePending), /1\.0\.0.*取消当前待审核的 1\.1\.0 更新/);
 });

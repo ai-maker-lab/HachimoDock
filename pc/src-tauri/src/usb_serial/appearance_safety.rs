@@ -263,6 +263,7 @@ impl Journal {
         state.disk.pending.retain(|p|p.attempt!=attempt.id);self.persist(&mut state)
     }
 }
+#[allow(dead_code)]
 pub(super) fn journal_for_recovery()->Result<Arc<Journal>,String>{JOURNAL.get().cloned().ok_or_else(||ERROR.into())}
 pub(super) fn configure(app_data:&Path)->Result<(),String>{
     if JOURNAL.get().is_some(){return Ok(());}
@@ -433,12 +434,18 @@ impl UsbSerialManager {
             Err(_)=>Ok(None), // only a native failure BEFORE the first mutation
         }
     }
+    #[allow(dead_code)]
     pub(super) fn with_appearance_attempt<T>(&self,board:&str,work:impl FnOnce()->Result<T,String>)->Result<T,String>{
         self.with_appearance_attempt_bound(board,None,work)
     }
     pub(super) fn with_appearance_attempt_bound<T>(&self,board:&str,expected:Option<(u64,&str)>,work:impl FnOnce()->Result<T,String>)->Result<T,String>{
+        let serial_connected = self
+            .connection
+            .lock()
+            .ok()
+            .is_some_and(|conn| conn.as_ref().is_some_and(|c| c.connected));
         let use_ble = expected.is_some_and(|(gen, _)| crate::ble_transport::is_ble_generation(gen))
-            || !self.status().connected;
+            || (!serial_connected && self.ble_status().connected);
         let (generation,cancel)=if use_ble {
             let ble = self.ble_status();
             let ble_gen = ble.connection_id.parse::<u64>().ok()

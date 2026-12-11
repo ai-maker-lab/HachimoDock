@@ -8,6 +8,23 @@ const MAX_TITLE_BYTES: usize = 90;
 // Matches the firmware's fixed buffer and cJSON's five-byte print allowance.
 const MAX_PLAYLIST_BYTES: usize = 7168 - 5;
 
+pub(crate) fn url_uses_hls_or_aac(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or(url);
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".m3u8") || lower.ends_with(".aac")
+}
+
+pub(crate) fn playlist_uses_hls_or_aac(playlist: &Value) -> bool {
+    playlist.as_array().is_some_and(|tracks| {
+        tracks.iter().any(|track| {
+            track
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(url_uses_hls_or_aac)
+        })
+    })
+}
+
 pub(crate) fn validate_playlist(playlist: &Value) -> Result<(), String> {
     let tracks = playlist
         .as_array()
@@ -62,9 +79,21 @@ mod tests {
     fn accepts_finite_and_live_tracks() {
         assert!(validate_playlist(&json!([
             {"title":"歌曲", "url":"https://Audio.example/song.wav?name=hello%20world"},
-            {"title":"Radio", "url":"https://audio.example?station=1", "live":true}
+            {"title":"Radio", "url":"https://audio.example?station=1", "live":true},
+            {"title":"HLS", "url":"https://live.example.org/stream/64.m3u8?v=1", "live":true},
+            {"title":"AAC", "url":"https://audio.example.org/track.aac"}
         ]))
         .is_ok());
+        assert!(!playlist_uses_hls_or_aac(&json!([
+            {"title":"MP3", "url":"https://audio.example/song.mp3"},
+            {"title":"WAV", "url":"https://audio.example/song.wav"}
+        ])));
+        assert!(playlist_uses_hls_or_aac(&json!([
+            {"title":"HLS", "url":"https://live.example/stream.M3U8?token=ok", "live":true}
+        ])));
+        assert!(playlist_uses_hls_or_aac(&json!([
+            {"title":"AAC", "url":"https://audio.example/clip.aac"}
+        ])));
     }
 
     #[test]

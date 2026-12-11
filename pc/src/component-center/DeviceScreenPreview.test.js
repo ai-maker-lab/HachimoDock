@@ -1,11 +1,4 @@
-/**
- * [Input] Read DeviceScreenPreview.jsx source.
- * [Output] Static source coverage for classic slots, board-shared tool palette/icon
- *          presets, semantic v2 shapes, bounded sprite sheets, modern clean
- *          surfaces, and viewport-bounded animated game previews.
- * [Pos] test node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

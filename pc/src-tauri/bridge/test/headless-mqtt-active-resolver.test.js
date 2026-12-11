@@ -1,9 +1,4 @@
-/*
- * [Input] Headless bridge HTTP/MQTT fixtures plus fake agent-session-bus streams.
- * [Output] Regression coverage for selected-source state, token retention/context metrics, removal of MQTT follow publishing, Claude Desktop hook display metadata, mock/board voice injection, and stale Codex metadata recovery.
- * [Pos] Integration-style Node tests for the managed status bridge.
- * [Sync] If voice-injection recovery behavior changes, update `pc/.folder.md`.
- */
+
 
 const test = require("node:test");
 const assert = require("node:assert/strict");

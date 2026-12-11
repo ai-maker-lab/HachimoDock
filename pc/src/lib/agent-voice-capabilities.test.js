@@ -21,10 +21,13 @@ test("MiMoCode platform limitations are surfaced before starting voice recogniti
   assert.match(deviceVoicePlatformWarning("mimocode", "windows"), /目前仅支持 macOS/);
   assert.match(deviceVoicePlatformWarning("mimocode", "other"), /目前仅支持 macOS/);
   assert.equal(deviceVoicePlatformWarning("mimocode", "macos"), "");
-  for (const id of ["codex", "claude-code", "openclaw", "workbuddy"]) {
+  for (const id of ["codex", "claude-code", "openclaw", "workbuddy", "doubao-work", "qianwen-work"]) {
     assert.equal(deviceVoicePlatformWarning(id, "windows"), "");
     assert.equal(deviceVoicePlatformWarning(id, "macos"), "");
   }
+  assert.equal(deviceVoiceTransportReady("qianwen-work", "macos", true), true);
+  assert.equal(deviceVoiceTransportReady("qianwen-work", "windows", true), true);
+  assert.equal(deviceVoiceTransportReady("qianwen-work", "macos", false), false);
 });
 
 test("Antigravity uses the detected macOS desktop Agent for push-to-talk", () => {
@@ -34,5 +37,13 @@ test("Antigravity uses the detected macOS desktop Agent for push-to-talk", () =>
   for (const platform of ["windows", "other"]) {
     assert.equal(deviceVoiceTransportReady("antigravity", platform, true), false);
     assert.match(deviceVoicePlatformWarning("antigravity", platform), /目前支持 macOS/);
+  }
+});
+
+test("Qoder supports push-to-talk on macOS and Windows when its desktop adapter is ready", () => {
+  for (const platform of ["macos", "windows"]) {
+    assert.equal(deviceVoicePlatformWarning("qoder", platform), "");
+    assert.equal(deviceVoiceTransportReady("qoder", platform, true), true);
+    assert.equal(deviceVoiceTransportReady("qoder", platform, false), false);
   }
 });

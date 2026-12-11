@@ -1,9 +1,4 @@
-/**
- * [Input] Read DeviceContext.jsx source + runtime-import deriveCurrentDisplay.
- * [Output] Static + runtime Node coverage that the USB-only provider defaults only an unconfigured first run to Codex, exposes the documented context shape, deduplicates Agent rescans and refreshes them when a focused client is stale, force-refreshes appearance records on manual refresh, hydrates the active channel from the bridge profile, polls USB status single-flight without unchanged Context churn or owning serial auto-connect/network availability state, offers a manual USB serial rescan action, and the pure derivation reflects the active desktop assignment.
- * [Pos] test node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -22,6 +17,8 @@ import {
   resolveUsbRuntime,
   usbStatusSnapshotsEqual,
 } from "./DeviceContext.pure.js";
+import { createStatusReconciler } from "../lib/status-reconciler.js";
+import { componentPetVoice } from "../lib/component-pet-voice.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "DeviceContext.jsx"), "utf8");
@@ -507,4 +504,182 @@ test("display reconciliation is read-only, device-authoritative and never preemp
   const confirmed = usbApply.indexOf("confirmAppearance(appearance.id)");
   const resolved = usbApply.indexOf("applyDesktopPetAssignment({");
   assert.ok(resolved >= 0 && confirmed > resolved, "confirmAppearance must stay after the awaited assignment");
+});
+
+test("hidden window keeps component_speech_set_pet_voice 5s heartbeat alive", () => {
+  const match = source.match(
+    /useEffect\(\(\) => \{\s*\n\s*const input = componentPetVoice\(currentDisplay\.appearance, usb, wifi\);([\s\S]*?)\n  \}, \[currentDisplay\.appearance/,
+  );
+  assert.ok(match, "expected componentVoiceSync effect");
+  const body = `const input = componentPetVoice(currentDisplay.appearance, usb, wifi);${match[1]}`;
+  const runEffect = new Function(
+    "componentPetVoice", "currentDisplay", "usb", "wifi", "componentVoiceSync",
+    "setInterval", "clearInterval", "document",
+    body,
+  );
+  const calls = [];
+  let intervalFn = null;
+  let intervalMs = 0;
+  let cleared = false;
+  const fakeDoc = { hidden: true };
+  const appearance = { id: "pet-a", personaVoice: { voice: { speaker: "voice-a" } } };
+  const wifi = { wifiConnected: true, controlTrusted: true, boardDeviceId: "p4-0123456789ab", bootId: "0123456789abcdef" };
+  const dispose = runEffect(
+    componentPetVoice,
+    { appearance },
+    { connected: false },
+    wifi,
+    { current: (payload) => calls.push(payload) },
+    (fn, ms) => { intervalFn = fn; intervalMs = ms; return 42; },
+    (id) => { if (id === 42) cleared = true; },
+    fakeDoc,
+  );
+  assert.equal(intervalMs, 5000);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]?.route, { wifi: wifi.bootId });
+  // Must keep firing while minimized/hidden so pet voice TTS stays armed.
+  intervalFn();
+  intervalFn();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2]?.route, { wifi: wifi.bootId });
+  dispose();
+  assert.equal(cleared, true);
+  assert.equal(calls.at(-1), null);
+});
+
+test("Wi-Fi polling refreshes on a slower background cadence when hidden and avoids synthetic disconnect wipe on stale focus", async () => {
+  const match = source.match(
+    /useEffect\(\(\) => \{\s*\n\s*if \(!watchWifi\) \{([\s\S]*?)\n  \}, \[watchWifi, wifiRoute\]\);/,
+  );
+  assert.ok(match, "expected watchWifi effect");
+  const body = `if (!watchWifi) {${match[1]}`;
+  const runEffect = new Function(
+    "watchWifi", "wifiRoute", "createStatusReconciler", "boundedLanRead", "invoke", "listen",
+    "pairedWifiTarget", "pairedWifiTargetsEqual", "setWifiStatus", "setWifiReadError",
+    "setObservedRoute", "setWifiPairing", "wifiRefresh", "LAN_AGENT_PAIRING_UPDATED",
+    "WIFI_STATUS_POLL_MS", "WIFI_STATUS_HIDDEN_POLL_TICKS", "WIFI_STATUS_HIDDEN_POLL_MS", "WIFI_STATUS_STALE_MS",
+    "setInterval", "clearInterval", "window", "document", "Date",
+    body,
+  );
+  const flush = async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); };
+  let now = 1_000_000;
+  const FakeDate = { now: () => now };
+  const snapshots = [];
+  let wifiStatus = null;
+  const statusHistory = [];
+  let wifiError = "";
+  const errorHistory = [];
+  const winListeners = new Map();
+  const docListeners = new Map();
+  let intervalFn = null;
+  const fakeWindow = {
+    addEventListener: (name, fn) => winListeners.set(name, fn),
+    removeEventListener: (name, fn) => { if (winListeners.get(name) === fn) winListeners.delete(name); },
+  };
+  const fakeDoc = {
+    hidden: false,
+    addEventListener: (name, fn) => docListeners.set(name, fn),
+    removeEventListener: (name, fn) => { if (docListeners.get(name) === fn) docListeners.delete(name); },
+  };
+  const onlineBoot1 = {
+    address: "192.168.1.20",
+    status: {
+      boardDeviceId: "p4-0123456789ab",
+      bootId: "0123456789abcdef",
+      wifiConnected: true,
+      controlTrusted: true,
+      panelControl: true,
+    },
+  };
+  const onlineBoot2 = {
+    address: "192.168.1.20",
+    status: { ...onlineBoot1.status, bootId: "fedcba9876543210" },
+  };
+
+  const dispose = runEffect(
+    true, "lan", createStatusReconciler, (promise) => promise,
+    (cmd) => {
+      assert.equal(cmd, "lan_connection_snapshot");
+      return new Promise((resolve, reject) => snapshots.push({ resolve, reject }));
+    },
+    () => Promise.resolve(() => {}),
+    pairedWifiTarget, pairedWifiTargetsEqual,
+    (next) => {
+      wifiStatus = typeof next === "function" ? next(wifiStatus) : next;
+      statusHistory.push(wifiStatus);
+    },
+    (next) => {
+      wifiError = typeof next === "function" ? next(wifiError) : next;
+      errorHistory.push(wifiError);
+    },
+    () => {},
+    () => {},
+    { current: null },
+    "lan-agent-pairing-updated",
+    5_000, 3, 15_000, 15_000,
+    (fn) => { intervalFn = fn; return 7; },
+    () => {},
+    fakeWindow, fakeDoc, FakeDate,
+  );
+
+  // Initial snapshot resolves online.
+  assert.equal(snapshots.length, 1);
+  snapshots[0].resolve(onlineBoot1);
+  await flush();
+  assert.equal(wifiStatus?.bootId, "0123456789abcdef");
+  const initialRef = wifiStatus;
+
+  // Minimize window: first two 5s ticks skip, 3rd tick (15s) refreshes and picks up a reboot bootId.
+  fakeDoc.hidden = true;
+  now += 5_000;
+  intervalFn();
+  assert.equal(snapshots.length, 1);
+  now += 5_000;
+  intervalFn();
+  assert.equal(snapshots.length, 1);
+  now += 5_000;
+  intervalFn();
+  assert.equal(snapshots.length, 2);
+  // Existing wifiStatus stays intact while the background refresh is in flight.
+  assert.equal(wifiStatus, initialRef);
+  snapshots[1].resolve(onlineBoot2);
+  await flush();
+  assert.equal(wifiStatus?.bootId, "fedcba9876543210");
+  const rebootedRef = wifiStatus;
+
+  // Simulate long sleep/background pause past WIFI_STATUS_STALE_MS, then focus window.
+  now += 60_000;
+  fakeDoc.hidden = false;
+  const historyLenBeforeFocus = statusHistory.length;
+  winListeners.get("focus")({ type: "focus" });
+  assert.equal(snapshots.length, 3);
+  // Must NOT eagerly wipe wifiStatus to null or set an error while the fresh snapshot is in flight.
+  assert.equal(wifiStatus, rebootedRef);
+  assert.equal(statusHistory.length, historyLenBeforeFocus);
+  assert.equal(wifiError, "");
+  // Same online device returns: reference stays identical with zero offline flicker.
+  snapshots[2].resolve(onlineBoot2);
+  await flush();
+  assert.equal(wifiStatus, rebootedRef);
+  assert.equal(statusHistory.slice(historyLenBeforeFocus).includes(null), false);
+
+  // If a pre-sleep snapshot hung and then the device actually went offline, stale focus replaces it
+  // and clears wifiStatus only once the fresh snapshot confirms offline/error.
+  now += 5_000;
+  intervalFn();
+  assert.equal(snapshots.length, 4); // pre-sleep hung request
+  now += 60_000;
+  winListeners.get("focus")({ type: "focus" });
+  assert.equal(snapshots.length, 5); // fresh request replaces hung pre-sleep request
+  assert.equal(wifiStatus, rebootedRef);
+  snapshots[4].resolve({ address: "192.168.1.20", status: null, error: "设备离线" });
+  await flush();
+  assert.equal(wifiStatus, null);
+  assert.equal(wifiError, "设备离线");
+  // Late reply from the discarded pre-sleep request cannot resurrect stale online status.
+  snapshots[3].resolve(onlineBoot2);
+  await flush();
+  assert.equal(wifiStatus, null);
+
+  dispose();
 });

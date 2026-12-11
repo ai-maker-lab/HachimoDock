@@ -1,11 +1,4 @@
-/**
- * [Input] The device-session scope captured when an appearance switch failed, and the
- *   current USB/Wi-Fi session scope.
- * [Output] A single retry-eligibility rule shared by DeviceContext's USB and Wi-Fi switch
- *   paths, plus the refusal copy for a retry that no longer matches.
- * [Pos] Pure helper for the appearance switch retry entry; no IPC, no React.
- * [Sync] If this file changes, update `pc/src/lib/.folder.md`.
- */
+
 
 export const APPEARANCE_RETRY_STALE_MESSAGE =
   "设备连接已变化，请重新选择形象后再试。";

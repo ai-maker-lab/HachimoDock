@@ -1,14 +1,4 @@
-/*
- * [Input] Base64-decoded install chunks for runtime/samples|clips|big files, the parsed
- *         pet_cext_runtime_t of the staged/active component and catalog slot/generation.
- * [Output] Per-slot SPIFFS files (/spiffs/p4m<slot>-<gen>-<kind><index>.bin), PSRAM copies of
- *          the active component's samples and clip, and bounded tile reads for big images.
- * [Pos] Track C component media store (device only). Budgets: samples <= 256 KiB, clip <= 512 KiB,
- *       big images <= 1 MiB per package; staging arena and caches live in PSRAM. Three fixed banks and eight generation leases
- *       retain borrowed sample/clip memory across unload; audio releases use bounded
- *       lock-free retirement. Store mutex protects IO/publication; no new task.
- * [Sync] If this file changes, update firmware/protocol.md and firmware/.folder.md.
- */
+
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>

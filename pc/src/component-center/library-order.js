@@ -1,9 +1,4 @@
-/**
- * [Input] Component-library records with `createdAtMs` or ISO `createdAt`.
- * [Output] Recently installed user ordering, followed by the shared builtin sequence.
- * [Pos] component-center library node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import {wifiComponentTarget} from '../lib/wifi-device-control.js';
 import {compareVersions} from './catalog-state.js';

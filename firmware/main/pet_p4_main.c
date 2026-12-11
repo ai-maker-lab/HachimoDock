@@ -2,17 +2,7 @@
 #include "pet_p4_protocol_budget.h"
 #include "pet_p4_wasm_trial.h"
 #include "pet_p4_audio_patch.h"
-/*
- * [Input] UART/native USB protocol traffic, display/input state, and assets.
- * [Output] initialized P4 runtime with serialized state access, origin-aware
- *          protocol replies, non-destructive storage mounting, and independent
- *          render/RX health samples, plus post-OTA synchronization of the
- *          built-in component bundle carried inside the application image,
- *          idle appearance-transfer recovery, a lightweight live transfer
- *          screen, and a backlight-gated first complete frame.
- * [Pos] ESP32-P4 firmware entry point and task coordinator.
- * [Sync] If this file changes, update firmware/.folder.md.
- */
+
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -626,7 +616,16 @@ static int transport_log_vprintf(const char *format, va_list args) {
 #if PET_P4_RESET_PHASE_TRACE
   PET_RESET_PHASE_SCOPE(log_phase,PET_PHASE_LOG_WAIT);
 #endif
+#ifdef ESP_PLATFORM
+  if (g_transport_mutex) {
+    TickType_t timeout = g_transport_ready ? pdMS_TO_TICKS(5) : portMAX_DELAY;
+    if (xSemaphoreTake(g_transport_mutex, timeout) != pdTRUE) {
+      return 0;
+    }
+  }
+#else
   if (g_transport_mutex) xSemaphoreTake(g_transport_mutex, portMAX_DELAY);
+#endif
 #if PET_P4_RESET_PHASE_TRACE
   pet_reset_phase_set(PET_PHASE_LOG_HELD);
 #endif
@@ -1278,6 +1277,10 @@ static EXT_RAM_BSS_ATTR char g_transport_audit_reply[PET_TRANSPORT_AUDIT_REPLY_B
 __attribute__((optimize("Os")))
 #endif
 static bool maybe_handle_transport_audit(const char *line, pet_p4_send_line_fn send, void *ctx) {
+#if defined(PET_P4_HIL_PROBES) && !PET_P4_HIL_PROBES
+  (void)line; (void)send; (void)ctx;
+  return false;
+#endif
   if (!line || !send || !strstr(line, "debug/transport_audit")) return false;
   cJSON *request = cJSON_ParseWithOpts(line, NULL, true);
   const cJSON *topic = cJSON_GetObjectItemCaseSensitive(request, "topic");
@@ -1354,17 +1357,21 @@ static bool enqueue_protocol_line(
   if (!line || !line[0] || !send_line || !g_protocol_queue) return false;
   /* Storage still owns the mutation lane. Keep only the explicit RAM query
    * whitelist responsive on the existing RX task; no extra task or replay. */
-  if (atomic_load_explicit(&g_storage_query_window,memory_order_acquire)
-      && xSemaphoreTake(g_state_mutex,pdMS_TO_TICKS(20))==pdTRUE) {
-    pet_p4_query_reply_t reply={0};
-    bool handled=atomic_load_explicit(&g_storage_query_window,memory_order_acquire)
-      &&pet_p4_handle_storage_query(&g_state,line,&reply);
-    xSemaphoreGive(g_state_mutex);
-    if (handled) {
-      if (reply.line) { send_line(reply.line,reply_ctx); cJSON_free(reply.line); }
-      return true;
+  if (atomic_load_explicit(&g_storage_query_window,memory_order_acquire)) {
+    /* Native USB dispatch already holds the (non-recursive) state mutex here;
+     * taking it again only burned the 20 ms timeout and skipped the fast path. */
+    const bool already_held = xSemaphoreGetMutexHolder(g_state_mutex) == xTaskGetCurrentTaskHandle();
+    if (already_held || xSemaphoreTake(g_state_mutex,pdMS_TO_TICKS(20))==pdTRUE) {
+      pet_p4_query_reply_t reply={0};
+      bool handled=atomic_load_explicit(&g_storage_query_window,memory_order_acquire)
+        &&pet_p4_handle_storage_query(&g_state,line,&reply);
+      if (!already_held) xSemaphoreGive(g_state_mutex);
+      if (handled) {
+        if (reply.line) { send_line(reply.line,reply_ctx); cJSON_free(reply.line); }
+        return true;
+      }
+      cJSON_free(reply.line);
     }
-    cJSON_free(reply.line);
   }
   size_t line_len = strlen(line);
   portENTER_CRITICAL(&g_protocol_budget_lock);
@@ -1502,6 +1509,10 @@ static void run_component_activation(uint64_t token) {
 
 /* Fixed trusted vectors only: never accept bytecode, grants or user state. */
 static bool maybe_handle_program_main_probe_line(const char *line,pet_p4_send_line_fn send,void *ctx){
+#if defined(PET_P4_HIL_PROBES) && !PET_P4_HIL_PROBES
+  (void)line; (void)send; (void)ctx;
+  return false;
+#endif
   if(!line||!send||!strstr(line,"debug/program_main_probe"))return false;
   cJSON *root=cJSON_ParseWithOpts(line,NULL,true);
   const cJSON *topic=cJSON_GetObjectItemCaseSensitive(root,"topic");
@@ -1521,6 +1532,10 @@ static bool maybe_handle_program_main_probe_line(const char *line,pet_p4_send_li
   pet_p4_program_main_probe(send,ctx);return true;
 }
 static bool maybe_handle_program_session_probe_line(const char *line,pet_p4_send_line_fn send,void *ctx){
+#if defined(PET_P4_HIL_PROBES) && !PET_P4_HIL_PROBES
+  (void)line; (void)send; (void)ctx;
+  return false;
+#endif
   if(!line||!strstr(line,"debug/program_session_probe"))return false;
   cJSON *root=cJSON_ParseWithOpts(line,NULL,true);
   const cJSON *topic=cJSON_GetObjectItemCaseSensitive(root,"topic");
@@ -1535,6 +1550,10 @@ static bool maybe_handle_program_session_probe_line(const char *line,pet_p4_send
   pet_p4_program_session_probe(send,ctx);return true;
 }
 static bool maybe_handle_program_probe_line(const char *line, pet_p4_send_line_fn send, void *ctx) {
+#if defined(PET_P4_HIL_PROBES) && !PET_P4_HIL_PROBES
+  (void)line; (void)send; (void)ctx;
+  return false;
+#endif
   if (!line || (!strstr(line, "debug/program_probe")&&!strstr(line,"debug/program_publication_probe"))) return false;
   cJSON *root=cJSON_ParseWithOpts(line,NULL,true);
   const cJSON *topic=cJSON_GetObjectItemCaseSensitive(root,"topic");
@@ -1747,10 +1766,10 @@ static void run_wireless_control(uint32_t token, void *community_job) {
   g_protocol_storage_command_entered = storage;
   const bool admitted=storage &&
     !pet_p4_diagnostics_reboot_pending() && !pet_p4_ota_active() &&
-    !g_state.approval_active && !pet_p4_conversation_active(&g_state) &&
-    pet_p4_audio_master_idle();
-  if (community_job) pet_community_run(community_job,admitted && !g_state.asset_transfer_active && pet_settings_active(&g_state));
-  else pet_p4_lan_control_run(&g_state, token, admitted);
+    !g_state.approval_active && !pet_p4_conversation_active(&g_state);
+  const bool audio_idle=pet_p4_audio_master_idle();
+  if (community_job) pet_community_run(community_job,admitted && audio_idle && !g_state.asset_transfer_active && pet_settings_active(&g_state));
+  else pet_p4_lan_control_run(&g_state, token, admitted, audio_idle);
   if (storage) {
     const bool released = pet_p4_miniapp_storage_lane_leave();
     configASSERT(released);
@@ -2320,6 +2339,7 @@ void app_main(void) {
     ESP_LOGW(TAG, "LCD boot backlight could not be hidden: %s", esp_err_to_name(backlight_hide_err));
   }
   ESP_ERROR_CHECK(nvs_flash_init());
+  pet_p4_wasm_reserve_worker();
   g_line_buffer = heap_caps_calloc(1, PET_P4_PROTOCOL_LINE_BUFFER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   g_uart_line_buffer = heap_caps_calloc(1, PET_P4_PROTOCOL_LINE_BUFFER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   ESP_ERROR_CHECK(g_line_buffer && g_uart_line_buffer ? ESP_OK : ESP_ERR_NO_MEM);
@@ -2479,6 +2499,8 @@ void app_main(void) {
     asset_query_worker_pending,NULL) ? ESP_OK : ESP_ERR_INVALID_STATE);
   ESP_ERROR_CHECK(pet_p4_miniapp_activation_configure(enqueue_component_activation,
     NULL) ? ESP_OK : ESP_ERR_INVALID_STATE);
+  ESP_ERROR_CHECK(pet_p4_ota_io_configure(asset_query_io_begin,
+    asset_query_io_end, NULL) ? ESP_OK : ESP_ERR_INVALID_STATE);
   esp_err_t ota_err = pet_p4_ota_init(&g_state, transport_send_line, NULL);
   if (ota_err != ESP_OK) {
     ESP_LOGW(TAG, "A/B firmware OTA unavailable: %s", esp_err_to_name(ota_err));
@@ -2526,7 +2548,6 @@ void app_main(void) {
   pet_p4_send_hello(&g_state, transport_send_line, NULL);
   xSemaphoreGive(g_state_mutex);
 #endif
-  pet_p4_wasm_reserve_worker();
   pet_p4_audio_send_status();
   if (lcd_err != ESP_OK || render_err != ESP_OK
       || usb_rx_created != pdPASS || uart_rx_created != pdPASS) {
@@ -2629,7 +2650,7 @@ void app_main(void) {
     int64_t loop_host_started_us = pet_p4_gap_clock_us();
 #endif
     pet_p4_miniapp_host_process(now_ms,!strcmp(g_state.screen_page,"app")&&!pet_p4_conversation_active(&g_state),
-        pet_p4_state_host_connected(&g_state,now_ms), pet_p4_state_usb_client_connected(&g_state,now_ms));
+        g_state.lan_client_connected, pet_p4_state_usb_client_connected(&g_state,now_ms));
 #if PET_P4_GAP_PEAK_CONTEXT
     loop_miniapp_us += (uint32_t)(pet_p4_gap_clock_us() - loop_host_started_us);
 #endif
@@ -2651,7 +2672,8 @@ void app_main(void) {
     if((instrument_open||slicing_open) && pet_p4_audio_music_active())
       pet_p4_media_stop_background(transport_send_line,NULL);
     pet_p4_audio_instrument_set(instrument_open&&!g_state.asset_transfer_active
-      &&!pet_p4_ota_transfer_active()&&!pet_p4_audio_conversation_active(),
+      &&!pet_p4_ota_transfer_active()&&!pet_p4_conversation_active(&g_state)
+      &&!pet_p4_audio_conversation_active(),
       instrument_effect,instrument_ambience);
     pet_bubble_pixels_maintain(now_ms,
       pet_p4_audio_active() || pet_p4_audio_playback_active() || pet_p4_audio_stream_playing() || pet_p4_audio_music_active()
@@ -2753,8 +2775,13 @@ void app_main(void) {
     const uint64_t render_interval = pet_animation || animated_component || !strcmp(g_state.screen_page, "touch_test")
       ? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS;
     // Leave PSRAM bandwidth for the pending decode. A state update or touch
-    // uses the normal refresh rate, and time-based overlays refresh by 66 ms.
-    const bool defer_repeat = main_page && since_render < 66ULL &&
+    // uses the normal refresh rate; timed overlays refresh by 66 ms while an
+    // otherwise quiet main page lets slower v1 decodes finish up to 120 ms.
+    const bool timed_overlay = now_ms <= 3000ULL ||
+      pet_p4_state_approval_pending(&g_state, now_ms) ||
+      pet_component_card_visible(&g_state.component_card, now_ms) ||
+      pet_p4_test_message_visible(&g_state, now_ms);
+    const bool defer_repeat = main_page && since_render < (timed_overlay ? 66ULL : 120ULL) &&
       g_state.last_update_ms == last_rendered_update_ms &&
       pet_p4_renderer_appearance_frame_pending() &&
       !pet_p4_state_touch_feedback_active(&g_state, now_ms);

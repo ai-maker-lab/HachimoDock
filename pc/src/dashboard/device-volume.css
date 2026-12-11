@@ -3,7 +3,8 @@
 .device-volume__level input { flex: 1; min-width: 80px; accent-color: var(--accent, #e3b56b); cursor: pointer; }
 .device-volume__level input:disabled { cursor: not-allowed; opacity: .45; }
 .device-volume__level output { min-width: 64px; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
-.device-volume__presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.device-volume__presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.device-volume__preset-icon { display: inline-flex; align-items: center; color: var(--text-soft, #484848); margin-right: 4px; }
 .device-volume__message {
   justify-self: start;
   width: fit-content;

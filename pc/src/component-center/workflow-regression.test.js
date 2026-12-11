@@ -210,3 +210,71 @@ test('wireless removal preserves saves and refuses a different boot before issui
   assert.equal(restarted.calls.length, 0);
   assert.match(restarted.errors.at(-1), /设备或连接已变化/);
 });
+
+test('my creations unlist requires in-app confirmation, stays off public web bridge, and runs single-flight', async () => {
+  const community = source('CommunityCenter.jsx');
+  const native = source('../../src-tauri/src/community.rs');
+  const bridge = source('community-bridge.js');
+  const { canUnlistPublication } = await import('./community-model.js');
+  assert.doesNotMatch(bridge, /\bunlist\b/);
+  assert.match(community, /WorkflowConfirm[\s\S]*title=\{`下架「\$\{unlistTarget\.name\}」？`\}/);
+  assert.match(community, /useExitProtection\(unlistingId \?/);
+  const unlistArm = native.slice(native.indexOf('        "unlist" => {'), native.indexOf('        _ => Err("未知社区操作"'));
+  assert.match(unlistArm, /!safe_id\(id\)/);
+  assert.match(unlistArm, /\/api\/v1\/works\/\{id\}\/unlist/);
+  assert.match(unlistArm, /apply_unlist_receipt\(&mut local, id, &result\)\?/);
+
+  const start = community.indexOf('  async function confirmUnlist()');
+  const end = community.indexOf('  const refreshClock =', start);
+  const handler = community.slice(start, end);
+  function harness({ target, reply = { id: 'my-work', available: false, cancelledPending: false }, rejectWith = null, busy = false } = {}) {
+    const calls = [], notices = [], errors = [];
+    let closed = 0, reloaded = 0, activeId = null;
+    const env = {
+      unlistTarget: target,
+      unlistingRef: { current: busy },
+      canUnlistPublication,
+      setUnlistingId: value => { activeId = value; },
+      setUnlistError: value => errors.push(value),
+      setUnlistTarget: value => { if (value === null) closed++; },
+      setNotice: value => notices.push(value),
+      changed: () => { reloaded++; },
+      errorText: error => typeof error === 'string' ? error : error?.message || 'failed',
+      request: async (action, input) => {
+        calls.push({ action, input });
+        if (rejectWith) throw rejectWith;
+        return reply;
+      },
+    };
+    const confirmUnlist = new Function(...Object.keys(env), `${handler};return confirmUnlist;`)(...Object.values(env));
+    return { confirmUnlist, calls, notices, errors, state: () => ({ closed, reloaded, activeId, busy: env.unlistingRef.current }) };
+  }
+
+  const live = { id: 'my-work', name: '番茄钟', status: 'approved', published: { version: '1.0.0', available: true } };
+  const ok = harness({ target: live });
+  await ok.confirmUnlist();
+  assert.deepEqual(ok.calls, [{ action: 'unlist', input: { id: 'my-work' } }]);
+  assert.equal(ok.state().closed, 1);
+  assert.equal(ok.state().reloaded, 1);
+  assert.equal(ok.state().busy, false);
+  assert.match(ok.notices[0], /已从社区下架.*提交更高版本重新审核/);
+
+  const withPending = harness({ target: { ...live, status: 'pending' }, reply: { id: 'my-work', available: false, cancelledPending: true } });
+  await withPending.confirmUnlist();
+  assert.match(withPending.notices[0], /待审核更新已一并取消/);
+
+  const conflict = harness({ target: live, rejectWith: new Error('作品已下架') });
+  await conflict.confirmUnlist();
+  assert.equal(conflict.state().closed, 0);
+  assert.equal(conflict.state().reloaded, 1);
+  assert.equal(conflict.errors.at(-1), '作品已下架');
+
+  for (const blocked of [
+    harness({ target: { ...live, published: { available: false } } }),
+    harness({ target: live, busy: true }),
+    harness({ target: null }),
+  ]) {
+    await blocked.confirmUnlist();
+    assert.deepEqual(blocked.calls, []);
+  }
+});

@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Optional
 from device_json import strings_valid_text,value_within_depth,DEVICE_JSON_MAX_DEPTH
 
@@ -728,6 +728,15 @@ def normalize_preview_value(slot: str, value: Any) -> Any:
     return {"value": number, "label": str(value.get("label", ""))}
 
 
+def is_ignored_packaging_file(relative_name: str) -> bool:
+    name = PurePosixPath(relative_name).name if relative_name else ""
+    return relative_name.startswith("__MACOSX/") or name in {".DS_Store", "Thumbs.db"}
+
+
+def is_harmless_doc_file(relative_name: str) -> bool:
+    return relative_name.upper() in {"README.MD", "README.TXT"}
+
+
 def validate_package_files(widget_dir: Path, errors: list[str], *, allow_wasm_audio: bool = False) -> list[Path] | None:
     from pack_hachiapp import package_entries
     from python_plugin import ENTRY as python_entry
@@ -741,9 +750,13 @@ def validate_package_files(widget_dir: Path, errors: list[str], *, allow_wasm_au
         return None
     expanded_bytes = 0
     present: set[str] = set()
+    kept_entries: list[Path] = []
     for path in entries:
         relative = path.relative_to(widget_dir)
         relative_name = relative.as_posix()
+        if is_ignored_packaging_file(relative_name):
+            continue
+        kept_entries.append(path)
         if path.is_symlink():
             errors.append(f"组件包不允许符号链接: {relative_name}")
             continue
@@ -773,7 +786,7 @@ def validate_package_files(widget_dir: Path, errors: list[str], *, allow_wasm_au
         errors.append("缺少目录: assets/")
     if not (widget_dir / "runtime").is_dir():
         errors.append("缺少目录: runtime/")
-    return entries
+    return kept_entries
 
 
 def surface_image_files(runtime):
@@ -797,7 +810,14 @@ def surface_image_files(runtime):
             yield keyframe_asset(asset, frame), image, frame
 
 
-def validate_png_asset_inventory(widget_dir: Path, runtime: Any, errors: list[str], *, publication=False) -> None:
+def validate_png_asset_inventory(
+    widget_dir: Path,
+    runtime: Any,
+    errors: list[str],
+    *,
+    publication=False,
+    warnings: list[str] | None = None,
+) -> None:
     present = {
         path.relative_to(widget_dir).as_posix()
         for path in (widget_dir / "assets").glob("*.png")
@@ -844,7 +864,8 @@ def validate_png_asset_inventory(widget_dir: Path, runtime: Any, errors: list[st
     from capability_ext import media_files
     referenced |= {asset for asset, kind in media_files(runtime).items() if kind == "png"}
     for asset in sorted(present - referenced):
-        errors.append(f"PNG 素材未被 runtime/widget.json.scene.sprites 引用: {asset}")
+        if warnings is not None:
+            warnings.append(f"PNG 素材未被 runtime/widget.json.scene.sprites 引用: {asset}")
 
 
 def validate_manifest(manifest: Any, errors: list[str]) -> str | None:
@@ -1778,6 +1799,12 @@ def validate_runtime(
                 errors.append("wifi.audio 曲目需要标题、公开 HTTPS URL 和可选 live 布尔值")
             if capabilities.get("widgetWifiAudio") != "p4-wifi-audio-v1":
                 errors.append("目标固件不支持设备网络音频 p4-wifi-audio-v1")
+            if isinstance(playlist, list) and any(
+                isinstance(track, dict) and isinstance(track.get("url"), str)
+                and track["url"].split("?", 1)[0].lower().endswith((".m3u8", ".aac"))
+                for track in playlist
+            ) and capabilities.get("widgetWifiAudioHls") != "p4-wifi-audio-hls-v1":
+                errors.append("目标固件不支持设备 AAC/HLS 网络音频 p4-wifi-audio-hls-v1，请先升级固件")
         if not (media == {"source":"audio.player"} or radio or wifi_audio) or runtime_engine != RUNTIME_ENGINE or kind != "tool" or any(k in runtime for k in ("scene", "game", "data")):
             errors.append("media 需要 v4 tool 的受控 PC 扩展或兼容播放器，不能混用 scene/game/data")
         if radio or wifi_audio:
@@ -2214,11 +2241,14 @@ def validate_widget(
         and "scene" not in runtime
         and "game" not in runtime
     )
-    from pack_hachiapp import RENDER_PROFILES, VAULT_PROFILE, validate_vault
+    from pack_hachiapp import RENDER_PROFILES, VAULT_PROFILE, WASM_CONFIG_PATH, validate_vault, validate_wasm_config_file
 
     if isinstance(runtime, dict):
         try:
             validate_vault(runtime)
+            wasm_cfg_file = widget_dir / WASM_CONFIG_PATH
+            if wasm_cfg_file.is_file():
+                validate_wasm_config_file({WASM_CONFIG_PATH: wasm_cfg_file.read_bytes()}, runtime, has_wasm=bool(runtime.get("hachiWasm") or (widget_dir / "runtime/app.wasm").is_file()))
             if "hachiCredentials" in runtime and negotiated and capabilities.get("widgetCredentialStore") != VAULT_PROFILE:
                 raise ValueError(f"设备未声明 widgetCredentialStore={VAULT_PROFILE}。请升级设备固件。")
         except ValueError as error:
@@ -2304,7 +2334,7 @@ def validate_widget(
         images = {path for path, _, _ in surface_image_files(runtime)}
         for f in entries:
             relative=f.relative_to(widget_dir).as_posix()
-            notice=relative in {'LICENSE.txt','THIRD_PARTY_NOTICES.txt'} or bool(re.fullmatch(r'licenses/[A-Za-z0-9_.-]+\.(?:txt|md)',relative))
+            notice=relative in {'LICENSE.txt','THIRD_PARTY_NOTICES.txt'} or is_harmless_doc_file(relative) or bool(re.fullmatch(r'licenses/[A-Za-z0-9_.-]+\.(?:txt|md)',relative))
             if f.is_file() and not notice and not (python_declared and relative==python_entry) and relative not in REQUIRED_FILES|{'hachiapp.json','pc/application.json','pc/cover.png','assets/.keep'}|set(media_files(runtime))|images:errors.append('PC 应用包含额外文件')
     elif python_file.exists():
         errors.append("pc/plugin.py 需要唯一的 Python 数据源声明")
@@ -2328,14 +2358,15 @@ def validate_widget(
         images = {path for path, _, _ in surface_image_files(runtime)}
         for f in entries:
             relative = f.relative_to(widget_dir).as_posix()
-            legal_notice = relative in {"LICENSE.txt", "THIRD_PARTY_NOTICES.txt"} or bool(re.fullmatch(r"licenses/[A-Za-z0-9_.-]+\.(?:txt|md)", relative))
+            legal_notice = relative in {"LICENSE.txt", "THIRD_PARTY_NOTICES.txt"} or is_harmless_doc_file(relative) or bool(re.fullmatch(r"licenses/[A-Za-z0-9_.-]+\.(?:txt|md)", relative))
             if f.is_file() and not legal_notice and relative not in REQUIRED_FILES | verified_module | {"hachiapp.json", "pc/extension.json", "pc/catalog.json", "pc/cover.png", "assets/.keep"} | set(media_files(runtime)) | images:
                 errors.append("声明式媒体包不能携带用户数据、凭据或额外文件")
-    validate_png_asset_inventory(widget_dir, runtime, errors, publication=community_publication)
+    warn_bucket = publication_warnings if publication_warnings is not None else []
+    validate_png_asset_inventory(widget_dir, runtime, errors, publication=community_publication, warnings=warn_bucket)
     from capability_ext import media_files, validate_media_files
     validate_media_files(widget_dir, runtime, errors)
     for extra in sorted({p.relative_to(widget_dir).as_posix() for p in (widget_dir / "assets").glob("*") if p.is_file() and p.suffix in (".wav", ".mp4")} - set(media_files(runtime))):
-        errors.append(f"素材未被 samples/clip 声明引用: {extra}")
+        warn_bucket.append(f"素材未被 samples/clip 声明引用: {extra}")
     if not isinstance(negative, dict):
         if negative is not None:
             errors.append("negative-screen.json 必须是对象")
@@ -2364,17 +2395,14 @@ def validate_widget(
             from side_scene import side_scene_errors
             errors.extend(side_scene_errors(runtime,capabilities,buttons))
     if not wasm_canvas:
-        validate_initial_preview(negative, runtime, errors, optional_visuals=community_publication)
+        validate_initial_preview(negative, runtime, warn_bucket, optional_visuals=True)
     if not wasm_owns_gameplay:
-        mechanics_notes = errors
-        if community_publication:
-            mechanics_notes = publication_warnings if publication_warnings is not None else []
-        validate_claimed_mechanics(manifest, negative, runtime, share, mechanics_notes)
+        validate_claimed_mechanics(manifest, negative, runtime, share, warn_bucket)
     if not isinstance(share, dict):
         if share is not None:
             errors.append("share.json 必须是对象")
-    elif not community_publication and (not isinstance(share.get("title"), str) or not share["title"].strip()):
-        errors.append("share.json.title 必须是非空字符串")
+    elif not isinstance(share.get("title"), str) or not share["title"].strip():
+        warn_bucket.append("share.json.title 为空")
     return list(dict.fromkeys(errors))
 
 

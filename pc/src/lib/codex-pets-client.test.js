@@ -1,9 +1,4 @@
-/**
- * [Input] Tauri command invoker for Codex pet scan/install/import commands.
- * [Output] Node test coverage for cached Codex pet listing and install-triggered invalidation.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

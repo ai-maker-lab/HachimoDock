@@ -242,6 +242,7 @@ pub(crate) struct WirelessUpdateResult {
     version: String,
     board_device_id: String,
     boot_id: String,
+    font_sync_pending: bool,
 }
 
 fn install_firmware(
@@ -337,16 +338,16 @@ fn install_firmware(
                     progress("validate", 100);
                 }
                 if pending.validated(live.board_id(), &boot) {
-                    if crate::shared_font::supports(&info.version) {
+                    let font_sync_pending = if crate::shared_font::supports(&info.version) {
                         live.close();
                         progress("font", 100);
-                        super::ensure_bubble_font(usb, &id, &boot.id)
-                            .map_err(|e| format!("固件已升级，气泡字库待同步。{e}"))?;
-                    }
+                        super::ensure_bubble_font(usb, &id, &boot.id).is_err()
+                    } else { false };
                     return Ok(WirelessUpdateResult {
                         version: info.version,
                         board_device_id: id,
                         boot_id: boot.id,
+                        font_sync_pending,
                     });
                 }
                 if pending.rolled_back(live.board_id(), &boot) {

@@ -39,6 +39,11 @@ python -m platformio run -e esp32_p4_evboard_v3
 
 首次构建会下载锁定平台、ESP-IDF 与工具链。Windows 建议纯 ASCII 的短工作路径，并使用 PowerShell；`tools/p4.ps1` 的默认目标为 v1，`setup` 和 `doctor` 可检查工具环境。测试依赖缺失应按实际报错处理，不要以空文件跳过资源检查。
 
+### Wi-Fi 6 v1 链接器与 CMake 缓存说明
+
+- 构建 `esp32_p4_wifi6_system_settings_v1` 时，若需要兼容 v3 硬件循环重定位的外部链接器，可设置环境变量 `PET_P4_PRE_V3_LINKER_DIR` 指向包含 `ld` 的目录，`scripts/platformio_add_p4_toolchain.py` 会自动将其前置到构建进程 `PATH`。
+- 切换 `PLATFORMIO_CORE_DIR`、工具链版本或首次在新机器重配时，请先清除对应环境的 `CMakeCache.txt` 与 `CMakeFiles` 目录再重新构建，避免残留绝对路径导致 `ldgen` / `objdump` 找不到工具、生成 `sections.ld` 失败。
+
 ## 气泡字库与升级
 
 R302 起，完整烧录工具把 32 px MiSans 灰度字库写入组件资源分区。桌面客户端通过 USB 或已授权的配对 Wi-Fi 完成 OTA，确认新固件启动后再核对字库。目标设备缺少字库时，客户端会分块下发，设备校验 SHA-256 并加载成功后确认完成。断线后可重新连接，在固件升级栏重试字库同步。整个过程只写固定的字库文件，保留配对、组件和存档。

@@ -1,9 +1,4 @@
-/**
- * [Input] Raw provider and per-family generation errors.
- * [Output] Regression coverage for durable reference images, model-specific failures, manual MP4 guidance and skipped-action summaries.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

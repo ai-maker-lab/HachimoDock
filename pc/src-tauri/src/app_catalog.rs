@@ -135,6 +135,7 @@ impl ReconcileRequest{
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct RecoveryEvidence{pub before_inventory:Value,pub after_inventory:Value}
 #[derive(Clone,Debug)]
+#[allow(dead_code)]
 pub struct Prepared{pub request:ReconcileRequest,pub physical_survivors:Vec<Entry>,pub no_op:bool}
 pub fn prepare(current:&Snapshot,request:&ReconcileRequest,evidence:Option<&RecoveryEvidence>)->Result<Prepared,String>{
     request.validate()?;

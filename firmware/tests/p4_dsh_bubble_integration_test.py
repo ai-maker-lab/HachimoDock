@@ -204,6 +204,7 @@ static bool g_last_approval_visible,g_app_may_retain,g_main_appearance_ready=tru
 static bool g_session_overlay_cache_valid=true,g_app_final_eligible=true;
 static pet_logical_retention_t g_app_final_retention;
 static pet_compact_underlay_t g_main_compact_underlay={.valid=true,.painted=true};
+static void main_bubble_underlay_forget(void) {}
 static pet_logical_common_plan_t g_app_common_plan;
 static void frame(bool active,bool expected_reuse,bool expected_publish) {
   state_t actual={.active=active,.component_card={.until_ms=envelope_ticket ? 2000 : 0,.reply_ticket=envelope_ticket}};const state_t *state=&actual;

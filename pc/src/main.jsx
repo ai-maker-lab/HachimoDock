@@ -1,9 +1,4 @@
-/**
- * [Input] App composition and shared styles; independent startup guard in index.html.
- * [Output] Visible startup/render failure recovery without mutation replay.
- * [Pos] React bootstrap; App imports asynchronously so root-module failures are caught.
- * [Sync] pc/src/.folder.md.
- */
+
 import React from "react";
 import ReactDOM from "react-dom/client";
 import "./styles.css";

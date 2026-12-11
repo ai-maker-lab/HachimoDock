@@ -1,6 +1,7 @@
 //! p4-data-rows-v1: generic paged / filtered / selectable projection of a bounded
 //! PC-fed data list (<=20 rows, 5 per page). Same rules as
 //! firmware/main/pet_p4_data_rows.h and pc/skills/petui/scripts/data_rows.py.
+#![allow(dead_code)]
 use crate::widget_data::DataRow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

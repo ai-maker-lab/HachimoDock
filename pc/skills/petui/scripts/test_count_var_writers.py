@@ -5,7 +5,7 @@ import validate_generated_widget as validator
 from app_writers import derived_errors
 from test_phase2_contracts import CAPS,write_package
 ROOT=Path(__file__).parent.parent/'contracts'
-SUITE=json.loads((ROOT/'count-var-writers-v1.json').read_text())
+SUITE=json.loads((ROOT/'count-var-writers-v1.json').read_text(encoding='utf-8'))
 def runtime(c):
     r=copy.deepcopy(SUITE['bases'][c['base']])
     for p in c['patches']:

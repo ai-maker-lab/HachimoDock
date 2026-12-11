@@ -1,11 +1,4 @@
-/**
- * [Input] component, explicit kind, target-verification state, resolved button bindings, device state, and configure/change/remove actions.
- * [Output] Top "现在装着什么" hero card: bound state shows device-screen preview + button mappings
- *          + source/type/enabled state + in-component button editing + change/remove actions;
- *          empty state is passive because the library is already below.
- * [Pos] component node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 import React from "react";
 import { Settings2, Unplug } from "lucide-react";

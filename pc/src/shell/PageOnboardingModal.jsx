@@ -1,12 +1,4 @@
-/**
- * [Input] Page onboarding id, open state, concise title/copy/steps/actions,
- *         and close callback from a top-level page.
- * [Output] Reusable first-visit modal plus a hook that auto-opens once per page,
- *          persists “do not show again”, and remains reopenable from PageShell help.
- * [Pos] shared onboarding primitive in pc/src/shell
- * [Sync] If this file changes, update `pc/src/styles.css`,
- *        `pc/src/.folder.md`, and `pc/src/shell/.folder.md`.
- */
+
 
 import { useDialogFocus } from "../component-center/use-dialog-focus.js";
 import React, { useCallback, useEffect, useState } from "react";

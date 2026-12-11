@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""
-[Input] Validated bounded-component widget JSON plus referenced 8-bit PNG sprite sheets.
-[Output] Frame-contiguous P4S1 RGB565-alpha files and the firmware sprite-pack checksum.
-[Pos] Shared dependency-free sprite compiler for firmware built-in and factory-image tools.
-[Sync] If this file changes, update firmware/.folder.md and sprite/factory tests.
-"""
 
 from __future__ import annotations
 

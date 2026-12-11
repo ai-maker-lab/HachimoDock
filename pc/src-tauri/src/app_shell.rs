@@ -1,6 +1,7 @@
 //! p4-app-shell-v1: pages 0..11 behind quota v3, a bounded tab bar expanded into
 //! standard button nodes and the reserved tab.next / tab.prev actions. Data only;
 //! no component code, no renderer branch.
+#![allow(dead_code)]
 use serde_json::Value;
 pub const ENGINE: &str = "p4-app-shell-v1";
 pub const CAPABILITY: &str = "widgetAppShell";

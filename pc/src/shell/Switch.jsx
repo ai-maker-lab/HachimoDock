@@ -1,9 +1,4 @@
-/**
- * [Input] Checked/disabled state, change callback, optional visible label, and native input props.
- * [Output] Shared accessible switch control with one track, thumb, focus, and motion contract.
- * [Pos] Cross-page control primitive in pc/src/shell.
- * [Sync] If this file changes, update `pc/design.md`, `pc/src/styles.css`, and `pc/src/shell/.folder.md`.
- */
+
 
 import React from "react";
 

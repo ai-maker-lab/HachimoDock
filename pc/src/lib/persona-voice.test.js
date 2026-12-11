@@ -1,10 +1,4 @@
-/**
- * [Input] `lib/persona-voice.js` pure helpers.
- * [Output] Unit coverage for defaults, factory Terrier persona, normalization/configured flag,
- *          validation, speaker labels, realtime system prompt assembly, and the pending-setup marker.
- * [Pos] test node in ref/src/lib
- * [Sync] If this file changes, update `ref/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

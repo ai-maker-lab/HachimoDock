@@ -71,8 +71,8 @@ pub(crate) fn prepare_agent_capabilities() {
         let _reset = Reset;
         let generation = cancellation_generation();
         let devices = {
-            let mut h = state().lock().await;
-            if h.load().is_err() || h.auth.is_none() {return;}
+            let mut h=state().lock().await;
+            if h.load().await.is_err() || h.auth.is_none() {return;}
             h.saved.devices.iter().filter(|d| !h.specs.contains_key(d["did"].as_str().unwrap_or(""))).take(24).cloned().collect::<Vec<_>>()
         };
         let started = std::time::Instant::now();
@@ -109,8 +109,7 @@ fn prepared_context(h: &Home) -> Value {
 }
 
 pub(crate) async fn agent_context() -> Result<Value,String> {
-    let mut h=state().lock().await;
-    h.load()?;
+    let h=loaded_state().await?;
     if h.auth.is_none() {return Err("请先连接米家账号".into());}
     Ok(prepared_context(&h))
 }
@@ -127,7 +126,7 @@ fn state() -> &'static Mutex<Home> {
     STATE.get_or_init(|| Mutex::new(Home::default()))
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
     devices: Vec<Value>,
@@ -145,20 +144,68 @@ struct Home {
     specs: HashMap<String, Value>,
     pending: HashMap<String, Value>,
     voice_pending: HashMap<String, (String,u64,bool)>,
-    execution_attempts: u64,
 }
 
 pub fn configure_storage_dir(root: PathBuf) -> Result<(), String> {
     ROOT.set(root)
         .map_err(|_| "智能家居目录已初始化".to_string())
 }
-fn load_auth() -> Result<Option<Value>, String> {
-    crate::smart_home_credentials::load(ROOT.get().ok_or("智能家居尚未初始化")?)
+fn storage_root() -> Result<PathBuf, String> {
+    ROOT.get().cloned().ok_or_else(|| "智能家居尚未初始化".into())
 }
-fn store_auth(auth: Option<&Value>) -> Result<(), String> {
-    crate::smart_home_credentials::store(ROOT.get().ok_or("智能家居尚未初始化")?, auth)
+// Disk and credential-store IO never runs on async runtime workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|_| "智能家居后台任务失败".to_string())?
+}
+async fn store_auth(auth: Option<Value>) -> Result<(), String> {
+    let root = storage_root()?;
+    blocking(move || crate::smart_home_credentials::store(&root, auth.as_ref())).await
+}
+// The shared Home lock is held only for short in-memory/disk sections, never
+// across MIoT HTTP requests or plan waits. Network work runs on a detached copy.
+async fn loaded_state() -> Result<tokio::sync::MutexGuard<'static, Home>, String> {
+    let mut h = state().lock().await;
+    h.load().await?;
+    Ok(h)
+}
+async fn detached_home() -> Result<(Home, u64), String> {
+    let h = loaded_state().await?;
+    Ok((h.detached(), cancellation_generation()))
 }
 impl Home {
+    fn detached(&self) -> Home {
+        Home {
+            saved: self.saved.clone(),
+            loaded: true,
+            auth: self.auth.clone(),
+            specs: self.specs.clone(),
+            ..Default::default()
+        }
+    }
+    // Keep capability caches learned by a detached copy, unless the account,
+    // device inventory or task generation changed meanwhile.
+    fn absorb(&mut self, work: &Home, generation: u64) {
+        if generation != cancellation_generation() || self.auth.is_none() {
+            return;
+        }
+        for (did, spec) in &work.specs {
+            self.specs.entry(did.clone()).or_insert_with(|| spec.clone());
+        }
+        for device in &work.saved.devices {
+            let Some(urn) = device["urn"].as_str().filter(|s| !s.is_empty()) else { continue };
+            if let Some(current) = self.saved.devices.iter_mut()
+                .find(|d| d["did"] == device["did"] && d["model"] == device["model"])
+            {
+                if current["urn"].as_str().unwrap_or("").is_empty() {
+                    current["urn"] = json!(urn);
+                }
+            }
+        }
+    }
     fn take_voice_plan(&mut self, session: &str, id: &str) -> Result<Value,String> {
         let (bound,generation,announced)=self.voice_pending.get(session).ok_or("语音确认已失效，请重新说出任务")?;
         if bound!=id || *generation!=cancellation_generation() || !*announced || self.auth.is_none() {return Err("语音确认已失效，请重新说出任务".into());}
@@ -167,21 +214,27 @@ impl Home {
         if plan["expiresAt"].as_u64().unwrap_or(0)<=now() {return Err("语音确认已过期，请重新说出任务".into());}
         Ok(plan)
     }
-    fn load(&mut self) -> Result<(), String> {
+    async fn load(&mut self) -> Result<(), String> {
         if self.loaded {
             return Ok(());
         }
-        let root = ROOT.get().ok_or("智能家居尚未初始化")?;
-        let path = root.join("smart-home.json");
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 4 * 1024 * 1024 {
-                return Err("智能家居配置文件无效".into());
+        let root = storage_root()?;
+        let (saved, auth) = blocking(move || {
+            let path = root.join("smart-home.json");
+            let mut saved = Saved::default();
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 4 * 1024 * 1024 {
+                    return Err("智能家居配置文件无效".into());
+                }
+                saved =
+                    serde_json::from_slice(&std::fs::read(path).map_err(|_| "无法读取家居设置")?)
+                        .map_err(|_| "家居设置损坏，请保留文件并联系支持")?;
             }
-            self.saved =
-                serde_json::from_slice(&std::fs::read(path).map_err(|_| "无法读取家居设置")?)
-                    .map_err(|_| "家居设置损坏，请保留文件并联系支持")?;
-        }
-        self.auth = load_auth()?;
+            Ok((saved, crate::smart_home_credentials::load(&root)?))
+        })
+        .await?;
+        self.saved = saved;
+        self.auth = auth;
         for r in &mut self.saved.records {
             if r["status"] == "running" {
                 r["status"] = json!("interrupted");
@@ -190,32 +243,59 @@ impl Home {
         self.loaded = true;
         Ok(())
     }
-    fn save(&self) -> Result<(), String> {
-        use std::io::Write;
-        let root = ROOT.get().ok_or("智能家居尚未初始化")?;
-        std::fs::create_dir_all(root).map_err(|_| "无法创建家居设置目录")?;
-        let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|_| "无法保存家居设置")?;
-        serde_json::to_writer(&mut temp, &self.saved).map_err(|_| "无法保存家居设置")?;
-        temp.flush().map_err(|_| "无法保存家居设置")?;
-        temp.persist(root.join("smart-home.json"))
-            .map_err(|_| "无法保存家居设置")?;
-        Ok(())
+    // Called with the shared lock held so writes stay ordered; the IO itself
+    // runs on the blocking pool.
+    async fn save(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&self.saved).map_err(|_| "无法保存家居设置")?;
+        let root = storage_root()?;
+        blocking(move || {
+            use std::io::Write;
+            std::fs::create_dir_all(&root).map_err(|_| "无法创建家居设置目录")?;
+            let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(|_| "无法保存家居设置")?;
+            temp.write_all(&bytes).map_err(|_| "无法保存家居设置")?;
+            temp.flush().map_err(|_| "无法保存家居设置")?;
+            temp.persist(root.join("smart-home.json"))
+                .map_err(|_| "无法保存家居设置")?;
+            Ok(())
+        })
+        .await
     }
+    // Runs on a detached copy without the shared lock. A refreshed token is
+    // persisted only while the shared account still holds the same refresh
+    // token, so a concurrent disconnect can never be undone by a late refresh.
     async fn access_token(&mut self) -> Result<String, String> {
         let auth = self.auth.clone().ok_or("请先连接米家账号")?;
-        if auth["expires_at"].as_u64().unwrap_or(0) > now() + 60 {
-            return auth["access_token"]
-                .as_str()
-                .map(str::to_string)
-                .ok_or("账号凭据无效".into());
+        let fresh = |auth: &Value| auth["expires_at"].as_u64().unwrap_or(0) > now() + 60;
+        let token_of = |auth: &Value| -> Result<String, String> {
+            auth["access_token"].as_str().map(str::to_string).ok_or("账号凭据无效".into())
+        };
+        if fresh(&auth) {
+            return token_of(&auth);
+        }
+        let current = state().lock().await.auth.clone();
+        match current {
+            None => return Err("请先连接米家账号".into()),
+            Some(current) if current["refresh_token"] != auth["refresh_token"] => {
+                if !fresh(&current) {
+                    return Err("米家账号已变化，请重新操作".into());
+                }
+                let token = token_of(&current)?;
+                self.auth = Some(current);
+                return Ok(token);
+            }
+            Some(_) => {}
         }
         let mut next = cloud::token(json!({"client_id":cloud::CLIENT_ID,"redirect_uri":cloud::REDIRECT,"refresh_token":auth["refresh_token"]})).await?;
         next["expires_at"] = json!(now() + next["expires_in"].as_u64().unwrap_or(0) * 7 / 10);
-        store_auth(Some(&next))?;
-        let token = next["access_token"]
-            .as_str()
-            .ok_or("账号凭据无效")?
-            .to_string();
+        let token = token_of(&next)?;
+        {
+            let mut h = state().lock().await;
+            if h.auth.as_ref().map(|a| &a["refresh_token"]) != Some(&auth["refresh_token"]) {
+                return Err("米家账号已变化，请重新操作".into());
+            }
+            store_auth(Some(next.clone())).await?;
+            h.auth = Some(next.clone());
+        }
         self.auth = Some(next);
         Ok(token)
     }
@@ -248,17 +328,32 @@ impl Home {
             urn
         };
         let raw = cloud::spec(&urn).await?;
+        let zh = cloud::spec_names_zh(&urn).await;
+        let iid = |v: &Value| v.as_u64().unwrap_or(0);
+        let named = |key: String, fallback: &Value| zh.get(&key).map(|s| json!(s)).unwrap_or_else(|| fallback.clone());
         let mut props = Vec::new();
         let mut actions = Vec::new();
         for service in raw["services"].as_array().ok_or("设备能力格式错误")? {
+            let skey = format!("service:{:03}", iid(&service["iid"]));
+            let service_name = named(skey.clone(), &service["description"]);
             for prop in service["properties"].as_array().into_iter().flatten() {
-                props.push(json!({"siid":service["iid"],"piid":prop["iid"],"service":service["description"],
-                    "name":prop["description"],"type":prop["type"],"format":prop["format"],"access":prop["access"],
-                    "unit":prop["unit"],"range":prop["value-range"],"values":prop["value-list"]}));
+                let pkey = format!("{skey}:property:{:03}", iid(&prop["iid"]));
+                let values = match prop["value-list"].as_array() {
+                    Some(list) => json!(list.iter().enumerate().map(|(i, item)| {
+                        let mut item = item.clone();
+                        if let Some(text) = zh.get(&format!("{pkey}:valuelist:{i:03}")) { item["description"] = json!(text); }
+                        item
+                    }).collect::<Vec<_>>()),
+                    None => prop["value-list"].clone(),
+                };
+                props.push(json!({"siid":service["iid"],"piid":prop["iid"],"service":service_name,
+                    "name":named(pkey, &prop["description"]),"type":prop["type"],"format":prop["format"],"access":prop["access"],
+                    "unit":prop["unit"],"range":prop["value-range"],"values":values}));
             }
             for action in service["actions"].as_array().into_iter().flatten() {
-                actions.push(json!({"siid":service["iid"],"aiid":action["iid"],"service":service["description"],
-                    "name":action["description"],"type":action["type"],"in":action["in"],"out":action["out"]}));
+                let akey = format!("{skey}:action:{:03}", iid(&action["iid"]));
+                actions.push(json!({"siid":service["iid"],"aiid":action["iid"],"service":service_name,
+                    "name":named(akey, &action["description"]),"type":action["type"],"in":action["in"],"out":action["out"]}));
             }
         }
         attach_action_arguments(&mut actions, &props);
@@ -285,7 +380,8 @@ impl Home {
         )
         .await
     }
-    async fn sync(&mut self) -> Result<Value, String> {
+    // Read-only inventory download on a detached copy; the caller commits it.
+    async fn fetch_inventory(&mut self) -> Result<(Vec<Value>, Vec<Value>, Vec<&'static str>), String> {
         let homes = self.post("/app/v2/homeroom/gethome",json!({"limit":150,"fetch_share":false,"fetch_share_dev":false,"plat_form":0,"app_ver":9})).await?;
         let mut places: HashMap<String, Value> = HashMap::new();
         let list = homes["homelist"].as_array().ok_or("家庭列表格式错误")?;
@@ -398,15 +494,7 @@ impl Home {
                 Err(_) => warnings.push("部分场景未能同步；设备列表已刷新"),
             }
         }
-        CANCEL.fetch_add(1, Ordering::SeqCst);
-        self.saved.devices = devices;
-        self.saved.scenes = scenes;
-        self.saved.synced_at = now();
-        self.specs.clear();
-        self.pending.clear();
-        self.voice_pending.clear();
-        self.save()?;
-        Ok(json!({"warnings":warnings}))
+        Ok((devices, scenes, warnings))
     }
     fn snapshot(&self) -> Value {
         json!({"connected":self.auth.is_some(),
@@ -485,7 +573,14 @@ impl Home {
         }
         Ok(())
     }
+    #[cfg(test)]
     async fn plan(&mut self, input: &Value) -> Result<Value, String> {
+        let plan = self.canonical_plan(input).await?;
+        self.admit_plan(plan)
+    }
+    // Validates and canonicalizes steps; may download capabilities, so it runs
+    // on a detached copy outside the shared lock.
+    async fn canonical_plan(&mut self, input: &Value) -> Result<Value, String> {
         let steps = input["steps"].as_array().ok_or("请提供任务步骤")?;
         if steps.is_empty() || steps.len() > 12 {
             return Err("每个任务需要 1 至 12 个步骤".into());
@@ -518,100 +613,20 @@ impl Home {
             }
             canonical.push(step);
         }
+        Ok(json!({"id":id(),"title":input["title"].as_str().unwrap_or("家居任务").chars().take(80).collect::<String>(),
+            "steps":canonical,"saveOnly":input["save_as_task"]==true,"expiresAt":now()+300,"status":"awaiting_confirmation"}))
+    }
+    fn admit_plan(&mut self, plan: Value) -> Result<Value, String> {
         self.pending
             .retain(|_, p| p["expiresAt"].as_u64().unwrap_or(0) > now());
         if self.pending.len() >= 10 {
             return Err("请先处理已有待确认任务".into());
         }
-        let plan = json!({"id":id(),"title":input["title"].as_str().unwrap_or("家居任务").chars().take(80).collect::<String>(),
-            "steps":canonical,"saveOnly":input["save_as_task"]==true,"expiresAt":now()+300,"status":"awaiting_confirmation"});
         self.pending
             .insert(plan["id"].as_str().unwrap().to_string(), plan.clone());
         Ok(
             json!({"status":"awaiting_confirmation","message":"任务尚未执行，请到 PC 智能家居页面核对并确认；不要声称执行成功。","plan":plan}),
         )
-    }
-    async fn control(&mut self, input: &Value) -> Result<Value, String> {
-        self.control_with_intent(input, None).await
-    }
-    async fn control_with_intent(
-        &mut self,
-        input: &Value,
-        intent: Option<(&crate::persona_llm::LlmConfig, &str)>,
-    ) -> Result<Value, String> {
-        let generation = CANCEL.load(Ordering::SeqCst);
-        let result = self.plan(input).await?;
-        let steps = result["plan"]["steps"].as_array().unwrap();
-        if !direct_steps_eligible(steps) {
-            return Ok(result);
-        }
-        // User policy: validated requests of up to five steps run directly. A request
-        // to save a reusable task is not an instruction to execute it immediately.
-        if input["save_as_task"] == true { return Ok(result); }
-        let lightweight = match intent {
-            Some(_) => true,
-            // The direct UI still supports its existing simple property/action controls.
-            None => {
-                if steps.len() != 1 { return Ok(result); }
-                let step = &steps[0];
-                let did = step["did"].as_str().unwrap_or("");
-                let spec = self.describe(did).await?;
-                is_lightweight(&self.device(did)?, &spec, step)
-            },
-        };
-        if !lightweight {
-            return Ok(result);
-        }
-        if generation != CANCEL.load(Ordering::SeqCst) {
-            return Err("家居任务已取消".into());
-        }
-        let id = result["plan"]["id"].as_str().unwrap();
-        let plan = self.pending.remove(id).ok_or("任务已失效")?;
-        self.execute_plan(plan).await
-    }
-    async fn execute_plan(&mut self, p: Value) -> Result<Value, String> {
-        if p["expiresAt"].as_u64().unwrap_or(0) <= now() {
-            return Err("任务已过期，请重新创建".into());
-        }
-        self.execution_attempts = self.execution_attempts.wrapping_add(1);
-        let generation = CANCEL.load(Ordering::SeqCst);
-        let started = now();
-        let mut rows = Vec::new();
-        let mut status = "completed";
-        self.saved.records.insert(
-            0,
-            json!({"id":p["id"],"title":p["title"],"at":started,"status":"running","steps":p["steps"],"results":[]}),
-        );
-        self.saved.records.truncate(50);
-        self.save()?;
-        for step in p["steps"].as_array().unwrap() {
-            if CANCEL.load(Ordering::SeqCst) != generation || now() > started + 180 {
-                status = "cancelled";
-                break;
-            }
-            self.saved.records[0]["inFlight"] = step.clone();
-            self.saved.records[0]["status"] = json!("unconfirmed");
-            self.save()?;
-            match self.execute_step(step).await {
-                Ok(result) => rows.push(json!({"step":step,"result":result})),
-                Err(error) => {
-                    let device = step["did"].as_str().and_then(|did| self.device(did).ok());
-                    let speaker = device.as_ref().and_then(|d| d["urn"].as_str())
-                        .is_some_and(|urn| urn.starts_with("urn:miot-spec-v2:device:speaker:"));
-                    rows.push(json!({"step":step,"error":error,"speaker":speaker}));
-                    status = "stopped";
-                    break;
-                }
-            }
-            self.saved.records[0]["results"] = json!(rows);
-            self.saved.records[0]["inFlight"] = Value::Null;
-            self.save()?;
-        }
-        let record =
-            json!({"id":p["id"],"title":p["title"],"at":started,"status":status,"steps":p["steps"],"results":rows});
-        self.saved.records[0] = record.clone();
-        self.save()?;
-        Ok(record)
     }
     async fn execute_step(&mut self, step: &Value) -> Result<Value, String> {
         self.validate_step(step).await?;
@@ -690,6 +705,176 @@ impl Home {
             _ => Err("不支持的步骤".into()),
         }
     }
+}
+fn still_current(h: &Home, generation: u64) -> Result<(), String> {
+    if h.auth.is_none() {
+        return Err("请先连接米家账号".into());
+    }
+    if generation != cancellation_generation() {
+        return Err("家居任务已取消".into());
+    }
+    Ok(())
+}
+// Read-only capability/state queries on a detached copy.
+async fn inspect_device(did: &str, read: bool) -> Result<Value, String> {
+    let (mut work, generation) = detached_home().await?;
+    let result = if read { work.read(did).await } else { work.describe(did).await };
+    state().lock().await.absorb(&work, generation);
+    result
+}
+async fn sync_inventory() -> Result<Value, String> {
+    let (mut work, generation) = detached_home().await?;
+    let fetched = work.fetch_inventory().await;
+    let mut h = state().lock().await;
+    let (devices, scenes, warnings) = fetched?;
+    if h.auth.is_none() || generation != cancellation_generation() {
+        return Err("家居状态已变化，请重新同步".into());
+    }
+    CANCEL.fetch_add(1, Ordering::SeqCst);
+    h.saved.devices = devices;
+    h.saved.scenes = scenes;
+    h.saved.synced_at = now();
+    h.specs.clear();
+    h.pending.clear();
+    h.voice_pending.clear();
+    h.save().await?;
+    Ok(json!({"warnings":warnings}))
+}
+async fn plan_request(input: &Value) -> Result<Value, String> {
+    let (mut work, generation) = detached_home().await?;
+    let plan = work.canonical_plan(input).await;
+    let mut h = state().lock().await;
+    h.absorb(&work, generation);
+    let plan = plan?;
+    still_current(&h, generation)?;
+    h.admit_plan(plan)
+}
+// Returns the canonical plan and whether policy allows running it directly.
+async fn prepare_control(
+    work: &mut Home,
+    input: &Value,
+    intent: bool,
+) -> Result<(Value, bool), String> {
+    let plan = work.canonical_plan(input).await?;
+    let steps = plan["steps"].as_array().cloned().unwrap_or_default();
+    // User policy: validated requests of up to five steps run directly. A request
+    // to save a reusable task is not an instruction to execute it immediately.
+    if !direct_steps_eligible(&steps) || input["save_as_task"] == true {
+        return Ok((plan, false));
+    }
+    if intent {
+        return Ok((plan, true));
+    }
+    // The direct UI still supports its existing simple property/action controls.
+    if steps.len() != 1 {
+        return Ok((plan, false));
+    }
+    let step = &steps[0];
+    let did = step["did"].as_str().unwrap_or("");
+    let spec = work.describe(did).await?;
+    let lightweight = is_lightweight(&work.device(did)?, &spec, step);
+    Ok((plan, lightweight))
+}
+// Second value reports whether physical execution began.
+async fn control(
+    input: &Value,
+    intent: Option<(&crate::persona_llm::LlmConfig, &str)>,
+    expected_generation: Option<u64>,
+) -> (Result<Value, String>, bool) {
+    let (mut work, generation) = match detached_home().await {
+        Ok(value) => value,
+        Err(error) => return (Err(error), false),
+    };
+    if expected_generation.is_some_and(|expected| expected != generation) {
+        return (Err("家居任务已取消".into()), false);
+    }
+    let prepared = prepare_control(&mut work, input, intent.is_some()).await;
+    let plan = {
+        let mut h = state().lock().await;
+        h.absorb(&work, generation);
+        let admitted = prepared.and_then(|(plan, direct)| {
+            still_current(&h, generation)?;
+            let result = h.admit_plan(plan)?;
+            if !direct {
+                return Ok(Err(result));
+            }
+            let id = result["plan"]["id"].as_str().unwrap_or("");
+            h.pending.remove(id).map(Ok).ok_or_else(|| "任务已失效".to_string())
+        });
+        match admitted {
+            Ok(Ok(plan)) => plan,
+            Ok(Err(awaiting)) => return (Ok(awaiting), false),
+            Err(error) => return (Err(error), false),
+        }
+    };
+    (execute_plan(plan, generation).await, true)
+}
+async fn update_record(id: &Value, started: u64, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+    let mut h = state().lock().await;
+    // A disconnect may have wiped history meanwhile; never resurrect it.
+    let Some(record) = h.saved.records.iter_mut().find(|r| r["id"] == *id && r["at"] == started) else {
+        return Ok(());
+    };
+    change(record);
+    h.save().await
+}
+// Runs without holding the shared lock across MIoT requests or waits; progress is
+// persisted under short re-locks and CANCEL is checked before every step.
+async fn execute_plan(p: Value, generation: u64) -> Result<Value, String> {
+    if p["expiresAt"].as_u64().unwrap_or(0) <= now() {
+        return Err("任务已过期，请重新创建".into());
+    }
+    let started = now();
+    let mut work = {
+        let mut h = loaded_state().await?;
+        if CANCEL.load(Ordering::SeqCst) != generation || h.auth.is_none() {
+            return Err("家居任务已取消".into());
+        }
+        h.saved.records.insert(
+            0,
+            json!({"id":p["id"],"title":p["title"],"at":started,"status":"running","steps":p["steps"],"results":[]}),
+        );
+        h.saved.records.truncate(50);
+        h.save().await?;
+        h.detached()
+    };
+    let mut rows = Vec::new();
+    let mut status = "completed";
+    let steps = p["steps"].as_array().cloned().unwrap_or_default();
+    for step in &steps {
+        if CANCEL.load(Ordering::SeqCst) != generation || now() > started + 180 {
+            status = "cancelled";
+            break;
+        }
+        update_record(&p["id"], started, |r| {
+            r["inFlight"] = step.clone();
+            r["status"] = json!("unconfirmed");
+        })
+        .await?;
+        match work.execute_step(step).await {
+            Ok(result) => rows.push(json!({"step":step,"result":result})),
+            Err(error) => {
+                let device = step["did"].as_str().and_then(|did| work.device(did).ok());
+                let speaker = device.as_ref().and_then(|d| d["urn"].as_str())
+                    .is_some_and(|urn| urn.starts_with("urn:miot-spec-v2:device:speaker:"));
+                rows.push(json!({"step":step,"error":error,"speaker":speaker}));
+                status = "stopped";
+                break;
+            }
+        }
+        let results = json!(rows);
+        update_record(&p["id"], started, |r| {
+            r["results"] = results;
+            r["inFlight"] = Value::Null;
+        })
+        .await?;
+    }
+    let record =
+        json!({"id":p["id"],"title":p["title"],"at":started,"status":status,"steps":p["steps"],"results":rows});
+    let stored = record.clone();
+    update_record(&p["id"], started, |r| *r = stored).await?;
+    state().lock().await.absorb(&work, generation);
+    Ok(record)
 }
 fn scalar_id(v: &Value) -> String {
     v.as_str()
@@ -799,8 +984,7 @@ fn validate_value(p: &Value, value: &Value) -> Result<(), String> {
 }
 
 pub async fn available() -> Result<bool, String> {
-    let mut h = state().lock().await;
-    h.load()?;
+    let h = loaded_state().await?;
     Ok(h.auth.is_some())
 }
 pub fn cancellation_generation() -> u64 {
@@ -866,20 +1050,30 @@ pub(crate) fn cancel_voice_session(session: &str) {
 }
 
 pub(crate) async fn resolve_voice_pending(session: &str, id: &str, confirmed: bool) -> Result<Value,String> {
-    let mut h=state().lock().await;
-    let generation=cancellation_generation();
-    let plan=h.take_voice_plan(session,id)?;
+    let (plan, generation, mut work) = {
+        let mut h=state().lock().await;
+        let generation=cancellation_generation();
+        let plan=h.take_voice_plan(session,id)?;
+        (plan, generation, h.detached())
+    };
     if !confirmed {return Ok(json!({"status":"cancelled"}));}
     if plan["expiresAt"].as_u64().unwrap_or(0)<=now() {return Err("语音确认已过期，请重新说出任务".into());}
     // Full validation again, before the first action; account/capabilities may have changed.
-    for step in plan["steps"].as_array().ok_or("任务步骤缺失")? {h.validate_step(step).await?;}
+    let mut validation=Ok(());
+    for step in plan["steps"].as_array().ok_or("任务步骤缺失")? {
+        if let Err(error)=work.validate_step(step).await {validation=Err(error);break;}
+    }
+    let mut h=state().lock().await;
+    h.absorb(&work,generation);
+    validation?;
     if generation!=cancellation_generation() {return Err("任务已取消".into());}
     if plan["saveOnly"]==true {
         if h.saved.tasks.len()>=30 {return Err("最多保存 30 个常用任务".into());}
-        h.saved.tasks.push(json!({"id":plan["id"],"title":plan["title"],"steps":plan["steps"]}));h.save()?;
+        h.saved.tasks.push(json!({"id":plan["id"],"title":plan["title"],"steps":plan["steps"]}));h.save().await?;
         return Ok(json!({"status":"saved"}));
     }
-    h.execute_plan(plan).await
+    drop(h);
+    execute_plan(plan,generation).await
 }
 pub(crate) fn normalize_tool_input(mut input: Value) -> Value {
     if matches!(input["operation"].as_str(), Some("control" | "plan")) {
@@ -947,11 +1141,10 @@ pub async fn agent_tool(
     user_request: &str,
 ) -> Result<Value, String> {
     let input = normalize_tool_input(input);
-    let mut h = state().lock().await;
+    let h = loaded_state().await?;
     if cancellation_generation() != generation {
         return Err("家居任务已取消".into());
     }
-    h.load()?;
     if h.auth.is_none() {
         return Err("请先连接米家账号".into());
     }
@@ -963,13 +1156,12 @@ pub async fn agent_tool(
                 "scenes":h.saved.scenes.iter().filter(|s|s["name"].as_str().unwrap_or("").to_lowercase().contains(&q)).take(30).map(|s|json!({"id":s["id"],"name":s["name"],"home":s["home"]})).collect::<Vec<_>>(),"note":"列表可能截断，请按房间或名称继续搜索；同名设备须澄清"}),
             )
         }
-        "describe" => h.describe(input["did"].as_str().unwrap_or("")).await,
-        "read" => h.read(input["did"].as_str().unwrap_or("")).await,
+        "describe" => { drop(h); inspect_device(input["did"].as_str().unwrap_or(""), false).await }
+        "read" => { drop(h); inspect_device(input["did"].as_str().unwrap_or(""), true).await }
         // Natural-language requests use the same MIOT capability/plan path as other devices.
         "plan" | "control" => {
-            let before=h.execution_attempts;
-            let result=h.control_with_intent(&input, Some((cfg, user_request))).await;
-            let execution_started=before!=h.execution_attempts;
+            drop(h);
+            let (result, execution_started)=control(&input, Some((cfg, user_request)), Some(generation)).await;
             match result {
                 Ok(mut value)=>{value["executionStarted"]=json!(execution_started);Ok(value)},
                 Err(error)=>Ok(json!({"error":error,"status":if execution_started {"unconfirmed"}else{"validation_failed"},"executionStarted":execution_started})),
@@ -1002,7 +1194,7 @@ pub async fn smart_home_chat(
     if !available().await? {
         return Err("请先连接米家账号".into());
     }
-    let cfg = crate::voice_chat_settings::llm_config()?;
+    let cfg = blocking(crate::voice_chat_settings::llm_config).await?;
     tokio::time::timeout(std::time::Duration::from_secs(180),crate::persona_llm::stream_chat(&cfg,
         "你是哈基米的家居助手，简洁使用中文。帮助用户查状态和控制家居。明确单步低风险指令用 control；多设备、多步骤或保存任务用 plan 等用户确认。",&history,&text,|_|{}))
         .await.map_err(|_|"规划超时，请拆分任务后重试".to_string())?
@@ -1016,8 +1208,35 @@ pub async fn smart_home_request(operation: String, input: Value) -> Result<Value
     if operation == "disconnect" {
         CANCEL.fetch_add(1, Ordering::SeqCst);
     }
-    let mut h = state().lock().await;
-    h.load()?;
+    // Network-bound operations run on detached copies so status, reject and
+    // disconnect never wait behind MIoT requests or plan waits.
+    match operation.as_str() {
+        "authorize" => return authorize_account(&input).await,
+        "sync" => {
+            let result = sync_inventory().await;
+            if result.is_ok() {
+                prepare_agent_capabilities();
+            }
+            return result;
+        }
+        "describe" => return inspect_device(input["did"].as_str().unwrap_or(""), false).await,
+        "read" => return inspect_device(input["did"].as_str().unwrap_or(""), true).await,
+        "plan" => return plan_request(&input).await,
+        "control" => return control(&input, None, None).await.0,
+        "approve" => {
+            let (plan, generation) = {
+                let mut h = loaded_state().await?;
+                let plan = h
+                    .pending
+                    .remove(input["id"].as_str().unwrap_or(""))
+                    .ok_or("任务不存在、已执行或已过期")?;
+                (plan, cancellation_generation())
+            };
+            return execute_plan(plan, generation).await;
+        }
+        _ => {}
+    }
+    let mut h = loaded_state().await?;
     match operation.as_str() {
         "status" => {
             h.pending
@@ -1030,39 +1249,8 @@ pub async fn smart_home_request(operation: String, input: Value) -> Result<Value
             h.login = Some((device.clone(), state.clone(), now() + 600));
             Ok(json!({"url":cloud::auth_url(&device,&state)}))
         }
-        "authorize" => {
-            use base64::Engine;
-            let payload = input["payload"].as_str().ok_or("请粘贴授权结果")?.trim();
-            let data: Value = if let Ok(url) = reqwest::Url::parse(payload) {
-                let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
-                json!({"code":pairs.get("code"),"state":pairs.get("state")})
-            } else {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(payload)
-                    .map_err(|_| "授权结果格式不正确")?;
-                serde_json::from_slice(&bytes).map_err(|_| "授权结果格式不正确")?
-            };
-            let (device, expected, expiry) = h.login.take().ok_or("请先点击连接账号")?;
-            if now() > expiry
-                || data["state"] != expected
-                || data["code"].as_str().unwrap_or("").is_empty()
-            {
-                return Err("授权已过期或不匹配，请重新连接账号".into());
-            }
-            let mut auth=cloud::token(json!({"client_id":cloud::CLIENT_ID,"redirect_uri":cloud::REDIRECT,"device_id":device,"code":data["code"]})).await?;
-            auth["expires_at"] = json!(now() + auth["expires_in"].as_u64().unwrap_or(0) * 7 / 10);
-            store_auth(Some(&auth))?;
-            CANCEL.fetch_add(1,Ordering::SeqCst);
-            h.auth = Some(auth);
-            h.saved = Saved::default();
-            h.pending.clear();
-            h.voice_pending.clear();
-            h.specs.clear();
-            h.save()?;
-            Ok(h.snapshot())
-        }
         "disconnect" => {
-            store_auth(None)?;
+            store_auth(None).await?;
             CANCEL.fetch_add(1, Ordering::SeqCst);
             h.auth = None;
             h.login = None;
@@ -1070,14 +1258,9 @@ pub async fn smart_home_request(operation: String, input: Value) -> Result<Value
             h.specs.clear();
             h.pending.clear();
             h.voice_pending.clear();
-            h.save()?;
+            h.save().await?;
             Ok(h.snapshot())
         }
-        "sync" => { let result=h.sync().await; if result.is_ok() {prepare_agent_capabilities();} result },
-        "describe" => h.describe(input["did"].as_str().unwrap_or("")).await,
-        "read" => h.read(input["did"].as_str().unwrap_or("")).await,
-        "plan" => h.plan(&input).await,
-        "control" => h.control(&input).await,
         "reject" => {
             h.pending.remove(input["id"].as_str().unwrap_or(""));
             Ok(h.snapshot())
@@ -1094,23 +1277,50 @@ pub async fn smart_home_request(operation: String, input: Value) -> Result<Value
             h.saved
                 .tasks
                 .push(json!({"id":id(),"title":p["title"],"steps":p["steps"]}));
-            h.save()?;
+            h.save().await?;
             Ok(h.snapshot())
         }
         "delete_task" => {
             h.saved.tasks.retain(|t| t["id"] != input["id"]);
-            h.save()?;
+            h.save().await?;
             Ok(h.snapshot())
-        }
-        "approve" => {
-            let p = h
-                .pending
-                .remove(input["id"].as_str().unwrap_or(""))
-                .ok_or("任务不存在、已执行或已过期")?;
-            h.execute_plan(p).await
         }
         _ => Err("未知的智能家居操作".into()),
     }
+}
+
+async fn authorize_account(input: &Value) -> Result<Value, String> {
+    use base64::Engine;
+    let payload = input["payload"].as_str().ok_or("请粘贴授权结果")?.trim();
+    let data: Value = if let Ok(url) = reqwest::Url::parse(payload) {
+        let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        json!({"code":pairs.get("code"),"state":pairs.get("state")})
+    } else {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|_| "授权结果格式不正确")?;
+        serde_json::from_slice(&bytes).map_err(|_| "授权结果格式不正确")?
+    };
+    let login = loaded_state().await?.login.take();
+    let (device, expected, expiry) = login.ok_or("请先点击连接账号")?;
+    if now() > expiry
+        || data["state"] != expected
+        || data["code"].as_str().unwrap_or("").is_empty()
+    {
+        return Err("授权已过期或不匹配，请重新连接账号".into());
+    }
+    let mut auth=cloud::token(json!({"client_id":cloud::CLIENT_ID,"redirect_uri":cloud::REDIRECT,"device_id":device,"code":data["code"]})).await?;
+    auth["expires_at"] = json!(now() + auth["expires_in"].as_u64().unwrap_or(0) * 7 / 10);
+    let mut h = loaded_state().await?;
+    store_auth(Some(auth.clone())).await?;
+    CANCEL.fetch_add(1,Ordering::SeqCst);
+    h.auth = Some(auth);
+    h.saved = Saved::default();
+    h.pending.clear();
+    h.voice_pending.clear();
+    h.specs.clear();
+    h.save().await?;
+    Ok(h.snapshot())
 }
 
 #[cfg(test)]
@@ -1177,6 +1387,44 @@ mod tests {
         assert!(fixture(true,now()-1,generation).take_voice_plan("session-a","p").is_err());
         assert!(fixture(true,now()+60,generation.wrapping_sub(1)).take_voice_plan("session-a","p").is_err());
         let mut h=fixture(true,now()+60,generation);h.auth=None;assert!(h.take_voice_plan("session-a","p").is_err());
+    }
+    #[test]
+    fn plan_waits_do_not_hold_the_shared_home_lock() {
+        let root = std::env::temp_dir().join(format!("hachimo-smart-home-test-{}", std::process::id()));
+        let _ = ROOT.set(root);
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+            {
+                let mut h = state().lock().await;
+                h.loaded = true;
+                h.auth = Some(json!({"fixture":true}));
+            }
+            let plan = json!({"id":"lock-test","title":"等待","steps":[{"kind":"wait","seconds":1}],"expiresAt":now()+60});
+            let run = tokio::spawn(execute_plan(plan, cancellation_generation()));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let h = tokio::time::timeout(std::time::Duration::from_millis(300), state().lock()).await
+                .expect("status must not wait behind a running plan");
+            let record = h.saved.records.iter().find(|r| r["id"] == "lock-test").cloned().unwrap();
+            assert_eq!(record["status"], "unconfirmed");
+            assert_eq!(record["inFlight"]["kind"], "wait");
+            drop(h);
+            let done = run.await.unwrap().unwrap();
+            assert_eq!(done["status"], "completed");
+            let h = state().lock().await;
+            assert_eq!(h.saved.records.iter().find(|r| r["id"] == "lock-test").unwrap()["status"], "completed");
+        });
+    }
+    #[test]
+    fn detached_results_are_not_merged_into_a_changed_account() {
+        let mut h = Home::default();
+        let mut work = Home::default();
+        work.specs.insert("d".into(), json!({"properties":[]}));
+        h.absorb(&work, cancellation_generation());
+        assert!(h.specs.is_empty(), "disconnected account must not absorb capabilities");
+        h.auth = Some(json!({}));
+        h.absorb(&work, cancellation_generation().wrapping_sub(1));
+        assert!(h.specs.is_empty(), "stale generation must not absorb capabilities");
+        h.absorb(&work, cancellation_generation());
+        assert!(h.specs.contains_key("d"));
     }
     #[test]
     fn validates_device_defined_values() {

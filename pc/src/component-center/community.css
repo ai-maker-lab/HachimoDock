@@ -1,4 +1,4 @@
-/* [Sync] Shared design tokens only; update component-center/.folder.md. */
+
 .community-center {
   min-width: 0;
   color: var(--text);
@@ -532,6 +532,12 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
+.community-creation-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .community-status {
   font-size: 10px;
   font-weight: 500;
@@ -551,6 +557,10 @@
 .community-status--rejected {
   background: var(--danger-soft);
   color: var(--danger);
+}
+.community-status--unlisted {
+  background: var(--neutral-soft);
+  color: var(--text-muted);
 }
 .community-backdrop {
   z-index: 1100;
@@ -1029,6 +1039,10 @@
   .community-creations article {
     align-items: flex-start;
     flex-direction: column;
+  }
+  .community-creation-actions {
+    width: 100%;
+    flex-wrap: wrap;
   }
 }
 @media (prefers-reduced-motion: reduce) {

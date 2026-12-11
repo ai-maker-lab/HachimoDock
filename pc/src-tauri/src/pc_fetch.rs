@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 pub const ENGINE: &str = "pc-fetch-v1";
+#[allow(dead_code)]
 pub const CAPABILITY: &str = "widgetPcFetch";
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

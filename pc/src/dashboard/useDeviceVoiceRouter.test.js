@@ -1,9 +1,4 @@
-/**
- * [Input] Device voice transcript/progress/delivery state-machine actions.
- * [Output] Behavioral coverage for frozen/current-fallback routes, draft-ready confirmation, monotonic revisions, stale utterances, and one terminal delivery.
- * [Pos] Test node for the dashboard device-voice router.
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -48,6 +43,13 @@ test("WorkBuddy describes final-only append without promising streaming editor w
   assert.match(transcriptMessage({ agentId: "workbuddy" }, "draft_ready", "visible"), /已追加到 WorkBuddy/);
   assert.match(transcriptMessage({ agentId: "devin" }, "listening", "visible"), /一次追加到 Devin 输入框/);
   assert.match(transcriptMessage({ agentId: "devin" }, "partial", "visible"), /一次写入 Devin/);
+  assert.match(transcriptMessage({ agentId: "qianwen-work" }, "listening", "visible"), /一次追加到 千问办公 输入框/);
+  assert.match(transcriptMessage({ agentId: "qianwen-work" }, "partial", "visible"), /一次写入 千问办公/);
+  assert.match(transcriptMessage({ agentId: "qianwen-work" }, "draft_ready", "visible"), /已追加到 千问办公/);
+  assert.match(transcriptMessage({ agentId: "qianwen-work" }, "submitted", "visible"), /千问办公/);
+  assert.match(transcriptMessage({ agentId: "qoder" }, "listening", "visible"), /一次追加到 Qoder 输入框/);
+  assert.match(transcriptMessage({ agentId: "qoder" }, "partial", "visible"), /一次写入 Qoder/);
+  assert.match(transcriptMessage({ agentId: "qoder" }, "draft_ready", "visible"), /已追加到 Qoder/);
   assert.match(transcriptMessage({ agentId: "codex" }, "partial", "visible"), /实时识别并同步/);
 });
 

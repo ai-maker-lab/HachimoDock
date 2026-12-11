@@ -21,7 +21,7 @@
     "engine": "p4-touch-slice-v1",
     "duration_sec": 60,
     "lives": 3,
-    "sound_volume": 55,
+    "sound_volume": 80,
     "sprites": [
       {
         "id": "apple",

@@ -9,7 +9,7 @@ import {dataProjection,visibleRows} from './d-surface.js';
 import {dataProjection as packagedProjection} from '../../skills/petui/scripts/d-surface.mjs';
 import {createSceneCore} from './scene-core.js';
 import {createSceneCore as packagedScene} from '../../skills/petui/scripts/scene-core.mjs';
-const suite=JSON.parse(fs.readFileSync(new URL('../../skills/petui/contracts/pc-contract-regressions-v1.json',import.meta.url)));
+const suite=JSON.parse(fs.readFileSync(new URL('../../test-fixtures/petui/component-navigation-cases.json',import.meta.url)));
 const bytes=fs.readFileSync(new URL('./classic-core.wasm',import.meta.url));
 for(const [name,create] of [['preview',createSceneCore],['packaged',packagedScene]]){
  for(const c of suite.sceneGuards)test(`scene slots ${name}: ${c.name}`,async()=>{

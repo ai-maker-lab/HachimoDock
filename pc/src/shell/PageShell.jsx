@@ -1,9 +1,4 @@
-/**
- * [Input] Page-level title/subtitle/actions/help props plus children.
- * [Output] Unified page header + content wrapper used by every top-level page; replaces page-hero / page-toolbar / component-store-hero patterns.
- * [Pos] component node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import React from "react";
 import { HelpCircle } from "lucide-react";

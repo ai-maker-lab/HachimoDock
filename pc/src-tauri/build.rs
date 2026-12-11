@@ -1,9 +1,4 @@
-/*
- * [Input] Cargo/Tauri environment and Git state; public builds never load bundle secrets.
- * [Output] Compile-time desktop build identity with the cross-end protocol schema.
- * [Pos] Tauri build-script boundary for release metadata and bundled resources.
- * [Sync] If the protocol schema changes, update the P4 CMake contract and tests.
- */
+
 
 use std::env;
 use std::path::{Path, PathBuf};

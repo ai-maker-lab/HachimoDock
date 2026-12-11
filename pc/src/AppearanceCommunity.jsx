@@ -1,13 +1,59 @@
-import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { appearanceRequest, coverBytes, readPreviewFile, getAppearanceDownloads, subscribeAppearanceDownloads, installAppearance, mediaUrl, publishAppearance } from "./lib/community-appearance.js";
+import { communityPreviewManager } from "./lib/community-preview-cache.js";
 import { readSubmissionPreview } from "./lib/submission-preview.js";
 import { shareVoice, importVoice } from "./lib/community-appearance-voice.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
-import { Bookmark, Check, Film, ImagePlus, Plus, Play, X } from "lucide-react";
+import { Bookmark, Check, Film, ImagePlus, Loader, Plus, Play, X } from "lucide-react";
 import { useDialogFocus } from "./component-center/use-dialog-focus.js";
 
 const statusLabels = {pending:"待审核", published:"已上架", rejected:"已驳回", unlisted:"已下架", superseded:"历史版本"};
 const message = error => error?.message || String(error);
+
+function playMutedVideo(video) {
+  if (!video) return;
+  video.defaultMuted = true;
+  video.muted = true;
+  const promise = video.play();
+  if (promise && typeof promise.catch === "function") promise.catch(() => {});
+}
+
+function releaseVideoElement(video) {
+  if (!video) return;
+  video.pause();
+  video.removeAttribute("src");
+  try {
+    video.load();
+  } catch {}
+}
+
+function useCommunityPreviewEntry(enabled, hash) {
+  return useSyncExternalStore(
+    communityPreviewManager.subscribe,
+    () => (enabled && hash ? communityPreviewManager.getResolved(hash) : null),
+  );
+}
+
+function PublishClipVideo({ src }) {
+  const videoRef = useRef(null);
+  const start = useCallback(() => playMutedVideo(videoRef.current), []);
+  useEffect(() => { start(); }, [start, src]);
+  return (
+    <video
+      ref={videoRef}
+      autoPlay
+      loop
+      muted
+      playsInline
+      disablePictureInPicture
+      preload="auto"
+      src={src}
+      onLoadedMetadata={start}
+      onLoadedData={start}
+      onCanPlay={start}
+    />
+  );
+}
 
 export function PublishAppearance({ row, settings, onClose, onSubmitted }) {
   const [author,setAuthor] = useState(() => localStorage.getItem("appearance-community-author") || "");
@@ -56,7 +102,7 @@ export function PublishAppearance({ row, settings, onClose, onSubmitted }) {
         <section className="pet-publish-media" aria-label="发布素材">
           <div className="pet-media-frame">
             {showClip && clip?.videoSrc
-              ? <video key={clip.family} controls autoPlay muted playsInline src={clip.videoSrc}/>
+              ? <PublishClipVideo key={clip.family} src={clip.videoSrc}/>
               : preparedCover && <img src={preparedCover.url} alt="将发布的形象封面"/>}
           </div>
           {clip?.videoSrc && <div className="pet-preview-controls">
@@ -102,48 +148,235 @@ function Persona({value}) {
     .map(([key,label])=>value?.[key] && <React.Fragment key={key}><dt>{label}</dt><dd>{value[key]}</dd></React.Fragment>)}</dl>;
 }
 
-function CommunityMedia({ hash, playing, ownerPreview, name, family, localItems }) {
-  const [privateMedia, setPrivateMedia] = useState(null);
-  const [attempt, setAttempt] = useState(0);
+function useOwnerPreviewBlob(enabled, hash, mimeType, family, localItems, attempt) {
+  const [media, setMedia] = useState(null);
   const [remoteFailure, setRemoteFailure] = useState(null);
-  const placeholder = useRef(null);
-  const [visible, setVisible] = useState(false);
+
   useEffect(() => {
-    if (!ownerPreview || !placeholder.current) return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) { setVisible(true); observer.disconnect(); }
-    }, { rootMargin: "160px" });
-    observer.observe(placeholder.current);
-    return () => observer.disconnect();
-  }, [ownerPreview]);
+    setMedia(null);
+    setRemoteFailure(null);
+  }, [hash, attempt]);
+
   useEffect(() => {
-    if (!ownerPreview || !visible) return;
-    let active = true, url;
+    if (!enabled || !hash) return undefined;
+    let active = true;
+    let url = "";
     appearanceRequest("appearanceOwnerPreview", { id: hash })
-      .then(encoded => active && Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0)))
+      .then(encoded => {
+        if (!active) return null;
+        if (!encoded || typeof encoded !== "string") throw new Error("预览数据为空");
+        const bytes = Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0));
+        if (!bytes.length) throw new Error("预览数据为空");
+        return bytes;
+      })
+      .then(bytes => {
+        if (!active || !bytes) return;
+        url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+        setMedia({ url });
+      })
+      .catch(error => { if (active) setRemoteFailure({ error: message(error) }); });
+    return () => { active = false; if (url) URL.revokeObjectURL(url); };
+  }, [enabled, hash, mimeType, attempt]);
+
+  useEffect(() => {
+    if (!enabled || !hash || !remoteFailure) return undefined;
+    let active = true;
+    let url = "";
+    readSubmissionPreview(hash, family, localItems, readPreviewFile, () => active)
       .then(bytes => {
         if (!active) return;
-        url = URL.createObjectURL(new Blob([bytes], { type: playing ? "video/mp4" : "image/jpeg" }));
-        setPrivateMedia({ url });
-      }).catch(error => { if (active) setRemoteFailure({ error: message(error) }); });
+        if (!bytes) { setMedia(remoteFailure); return; }
+        url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+        setMedia({ url });
+      })
+      .catch(() => { if (active) setMedia(remoteFailure); });
     return () => { active = false; if (url) URL.revokeObjectURL(url); };
-  }, [hash, playing, ownerPreview, visible, attempt]);
+  }, [enabled, hash, remoteFailure, family, localItems, mimeType]);
+
+  return media;
+}
+
+function CommunityMedia({ coverHash, videoHash, localVideoSrc, playing, ownerPreview, name, family, localItems }) {
+  const frameRef = useRef(null);
+  const videoRef = useRef(null);
+  const [errorStage, setErrorStage] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+  const [nearViewport, setNearViewport] = useState(() => typeof IntersectionObserver !== "function");
+  const [videoReady, setVideoReady] = useState(false);
+  const [blobFallbackSrc, setBlobFallbackSrc] = useState("");
+  const [remoteFallbackActive, setRemoteFallbackActive] = useState(false);
+  const [showLoadingHint, setShowLoadingHint] = useState(false);
+
   useEffect(() => {
-    if (!ownerPreview || !visible || !remoteFailure) return;
-    let active = true, url;
-    readSubmissionPreview(hash, family, localItems, readPreviewFile, () => active).then(bytes => {
-      if (!active) return;
-      if (!bytes) { setPrivateMedia(remoteFailure); return; }
-      url = URL.createObjectURL(new Blob([bytes], {type: playing ? "video/mp4" : "image/jpeg"}));
-      setPrivateMedia({url});
-    }).catch(() => { if (active) setPrivateMedia(remoteFailure); });
-    return () => { active = false; if (url) URL.revokeObjectURL(url); };
-  }, [ownerPreview, visible, remoteFailure, hash, family, localItems, playing]);
-  if (ownerPreview && privateMedia?.error) return <button type="button" className="pet-media-status"
-    title={privateMedia.error} onClick={() => { setRemoteFailure(null); setPrivateMedia(null); setAttempt(n => n + 1); }}>预览读取失败，重试</button>;
-  const src = ownerPreview ? privateMedia?.url : mediaUrl(hash);
-  if (!src) return <span ref={placeholder} className="pet-media-status" role="status">正在读取预览…</span>;
-  return playing ? <video controls autoPlay muted playsInline src={src}/> : <img src={src} alt={name + "封面"} loading="lazy"/>;
+    const frame = frameRef.current;
+    if (!frame || typeof IntersectionObserver !== "function") {
+      setNearViewport(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) {
+        setNearViewport(true);
+        observer.disconnect();
+      }
+    }, { rootMargin: "160px 0px" });
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, []);
+
+  const ownerCover = useOwnerPreviewBlob(ownerPreview && nearViewport, coverHash, "image/jpeg", null, localItems, attempt);
+  const ownerVideo = useOwnerPreviewBlob(ownerPreview && Boolean(videoHash) && playing, videoHash, "video/mp4", family, localItems, attempt);
+  const cachedPreview = useCommunityPreviewEntry(!ownerPreview, videoHash);
+
+  useEffect(() => {
+    setErrorStage(0);
+    setBlobFallbackSrc("");
+    setRemoteFallbackActive(false);
+  }, [videoHash, localVideoSrc]);
+
+  // Public click preview uses a single disk-cached local transport (never downloading in the
+  // background on page load and never racing a parallel remote <video> stream).
+  useEffect(() => {
+    if (ownerPreview || !videoHash || !playing) return undefined;
+    if (localVideoSrc && errorStage === 0) return undefined;
+    let alive = true;
+    communityPreviewManager.requestHover(videoHash).then(entry => {
+      if (!alive || entry?.cancelled) return;
+      if (!entry) {
+        setRemoteFallbackActive(true);
+        return;
+      }
+      if (!entry.assetUrl && entry.relativePath) {
+        communityPreviewManager.loadBlobFallback(videoHash, entry.relativePath).then(url => {
+          if (alive && url) setBlobFallbackSrc(url);
+        });
+      }
+    });
+    return () => {
+      alive = false;
+      communityPreviewManager.clearHover(videoHash);
+    };
+  }, [ownerPreview, videoHash, playing, localVideoSrc, errorStage]);
+
+  // Delay the subtle loading badge so instant disk/local cache hits never flash it.
+  useEffect(() => {
+    if (!playing || videoReady || ownerPreview || !videoHash) {
+      setShowLoadingHint(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => setShowLoadingHint(true), 150);
+    return () => clearTimeout(timer);
+  }, [playing, videoReady, ownerPreview, videoHash]);
+
+  const coverSrc = ownerPreview ? ownerCover?.url : mediaUrl(coverHash);
+  const cachedSrc = !ownerPreview
+    ? (blobFallbackSrc
+      || (localVideoSrc && errorStage === 0 ? localVideoSrc : "")
+      || cachedPreview?.assetUrl
+      || (cachedPreview ? communityPreviewManager.getBlobFallback(videoHash) : "")
+      || (remoteFallbackActive ? mediaUrl(videoHash) : ""))
+    : (ownerVideo?.url || "");
+  const mountVideo = Boolean(cachedSrc) && playing;
+
+  const syncPlayback = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !playing) return;
+    playMutedVideo(video);
+  }, [playing]);
+
+  // The source is owned by this effect, not by JSX: React commits a new src attribute before running
+  // the previous cleanup, which would then strip the fresh source off the same node.
+  useEffect(() => {
+    if (!mountVideo) return undefined;
+    const node = videoRef.current;
+    setVideoReady(false);
+    node.src = cachedSrc;
+    playMutedVideo(node);
+    return () => {
+      releaseVideoElement(node);
+    };
+  }, [mountVideo, cachedSrc]);
+
+  // Keep a lightweight retry guard only while the mounted local video has not yet started moving.
+  useEffect(() => {
+    if (!mountVideo || videoReady) return undefined;
+    const retry = setInterval(() => {
+      const node = videoRef.current;
+      if (node && node.paused && !node.error) playMutedVideo(node);
+    }, 350);
+    return () => clearInterval(retry);
+  }, [mountVideo, videoReady]);
+
+  const handleVideoError = useCallback(() => {
+    setVideoReady(false);
+    if (ownerPreview || !videoHash) return;
+    if (localVideoSrc && errorStage === 0) {
+      setErrorStage(1);
+      return;
+    }
+    if (errorStage < 2 && cachedPreview?.relativePath && !blobFallbackSrc) {
+      setErrorStage(2);
+      communityPreviewManager.loadBlobFallback(videoHash, cachedPreview.relativePath).then(url => {
+        if (url) setBlobFallbackSrc(url);
+        else void communityPreviewManager.requestHover(videoHash, { forceRefresh: true });
+      });
+      return;
+    }
+    if (errorStage < 3) {
+      setErrorStage(3);
+      setBlobFallbackSrc("");
+      void communityPreviewManager.requestHover(videoHash, { forceRefresh: true });
+    }
+  }, [ownerPreview, videoHash, localVideoSrc, errorStage, cachedPreview, blobFallbackSrc]);
+
+  if (ownerPreview && ownerCover?.error && !coverSrc) {
+    return (
+      <div ref={frameRef} className="pet-media-layer">
+        <button
+          type="button"
+          className="pet-media-status"
+          title={ownerCover.error}
+          onClick={() => setAttempt(n => n + 1)}
+        >
+          预览读取失败，重试
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div ref={frameRef} className="pet-media-layer">
+      {coverSrc
+        ? <img className="pet-media-cover" src={coverSrc} alt={name + "封面"} loading="lazy"/>
+        : (!mountVideo && <span className="pet-media-status" role="status">正在读取预览…</span>)}
+      {mountVideo && (
+        <video
+          ref={videoRef}
+          className={"pet-media-video" + (playing && (videoReady || !coverSrc) ? " is-visible" : "")}
+          controls
+          autoPlay
+          muted
+          loop
+          playsInline
+          disablePictureInPicture
+          preload="auto"
+          onLoadedMetadata={syncPlayback}
+          onLoadedData={() => {
+            if (videoRef.current && videoRef.current.readyState >= 2) setVideoReady(true);
+            syncPlayback();
+          }}
+          onCanPlay={syncPlayback}
+          onPlaying={() => setVideoReady(true)}
+          onTimeUpdate={() => { if (!videoReady && videoRef.current && !videoRef.current.paused) setVideoReady(true); }}
+          onError={handleVideoError}
+        />
+      )}
+      {showLoadingHint && !videoReady && (
+        <span className="pet-media-loading" aria-hidden="true">
+          <Loader size={14} className="spin" />
+        </span>
+      )}
+    </div>
+  );
 }
 
 function DownloadProgress({ task }) {
@@ -176,6 +409,30 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
       .catch(e=>{if(active)setError(message(e));});
     return ()=>{active=false;};
   },[tab,page,revision]);
+  useEffect(() => {
+    const items = list?.items;
+    if (!items?.length) return undefined;
+    const publicVideoHashes = [];
+    for (const item of items) {
+      if (item.status !== "published") continue;
+      const clips = (item.families || []).filter(f => mediaUrl(f.video));
+      const defaultClip = clips.find(f => f.family === "welcome") || clips[0];
+      if (defaultClip?.video) publicVideoHashes.push(defaultClip.video);
+    }
+    for (const item of items) {
+      if (item.status !== "published") continue;
+      for (const clip of item.families || []) {
+        if (mediaUrl(clip.video)) publicVideoHashes.push(clip.video);
+      }
+    }
+    if (publicVideoHashes.length) {
+      // Read-only disk cache check (zero network traffic, no background prefetch).
+      void communityPreviewManager.hydrate(publicVideoHashes);
+    }
+    return () => {
+      communityPreviewManager.cancelAll();
+    };
+  }, [list]);
   async function addToGallery(item) {
     if (busy) return;
     setBusy(item.id); setNotice(""); setError("");
@@ -199,30 +456,55 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
     {list && !list.items.length && <p>{{browse:"暂无已上架形象",favorites:"还没有收藏的形象",mine:"暂无形象发布记录"}[tab]}</p>}
     <div className="pet-community-grid">{list?.items.map(item => {
       const libraryId = item.id + "-v" + item.version;
-      const inLibrary = added.includes(libraryId) || localItems.some(local => local.id === libraryId);
+      const localMatch = localItems.find(local => local.id === libraryId);
+      const localClips = (localMatch?.families || []).filter(f => f?.ok && f?.videoSrc);
+      const inLibrary = added.includes(libraryId) || Boolean(localMatch);
       const downloading = downloads.some(task => task.id === libraryId);
       const published = item.status === "published";
       const ownerPreview = !published && tab === "mine" && item.ownerPreview === true;
       const clips = (item.families || []).filter(f => mediaUrl(f.video));
+      const defaultClip = clips.find(f => f.family === "welcome") || clips[0] || null;
       const playing = preview?.id === libraryId;
-      const hash = playing ? preview.hash : item.cover;
+      const activeClip = playing ? (clips.find(f => f.video === preview.hash) || defaultClip) : null;
+      const localActiveClip = activeClip ? localClips.find(f => f.family === activeClip.family) : null;
       const intro = item.description?.trim() || item.persona?.intro?.trim();
       const description = [intro, item.reason?.trim()].filter(Boolean).join("\n");
+      const stopPreview = () => {
+        setPreview(current => (current?.id === libraryId ? null : current));
+        communityPreviewManager.cancelAll();
+      };
       return <article className="pet-community-card" key={libraryId}>
         {(published || ownerPreview) && (mediaUrl(item.cover) || clips.length > 0) && <div className="pet-media-frame">
-          {mediaUrl(hash) && <CommunityMedia key={hash} hash={hash} playing={playing} ownerPreview={ownerPreview} name={item.name}
-            family={playing ? clips.find(clip => clip.video === hash)?.family : null} localItems={localItems}/>}
-          {!playing && clips.length > 0 &&
-            <button type="button" className="pet-media-preview" onClick={() => setPreview({id:libraryId, hash:clips[0].video})}>
+          <CommunityMedia
+            coverHash={item.cover}
+            videoHash={activeClip?.video || ""}
+            localVideoSrc={published ? (localActiveClip?.videoSrc || "") : ""}
+            playing={playing && Boolean(activeClip)}
+            ownerPreview={ownerPreview}
+            name={item.name}
+            family={activeClip?.family || null}
+            localItems={localItems}
+          />
+          {!playing && defaultClip && (
+            <button
+              type="button"
+              className="pet-media-preview"
+              onClick={() => setPreview({ id: libraryId, hash: defaultClip.video })}
+            >
               <Play size={12} fill="currentColor"/>预览动作
-            </button>}
+            </button>
+          )}
         </div>}
         <div className="pet-community-body">
-          {playing && <div className="pet-preview-controls">
-            <select aria-label="选择动作" value={preview.hash} onChange={e => setPreview({id:libraryId, hash:e.target.value})}>
+          {playing && clips.length > 0 && <div className="pet-preview-controls">
+            <select
+              aria-label="选择动作"
+              value={activeClip?.video || preview.hash}
+              onChange={e => setPreview({ id: libraryId, hash: e.target.value })}
+            >
               {clips.map(f => <option key={f.family} value={f.video}>{appearanceStateLabel(f.family)}</option>)}
             </select>
-            <button type="button" className="btn-ghost btn-sm" onClick={() => setPreview(null)}>结束预览</button>
+            <button type="button" className="btn-ghost btn-sm" onClick={stopPreview}>结束预览</button>
           </div>}
           <header>
             <h3 title={item.name}>{item.name}</h3>

@@ -1,13 +1,8 @@
-/**
- * [Input] Consume DeviceSetup.jsx and DeviceDashboard.jsx.
- * [Output] Desktop navigation for keyboard configuration, USB setup, authenticated Wi-Fi maintenance, Agent sessions and active component observers. Accessibility consent is requested by native Agent operations.
- * [Pos] component node in pc/src
- * Generation notifications distinguish reference-image rejection with retained partial results from full success.
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { ask } from "@tauri-apps/plugin-dialog";
 import {
   ImagePlus,
   Loader2,
@@ -118,10 +113,19 @@ export default function App() {
     enterBestAvailableDeviceSurface(bindings);
   }, [enterBestAvailableDeviceSurface, isPreviewBinding]);
 
-  const handleUnbind = useCallback(() => {
+  const handleUnbind = useCallback(async () => {
+    const boardId = String(binding?.boardDeviceId || "").trim();
+    const prompt = "解绑后将返回设备连接页，本地形象与组件库不会删除。确定解绑当前设备吗？";
+    const confirmed = hasTauriRuntime()
+      ? await ask(prompt, { title: "确认解绑设备", kind: "warning" }).catch(() => false)
+      : (typeof window === "undefined" || window.confirm(prompt));
+    if (!confirmed) return;
+    if (boardId && hasTauriRuntime()) {
+      await invoke("remove_device_binding", { boardDeviceId: boardId }).catch(() => {});
+    }
     setBinding(null);
     setView("setup");
-  }, []);
+  }, [binding?.boardDeviceId]);
 
   const handleOpenGallery = useCallback(() => {
     setDetailAppearanceId("");
@@ -257,8 +261,13 @@ function AppInner({
   useEffect(() => { if (view === "settings") setSettingsVisited(true); }, [view]);
   const [apiVisited, setApiVisited] = useState(view === "api");
   const [wirelessMaintenanceRequest, setWirelessMaintenanceRequest] = useState(0);
+  const [pairingScrollRequest, setPairingScrollRequest] = useState(0);
   const openWirelessMaintenance = useCallback(() => {
     setWirelessMaintenanceRequest(request => request + 1);
+    setView("settings");
+  }, [setView]);
+  const openWifiPairing = useCallback(() => {
+    setPairingScrollRequest(request => request + 1);
     setView("settings");
   }, [setView]);
   useEffect(() => { if (view === "api") setApiVisited(true); }, [view]);
@@ -383,7 +392,7 @@ function AppInner({
             </div>}
             <Suspense fallback={<p role="status">正在载入页面…</p>}>
             {isSetup && <>
-              <DeviceSetup onComplete={handleSetupCompleteWithRefresh} onOpenPairing={() => setView("settings")} />
+              <DeviceSetup onComplete={handleSetupCompleteWithRefresh} onOpenPairing={openWifiPairing} />
             </>}
             {!dashboardBinding && hasTauriRuntime() && (
               <LanAgentSessionFeed agentId={selectedAgentId} usbConnected={usb.connected} />
@@ -445,7 +454,7 @@ function AppInner({
             )}
             {view === "home" && <SmartHome />}
             {(settingsVisited || view === "settings") && <div hidden={view !== "settings"}><DeviceSettings usb={usb} wifi={wifi} active={view === "settings"}
-              wirelessMaintenanceRequest={wirelessMaintenanceRequest} /></div>}
+              wirelessMaintenanceRequest={wirelessMaintenanceRequest} pairingScrollRequest={pairingScrollRequest} /></div>}
             </Suspense>
           </main>
         </section>

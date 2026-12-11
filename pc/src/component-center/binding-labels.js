@@ -1,11 +1,4 @@
-/**
- * [Input] Widget buttons.json binding records across screen gestures, P4 switches, and joystick input.
- * [Output] User-facing physical-control labels, concise game-play instructions derived from
- *          the actual package bindings, and a component-action allowlist that hides legacy
- *          package-authored system navigation from previews and installs.
- * [Pos] helper node in pc/src/component-center
- * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
- */
+
 
 export function formatBindingControl(binding = {}) {
   const event = String(binding.event || "").trim();

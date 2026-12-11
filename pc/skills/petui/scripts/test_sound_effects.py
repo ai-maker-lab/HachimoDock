@@ -59,7 +59,7 @@ import {loadAudioBank} from MODULE;
 const b=fs.readFileSync(process.argv[1]);const pcm=loadAudioBank(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength))(0);
 if(pcm.length!==1920||Math.max(...pcm)<0.1||Math.max(...pcm)>1)throw Error('invalid decoded sound');
 console.log(JSON.stringify({frames:pcm.length,peak:Math.max(...pcm)}));""".replace('MODULE', json.dumps(module.as_uri()))
-            result = subprocess.run(['node', '--input-type=module', '-e', script, str(Path(tmp) / 'speech.hab')], capture_output=True, text=True, check=True)
+            result = subprocess.run(['node', '--input-type=module', '-e', script, str(Path(tmp) / 'speech.hab')], capture_output=True, text=True, encoding='utf-8', check=True)
             self.assertEqual(json.loads(result.stdout)['frames'], 1920)
 
     def test_combined_budget_rejects_before_changing_existing_resources(self):

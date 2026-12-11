@@ -1,9 +1,4 @@
-/**
- * [Input] per-family prompt + image bytes + user-defined OpenAI-style API config.
- * [Output] submitted task id, polled status, and downloaded MP4 bytes.
- * [Pos] provider node in pc/src/lib/avatar-pipeline/providers
- * [Sync] If this file changes, update this header. Supports the M06.3 "custom provider" advanced settings.
- */
+
 
 import { downloadVideoWithRetry, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
 

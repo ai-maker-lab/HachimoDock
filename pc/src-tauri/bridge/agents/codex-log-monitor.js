@@ -1,11 +1,6 @@
 "use strict";
 
-/*
- * [Input] Codex rollouts, read-only Desktop diagnostics, append notifications and session titles.
- * [Output] Bounded state recovery, original resumed-thread identity, current-day tokens, modern/legacy exact user receipts and public message mirror deduplication; older diagnostics cannot overwrite newer rollouts.
- * [Pos] Codex live-state monitor for the managed Pet Manager Bridge.
- * [Sync] If discovery or state-tail semantics change, update `pc/.folder.md`.
- */
+
 
 const sessionTail = require("./session-tail");
 const fs = require("fs");
@@ -450,6 +445,12 @@ class CodexLogMonitor {
     this.dailyUsageBySession = new Map();
     this.desktopLogDb = agentConfig?.DESKTOP_LOG_DB || null;
     this.desktopLogDbOwned = false;
+    this.desktopLogDbIdentity = "";
+    this.desktopLogDbPathOpened = "";
+    this.desktopHistoryDb = null;
+    this.desktopHistoryDbIdentity = "";
+    this.desktopHistoryDbPathOpened = "";
+    this.desktopTaskItems = null;
     this.desktopLogCursor = 0;
     this.desktopLogInitialized = false;
     this.desktopLogEntries = new Map();
@@ -483,17 +484,43 @@ class CodexLogMonitor {
       this.rootWatcher = null;
     }
     this.dirtyFiles.clear();
+    this.closeDesktopLogDb();
+    this.closeDesktopHistoryDb();
+  }
+
+  statSqliteIdentity(dbPath) {
+    if (!dbPath) return "";
+    try {
+      const stat = fs.statSync(dbPath);
+      return stat.isFile() ? `${stat.dev}:${stat.ino}` : "";
+    } catch {
+      return "";
+    }
+  }
+
+  closeDesktopLogDb() {
     if (this.desktopLogDbOwned && this.desktopLogDb) {
       try { this.desktopLogDb.close(); } catch {}
     }
     this.desktopLogDb = null;
     this.desktopLogDbOwned = false;
+    this.desktopLogDbIdentity = "";
+    this.desktopLogDbPathOpened = "";
     this.desktopLogInitialized = false;
+    this.desktopLogCursor = 0;
+    this._lastDesktopLogDiskStamp = "";
+    this._stmtMaxId = null;
+    this._stmtIncremental = null;
+  }
+
+  closeDesktopHistoryDb() {
     if (this.desktopHistoryDb) {
       try { this.desktopHistoryDb.close(); } catch {}
-      this.desktopHistoryDb = null;
-      this.desktopTaskItems = null;
     }
+    this.desktopHistoryDb = null;
+    this.desktopHistoryDbIdentity = "";
+    this.desktopHistoryDbPathOpened = "";
+    this.desktopTaskItems = null;
   }
 
   desktopLogDbPath() {
@@ -504,15 +531,34 @@ class CodexLogMonitor {
   }
 
   ensureDesktopLogDb() {
-    if (this.desktopLogDb) return this.desktopLogDb;
+    if (this.desktopLogDb && !this.desktopLogDbOwned) return this.desktopLogDb;
     const dbPath = this.desktopLogDbPath();
-    if (!dbPath || !fs.existsSync(dbPath)) return null;
+    const identity = this.statSqliteIdentity(dbPath);
+    if (!identity) {
+      if (this.desktopLogDb) this.closeDesktopLogDb();
+      return null;
+    }
+    if (this.desktopLogDb) {
+      if (this.desktopLogDbPathOpened === dbPath && this.desktopLogDbIdentity === identity) {
+        return this.desktopLogDb;
+      }
+      this.closeDesktopLogDb();
+    }
     try {
       // Node 22+ ships this module. Older development runtimes keep the
       // rollout-only path without turning a missing optional API into a crash.
       const { DatabaseSync } = require("node:sqlite");
-      this.desktopLogDb = new DatabaseSync(dbPath, { readOnly: true });
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout=25");
+      } catch (error) {
+        try { db.close(); } catch {}
+        throw error;
+      }
+      this.desktopLogDb = db;
       this.desktopLogDbOwned = true;
+      this.desktopLogDbIdentity = identity;
+      this.desktopLogDbPathOpened = dbPath;
       return this.desktopLogDb;
     } catch {
       return null;
@@ -522,11 +568,31 @@ class CodexLogMonitor {
   desktopTurnCompletedWork(sessionId, turnId) {
     if (!turnId || !this.config.SESSION_DIR) return false;
     const dbPath = path.join(path.dirname(this.config.SESSION_DIR), "thread_history_1.sqlite");
+    const identity = this.statSqliteIdentity(dbPath);
+    if (!identity) {
+      if (this.desktopHistoryDb) this.closeDesktopHistoryDb();
+      return false;
+    }
     try {
+      if (
+        this.desktopHistoryDb
+        && (this.desktopHistoryDbPathOpened !== dbPath || this.desktopHistoryDbIdentity !== identity)
+      ) {
+        this.closeDesktopHistoryDb();
+      }
       if (!this.desktopHistoryDb) {
-        if (!fs.existsSync(dbPath)) return false;
         const { DatabaseSync } = require("node:sqlite");
-        this.desktopHistoryDb = new DatabaseSync(dbPath, { readOnly: true });
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          db.exec("PRAGMA busy_timeout=25");
+        } catch (error) {
+          try { db.close(); } catch {}
+          throw error;
+        }
+        this.desktopHistoryDb = db;
+        this.desktopHistoryDbIdentity = identity;
+        this.desktopHistoryDbPathOpened = dbPath;
+        this.desktopTaskItems = null;
       }
       this.desktopTaskItems ??= this.desktopHistoryDb.prepare(`
         SELECT item_json FROM thread_items
@@ -542,8 +608,29 @@ class CodexLogMonitor {
     }
   }
 
+  desktopLogDiskStamp() {
+    if (!this.desktopLogDbOwned) return "";
+    const dbPath = this.desktopLogDbPath();
+    if (!dbPath) return "";
+    try {
+      const main = fs.statSync(dbPath);
+      let walPart = "0:0";
+      try {
+        const wal = fs.statSync(`${dbPath}-wal`);
+        walPart = `${wal.size}:${wal.mtimeMs}`;
+      } catch {}
+      return `${main.dev}:${main.ino}:${main.size}:${main.mtimeMs}:${walPart}`;
+    } catch {
+      return "";
+    }
+  }
+
   desktopLogMaxId(db) {
     try {
+      if (db === this.desktopLogDb) {
+        this._stmtMaxId ??= db.prepare("SELECT COALESCE(MAX(id), 0) AS max_id FROM logs");
+        return Number(this._stmtMaxId.get()?.max_id) || 0;
+      }
       return Number(db.prepare("SELECT COALESCE(MAX(id), 0) AS max_id FROM logs").get()?.max_id) || 0;
     } catch {
       return 0;
@@ -669,20 +756,36 @@ class CodexLogMonitor {
   pollDesktopLogState() {
     const db = this.ensureDesktopLogDb();
     if (!db) return;
+    const diskStamp = this.desktopLogDiskStamp();
+    if (this.desktopLogInitialized && diskStamp && diskStamp === this._lastDesktopLogDiskStamp) {
+      return;
+    }
     const upperId = this.desktopLogMaxId(db);
     if (!this.desktopLogInitialized || upperId < this.desktopLogCursor) {
       this.bootstrapDesktopLogState();
+      this._lastDesktopLogDiskStamp = diskStamp;
       return;
     }
-    if (upperId <= this.desktopLogCursor) return;
+    if (upperId <= this.desktopLogCursor) {
+      this._lastDesktopLogDiskStamp = diskStamp;
+      return;
+    }
     try {
-      const rows = db.prepare(DESKTOP_LOG_INCREMENTAL_SQL).all(
+      const stmt = db === this.desktopLogDb
+        ? (this._stmtIncremental ??= db.prepare(DESKTOP_LOG_INCREMENTAL_SQL))
+        : db.prepare(DESKTOP_LOG_INCREMENTAL_SQL);
+      const rows = stmt.all(
         this.desktopLogCursor,
         upperId,
       );
       this.applyDesktopLogRows(rows, { db });
-      this.desktopLogCursor = rows.length >= DESKTOP_LOG_BATCH_SIZE
-        ? Number(rows.at(-1).id) : upperId;
+      if (rows.length >= DESKTOP_LOG_BATCH_SIZE) {
+        this.desktopLogCursor = Number(rows.at(-1).id);
+        this._lastDesktopLogDiskStamp = "";
+      } else {
+        this.desktopLogCursor = upperId;
+        this._lastDesktopLogDiskStamp = diskStamp;
+      }
     } catch {
       // A busy WAL or a transient schema migration should not interrupt the
       // primary rollout monitor. The next poll retries from the same cursor.
@@ -1185,9 +1288,13 @@ class CodexLogMonitor {
       const readLength = Math.min(stat.size, DAILY_USAGE_TAIL_BYTES);
       if (readLength <= 0) return;
       const fd = fs.openSync(filePath, "r");
-      buffer = Buffer.alloc(readLength);
-      fs.readSync(fd, buffer, 0, readLength, stat.size - readLength);
-      fs.closeSync(fd);
+      try {
+        buffer = Buffer.alloc(readLength);
+        const bytesRead = fs.readSync(fd, buffer, 0, readLength, stat.size - readLength);
+        if (bytesRead < readLength) buffer = buffer.subarray(0, bytesRead);
+      } finally {
+        fs.closeSync(fd);
+      }
     } catch {
       return;
     }

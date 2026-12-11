@@ -5,32 +5,29 @@ use std::collections::BTreeMap;
 use crate::app_weather::Location;
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
-#[serde(deny_unknown_fields,rename_all="camelCase")]
+#[serde(rename_all="camelCase")]
 pub struct Profile {
     pub schema_version:u8,pub cities:Vec<Location>,pub geo:Geo,pub forecast:Forecast,
     pub text:BTreeMap<String,String>,pub links:Vec<Link>,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
-#[serde(deny_unknown_fields,rename_all="camelCase")]
+#[serde(rename_all="camelCase")]
 pub struct Request {pub endpoint:String,pub params:BTreeMap<String,String>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-#[serde(deny_unknown_fields,rename_all="camelCase")]
+#[serde(rename_all="camelCase")]
 pub struct Geo {pub request:Request,pub fields:BTreeMap<String,String>,pub require:BTreeMap<String,Value>,pub aliases:BTreeMap<String,String>,pub cooldown_sec:i64}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-#[serde(deny_unknown_fields,rename_all="camelCase")]
+#[serde(rename_all="camelCase")]
 pub struct Forecast {
     pub request:Request,pub rows:String,pub time:String,pub value:String,
     pub conditions:Vec<String>,pub labels:Vec<Label>,pub fallback_label:String,
     pub refresh_sec:i64,pub max_age_sec:i64,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Label {pub contains:String,pub label:String}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Link {pub label:String,pub url:String}
-const TEXT_KEYS:&[&str]=&["readyEyebrow","readyHeadline","readyValue","sourceNote","detailsNote","cachedNote","cityEyebrow","loadingHeadline","failedHeadline","locatingHeadline","chooseHeadline","emptyValue","autoMode","manualMode","locatingNote","locateFailedNote","loadingNote","failedNote","deprecatedNote","todoTitle","todoEmpty","autoButton","selectLabel","selectPlaceholder","customLabel","cityLabel","latLabel","lonLabel","saveButton","autoPending","unspecified","syncHint","dataNotice","geoNotice","forecastNotice"];
-fn short(s:&str,max:usize)->bool{!s.trim().is_empty()&&s.len()<=max&&!s.chars().any(char::is_control)}
+fn short(s:&str,max:usize)->bool{!s.trim().is_empty()&&s.len()<=max&&!s.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t'))}
 fn pointer(s:&str)->bool{
     short(s,128)&&s.starts_with('/')&&s.split('~').skip(1).all(|v|v.starts_with('0')||v.starts_with('1'))
 }
@@ -75,8 +72,7 @@ impl Profile {
             ||self.forecast.labels.len()>32||self.forecast.labels.iter().any(|l|!short(&l.contains,64)||!short(&l.label,60))
             ||!short(&self.forecast.fallback_label,60)||!(1800..=86400).contains(&self.forecast.refresh_sec)
             ||!(3600..=86400).contains(&self.forecast.max_age_sec)
-            ||TEXT_KEYS.iter().any(|k|!self.text.get(*k).is_some_and(|s|short(s,600)))
-            ||self.text.iter().any(|(k,v)|!short(v,600)||!TEXT_KEYS.contains(&k.as_str())&&!["cityButton","emptyCityButton","pickerNote","pickerConfirm","pickerCancel","refreshButton","todoButton"].contains(&k.as_str()))
+            ||self.text.values().any(|v|!short(v,600))
             ||self.links.len()>4||self.links.iter().any(|l|!short(&l.label,90)||url(&l.url).is_err()){return Err(error());}
         for s in self.text.values(){
             let mut rest=s.as_str();

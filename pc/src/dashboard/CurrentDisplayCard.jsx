@@ -1,9 +1,4 @@
-/**
- * [Input] useDeviceContext for binding/usb/appearances/agentAppearanceMap/agentOptions/currentDisplay/applyDesktopPet; useToast for notices.
- * [Output] Region 2 of the device dashboard: large preview + 渠道 dropdown (independent) + 「更换 ▾」 formosa picker; routes per spec § 渠道与形象的独立切换.
- * [Pos] component node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import React, { useCallback, useState } from "react";
 import { ChevronDown, ImagePlus, Loader, UploadCloud, X, CheckCircle } from "lucide-react";

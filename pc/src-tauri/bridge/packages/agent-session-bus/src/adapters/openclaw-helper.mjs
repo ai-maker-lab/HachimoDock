@@ -230,9 +230,11 @@ async function main() {
     return;
   }
 
+  // Tokens were already streamed; repeating fullText here made the adapter speak
+  // the whole reply a second time.
   emit({
     type: "result",
-    text: fullText,
+    text: tokenEmittedFromStream ? "" : fullText,
     meta: result?.meta || null,
     sessionId: finalSid || null,
   });

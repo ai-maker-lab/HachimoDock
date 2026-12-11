@@ -1,9 +1,4 @@
-/**
- * [Input] Tauri product/version configuration, native macOS architecture, optional validated build flavor, a generated DMG helper, and a stable-local-signed app.
- * [Output] A config-versioned replacement local DMG, optionally flavor-suffixed, built from that exact app and verified again after read-only mounting.
- * [Pos] Local macOS packaging helper that prevents Tauri's bundle step from replacing the stable TCC signature.
- * [Sync] If this file changes, update `scripts/.folder.md`.
- */
+
 
 import {
   existsSync,

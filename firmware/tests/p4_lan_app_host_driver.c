@@ -3,12 +3,14 @@
 #define LAN_WIDGET_BOARD_BYTES 15
 #define LAN_WIDGET_PREFIX_BYTES 31
 #define pdTRUE 1
-static int lock = 1;
+#define pdMS_TO_TICKS(ms) (ms)
+static int lock = 1, last_take_timeout = -1;
+static bool fail_lock_take;
 static uint64_t now = 100, client_seen_ms;
 static atomic_bool control_trusted = true, usb_client_active;
 static uint32_t pairing_generation = 1;
 static bool volume_available(void) { return true; }
-static int xSemaphoreTake(int mutex, int timeout) { (void)timeout; return mutex; }
+static int xSemaphoreTake(int mutex, int timeout) { last_take_timeout = timeout; return fail_lock_take ? 0 : mutex; }
 static void xSemaphoreGive(int mutex) { (void)mutex; }
 #define portMAX_DELAY 100
 static uint64_t clock_ms(void) { return now; }
@@ -55,7 +57,13 @@ int main(void) {
   assert(deliver(APP_IMAGE,im) && reply[0]==2);
   cJSON_DeleteItemFromObjectCaseSensitive(im,"operation");
 
+  /* Lock timeout during LAN action rolls back ui_pending/values so immediate retry succeeds. */
+  fail_lock_take = true;
   assert(pet_app_host_confirmed_action("bridge-app",1,0,"host.next","abc123",++now));
+  assert(last_take_timeout == pdMS_TO_TICKS(10) && !ui_pending && !app_channel.event && strcmp(values[1],"正在处理") != 0);
+  fail_lock_take = false;
+  assert(pet_app_host_confirmed_action("bridge-app",1,0,"host.next","abc123",++now));
+  assert(ui_pending && app_channel.event);
   now+=2100;
   pet_app_host_tick_bound("bridge-app",1,0,true,now,binding);
   cJSON *action=poll_event();
@@ -63,7 +71,13 @@ int main(void) {
   assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(action,"confirmed")));
   assert(!strcmp(str(action,"context"),"abc123") && deliver(APP_VALIDATE,action));
   assert(!poll_event()); /* lost action receipt or poll response cannot replay */
+  /* Failed exit queue rolls back shown so next tick retries and delivers exit. */
+  fail_lock_take = true;
   pet_app_host_tick(NULL,0,0,false,++now);
+  assert(shown);
+  fail_lock_take = false;
+  pet_app_host_tick(NULL,0,0,false,++now);
+  assert(!shown);
   assert(!deliver(APP_VALIDATE,action) && !deliver(APP_IMAGE,im));
   assert(app_status()==3); /* pending exit survives idle transition */
   cJSON *exit=poll_event(); assert(exit && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(exit,"visible")));

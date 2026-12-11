@@ -1,9 +1,4 @@
-/**
- * [Input] P4 Session-selection and presentation helpers.
- * [Output] Behavioral coverage for dismissal, routing, encoder cycling, unique targeting, and bounded card copy.
- * [Pos] Test node for dashboard-to-device Session synchronization.
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -1,10 +1,4 @@
-/**
- * [Input] Versioned active-component storage helpers.
- * [Output] Node coverage for per-device isolation, legacy-safe reads, exact-source
- *          persistence, and target-scoped removal.
- * [Pos] shared component lifecycle store test in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -1,11 +1,6 @@
 "use strict";
 
-/*
- * [Input] Claude Code/Desktop transcript JSONL plus process availability.
- * [Output] Per-session lifecycle cards with restart-safe, deduplicated cumulative token usage, current-day Agent totals, and latest-turn context fields.
- * [Pos] Claude transcript monitor worker used by the managed status bridge.
- * [Sync] If Claude transcript or token aggregation semantics change, update `pc/.folder.md`.
- */
+
 
 const sessionTail = require("./session-tail");
 const { execFile } = require("child_process");
@@ -183,6 +178,8 @@ function tokenUsageEventKey(obj) {
   return "";
 }
 
+const MAX_TOKEN_USAGE_EVENT_IDS = 4096;
+
 function accumulateTokenUsage(
   entry,
   usage,
@@ -192,8 +189,14 @@ function accumulateTokenUsage(
 ) {
   if (!entry || !usage) return false;
   const eventKey = tokenUsageEventKey(obj);
-  if (eventKey && entry[eventIdsField].has(eventKey)) return false;
-  if (eventKey) entry[eventIdsField].add(eventKey);
+  const eventIds = entry[eventIdsField];
+  if (eventKey && eventIds.has(eventKey)) return false;
+  if (eventKey) {
+    eventIds.add(eventKey);
+    while (eventIds.size > MAX_TOKEN_USAGE_EVENT_IDS) {
+      eventIds.delete(eventIds.values().next().value);
+    }
+  }
 
   const previous = entry[usageField] || {};
   const next = { ...previous };
@@ -442,6 +445,7 @@ class ClaudeLogMonitor {
   }
 
   pollProcessState() {
+    if (this.tracked.size > 0) return;
     const now = Date.now();
     const probeIntervalMs = Math.max(
       1000,

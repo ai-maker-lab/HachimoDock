@@ -1,11 +1,6 @@
 #include "hachi.h"
 #include "wire.h"
 #include <stddef.h>
-void *memset(void *dst, int value, size_t n) {
-  unsigned char *bytes = dst;
-  while(n--) *bytes++ = (unsigned char)value;
-  return dst;
-}
 #define SITE "community.hachimodock.invalid"
 #define HTTPS "https://" SITE
 #define WSS "wss://" SITE
@@ -25,7 +20,7 @@ static int request, focus, digit, have_pair, online, wss_connected, wss_request;
 static unsigned poll_in, reopen_in, invite_left, cooldown, favorites, draft_favorites;
 static unsigned history, history_count, last_tag, quiet;
 static int phrase, last_received=-1;
-static char nickname[7]="PET", edit_name[7], code[11]="0000000000", invitation[11];
+static char nickname[7]="PET", edit_name[7], code[7]="000000", invitation[7];
 static char local_key[45], peer_key[45], pair_id[33], sent_id[33], message_id[33];
 static char received_from[7], outgoing[385], incoming[385];
 static char reply_pair[33], reply_source[33];
@@ -134,7 +129,7 @@ static void finish(op_t op,int status,const char *body) {
     favorites=63; history=history_count=last_tag=quiet=0; last_received=-1;
     local_key[0]=peer_key[0]=received_from[0]=invitation[0]=0;
     incoming[0]=outgoing[0]=message_id[0]=0;
-    copy(code,sizeof code,"0000000000");
+    copy(code,sizeof code,"000000");
     invite_left=cooldown=0;
     reset_pending=0; connected(0); enter(HOME);
     notice="信箱数据已清除";poll_in=3000;return;
@@ -153,7 +148,7 @@ static void finish(op_t op,int status,const char *body) {
       if(length(body)==44){copy(local_key,sizeof local_key,body);poll_in=0;notice="正在检查配对";}
       else{notice="身份不可用";poll_in=5000;}break;
     case INVITE:
-      if(string_field(body,"code",invitation,sizeof invitation) && length(invitation)==10){
+      if(string_field(body,"code",invitation,sizeof invitation) && length(invitation)==6){
         invite_left=600000;enter(INVITATION);notice="配对码十分钟有效";poll_in=1200;
       }break;
     case JOIN_PEER:case REMOVE:case CANCEL:
@@ -316,7 +311,7 @@ HACHI_EXPORT(hachi_event) void hachi_event(int type,int key,int b){
   }
   if(key==HACHI_A || key==HACHI_SELECT){choose();return;}
   if(page==JOIN||page==NAME){
-    int positions=page==JOIN?10:6;
+    int positions=6;
     if(key==HACHI_LEFT||key==HACHI_RIGHT)digit=(digit+(key==HACHI_LEFT?positions-1:1))%positions;
     else if(key==HACHI_UP||key==HACHI_DOWN){
       int delta=key==HACHI_UP?1:-1;
@@ -344,13 +339,13 @@ static void render(void) {
   int top=108;
   if(page==JOIN||page==NAME||page==INVITATION){
     const char *s=page==JOIN?code:page==NAME?edit_name:invitation;
-    int count=page==NAME?6:10;
+    int count=6;
     for(int i=0;i<count;++i){
-      int x=32+i*54;char ch[2]={s[i]?s[i]:' ',0};
-      hachi_rect(x,146,45,64,(page!=INVITATION && i==digit)?0xffd4b8:0xf3eae1);
-      label(x+9,158,28,0x432e2b,ch);
+      int x=50+i*90;char ch[2]={s[i]?s[i]:' ',0};
+      hachi_rect(x,146,72,64,(page!=INVITATION && i==digit)?0xffd4b8:0xf3eae1);
+      label(x+22,158,28,0x432e2b,ch);
     }
-    label(32,246,21,0x65534c,page==INVITATION?"把这十位数字告诉好友": "左右选位置，上下改字符");
+    label(32,246,21,0x65534c,page==INVITATION?"把这六位数字告诉好友": "左右选位置，上下改字符");
   } else {
     int count=rows(),start=focus>=6?focus-5:0;
     if(page==HISTORY && !count)label(38,135,24,0x65534c,"还没有收到信件");

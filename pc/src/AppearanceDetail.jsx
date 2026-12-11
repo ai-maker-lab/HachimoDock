@@ -1,11 +1,4 @@
-/**
- * [Input] An appearanceId persisted by `lib/appearance-store.js` plus centralized API-settings navigation.
- * [Output] Preview-first wide appearance workspace, unified sticky current-state inspector, full-width state rail, contextual details drawer,
- *          global WAV cue controls shared by every appearance, persisted video generation parameters and direct per-state MP4 replacement,
- *          Ark-background single-state image+prompt regeneration with read-only provider credential readiness, inline progress, cancellable exact-board USB/Wi-Fi appearance transfer, and full known-state rail.
- * [Pos] component node in pc/src
- * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
- */
+
 
 import { formatModelIssue } from "./lib/model-issue.js";
 import { normalizeGenerationErrorMessage } from "./lib/generation-issue.js";
@@ -51,6 +44,8 @@ import {
 } from "./lib/api-configuration.js";
 import { AvatarWizardStep1, AvatarWizardStep2 } from "./CustomAvatarWizard.jsx";
 import { APPEARANCE_SYNC_CANCELLED_MESSAGE } from "./lib/desktop-pet-assignment.js";
+import { listBuiltinAppearances } from "./lib/builtin-appearances.js";
+import { useDialogFocus } from "./component-center/use-dialog-focus.js";
 import Button from "./shell/Button.jsx";
 
 function appearanceSourceLabel(record) {
@@ -145,6 +140,13 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
   const [singleStatePrompt, setSingleStatePrompt] = useState("");
   const [singleStateStatus, setSingleStateStatus] = useState("idle"); // idle | generating | success | error | syncing | synced | cancelled
   const singleSubmitting = useRef(false);
+  // Background single-state regeneration job: { appearanceId, family, message, progress }.
+  // Only the matching appearance/family may show its progress or result.
+  const [singleStateJob, setSingleStateJob] = useState(null);
+  const singleStateJobRef = useRef(null);
+  const singleStateViewRef = useRef({ appearanceId: "", family: "" });
+  // Which card owns the single "替换到板端" action: the MP4 upload or AI regeneration.
+  const [boardSyncOwner, setBoardSyncOwner] = useState("regenerate");
   const deliveryPending = useRef(false);
   useExitProtection(singleStateStatus === "generating" ? "形象动作仍在生成" : singleStateStatus === "syncing" ? "形象资源仍在同步" : stateVideoState === "saving" ? "形象视频仍在保存" : "");
   const [singleStateMessage, setSingleStateMessage] = useState("");
@@ -196,6 +198,10 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
   }, [stateFamilyRecords]);
 
   const activeRecord = familyByName.get(activeFamily);
+  singleStateViewRef.current = { appearanceId: record?.id || "", family: activeRecord?.family || "" };
+  const singleStateJobIsCurrent = (job) => Boolean(job)
+    && singleStateViewRef.current.appearanceId === job.appearanceId
+    && singleStateViewRef.current.family === job.family;
 
   const generatedFamilies = useMemo(
     () => stateFamilyRecords.filter((family) => family.ok),
@@ -205,9 +211,13 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
   useEffect(() => {
     setSingleStatePrompt(activeRecord?.prompt || "");
     setSingleStateImageFile(null);
-    setSingleStateMessage("");
-    setSingleStateProgress(null);
-    setSingleStateStatus("idle");
+    // Returning to the action that is still generating restores its progress;
+    // any other action starts idle while the background job keeps running.
+    const job = singleStateJobRef.current;
+    const jobHere = Boolean(job) && job.appearanceId === record?.id && job.family === activeRecord?.family;
+    setSingleStateMessage(jobHere ? job.message : "");
+    setSingleStateProgress(jobHere ? job.progress : null);
+    setSingleStateStatus(jobHere ? "generating" : "idle");
     setStateVideoState("idle");
     setStateVideoMessage("");
     setSingleStateDialogOpen(false);
@@ -285,9 +295,12 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     reload();
   }, [reload]);
 
+  const [hasPendingBoardSync, setHasPendingBoardSync] = useState(false);
+
   useEffect(() => {
     setDeleteState("idle");
     setDeleteError("");
+    setHasPendingBoardSync(false);
   }, [appearanceId]);
 
   const handleDelete = useCallback(async () => {
@@ -296,17 +309,39 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
       setDeleteState("confirm");
       return;
     }
+    const activeAppearanceId = device?.currentDisplay?.appearance?.id || "";
+    const isActiveOnDevice = Boolean(record.id && record.id === activeAppearanceId);
+    const canResetActiveDevice = Boolean(
+      device?.deviceConnected || (device?.wifi?.appearanceCapacity && device?.wifi?.controlTrusted),
+    );
+    if (isActiveOnDevice && !canResetActiveDevice) {
+      setDeleteError("请先连接当前设备，再删除设备端正在使用的形象。");
+      setDeleteState("idle");
+      return;
+    }
     setDeleteState("deleting");
     setDeleteError("");
     try {
+      if (isActiveOnDevice && device?.applyDesktopPet) {
+        const builtinAppearance = listBuiltinAppearances()[0];
+        if (builtinAppearance) {
+          await device.applyDesktopPet(builtinAppearance, {
+            initialProgress: {
+              text: "正在把设备恢复为内置默认形象…",
+              percent: 0,
+            },
+          });
+        }
+      }
       await deleteAppearance(record.id);
+      await device?.refreshAppearances?.();
       onBack?.();
     } catch (deleteFailure) {
       console.error(deleteFailure);
       setDeleteError(deleteFailure?.message || String(deleteFailure));
       setDeleteState("idle");
     }
-  }, [deleteState, record, onBack]);
+  }, [deleteState, device, record, onBack]);
 
   const handleStateVideoFileChange = useCallback(async (event) => {
     const file = event.target.files?.[0];
@@ -338,9 +373,8 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
       const message = `已上传并替换 ${activeFamily} 状态视频。需要在设备生效时，点击“替换到板端”。`;
       setStateVideoState("success");
       setStateVideoMessage(message);
-      setSingleStateStatus("success");
-      setSingleStateMessage(message);
-      setSingleStateProgress(null);
+      setBoardSyncOwner("upload");
+      setHasPendingBoardSync(true);
     } catch (replaceFailure) {
       console.error(replaceFailure);
       setStateVideoState("error");
@@ -414,8 +448,14 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     setSingleStateDialogOpen(false);
   }, []);
 
+  const singleStateDialogRef = useDialogFocus(
+    handleCloseSingleStateDialog,
+    false,
+    singleStateDialogOpen && Boolean(activeRecord),
+  );
+
   const handleSingleStateGenerate = useCallback(async () => {
-    if (!record || !activeRecord?.ok || singleSubmitting.current || singleStateStatus === "generating") return;
+    if (!record || !activeRecord || singleSubmitting.current || singleStateJobRef.current || singleStateStatus === "generating") return;
     if (record.type === "builtin") {
       setSingleStateStatus("error");
       setSingleStateMessage("内置形象不能直接替换单个状态，请先创建自定义形象后再编辑。");
@@ -439,14 +479,37 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     }
 
     singleSubmitting.current = true;
+    const job = { appearanceId: record.id, family: activeRecord.family, message: "", progress: null };
+    singleStateJobRef.current = job;
+    setSingleStateJob(job);
+    // Progress always updates the job; the visible banner only follows it while
+    // the user is still looking at the same appearance and action.
+    const updateJob = (message, progress) => {
+      if (message !== undefined) job.message = message;
+      if (progress !== undefined) job.progress = progress;
+      if (singleStateJobRef.current === job) setSingleStateJob({ ...job });
+      if (!singleStateJobIsCurrent(job)) return;
+      if (message !== undefined) setSingleStateMessage(message);
+      if (progress !== undefined) setSingleStateProgress(progress);
+    };
+    const finishJob = () => {
+      singleSubmitting.current = false;
+      if (singleStateJobRef.current === job) {
+        singleStateJobRef.current = null;
+        setSingleStateJob(null);
+      }
+    };
     setSingleStateStatus("generating");
     const exitId = `single-generation:${record.id}:${activeRecord.family}`;
     setExitReason(exitId,"形象动作仍在生成");
     try { await persistSingleStateProviderConfig(); } catch (error) {
-      singleSubmitting.current = false;
+      const showHere = singleStateJobIsCurrent(job);
+      finishJob();
       setExitReason(exitId,"");
-      setSingleStateStatus("error");
-      setSingleStateMessage(formatModelIssue("storage", "本机生成配置", error));
+      if (showHere) {
+        setSingleStateStatus("error");
+        setSingleStateMessage(formatModelIssue("storage", "本机生成配置", error));
+      }
       return;
     }
     const trimmedModel = model.trim();
@@ -469,9 +532,8 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
           : undefined,
     };
 
-    setSingleStateStatus("generating");
-    setSingleStateMessage(`正在生成 ${activeRecord.family} 状态素材…`);
-    setSingleStateProgress({
+    if (singleStateJobIsCurrent(job)) setSingleStateStatus("generating");
+    updateJob(`正在生成 ${activeRecord.family} 状态素材…`, {
       label: "准备生成",
       percent: 6,
       message: `正在生成 ${activeRecord.family} 状态素材…`,
@@ -485,11 +547,10 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
         providerConfig,
         skipProcessing: !processBackground,
         onProgress: (progress) => {
-          if (progress?.message) setSingleStateMessage(progress.message);
-          setSingleStateProgress(singleStateProgressFromPipeline(progress, activeRecord.family));
+          updateJob(progress?.message || undefined, singleStateProgressFromPipeline(progress, activeRecord.family));
         },
       });
-      setSingleStateProgress({
+      updateJob(undefined, {
         label: "写入客户端素材",
         percent: 96,
         message: "正在替换本地状态视频…",
@@ -503,23 +564,33 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
         videoUrl: result.family.videoUrl,
         prompt: result.family.prompt,
       });
-      setRecord(nextRecord);
-      setSingleStateStatus("success");
-      const successMessage = `已替换 ${activeRecord.family} 状态素材。需要在设备生效时，点击“替换到板端”。`;
-      setSingleStateMessage(successMessage);
-      setSingleStateProgress({
-        label: "客户端素材已替换",
-        percent: 100,
-        message: successMessage,
-        tone: "success",
-      });
+      // The client asset is replaced for the job's appearance regardless of
+      // what is on screen; only that appearance's view may adopt the record.
+      if (singleStateViewRef.current.appearanceId === job.appearanceId) {
+        setRecord(nextRecord);
+        setBoardSyncOwner("regenerate");
+        setHasPendingBoardSync(true);
+      }
+      if (singleStateJobIsCurrent(job)) {
+        setSingleStateStatus("success");
+        const successMessage = `已替换 ${activeRecord.family} 状态素材。需要在设备生效时，点击“替换到板端”。`;
+        setSingleStateMessage(successMessage);
+        setSingleStateProgress({
+          label: "客户端素材已替换",
+          percent: 100,
+          message: successMessage,
+          tone: "success",
+        });
+      }
     } catch (generationFailure) {
       console.error(generationFailure);
-      setSingleStateStatus("error");
-      setSingleStateMessage(normalizeGenerationErrorMessage(generationFailure, providerId));
-      setSingleStateProgress(null);
+      if (singleStateJobIsCurrent(job)) {
+        setSingleStateStatus("error");
+        setSingleStateMessage(normalizeGenerationErrorMessage(generationFailure, providerId));
+        setSingleStateProgress(null);
+      }
     } finally {
-      singleSubmitting.current = false;
+      finishJob();
       setExitReason(exitId,"");
     }
   }, [
@@ -552,11 +623,17 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     }
     if (!canDeliver || deliveryPending.current) return;
     deliveryPending.current = true;
+    // Report progress only in the card that owns the board-sync action, so the
+    // same status never appears twice in the sidebar.
+    const onUploadCard = boardSyncOwner === "upload";
+    const showSync = (singleMessage, videoState, videoMessage) => {
+      setSingleStateMessage(onUploadCard ? "" : singleMessage);
+      setStateVideoState(videoState);
+      setStateVideoMessage(onUploadCard ? videoMessage : "");
+    };
 
     setSingleStateStatus("syncing");
-    setSingleStateMessage("正在通过素材 OTA 通道替换到板端…");
-    setStateVideoState("saving");
-    setStateVideoMessage("正在通过素材 OTA 通道替换到板端…");
+    showSync("正在通过素材 OTA 通道替换到板端…", "saving", "正在通过素材 OTA 通道替换到板端…");
     setSingleStateProgress(null);
     try {
       const message = await sendAppearance();
@@ -568,26 +645,23 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
         return;
       }
       setSingleStateStatus("synced");
-      setSingleStateMessage(message);
-      setStateVideoState("success");
-      setStateVideoMessage(message);
+      setHasPendingBoardSync(false);
+      showSync(message, "success", message);
     } catch (syncFailure) {
       console.error(syncFailure);
       const message = syncFailure?.message || String(syncFailure);
       const cancelled = message.includes(APPEARANCE_SYNC_CANCELLED_MESSAGE);
       setSingleStateStatus(cancelled ? "cancelled" : "error");
-      setSingleStateMessage(
+      showSync(
         cancelled ? "形象素材传输已中断，设备继续保留原素材。" : message,
-      );
-      setStateVideoState(cancelled ? "success" : "error");
-      setStateVideoMessage(
+        cancelled ? "success" : "error",
         cancelled ? "传输已中断；客户端素材仍已保存，可再次替换到板端。" : message,
       );
     } finally {
       deliveryPending.current = false;
       setAppearanceCancelPending(false);
     }
-  }, [canDeliver, record, sendAppearance, singleStateStatus]);
+  }, [boardSyncOwner, canDeliver, record, sendAppearance, singleStateStatus]);
 
   const handleCancelAppearanceSync = useCallback(async () => {
     if (appearanceCancelPending) return;
@@ -602,10 +676,11 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
       setAppearanceCancelPending(false);
       const message = cancelFailure?.message || String(cancelFailure);
       if (singleStateStatus === "syncing") {
-        setSingleStateMessage(`无法中断传输：${message}`);
+        if (boardSyncOwner === "upload") setStateVideoMessage(`无法中断传输：${message}`);
+        else setSingleStateMessage(`无法中断传输：${message}`);
       }
     }
-  }, [appearanceCancelPending, cancelAppearance, singleStateStatus]);
+  }, [appearanceCancelPending, boardSyncOwner, cancelAppearance, singleStateStatus]);
 
   if (error) {
     return (
@@ -648,10 +723,20 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     singleStateStatus === "syncing";
   const stateVideoBusy = stateVideoState === "saving";
   const canUploadStateVideo = Boolean(activeRecord) && !isBuiltin && !singleStateBusy && !stateVideoBusy;
-  const canRegenerateState = activeRecord?.ok && !isBuiltin && !singleStateBusy;
+  // A regeneration job for another action keeps running in the background;
+  // block new submissions (and board sync of a half-updated record) until it ends.
+  const singleStateJobElsewhere = Boolean(singleStateJob) && !singleStateJobIsCurrent(singleStateJob);
+  const singleStateJobLabel = singleStateJob
+    ? appearanceStateLabel(singleStateJob.family) || singleStateJob.family
+    : "";
+  const canRegenerateState = Boolean(activeRecord) && !isBuiltin && !singleStateBusy && !singleStateJob;
   const canSyncSingleState =
     !isBuiltin &&
-    ["success", "synced", "cancelled"].includes(singleStateStatus);
+    (hasPendingBoardSync || ["success", "synced", "cancelled"].includes(singleStateStatus));
+  const syncSingleStateDisabled = singleStateBusy || Boolean(singleStateJob) || !canDeliver;
+  const syncSingleStateTitle = !canDeliver
+    ? "请连接 USB，或连接支持形象同步的受信 Wi-Fi 设备"
+    : singleStateJob ? `“${singleStateJobLabel}”仍在生成，完成后再替换到板端` : undefined;
   const singleStateStartIssue = !singleStateImageFile
     ? "请先上传当前状态的参考图片。"
     : !singleStatePrompt.trim()
@@ -688,6 +773,18 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
               中断传输
             </Button>
           ) : null}
+          {!isBuiltin && deleteState === "confirm" && (
+            <button
+              className="btn-ghost"
+              type="button"
+              onClick={() => {
+                setDeleteState("idle");
+                setDeleteError("");
+              }}
+            >
+              取消
+            </button>
+          )}
           {!isBuiltin && (
             <button
               className="btn-ghost danger"
@@ -846,13 +943,13 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
                     {stateVideoBusy ? <Loader size={14} className="spin" /> : <Upload size={14} />}
                     上传 MP4 替换
                   </label>
-                  {canSyncSingleState && (
+                  {canSyncSingleState && boardSyncOwner === "upload" && (
                     <button
                       className="btn-primary"
                       type="button"
                       onClick={handleSyncSingleStateToDevice}
-                      disabled={singleStateBusy || !canDeliver}
-                      title={!canDeliver ? "请连接 USB，或连接支持形象同步的受信 Wi-Fi 设备" : undefined}
+                      disabled={syncSingleStateDisabled}
+                      title={syncSingleStateTitle}
                     >
                       {singleStateStatus === "syncing" ? <Loader size={14} className="spin" /> : <UploadCloud size={14} />}
                       替换到板端
@@ -870,7 +967,7 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
           <GlobalAudioCuesPanel boardDeviceId={boardDeviceId} currentFamily={activeFamily}
             usb={device?.usb} wifi={device?.wifi} wifiConnected={wifiConnected}/>
 
-          {activeRecord?.ok && (
+          {activeRecord && (
             <section className="detail-side-section detail-side-section--regenerate region-card">
               <div className="detail-state-regenerate-entry">
                 <div className="detail-state-regenerate-entry__header">
@@ -890,22 +987,28 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
                     onClick={handleOpenSingleStateDialog}
                     disabled={!canRegenerateState}
                   >
-                    {singleStateBusy ? <Loader size={14} className="spin" /> : <ImageUp size={14} />}
-                    <span>重新生成当前状态</span>
+                    {singleStateBusy || singleStateJobElsewhere ? <Loader size={14} className="spin" /> : <ImageUp size={14} />}
+                    <span>{singleStateJobElsewhere ? `“${singleStateJobLabel}”生成中…` : "重新生成当前状态"}</span>
                   </button>
-                  {canSyncSingleState && (
+                  {canSyncSingleState && boardSyncOwner !== "upload" && (
                     <button
                       className="btn-primary"
                       type="button"
                       onClick={handleSyncSingleStateToDevice}
-                      disabled={singleStateBusy || !canDeliver}
-                      title={!canDeliver ? "请连接 USB，或连接支持形象同步的受信 Wi-Fi 设备" : undefined}
+                      disabled={syncSingleStateDisabled}
+                      title={syncSingleStateTitle}
                     >
                       {singleStateStatus === "syncing" ? <Loader size={14} className="spin" /> : <UploadCloud size={14} />}
                       替换到板端
                     </button>
                   )}
                 </div>
+                {singleStateJobElsewhere && !isBuiltin && (
+                  <div className="message-banner detail-state-regenerate-entry__message message-banner--muted">
+                    <Loader size={14} className="spin" />
+                    “{singleStateJobLabel}”正在后台生成，完成后才能重新生成其他动作。
+                  </div>
+                )}
                 {(singleStateMessage || isBuiltin) && (
                   <div
                     className={`message-banner detail-state-regenerate-entry__message ${
@@ -953,9 +1056,11 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
         </section>
       </details>
 
-      {singleStateDialogOpen && activeRecord?.ok && (
+      {singleStateDialogOpen && activeRecord && (
         <div className="modal-backdrop" onClick={handleCloseSingleStateDialog}>
           <div
+            ref={singleStateDialogRef}
+            tabIndex={-1}
             className="modal-card modal-card--wide single-state-regenerate-modal"
             role="dialog"
             aria-modal="true"

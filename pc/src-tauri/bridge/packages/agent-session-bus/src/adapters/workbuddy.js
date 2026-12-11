@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const { BaseAdapter } = require("./base");
 const { workbuddyPaths } = require("../../../../hooks/workbuddy-paths");
 class WorkBuddyAdapter extends BaseAdapter {
-  constructor(options = {}) { super({ agentId: "workbuddy", log: options.log }); this.paths = workbuddyPaths(options); }
+  constructor(options = {}) { super({ agentId: "workbuddy", log: options.log, supportsDirectInject: false }); this.paths = workbuddyPaths(options); }
   async isAvailable() {
     const installed = this.paths.apps.some(p => fs.existsSync(p)) || fs.existsSync(this.paths.root);
     return { ready: installed, reason: installed ? "支持状态与气泡跟随；请打开 WorkBuddy 目标对话使用按键语音输入" : "未检测到 WorkBuddy" };

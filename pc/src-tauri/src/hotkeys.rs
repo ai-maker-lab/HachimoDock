@@ -58,6 +58,7 @@ pub fn parse_value(value: &Value) -> Result<Chord, String> {
     parse(&parts)
 }
 
+#[allow(dead_code)]
 pub fn label(chord: &Chord) -> String {
     let mut out = String::new();
     for m in &chord.modifiers {
@@ -178,6 +179,7 @@ static INPUT_QUARANTINED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// Tests install a recorder; production uses the OS path below.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn install_sender(sender: Sender) {
     *SENDER.lock().unwrap() = Some(sender);
 }
@@ -189,12 +191,99 @@ pub fn send(chord: &Chord) -> Result<(), String> {
     native_send(chord)
 }
 
+pub(crate) fn parse_hid_voice_chord_raw(value: &str) -> Option<(u8, u8)> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 9 || &bytes[0..5] != b"hid-0" || bytes[6] != b'-' {
+        return None;
+    }
+    let hex = |digit: u8| match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    };
+    let mask = hex(bytes[5])?;
+    let usage = (hex(bytes[7])? << 4) | hex(bytes[8])?;
+    if !(1..=15).contains(&mask) || !matches!(usage, 0x04..=0x52 | 0x65) {
+        return None;
+    }
+    Some((mask, usage))
+}
+
+pub(crate) fn is_dangerous_hid_chord(mask: u8, usage: u8) -> bool {
+    matches!(
+        (mask, usage),
+        (0x05, 0x4c) /* Ctrl+Alt+Del */
+            | (0x0c, 0x29) /* Cmd+Option+Esc */
+            | (0x04, 0x3d) /* Alt+F4 */
+            | (0x08, 0x14) /* Cmd+Q */
+    )
+}
+
+pub(crate) fn valid_safe_hid_voice_chord(value: &str) -> bool {
+    parse_hid_voice_chord_raw(value).is_some_and(|(mask, usage)| !is_dangerous_hid_chord(mask, usage))
+}
+
+fn hid_usage_to_hotkey_name(usage: u8) -> Option<String> {
+    match usage {
+        0x04..=0x1d => Some(((b'a' + (usage - 0x04)) as char).to_string()),
+        0x1e..=0x26 => Some(((b'1' + (usage - 0x1e)) as char).to_string()),
+        0x27 => Some("0".into()),
+        0x28 => Some("enter".into()),
+        0x29 => Some("esc".into()),
+        0x2a => Some("backspace".into()),
+        0x2b => Some("tab".into()),
+        0x2c => Some("space".into()),
+        0x2d => Some("minus".into()),
+        0x2e => Some("equal".into()),
+        0x2f => Some("lbracket".into()),
+        0x30 => Some("rbracket".into()),
+        0x31 => Some("backslash".into()),
+        0x33 => Some("semicolon".into()),
+        0x34 => Some("quote".into()),
+        0x35 => Some("backquote".into()),
+        0x36 => Some("comma".into()),
+        0x37 => Some("period".into()),
+        0x38 => Some("slash".into()),
+        0x3a..=0x45 => Some(format!("f{}", usage - 0x3a + 1)),
+        0x4a => Some("home".into()),
+        0x4b => Some("pageup".into()),
+        0x4c => Some("delete".into()),
+        0x4d => Some("end".into()),
+        0x4e => Some("pagedown".into()),
+        0x4f => Some("right".into()),
+        0x50 => Some("left".into()),
+        0x51 => Some("down".into()),
+        0x52 => Some("up".into()),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_hid_voice_chord(value: &str) -> Result<Chord, String> {
+    let (mask, usage) =
+        parse_hid_voice_chord_raw(value).ok_or_else(|| "不支持的自定义快捷键编码".to_string())?;
+    if is_dangerous_hid_chord(mask, usage) {
+        return Err("为避免误触发系统退出或中断，已屏蔽该系统组合键".into());
+    }
+    let key = hid_usage_to_hotkey_name(usage)
+        .ok_or_else(|| "该自定义快捷键仅支持原生 USB 键盘直发，当前串口通道不支持该按键".to_string())?;
+    let mut modifiers = Vec::with_capacity(4);
+    if mask & 0x01 != 0 { modifiers.push("ctrl".into()); }
+    if mask & 0x02 != 0 { modifiers.push("shift".into()); }
+    if mask & 0x04 != 0 { modifiers.push("alt".into()); }
+    if mask & 0x08 != 0 { modifiers.push("cmd".into()); }
+    Ok(Chord { modifiers, key })
+}
+
 pub(crate) fn send_voice_preset(profile: &str) -> Result<(), String> {
-    let chord = match (platform(), profile) {
-        ("macos", "mac-ctrl-alt-d") => Chord { modifiers: vec!["ctrl".into(), "alt".into()], key: "d".into() },
-        ("windows", "win-h") => Chord { modifiers: vec!["cmd".into()], key: "h".into() },
-        ("windows", "win-ctrl") => Chord { modifiers: vec!["ctrl".into()], key: "left-win".into() },
-        _ => return Err("请选择与当前电脑系统匹配的语音快捷键".into()),
+    let chord = if profile.starts_with("hid-") {
+        parse_hid_voice_chord(profile)?
+    } else {
+        match (platform(), profile) {
+            ("macos", "mac-ctrl-alt-d") => Chord { modifiers: vec!["ctrl".into(), "alt".into()], key: "d".into() },
+            ("windows", "win-h") => Chord { modifiers: vec!["cmd".into()], key: "h".into() },
+            ("windows", "win-ctrl") => Chord { modifiers: vec!["ctrl".into()], key: "left-win".into() },
+            _ => return Err("请选择与当前电脑系统匹配的语音快捷键".into()),
+        }
     };
     send(&chord)
 }
@@ -301,17 +390,26 @@ fn native_send(chord: &Chord) -> Result<(), String> {
     if !accessibility_ready() {
         return Err("当前桌面会话不支持组件快捷键。此功能需要 X11 桌面。".into());
     }
-    let mut parts = chord.modifiers.clone();
-    parts.push(chord.key.clone());
-    let checked = parse(&parts)?;
-    let mut names: Vec<&str> = checked.modifiers.iter().map(|m| match m.as_str() {
+    let key_lower = chord.key.to_ascii_lowercase();
+    if !key_allowed(&key_lower) {
+        return Err(format!("不支持的按键 {key_lower}"));
+    }
+    let mut normalized_mods = Vec::with_capacity(chord.modifiers.len());
+    for m in &chord.modifiers {
+        let lower = m.to_ascii_lowercase();
+        if !MODIFIERS.contains(&lower.as_str()) || normalized_mods.contains(&lower) {
+            return Err(format!("不支持或重复的修饰键 {lower}"));
+        }
+        normalized_mods.push(lower);
+    }
+    let mut names: Vec<&str> = normalized_mods.iter().map(|m| match m.as_str() {
         "cmd" => "Super_L",
         "ctrl" => "Control_L",
         "alt" => "Alt_L",
         _ => "Shift_L",
     }).collect();
     let function_key;
-    let key = match checked.key.as_str() {
+    let key = match key_lower.as_str() {
         "enter" => "Return", "esc" => "Escape", "tab" => "Tab", "backspace" => "BackSpace",
         "delete" => "Delete", "up" => "Up", "down" => "Down", "left" => "Left",
         "right" => "Right", "home" => "Home", "end" => "End", "pageup" => "Prior",
@@ -326,9 +424,41 @@ fn native_send(chord: &Chord) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn run_x11_chord(spec: &str) -> Result<(), String> {
-    let status = std::process::Command::new("/usr/bin/xdotool").args(["key", spec]).status()
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = std::process::Command::new("/usr/bin/xdotool")
+        .args(["key", spec])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|_| "无法发送 X11 快捷键")?;
-    if status.success() { Ok(()) } else { Err("桌面没有确认快捷键发送".into()) }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err("桌面没有确认快捷键发送".into())
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("发送 X11 快捷键超时".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("无法确认 X11 快捷键发送状态".into());
+            }
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -391,5 +521,31 @@ mod tests {
         assert_eq!(status(dir.path())["sendEnabled"], true);
         std::fs::write(dir.path().join("hotkeys-settings.json"), b"{\"schemaVersion\":2,\"sendEnabled\":true}").unwrap();
         assert!(send_enabled(dir.path()).is_err());
+    }
+    #[test]
+    fn custom_hid_voice_chords_decode_and_block_dangerous_combos() {
+        assert_eq!(
+            parse_hid_voice_chord("hid-05-07").unwrap(),
+            Chord { modifiers: vec!["ctrl".into(), "alt".into()], key: "d".into() }
+        );
+        assert_eq!(
+            parse_hid_voice_chord("hid-0f-52").unwrap(),
+            Chord { modifiers: vec!["ctrl".into(), "shift".into(), "alt".into(), "cmd".into()], key: "up".into() }
+        );
+        assert_eq!(
+            parse_hid_voice_chord("hid-0a-3a").unwrap(),
+            Chord { modifiers: vec!["shift".into(), "cmd".into()], key: "f1".into() }
+        );
+        // HID-only key (Menu 0x65) is valid for native USB HID, but returns clear fallback error on serial.
+        assert!(valid_safe_hid_voice_chord("hid-01-65"));
+        assert!(parse_hid_voice_chord("hid-01-65").is_err());
+        // Dangerous OS combos are blocked everywhere.
+        for blocked in ["hid-05-4c", "hid-0c-29", "hid-04-3d", "hid-08-14"] {
+            assert!(!valid_safe_hid_voice_chord(blocked), "{blocked} should be blocked");
+            assert!(parse_hid_voice_chord(blocked).is_err(), "{blocked} should fail parse");
+        }
+        for malformed in ["", "hid-00-04", "hid-10-04", "hid-01-00", "hid-01-ff", "hid-01-04x"] {
+            assert!(!valid_safe_hid_voice_chord(malformed), "{malformed} should be invalid");
+        }
     }
 }

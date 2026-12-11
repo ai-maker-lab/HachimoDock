@@ -140,6 +140,15 @@ pub(super) struct Decoration<'a> {
     pub fog: Fog,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BackgroundRow {
+    sky: u32,
+    base: u32,
+    y_mix: i32,
+    yaw: i32,
+    stars: bool,
+}
+
 impl<'a> Decoration<'a> {
     /// Guest address lifetimes are checked by WAMR before the synchronous host call.
     pub(super) unsafe fn new(request: &'a Request, assets: &'a Assets) -> Option<Self> {
@@ -189,17 +198,28 @@ impl<'a> Decoration<'a> {
 
     pub(super) fn mode(&self) -> u32 { self.request.mode }
 
-    pub(super) fn background(&self, x: i32, y: i32, horizon: i32) -> u32 {
+    #[inline]
+    pub(super) fn background_row(&self, y: i32, horizon: i32) -> BackgroundRow {
         let sky = packed(self.request.sky_rgb);
-        if self.request.mode != OPEN_SPACE && self.request.flags & STARS != 0 {
-            let yaw = self.request.terrain.sin_yaw_q12 >> 5;
-            let v = (x + yaw).wrapping_mul(18447) ^ (y - horizon).wrapping_mul(29123);
+        BackgroundRow {
+            sky,
+            base: blend(sky, self.fog.rgb, (72 - (y - horizon).abs()).max(0) as u32 * 2),
+            y_mix: (y - horizon).wrapping_mul(29123),
+            yaw: self.request.terrain.sin_yaw_q12 >> 5,
+            stars: self.request.mode != OPEN_SPACE && self.request.flags & STARS != 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn background_pixel(&self, x: i32, row: BackgroundRow) -> u32 {
+        if row.stars {
+            let v = (x + row.yaw).wrapping_mul(18447) ^ row.y_mix;
             let star = v.wrapping_mul(v | 1) as u32;
             if star & 255 <= 2 {
-                return blend(sky, 0xffedeeff, 112 + (star >> 24) / 2);
+                return blend(row.sky, 0xffedeeff, 112 + (star >> 24) / 2);
             }
         }
-        blend(sky, self.fog.rgb, (72 - (y - horizon).abs()).max(0) as u32 * 2)
+        row.base
     }
 
     pub(super) fn space_stars(&self, canvas: &mut SceneCanvas<'_, '_>, p: &Projection, horizon: i32,
@@ -301,10 +321,6 @@ impl<'a> Decoration<'a> {
         );
     }
 
-    fn color(&self, tile: usize, x: usize, y: usize) -> u8 {
-        self.art[tile][y * ART_SIDE + x] & 15
-    }
-
     pub(super) fn walls(&self, target: &mut SceneCanvas<'_, '_>, projection: &Projection,
                          bounds: [i32; 4], origin: [Fixed; 2], yaw: [Fixed; 2], altitude: Fixed) {
         let distance = projection.divide_perspective(Fixed::ONE);
@@ -347,12 +363,20 @@ impl<'a> Decoration<'a> {
                 let other = origin[1 - axis] + direction[1 - axis] * t;
                 let tex_x = other.to_int().rem_euclid(CELL) as usize;
                 let fog = self.fog.at(t);
+                let wall_tile = &self.art[wall as usize - 1];
+                let span = max_y - min_y;
+                let mut cached_ty = usize::MAX;
+                let mut cached_pixel = 0u32;
                 for sy in min_y.max(top)..max_y.min(bottom) {
-                    let tex_y = ((sy - min_y) * ART_SIDE as i32 / (max_y - min_y)) as usize;
-                    let value = usize::from(self.color(wall as usize - 1, tex_x, tex_y));
-                    let mut pixel = u32::from_le_bytes(self.palette[value]) | 0xff00_0000;
-                    if axis == 0 { pixel = blend(pixel, 0xff000000, 56); }
-                    target.write_visible(x, sy, depth, self.fog.shade(pixel, fog));
+                    let tex_y = ((sy - min_y) * ART_SIDE as i32 / span) as usize;
+                    if tex_y != cached_ty {
+                        cached_ty = tex_y;
+                        let value = usize::from(wall_tile[tex_y * ART_SIDE + tex_x] & 15);
+                        let mut pixel = u32::from_le_bytes(self.palette[value]) | 0xff00_0000;
+                        if axis == 0 { pixel = blend(pixel, 0xff000000, 56); }
+                        cached_pixel = self.fog.shade(pixel, fog);
+                    }
+                    target.write_visible(x, sy, depth, cached_pixel);
                 }
                 break;
             }
@@ -386,14 +410,20 @@ impl<'a> Decoration<'a> {
             let Some(remaining) = work.checked_sub(area) else { continue };
             work = remaining;
             let fog = self.fog.at(depth);
+            let mut shaded = [0u32; 16];
+            for index in 1..16 {
+                let pixel = u32::from_le_bytes(self.palette[index]);
+                shaded[index] = self.fog.shade(pixel, fog);
+            }
+            let sprite = &self.art[item.art as usize];
             for sy in y1..y2 {
                 let ty = ((sy - y0) as usize * ART_SIDE + ART_SIDE / 2) / h as usize;
+                let row_offset = ty * ART_SIDE;
                 for sx in x1..x2 {
                     let tx = ((sx - x0) as usize * ART_SIDE + ART_SIDE / 2) / w as usize;
-                    let index = usize::from(self.color(item.art as usize, tx, ty));
+                    let index = usize::from(sprite[row_offset + tx] & 15);
                     if index != 0 {
-                        let pixel = u32::from_le_bytes(self.palette[index]);
-                        target.write_visible(sx, sy, depth, self.fog.shade(pixel, fog));
+                        target.write_visible(sx, sy, depth, shaded[index]);
                     }
                 }
             }

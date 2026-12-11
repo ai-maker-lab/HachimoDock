@@ -1,12 +1,4 @@
-/**
- * [Input] Appearance detail source and shared stylesheet.
- * [Output] Static Node test coverage for detail navigation, guarded deletion,
- *          task-focused wide preview-first layout with a full-width state rail, configurable state WAV cues,
- *          direct per-state MP4 replacement, closable background single-state generation
- *          with centralized API credential readiness, inline progress, cancellable exact-board USB transfer, built-in non-deletable records, generated-only materials, and codex pet source labels.
- * [Pos] test node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -229,4 +221,37 @@ test("appearance detail renders every known state so missing videos can be repla
   assert.match(source, /全部状态/);
   assert.match(source, /\{generatedFamilies\.length\}\/\{stateFamilyRecords\.length\} 个已有素材/);
   assert.match(source, /familyRecord\.ok \? "已生成" : "可上传替换"/);
+});
+
+test("background single-state regeneration is scoped to its appearance and action", () => {
+  const source = readSource("AppearanceDetail.jsx");
+  const generate = source.slice(
+    source.indexOf("const handleSingleStateGenerate = useCallback"),
+    source.indexOf("const handleSyncSingleStateToDevice = useCallback"),
+  );
+
+  assert.match(source, /const \[singleStateJob, setSingleStateJob\] = useState\(null\);/);
+  assert.match(generate, /const job = \{ appearanceId: record\.id, family: activeRecord\.family, message: "", progress: null \};/);
+  assert.match(generate, /singleSubmitting\.current \|\| singleStateJobRef\.current \|\|/);
+  assert.match(generate, /if \(singleStateViewRef\.current\.appearanceId === job\.appearanceId\) \{\s*setRecord\(nextRecord\);/);
+  assert.match(generate, /if \(singleStateJobIsCurrent\(job\)\) \{\s*setSingleStateStatus\("success"\);/);
+  assert.match(source, /const jobHere = Boolean\(job\) && job\.appearanceId === record\?\.id && job\.family === activeRecord\?\.family;/);
+  assert.match(source, /setSingleStateStatus\(jobHere \? "generating" : "idle"\);/);
+  assert.match(source, /const canRegenerateState = Boolean\(activeRecord\) && !isBuiltin && !singleStateBusy && !singleStateJob;/);
+  assert.match(source, /正在后台生成，完成后才能重新生成其他动作。/);
+});
+
+test("MP4 upload shows one success banner and one board-sync button", () => {
+  const source = readSource("AppearanceDetail.jsx");
+  const upload = source.slice(
+    source.indexOf("const handleStateVideoFileChange = useCallback"),
+    source.indexOf("const singleStateGenerationReadyIssue = useMemo"),
+  );
+
+  assert.doesNotMatch(upload, /setSingleStateMessage\(message\)/);
+  assert.doesNotMatch(upload, /setSingleStateStatus\("success"\)/);
+  assert.match(upload, /setBoardSyncOwner\("upload"\);/);
+  assert.match(source, /\{canSyncSingleState && boardSyncOwner === "upload" && \(/);
+  assert.match(source, /\{canSyncSingleState && boardSyncOwner !== "upload" && \(/);
+  assert.equal(source.match(/\{canSyncSingleState && /g).length, 2);
 });

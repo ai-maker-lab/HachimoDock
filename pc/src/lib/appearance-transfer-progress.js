@@ -1,12 +1,4 @@
-/**
- * [Input] Raw transfer progress snapshots emitted by desktop-pet-assignment (`currentFile`,
- *   `totalFiles`, `bytesSent`, `bytesTotal`), the Wi-Fi channel (`bytesSent`, `bytesTotal`), and
- *   the outcome of one appearance switch.
- * [Output] Pure, timestamped progress presentation: normalized counters, transmission percentage,
- *   transfer rate, remaining-seconds estimate, dashboard copy, and the success/failure toast payload.
- * [Pos] Pure presentation helper for the appearance sync strip and its result feedback; no IPC, no timers, no React.
- * [Sync] If this file changes, update `pc/src/lib/.folder.md`.
- */
+
 
 const RATE_WINDOW_MS = 20_000;
 // Below this many observed bytes the rate estimate is too noisy to show. A 60 KB/s

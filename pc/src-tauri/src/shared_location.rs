@@ -682,6 +682,7 @@ pub async fn shared_location_configure(input: Value) -> Result<Snapshot, String>
         .map_err(|_| "位置设置任务失败，先读取当前状态再决定是否修改".to_string())?
 }
 #[cfg(test)]
+#[allow(dead_code)]
 fn configure_input(input: Config) -> Result<Snapshot, String> {
     configure_input_expected(input, None)
 }

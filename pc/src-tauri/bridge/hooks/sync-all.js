@@ -27,6 +27,7 @@ function syncAllHooks(options = {}) {
     });
   }
   if (options.syncTrae === true) run("trae", () => require("./trae-install").registerTraeHooks());
+  if (options.syncQoder === true) run("qoder", () => require("./qoder-install").registerQoderHooks());
   if (options.syncKiro === true) {
     run("kiro", () => {
       const { registerKiroHooks } = require("./kiro-install.js");

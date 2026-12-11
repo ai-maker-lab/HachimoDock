@@ -1,10 +1,4 @@
-/**
- * [Input] Ordered Agent lifecycle events and periodic snapshots.
- * [Output] Regression coverage for adjacent-snapshot active admission,
- *          transient visual-identity dedupe, and 60-second done/error retention.
- * [Pos] test node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

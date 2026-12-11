@@ -35,7 +35,7 @@ static void app_retire(void) {
 }
 
 bool pet_p4_lan_app_event(uint32_t token, const cJSON *event) {
-  if (!lock || !token || xSemaphoreTake(lock, 1) != pdTRUE) return false;
+  if (!lock || !token || xSemaphoreTake(lock, pdMS_TO_TICKS(10)) != pdTRUE) return false;
   bool ok = token == app_channel.token && generation == app_channel.pairing &&
     clock_ms() < app_channel.until && volume_available() && atomic_load(&control_trusted) &&
     !atomic_load(&usb_client_active) && pet_app_host_lan_current(token, event);

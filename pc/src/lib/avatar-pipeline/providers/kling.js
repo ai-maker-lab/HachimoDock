@@ -1,9 +1,4 @@
-/**
- * [Input] Action prompt, reference image and Kling API Key / video settings.
- * [Output] Submitted task ID, polled status and downloaded video bytes via the API-key endpoints.
- * [Pos] provider node in pc/src/lib/avatar-pipeline/providers
- * [Sync] Update this header if the provider contract changes.
- */
+
 
 import { downloadVideoWithRetry, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
 import { KLING_BASE_URL, requireKlingVideoModel, klingVideoParameters } from "../kling-models.js";

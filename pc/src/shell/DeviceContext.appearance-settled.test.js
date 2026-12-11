@@ -1,12 +1,4 @@
-/**
- * [Input] The retry-intent / settled-announcement helpers, the real USB sync pipeline
- *   (applyDesktopPetAssignment), and DeviceContext.jsx source.
- * [Output] DeviceContext-level guarantees: a retry entry only runs on the failed device
- *   session, a device-confirmed outcome is announced exactly once, and cancellations or
- *   superseded clicks never claim a device outcome.
- * [Pos] test node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -129,6 +121,8 @@ test("the settled result is session state exposed once, not a transient toast in
   assert.match(source, /seq: \+\+appearanceSettledSeqRef\.current/);
   assert.match(source, /appearanceSettled,\s*\n\s*appearanceRecovery,/);
   assert.match(source, /retryAppearanceSwitch,/);
+  assert.match(source, /const acknowledgeAppearanceSettled = useCallback\(/);
+  assert.match(source, /acknowledgeAppearanceSettled,/);
   // Cancellation and supersession are decided before anything is published.
   assert.ok(!/publishAppearanceSettled\(\{\s*ok: true[\s\S]{0,40}userCancelled/.test(source));
 });

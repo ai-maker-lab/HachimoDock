@@ -1,7 +1,4 @@
-/* [Input] Device capabilities/diagnostics and ESP image headers.
- * [Output] Chip-family selection and fail-closed v1/v3 OTA compatibility.
- * [Pos] Pure firmware policy, independent of UI and host OS.
- * [Sync] Update pc/.folder.md when changing this contract. */
+
 use serde_json::Value;
 
 pub(crate) const BOARD_MODEL_REQUIRED: &str = "firmware_board_selection_required";

@@ -1,9 +1,4 @@
-/**
- * [Input] Read shared Switch.jsx and global styles.
- * [Output] Static coverage for unified accessible switch state, callbacks, labels, and visual contract.
- * [Pos] test node in pc/src/shell.
- * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

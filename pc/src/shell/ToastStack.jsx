@@ -1,9 +1,4 @@
-/**
- * [Input] Children tree consuming useToast; toast push payloads.
- * [Output] App-level toast queue with ToastProvider/useToast hook and a bottom-anchored ToastStack rendering tone/title/message/action items with auto-dismiss; replaces App.jsx inline ToastStack and AppearanceGallery inline-style sync-notice.
- * [Pos] component node in pc/src/shell
- * [Sync] If this file changes, update `pc/src/.folder.md`; dismiss callbacks run once.
- */
+
 
 import React, {
   createContext,

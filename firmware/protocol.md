@@ -1142,8 +1142,9 @@ PC to board:
   | `hachi.scene_draw` | `hachiScene` | `widgetWasmScene` | `mirui-scene-v1` |
 
   All four Mirui imports require `widgetWasmRaster: "640x480-v1"` in addition to their individual capability.
-  `scene_draw(scene, 640, 480)` renders directly at native panel resolution.
-  Older viewport parameters are accepted with the same native raster. See the
+  `scene_draw(scene, 640, 480)` is the recommended native-resolution path; `scene_draw` also honors `320x240`,
+  `240x180`, and `160x120` with nearest-neighbor upscaling to `640x480` for frame-budgeted and legacy 3D modules
+  while HUD, text, and touch remain native `640x480`. See the
   [Mirui 3D ABI](../pc/skills/petui/references/mirui-3d.md) for layout, quotas,
   camera conventions and compatibility.
   Imports `hachi.clock_read`, `hachi.uv_read`, and `hachi.random_u32`
@@ -2280,7 +2281,6 @@ appElfSha256、协议版本和单调 uptimeUs。启动 nonce 不落盘，不是�
 网络输入不能设置、重置它，也不能凭该字段获得执行或外设权限。
 截图 begin 另带 bootId，旧收集器可以忽略；严格验收则要求截图与前后两次只读
 身份处于同一次启动及同一 ELF。源码/构建/截图一致性不替代长帧或语音/AEC 门禁。
-详见 `tests/FRAMEWORK_EVIDENCE.md`。
 
 # Renderer snapshot and lifetime diagnostics (unreleased r28)
 
@@ -2903,3 +2903,11 @@ On a physical USB connection, `ui/test-message` replies on `ui/test-message/stat
 ### CST3530 test diagnostics
 
 Touch diagnostics add `probe0x58` and `probe0x1a` address-probe results. `controller` reports `CST3530` only after a valid 32-bit information response. Chip/project IDs, raw coordinates and existing polling-error/contact counters remain available. A missing CST328 no longer suppresses a post-display-wake CST3530 probe on NV3049. No new touch identity changes the selected display.
+
+### Custom USB voice shortcut chords (`nativeUsbHidChords`)
+
+Devices advertising `nativeUsbHidChords: "hid-usage-v1"` alongside `nativeUsbHid: "p4-hid-keyboard-v1"` extend `voice_key_forward` bindings beyond the legacy three presets (`win-ctrl`, `win-h`, `mac-ctrl-alt-d`) to accept lowercase `hid-0[1-9a-f]-[0-9a-f]{2}` chords (modifier bitmask `1..15`, standard HID keyboard usage `0x04..0x52` or `0x65`), shared across both native USB HID and the USB-UART hotkey fallback. Dangerous OS chords (`hid-05-4c` Ctrl+Alt+Del, `hid-0c-29` Cmd+Option+Esc, `hid-04-3d` Alt+F4, `hid-08-14` Cmd+Q) are rejected on configuration and dispatch.
+
+### Bubble background opacity (`bubbleOpacity`)
+
+Devices advertising `bubbleOpacity: "p4-bubble-opacity-v1"` (and current integer value `bubbleOpacityValue` in USB hello and trusted Wi-Fi capabilities) accept `ui/bubble-opacity` over USB (`{"opacity": 40..100}`) and paired Wi-Fi panel opcode 14 (`PET_LAN_PANEL_BUBBLE_OPACITY`, `{"opacity": 40..100}` or `{}` to read). The value persists as 1 byte in NVS (`pet_ui/bub_op`, default `100`). At `100`, rendering uses the unchanged opaque fast path; below `100`, home bubbles, session cards, and realtime subtitle interiors blend over the live pet frame while keeping borders, left accent bars, and text 100% opaque.

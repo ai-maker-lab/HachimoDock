@@ -20,6 +20,7 @@ pub(crate) fn speech_parts(title:&str,text:&str)->Vec<String>{
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 pub struct Narration {
     epoch:u64,
     article:String,
@@ -57,6 +58,7 @@ impl Narration {
         self.waiting=true;
         Some(crate::component_audio::Source::SpeechQueue{key:id.into(),items})
     }
+    #[allow(dead_code)]
     pub fn next(&mut self,epoch:u64,result:&Value,phase:&str)->Option<String>{
         if result["enabled"]!=true||result["permissions"]["autoRead"]!=true{
             self.stop();return None;

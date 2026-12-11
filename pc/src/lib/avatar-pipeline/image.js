@@ -1,9 +1,4 @@
-/**
- * [Input] user-uploaded image File / Blob.
- * [Output] base64 dataURL + mime utilities consumed by thinking-model + per-provider task submission.
- * [Pos] lib node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update this header and provider modules that depend on these helpers.
- */
+
 
 const MIME_BY_EXT = {
   ".png": "image/png",

@@ -12,7 +12,12 @@
 #include "pet_p4_wifi_data.h"
 #include "pet_p4_mqtt_feed.h"
 
-static pet_settings_view_t page;
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#elif !defined(EXT_RAM_BSS_ATTR)
+#define EXT_RAM_BSS_ATTR
+#endif
+static EXT_RAM_BSS_ATTR pet_settings_view_t page;
 static char return_page[PET_P4_PAGE_MAX];
 static char password[PET_PRIVATE_TOKEN_MAX + 1];
 static pet_private_feed_t selected_feed;

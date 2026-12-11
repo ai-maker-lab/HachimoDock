@@ -1,9 +1,4 @@
-/**
- * [Input] avatar pipeline generation-speed defaults.
- * [Output] Node regression coverage for fast low-resolution 5-second provider config resolution.
- * [Pos] test node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";

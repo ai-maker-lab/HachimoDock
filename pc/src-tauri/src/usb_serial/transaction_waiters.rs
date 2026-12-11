@@ -1,10 +1,4 @@
-/*
- * [Input] Device ACK/response topics and their request-correlated JSON payloads.
- * [Output] One-shot waiter matching for appearance, widget, firmware ACK/status,
- *          and device requests.
- * [Pos] Shared transaction-response routing boundary beneath usb_serial.rs.
- * [Sync] If this file changes, update `pc/.folder.md`.
- */
+
 
 use serde_json::Value;
 use std::sync::{mpsc, Arc, Mutex};

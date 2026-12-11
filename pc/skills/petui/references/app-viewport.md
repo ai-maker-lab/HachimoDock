@@ -64,21 +64,3 @@
 以及 C/Python/Rust 共同执行的拒绝用例。这里只新增有界布局原语，不代表已实现
 动态列表数据绑定、表单编辑、惯性滚动或任意手机应用。真机触控、显示及性能仍需
 独立验收；结构与模拟测试不得当作语音/AEC 或真机验收证明。
-
-## 本地浏览器集成回归
-
-`tests/manual/framework-ui.html` 使用共享表单、导航和视口契约派生的合成数据，
-加载真实 `AppSurface` / `ComponentAppPreview`，不连接客户端服务或读取用户存档。
-可在 `pc` 目录启动仅绑定 `127.0.0.1:4198` 的 Vite，再从仓库根目录执行：
-
-```sh
-node pc/scripts/test-framework-ui-offline.mjs /absolute/evidence/directory run
-```
-
-已安装的 Chromium 可通过 `PET_TEST_BROWSER` 指定；脚本只接受本机回环页面，
-拦截外部 HTTP/WebSocket，记录绘制裁切像素、真实指针事件、表单和导航结果以及
-合成页面截图。不依赖 Tauri IPC，不录音、播放或访问模型。
-
-预览模型还保留瞬时点击代号：同一 React 帧内先滚动/换页再回到原位，也必须取消
-原点击；仅时钟推进或无贴图组件的空资源默认值不得误取消点击。代号不属于组件
-变量、协议能力或存档，不改变已有数据格式。此项浏览器验收仍不能替代设备验收。

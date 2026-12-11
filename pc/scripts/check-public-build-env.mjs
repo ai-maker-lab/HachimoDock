@@ -1,8 +1,4 @@
-/**
- * [Input] Build environment, Vite dotenv inputs and configured resource trees.
- * [Output] Redacted public input gate; final artifact content scanning is separate.
- * [Pos] Public source build boundary. See ../.folder.md.
- */
+
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';

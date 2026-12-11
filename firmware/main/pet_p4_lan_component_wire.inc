@@ -52,11 +52,13 @@ static void bundle_wire_session_kind(int fd, mbedtls_gcm_context *gcm, uint8_t *
         mbedtls_gcm_auth_decrypt(gcm, size, nonce, sizeof(nonce), length, sizeof(length),
           cipher + size, LAN_TAG_SIZE, cipher, plain) ||
         !bundle_wire_trusted(request_generation)) break;
+    lan_touch_client_seen(request_generation);
     const bool terminal = plain[0] == 3;
     job.record = plain;
     job.size = size;
     const int64_t work = esp_timer_get_time() + (terminal ? LAN_COMPONENT_WORK_US : LAN_BUNDLE_IDLE_US);
     const uint8_t result = bundle_wire_status(bundle_wire_run(fd, &job, work < end ? work : end), &job);
+    lan_touch_client_seen(request_generation);
     // Wipe only the current immutable record after the serialized worker returns.
     mbedtls_platform_zeroize(plain, size);
     nonce[0] = 3;

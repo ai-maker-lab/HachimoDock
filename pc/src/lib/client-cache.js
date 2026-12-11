@@ -1,9 +1,4 @@
-/**
- * [Input] Async client-side loader functions with optional force-refresh requests.
- * [Output] Small TTL cache primitive that reuses recent reads, exposes fresh cached values synchronously, and coalesces concurrent loads.
- * [Pos] lib node in pc/src/lib
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 export function createAsyncCache({ ttlMs = 30_000, now = () => Date.now() } = {}) {
   let cachedValue;

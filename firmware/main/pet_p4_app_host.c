@@ -220,6 +220,16 @@ static bool request(const char *id,uint32_t rev,uint8_t page,const char *action,
   if(visible&&!pet_resources_device_view_current(&resource_view)){
     clear_view();shown=false;portEXIT_CRITICAL(&mux);return false;
   }
+#if PET_P4_SYSTEM_WIFI
+  const uint32_t prev_applied = applied;
+  const uint64_t prev_last_reply = last_reply, prev_last_poll = last_poll, prev_last_action = last_action;
+  const bool prev_shown = shown, prev_ui_pending = ui_pending;
+  char prev_v1[sizeof(values[1])], prev_v6[sizeof(values[6])];
+  if (route && command) {
+    memcpy(prev_v1, values[1], sizeof(prev_v1));
+    memcpy(prev_v6, values[6], sizeof(prev_v6));
+  }
+#endif
   if(!visible)clear_view();
   if(command)last_action=now;
   shown=visible;last_poll=now;seq=++sequence;
@@ -233,21 +243,45 @@ static bool request(const char *id,uint32_t rev,uint8_t page,const char *action,
   memcpy(contract_copy,active_contract,sizeof(contract_copy));
 #endif
   portEXIT_CRITICAL(&mux);
-  cJSON *root=cJSON_CreateObject();if(!root)return false;
-  cJSON_AddStringToObject(root,"topic","app/event");cJSON *p=cJSON_AddObjectToObject(root,"payload");
-  if(p){cJSON_AddStringToObject(p,"boardDeviceId",board);cJSON_AddStringToObject(p,"componentId",id);cJSON_AddStringToObject(p,"instance",token);cJSON_AddNumberToObject(p,"sequence",seq);
+  cJSON *root=cJSON_CreateObject();
+  cJSON *p=root?cJSON_AddObjectToObject(root,"payload"):NULL;
+  bool payload_ok=root&&p;
+  if(payload_ok){
+    cJSON_AddStringToObject(root,"topic","app/event");
+    cJSON_AddStringToObject(p,"boardDeviceId",board);cJSON_AddStringToObject(p,"componentId",id);cJSON_AddStringToObject(p,"instance",token);cJSON_AddNumberToObject(p,"sequence",seq);
     cJSON_AddStringToObject(p,"action",action);cJSON_AddNumberToObject(p,"page",page);cJSON_AddBoolToObject(p,"visible",visible);
     if(command&&context[0])cJSON_AddStringToObject(p,"context",context);
     if(confirmed_context)cJSON_AddBoolToObject(p,"confirmed",true);
 #if PET_SERVICE_BRIDGE_ENABLED
     if(contract_copy[0])cJSON_AddStringToObject(p,"contract",contract_copy);
-    if(data){cJSON *copy=cJSON_Duplicate(data,true);if(!copy){cJSON_Delete(root);return false;}cJSON_AddItemToObject(p,"data",copy);}
+    if(data){cJSON *copy=cJSON_Duplicate(data,true);if(!copy)payload_ok=false;else cJSON_AddItemToObject(p,"data",copy);}
 #endif
   }
 #if PET_P4_SYSTEM_WIFI
-  if(route){bool queued=p&&pet_p4_lan_app_event(route,p);cJSON_Delete(root);return queued;}
+  if(route){
+    bool queued=payload_ok&&pet_p4_lan_app_event(route,p);
+    cJSON_Delete(root);
+    if(!queued){
+      portENTER_CRITICAL(&mux);
+      if(lan_route==route&&sequence==seq&&!strcmp(instance,token)){
+        last_poll=prev_last_poll;
+        if(command){
+          ui_pending=prev_ui_pending;applied=prev_applied;last_reply=prev_last_reply;last_action=prev_last_action;
+          memcpy(values[1],prev_v1,sizeof(values[1]));memcpy(values[6],prev_v6,sizeof(values[6]));
+#if PET_VARIABLE_OWNERS_ENABLED
+          if(!prev_ui_pending)variable_epoch++;
 #endif
-  char *line=p?cJSON_PrintUnformatted(root):NULL;if(line)send(line,ctx);bool ok=line!=NULL;cJSON_free(line);cJSON_Delete(root);return ok;
+        }else if(prev_shown!=visible){
+          shown=prev_shown;
+        }
+      }
+      portEXIT_CRITICAL(&mux);
+    }
+    return queued;
+  }
+#endif
+  if(!payload_ok){cJSON_Delete(root);return false;}
+  char *line=cJSON_PrintUnformatted(root);if(line)send(line,ctx);bool ok=line!=NULL;cJSON_free(line);cJSON_Delete(root);return ok;
 }
 void pet_app_host_tick(const char *id,uint32_t rev,uint8_t page,bool visible,uint64_t now){
   char previous[48];uint32_t expected_incarnation=0;

@@ -115,6 +115,26 @@ impl EventTarget {
 
     pub(super) fn av_peer(&self) -> Option<Peer> { self.wifi.as_ref().map(|s|s.peer.clone()) }
 
+    #[cfg(test)]
+    pub(crate) fn wifi_for_test(board: &str, boot: &str) -> Self {
+        Self {
+            route: Route::Wifi {
+                board: board.into(),
+                boot: boot.into(),
+            },
+            bridge: false,
+            wifi: Some(Session {
+                peer: Peer {
+                    address: "127.0.0.1:29461".parse().unwrap(),
+                    key: zeroize::Zeroizing::new([1; 16]),
+                },
+                pairing: pairing_revision(),
+                client: [0; 16],
+                token: 1,
+            }),
+        }
+    }
+
     pub fn board(&self) -> &str {
         match &self.route {
             Route::Usb { board, .. } | Route::Wifi { board, .. } => board,
@@ -305,7 +325,7 @@ pub(crate) fn start(usb: UsbSerialManager) {
                     client = *uuid::Uuid::new_v4().as_bytes();
                     last_pairing = pairing;
                 }
-                let Some(target) = Target::current(&usb) else {
+                let Some(target) = Target::current_for_events(&usb) else {
                     wait_for_activity(observed, Duration::from_secs(2));
                     continue;
                 };

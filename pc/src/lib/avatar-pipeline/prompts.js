@@ -1,10 +1,5 @@
 import {SUBJECT_MOTION_POLICY_EN} from './motion-semantics.js';
-/**
- * [Input] thinking-model JSON response and FAMILIES from this folder.
- * [Output] normalized prompt manifest plus subject-adaptive first/last-frame motion grammar used by video task submission.
- * [Pos] lib node in pc/src/lib/avatar-pipeline
- * [Sync] If this file changes, update this header.
- */
+
 
 import { FAMILIES } from "./families.js";
 import { parseStrictModelJson } from './model-json.js';

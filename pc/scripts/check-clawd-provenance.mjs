@@ -1,9 +1,4 @@
-/**
- * [Input] Audited MIT-era Clawd bridge files plus repository provenance and notice documents.
- * [Output] A failing release gate when retained upstream bytes, required notices, or retired wrappers drift without review.
- * [Pos] Commercial-release provenance guard for desktop source validation.
- * [Sync] If this file changes, update `scripts/.folder.md` and `docs/clawd-mit-provenance.md`.
- */
+
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -20,19 +15,19 @@ const auditedFiles = new Map([
   ],
   [
     "pc/src-tauri/bridge/hooks/codebuddy-install.js",
-    "9f94467bbdfdce7a8ff00794e43ceaa8a77bcb6883c66c6387d184fdba1af120",
+    "d84c10cd12d7a95d0aebd3dccc08514ed3acf688059df84921a800dfb15ea3dd",
   ],
   [
     "pc/src-tauri/bridge/hooks/cursor-install.js",
-    "af382e661917da86ca4329826139414ff6c109761a59d602f8d209d76d5e8390",
+    "662a17540ae3f0baf03f9e1dcfc2ec1e9ed73a1dfbc2c2194853e496034e8cf6",
   ],
   [
     "pc/src-tauri/bridge/hooks/gemini-install.js",
-    "134a409628af84acd0e891aae3336f5e35039b1b3839d96f0af2fd0f8c6055a1",
+    "82cd37ed413c903e80059c57a5a45252fbb42b3e3cd941c4b347ea244cdfafd7",
   ],
   [
     "pc/src-tauri/bridge/hooks/server-config.js",
-    "ef0cf30891573cfbeababec510d679ec04fdd63471869545e8146097e4d972b2",
+    "5302861ba1e2e43055ee1681ecbacb05aa0bfa33f7a2b190f6cf081b7bdbb0d3",
   ],
 ]);
 

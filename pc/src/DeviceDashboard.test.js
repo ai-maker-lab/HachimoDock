@@ -1,16 +1,4 @@
-/**
- * [Input] DeviceDashboard.jsx orchestrator, pure P4 Session service, and dashboard subcomponent sources.
- * [Output] Static Node coverage for dashboard layout/configuration, Agent-isolated
- * strict active-only P4 conversation sizing with 60-second terminal retention,
- * two-page joystick routing, cursor lifecycle delivery, serialized USB follow switching, Codex-visible and
- * MiMoCode current-caret voice delivery, client-authoritative ACK-gated board
- * configuration, ID-deeplink-confirmed macOS Session recovery, and stale bridge/USB
- * guards, accurate client-or-CLI discovery copy, SW1-confirm/SW3-back and joystick-up/down defaults and migration,
- * default-enabled first-run voice input with explicit opt-out persistence,
- * immediate saved-ASR voice rearming, and exact-board appearance recovery.
- * [Pos] test node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -464,7 +452,7 @@ test("voice enablement binds a real hardware PTT action and applies it immediate
   assert.match(source, /export function applyVoiceEnabledForRuntime/);
   assert.match(source, /next\.buttonActions\[selectedRow\.id\]|\? "voice_ptt"/);
   assert.match(source, /P4_DEFAULT_VOICE_TRIGGER = "sw1\.hold"/);
-  assert.match(source, /resolveButtonConfigForRuntime\(buttonConfigForDevice\(requestedConfig,[\s\S]*?usb\.capabilities\?\.nativeUsbHid === "p4-hid-keyboard-v1",\s*usb\.capabilities\?\.bluetoothShortcutKeys === "hid-usage-v1"\), usb\.runtime\)/);
+  assert.match(source, /resolveButtonConfigForRuntime\(buttonConfigForDevice\(requestedConfig,[\s\S]*?usb\.capabilities\?\.nativeUsbHid === "p4-hid-keyboard-v1",\s*usb\.capabilities\?\.bluetoothShortcutKeys === "hid-usage-v1"\s*\|\|\s*usb\.capabilities\?\.nativeUsbHidChords === "hid-usage-v1"\), usb\.runtime\)/);
   assert.match(source, /const requestedRuntimeVoiceEnabled = requested\.voiceEnabled/);
   assert.match(source, /const updateVoiceEnabled = useCallback/);
   assert.match(source, /await applyVoiceConfigOverUsb\(next\)/);
@@ -483,9 +471,9 @@ test("board voice action injection status is surfaced in the voice panel", () =>
   assert.match(source, /postMockButtonInject/);
   assert.match(source, /\/mock-button-inject/);
   assert.match(source, /invoke\("local_bridge_request", \{ route: "\/mock-button-inject", body: payload \}\)/);
-  assert.match(source, /listen\("usb-message"/);
-  assert.match(source, /listen\("usb-input-action-result"/);
-  assert.match(source, /listen\("voice-transcript"/);
+  assert.match(source, /subscribe\("usb-message"/);
+  assert.match(source, /subscribe\("usb-input-action-result"/);
+  assert.match(source, /subscribe\("voice-transcript"/);
   assert.match(source, /deviceVoiceFlow/);
   assert.match(source, /utteranceId/);
   assert.match(source, /revision/);
@@ -1080,7 +1068,10 @@ test("dashboard freezes the P4 target board when diagnostics or firmware modal o
   assert.match(diagnosticsModal[0], /wifiTarget=\{diagnosticsWifiTarget\}/);
   assert.match(firmwareModal[0], /expectedBoardDeviceId=\{firmwareTargetBoardDeviceId\}/);
   assert.match(diagnosticsModal[0], /expectedBoardDeviceId=\{diagnosticsTargetBoardDeviceId\}/);
-  assert.match(diagnosticsModal[0], /usb\.boardDeviceId === diagnosticsTargetBoardDeviceId\s*\? usb\.capabilities : null/);
+  assert.match(
+    diagnosticsModal[0],
+    /usb\.connected && usb\.runtime === P4_RUNTIME_ID[\s\S]*usb\.boardDeviceId === diagnosticsTargetBoardDeviceId[\s\S]*\? usb\.capabilities[\s\S]*: \(diagnosticsWifiTarget\?\.componentTarget\?\.capabilities \|\| null\)/,
+  );
 });
 
 test("dashboard deletes the old runtime/Bridge card and inline panels", () => {
@@ -1163,4 +1154,57 @@ test("actual dashboard lexical bindings have no eager render-time TDZ references
     }
   }});
   assert.equal(checked,true,"actual DeviceDashboard component must be inspected");
+});
+
+test("Wi-Fi voice disable stops the armed microphone bridge and Wi-Fi P4 keeps session lease resets", () => {
+  const dashboard = readSource("DeviceDashboard.jsx");
+  const wifiApply = dashboard.slice(
+    dashboard.indexOf("const applyButtonConfigOverWifi = useCallback"),
+    dashboard.indexOf("const applyVoiceConfigOverUsb = useCallback"),
+  );
+
+  assert.match(wifiApply, /if \(!requested\.voiceEnabled && voiceState\.audioBridgeEnabled\) \{[\s\S]*sendAudioBridgeSignal\(\{\s*wifiTarget: wifi,[\s\S]*action: "stop"/);
+  assert.match(wifiApply, /voiceDispatch\(\{ type: "set_audio_bridge_state", enabled: false, ok: true, message: "设备麦克风监听已停止" \}\)/);
+  assert.match(wifiApply, /\}, \[sendAudioBridgeSignal, voiceState\.audioBridgeEnabled, wifi, wifiInputScope\]\);/);
+  assert.match(dashboard, /useP4SessionSync\(\{[\s\S]*?enabled: isP4Runtime \|\| Boolean\(!usb\.connected && wifi\?\.boardDeviceId\),/);
+});
+
+test("pure Wi-Fi dashboard computes buttonPanelRuntime before usageHelp and hasKnownRuntime without triggering USB hydration", () => {
+  const dashboard = readSource("DeviceDashboard.jsx");
+  const panelRuntimeIndex = dashboard.indexOf("const buttonPanelRuntime = !usb.connected && wifi ? P4_RUNTIME_ID : usb.runtime;");
+  const hasKnownIndex = dashboard.indexOf("const hasKnownRuntime = buttonControlRowsForRuntime(buttonPanelRuntime).length > 0;");
+  const usageHelpIndex = dashboard.indexOf("const usageHelp = useMemo(() => buildUsageHelp(buttonControlRowsForRuntime(buttonPanelRuntime)");
+  assert.ok(panelRuntimeIndex >= 0, "expected buttonPanelRuntime declaration");
+  assert.ok(hasKnownIndex > panelRuntimeIndex, "hasKnownRuntime must follow buttonPanelRuntime");
+  assert.ok(usageHelpIndex > panelRuntimeIndex, "usageHelp must follow buttonPanelRuntime");
+  assert.match(
+    dashboard,
+    /const usageHelp = useMemo\(\(\) => buildUsageHelp\(buttonControlRowsForRuntime\(buttonPanelRuntime\), voiceConfig\.buttonActions, voiceConfig\.enabled, voiceConfigDirty\), \[buttonPanelRuntime, voiceConfig, voiceConfigDirty\]\);/,
+  );
+  assert.match(dashboard, /<PageShell\s+title="桌宠伙伴"\s+help=\{hasKnownRuntime \? \(\) => setGuideOpen\(true\) : undefined\}/);
+  // USB-only button hydration must remain gated on usb.connected.
+  assert.match(dashboard, /const refreshButtonConfigFromBoard = useCallback\(async \(\) => \{\s*if \(!usb\.connected \|\| !hasKnownRuntime \|\| !buttonConfigTargetBoardDeviceId\) return null;/);
+  assert.match(dashboard, /useEffect\(\(\) => \{\s*if \(!usb\.connected \|\| !hasKnownRuntime \|\| !buttonConfigTargetBoardDeviceId\) \{/);
+});
+
+test("rearmDeviceVoice depends on memoized minimal wifiVoiceTarget instead of unstable wifi poll object", async () => {
+  const dashboard = readSource("DeviceDashboard.jsx");
+  const { wifiDeviceControlReady } = await import("./lib/wifi-device-control.js");
+  assert.match(
+    dashboard,
+    /const wifiVoiceTarget = useMemo\(\(\) => \(\s*voiceOnWifi && wifi\?\.wifiConnected && wifi\.controlTrusted && wifi\.panelControl && wifi\.boardDeviceId && wifi\.bootId[\s\S]*?\[voiceOnWifi, wifi\?\.boardDeviceId, wifi\?\.bootId, wifi\?\.wifiConnected, wifi\?\.controlTrusted, wifi\?\.panelControl\]\);/,
+  );
+  const rearmMatch = dashboard.match(/useEffect\(\(\) => \{[\s\S]*?const rearmDeviceVoice = async \(\) => \{[\s\S]*?\n  \}, \[([\s\S]*?)\]\);/);
+  assert.ok(rearmMatch, "expected rearmDeviceVoice effect");
+  assert.match(rearmMatch[0], /const wifiTarget = voiceOnWifi \? wifiVoiceTarget : null;/);
+  const deps = rearmMatch[1].split(",").map((item) => item.trim()).filter(Boolean);
+  assert.ok(deps.includes("wifiVoiceTarget"), "rearmDeviceVoice should depend on wifiVoiceTarget");
+  assert.equal(deps.includes("wifi"), false, "rearmDeviceVoice must not depend on whole unstable wifi object");
+  assert.equal(wifiDeviceControlReady({
+    boardDeviceId: "p4-0123456789ab",
+    bootId: "0123456789abcdef",
+    wifiConnected: true,
+    controlTrusted: true,
+    panelControl: true,
+  }), true);
 });

@@ -1,9 +1,4 @@
-/**
- * [Input] Read ChannelMatrixCard.jsx source.
- * [Output] Static Node coverage: default export, visible unavailable-client/CLI Agent rows, removed redundant session controls, followed row state, per-agent appearance saving, picker-open appearance refresh, USB-only followed-agent gating/sync, inline USB sync progress, AgentAppearancePickerModal subcomponent and compact picker modal CSS.
- * [Pos] test node in pc/src/dashboard
- * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -20,6 +15,12 @@ function extractCssRule(css, selector) {
   const match = css.match(new RegExp(`${escaped}\\s*\\{([\\s\\S]*?)\\n\\}`));
   return match ? match[1] : "";
 }
+
+test("ChannelMatrixCard uses a single unified minimalist icon for all agent rows", () => {
+  assert.doesNotMatch(source, /AGENT_ICONS/);
+  assert.doesNotMatch(source, /\b(Braces|Ghost|Terminal|Zap)\b/);
+  assert.match(source, /<span className="channel-row__icon"><Code size=\{16\} \/><\/span>/);
+});
 
 test("ChannelMatrixCard has a default export", () => {
   assert.match(source, /export default function ChannelMatrixCard\s*\(/);
@@ -217,9 +218,17 @@ test("Switching an appearance reports its outcome with the new name and a retry 
   assert.match(source, /已有形象切换正在处理/);
   // An explicit cancellation keeps its own wording.
   assert.match(source, /title: "形象传输已中断", message: "已停止本次操作。"/);
-  // Results confirmed from another view (gallery, other tab) surface here exactly once.
+  // Results confirmed from another view (gallery, other tab) surface here exactly once,
+  // and clear provider state so returning to Home never replays the toast.
   assert.match(source, /if \(!appearanceSettled\?\.seq \|\| consumedSettledRef\.current === appearanceSettled\.seq\) return;/);
   assert.match(source, /consumedSettledRef\.current = appearanceSettled\.seq;/);
+  assert.match(source, /acknowledgeAppearanceSettled\?\.\(appearanceSettled\.seq\)/);
   assert.match(source, /shouldToastSettledAppearance\(appearanceSettled\)/);
-  assert.match(source, /useEffect\(\(\) => \{[\s\S]*?appearanceSettled[\s\S]*?\}, \[appearanceSettled, push\]\);/);
+  assert.match(source, /useEffect\(\(\) => \{[\s\S]*?appearanceSettled[\s\S]*?\}, \[acknowledgeAppearanceSettled, appearanceSettled, push\]\);/);
+});
+
+test("Agent follow list uses one clean unified icon across all agents", () => {
+  assert.match(source, /<span className="channel-row__icon"><Code size=\{16\} \/><\/span>/);
+  assert.doesNotMatch(source, /const AGENT_ICONS\s*=/);
+  assert.doesNotMatch(source, /\b(Braces|Ghost|Terminal|Zap)\b/);
 });

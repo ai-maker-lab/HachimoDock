@@ -1,9 +1,4 @@
-/**
- * [Input] ApiSettings page, App routing, feature pages, and shared stylesheet source.
- * [Output] Editable LLM model/default regression coverage plus centralized API-key ownership, speech key guide, saved-ASR broadcasts, routing and responsive layout.
- * [Pos] test node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -215,4 +210,14 @@ test("web search setup links follow the selected source and fallback", () => {
   assert.deepEqual(searchGuideProviders("custom", "https://ark.cn-beijing.volces.com/api/v3", "auto"), ["doubao"]);
   assert.deepEqual(searchGuideProviders("custom", "https://other.example/v1", "auto"), []);
   assert.deepEqual(searchGuideProviders("custom", "https://other.example/v1", "autoWithDeepSeek"), ["deepseek"]);
+});
+
+test("video model selector revalidates in the background without clearing or refetching while hidden", () => {
+  const selector = readSource("VideoGenerationSettings.jsx");
+  assert.doesNotMatch(selector, /window\.addEventListener\("focus", onRefresh\)/);
+  assert.match(selector, /window\.addEventListener\("focus", onFocus\)/);
+  assert.match(selector, /if \(document\.visibilityState !== "visible"\) return;/);
+  assert.match(selector, /if \(!rowRef\.current\?\.getClientRects\(\)\.length\) return;/);
+  assert.match(selector, /setState\(background \? \{ \.\.\.previous, refreshing: true \} : \{ models: \[\], loading: true, error: "" \}\);/);
+  assert.match(selector, /className="video-model-row" ref=\{rowRef\}/);
 });

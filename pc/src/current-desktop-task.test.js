@@ -153,7 +153,7 @@ test("WorkBuddy snapshots share the safe task protocol but keep native adapters 
   assert.match(macSnapshot, /!state.current_task \|\| state.task_identity.is_none\(\)/);
   assert.match(macSnapshot, /"agent":state.agent.label\(\)/);
   const writer = mac.split("fn replace_composer_text(")[1].split("pub(super) fn begin_voice")[0];
-  assert.match(writer, /matches!\(target.agent, MacosAgent::WorkBuddy \| MacosAgent::DoubaoWork \| MacosAgent::Trae\)/);
+  assert.match(writer, /matches!\(target.agent, MacosAgent::WorkBuddy \| MacosAgent::DoubaoWork \| MacosAgent::QianwenWork \| MacosAgent::Trae \| MacosAgent::Qoder\)/);
   assert.match(writer, /select_workbuddy_draft/);
   assert.match(writer, /snapshot.restore\(\)/);
 });
@@ -233,6 +233,7 @@ test("Windows voice may refresh its exact unanchored editor but cannot adopt a d
   assert.match(recovery, /Get-BoundComposerRoot \$state \(-not \$sameEditorOnly\)/);
   assert.match(recovery, /if \(\$sameEditorOnly -and \$runtimeId -cne \$state\.ComposerRuntimeId\) \{\s+throw [^\n]+[\s\S]*\$state\.Composer = \$candidate\.Element/);
   const ownership = source.split("function Assert-NativeVoiceOwnedDraft(")[1].split("function Append-ComposerVoiceText(")[0];
-  assert.match(ownership, /Get-ElementRuntimeId \$focused\) -cne \$state\.ComposerRuntimeId/);
+  assert.match(ownership, /-not \(Test-ComposerSameOrDescendant \$state\.Composer \$focused\)/);
+  assert.match(ownership, /-not \(Test-ComposerElementOwner \$state\.Root \$focused\)/);
   assert.match(ownership, /Get-NativeVoiceValueHash \$actual\) -cne \$state\.NativeVoiceOwnedHash/);
 });

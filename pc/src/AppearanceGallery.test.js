@@ -1,13 +1,4 @@
-/**
- * [Input] Appearance gallery source and shared stylesheet.
- * [Output] Static Node test coverage for gallery-only creation/import/detail management,
- *          the source chooser behind 新建自定义形象, direct uploaded-video appearances,
- *          filled card preview media, full Codex import previews, unobstructed gallery cards,
- *          first-visit onboarding, and removal of desktop-pet assignment
- *          controls from the gallery, plus device-aware custom-appearance deletion.
- * [Pos] test node in pc/src
- * [Sync] If this file changes, update `pc/src/.folder.md`.
- */
+
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -144,6 +135,17 @@ test("custom appearance cards offer device-only or PC-and-device deletion", () =
   assert.match(gallery, /!isBuiltin && \([\s\S]*aria-label=\{`删除形象 \$\{row\.name\}`\}/);
   assert.match(css, /\.appearance-card-actions\s*\{/);
   assert.match(css, /\.appearance-delete-confirm\s*\{/);
+});
+
+test("active appearance deletion allows USB or trusted Wi-Fi in both handler and modal", () => {
+  const gallery = readSource("AppearanceGallery.jsx");
+
+  assert.match(gallery, /const canResetActiveDevice = deviceConnected \|\| Boolean\(wifi\?\.appearanceCapacity && wifi\?\.controlTrusted\);\s*\n\s*const confirmAppearanceDelete/);
+  assert.match(gallery, /canResetActiveDevice,\s*deletePending,\s*deleteTarget,\s*push,\s*refreshAppearances,\s*\]\);/);
+  assert.match(gallery, /<AppearanceDeleteModal[\s\S]*?canResetActiveDevice=\{canResetActiveDevice\}/);
+  assert.match(gallery, /const deviceActionDisabled = pending \|\| !activeOnDevice \|\| !canResetActiveDevice;/);
+  assert.match(gallery, /请先通过 USB 或已信任的 Wi-Fi 连接当前设备/);
+  assert.doesNotMatch(gallery, /请先通过 USB 连接当前设备/);
 });
 
 test("community import starts with the source website before showing two methods", () => {

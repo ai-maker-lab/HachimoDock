@@ -276,9 +276,102 @@ def vault_private_vars(runtime):
     return names
 
 
+WASM_CONFIG_ENGINE = "p4-wasm-config-v1"
+WASM_CONFIG_PATH = "pc/wasm-config.json"
+
+
+def validate_wasm_config(cfg, runtime, has_wasm=None):
+    if cfg is None:
+        return
+    if has_wasm is False or (has_wasm is None and "hachiWasm" not in runtime):
+        raise ValueError("pc/wasm-config.json 仅适用于 WASM 组件")
+    if runtime.get("hachiCredentials") != VAULT_PROFILE:
+        raise ValueError('pc/wasm-config.json 需要同时在 runtime/widget.json 声明 hachiCredentials="component-vault-v1"')
+    if not isinstance(cfg, dict):
+        raise ValueError("pc/wasm-config.json 必须是 JSON 对象")
+    if cfg.get("engine") != WASM_CONFIG_ENGINE:
+        raise ValueError("pc/wasm-config.json 的 engine 必须为 p4-wasm-config-v1")
+    def _text(v, limit):
+        return (isinstance(v, str) and bool(v.strip()) and len(v.encode("utf-8")) <= limit
+                and not any((ord(c) < 32 and c not in "\n\r\t") or 127 <= ord(c) <= 159 for c in v))
+    if "title" in cfg and not _text(cfg["title"], 80):
+        raise ValueError("wasmConfig.title 须为不超过 80 字节的非空文本")
+    if "note" in cfg and not _text(cfg["note"], 300):
+        raise ValueError("wasmConfig.note 须为不超过 300 字节的非空文本")
+    fields = cfg.get("fields")
+    if not isinstance(fields, list) or not 1 <= len(fields) <= 8:
+        raise ValueError("wasmConfig.fields 须包含 1–8 个配置项")
+    seen_ids, seen_slots = set(), set()
+    for idx, f in enumerate(fields):
+        if not isinstance(f, dict):
+            raise ValueError(f"wasmConfig.fields[{idx}] 必须是对象")
+        fid = f.get("id")
+        if not isinstance(fid, str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", fid):
+            raise ValueError(f"wasmConfig.fields[{idx}].id 格式无效")
+        if fid in seen_ids:
+            raise ValueError(f"wasmConfig.fields 存在重复 id: {fid}")
+        seen_ids.add(fid)
+        slot = f.get("slot")
+        if type(slot) is not int or not 0 <= slot < 8:
+            raise ValueError(f"wasmConfig.fields[{idx}].slot 须为 0–7 的整数")
+        if slot in seen_slots:
+            raise ValueError(f"wasmConfig.fields 存在重复 slot: {slot}")
+        seen_slots.add(slot)
+        if not _text(f.get("label"), 80):
+            raise ValueError(f"wasmConfig.fields[{idx}].label 无效")
+        kind = f.get("type")
+        if kind == "text":
+            if "maxBytes" in f and (type(f["maxBytes"]) is not int or not 1 <= f["maxBytes"] <= 512):
+                raise ValueError(f"wasmConfig.fields[{idx}].maxBytes 须在 1–512 之间")
+            if "placeholder" in f and not _text(f["placeholder"], 160):
+                raise ValueError(f"wasmConfig.fields[{idx}].placeholder 越界")
+        elif kind in ("select", "multi_select"):
+            opts = f.get("options")
+            if not isinstance(opts, list) or not 1 <= len(opts) <= 64:
+                raise ValueError(f"wasmConfig.fields[{idx}].options 须包含 1–64 个选项")
+            seen_vals = set()
+            for oi, o in enumerate(opts):
+                if not isinstance(o, dict):
+                    raise ValueError(f"wasmConfig.fields[{idx}].options[{oi}] 必须是对象")
+                val = o.get("value")
+                if not isinstance(val, str) or not val or len(val.encode("utf-8")) > 64 or "," in val or any(ord(c) < 32 or ord(c) == 127 for c in val):
+                    raise ValueError(f"wasmConfig.fields[{idx}].options[{oi}].value 无效")
+                if val in seen_vals:
+                    raise ValueError(f"wasmConfig.fields[{idx}] 存在重复选项值: {val}")
+                seen_vals.add(val)
+                if not _text(o.get("label"), 80):
+                    raise ValueError(f"wasmConfig.fields[{idx}].options[{oi}].label 无效")
+            if kind == "multi_select":
+                min_s = f.get("minSelect", 0)
+                max_s = f.get("maxSelect", len(opts))
+                if type(min_s) is not int or type(max_s) is not int or min_s < 0 or min_s > max_s or max_s > len(opts):
+                    raise ValueError(f"wasmConfig.fields[{idx}] minSelect/maxSelect 范围无效")
+        elif kind == "toggle":
+            pass
+        else:
+            raise ValueError(f"wasmConfig.fields[{idx}].type 不受支持: {kind!r}")
+
+
+def validate_wasm_config_file(files, runtime, has_wasm=None):
+    if isinstance(runtime, dict) and "wasmTouch" in runtime:
+        raise ValueError("wasmTouch 请放在 component.json，不要写入 runtime/widget.json（设备固件会拒收未知顶层字段）")
+    if isinstance(runtime, dict) and "wasmConfig" in runtime:
+        raise ValueError("wasmConfig 请放在 pc/wasm-config.json，不要写入 runtime/widget.json（设备固件会拒收未知顶层字段）")
+    raw = files.get(WASM_CONFIG_PATH)
+    if raw is None:
+        return
+    try:
+        cfg = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{WASM_CONFIG_PATH} JSON 解析失败") from exc
+    validate_wasm_config(cfg, runtime, has_wasm=has_wasm)
+
+
 def validate_vault(runtime, uses_vault=None):
     try:
         _validate_vault(runtime, uses_vault)
+        if isinstance(runtime, dict) and "wasmConfig" in runtime:
+            raise ValueError("wasmConfig 请放在 pc/wasm-config.json，不要写入 runtime/widget.json（设备固件会拒收未知顶层字段）")
     except (AttributeError, TypeError, KeyError) as exc:
         raise ValueError("凭据动作引用的组件声明无效") from exc
 
@@ -392,10 +485,10 @@ def native_command(arguments):
             raise ValueError("Open Component Center to prepare the current PetUI tools")
         desktop = Path(marker.read_text(encoding="utf-8").strip())
     try:
-        result = subprocess.run([str(desktop), "--petui", "tool-info"], capture_output=True, text=True, timeout=15)
+        result = subprocess.run([str(desktop), "--petui", "tool-info"], capture_output=True, text=True, encoding="utf-8", timeout=15)
         if result.returncode or json.loads(result.stdout).get("protocol", 0) < 2:
             raise ValueError("Update Pet Manager and open Component Center before packaging")
-        result = subprocess.run([str(desktop), "--petui", *map(str, arguments)], capture_output=True, text=True, timeout=90)
+        result = subprocess.run([str(desktop), "--petui", *map(str, arguments)], capture_output=True, text=True, encoding="utf-8", timeout=90)
         if result.returncode:
             raise ValueError(result.stderr.strip() or "Native package validation failed")
         return result.stdout.strip()
@@ -491,6 +584,7 @@ def write_package(destination, files, module=None, *, require_cover=True, device
         raise ValueError("声明了 WASM 但包内缺少 runtime/app.wasm")
     if module is None:
         validate_vault(widget)
+    validate_wasm_config_file(files, widget, has_wasm=(module is not None))
     dashboard = initial_host_dashboard(widget)
     if dashboard is not None:
         preview = json.loads(files.get("negative-screen.json", b"{}"))

@@ -434,6 +434,7 @@ impl Service {
         state.message = "已在宠物主页停止播放".into();
         std::mem::take(&mut state.session_id)
     }
+    #[allow(dead_code)]
     fn start(self: &Arc<Self>, track: Track, offset: u64) -> Result<Value, String> {
         self.start_if_current(track, offset, None, None)
     }
@@ -1152,6 +1153,7 @@ pub fn observe_capture(topic: &str, payload: &Value) {
         state.message = "语音优先，音乐已暂停；可在播放器继续".into();
     }
 }
+#[allow(dead_code)]
 pub fn snapshot() -> Result<Value, String> {
     Ok(json!(service()?.snapshot()))
 }
@@ -1574,6 +1576,7 @@ impl LocalPlayer {
     pub(crate) fn interrupt(&self){
         self.0.stop_generation();if let Ok(mut state)=self.0.data.try_lock(){state.state="interrupted".into();state.message="播放已中断，可手动恢复".into();}
     }
+    #[allow(dead_code)]
     pub(crate) fn stop(&self){let _=execute_with(&self.0,json!({"operation":"stop"}));}
 }
 #[cfg(test)]
