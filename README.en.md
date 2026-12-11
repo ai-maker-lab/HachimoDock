@@ -14,17 +14,17 @@ The installed app is named **HachimiDock**. Developer documentation may also cal
 
 | Component | Version | Download |
 | --- | --- | --- |
-| Windows x64 | **0.1.292** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_Windows-x64-setup.exe) |
-| macOS (Apple silicon) | **0.1.292** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_macOS-arm64.dmg) |
-| macOS (Intel) | **0.1.292** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_macOS-x64.dmg) |
-| Ubuntu 24.04 x86_64 | **0.1.292** | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_linux-amd64.deb) |
-| Device firmware | **0.7.143-p4-r341 / R341** | Included in the desktop client · [Four-board OTA bundle](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_OTA.zip) |
+| Windows x64 | **0.1.293** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_Windows-x64-setup.exe) |
+| macOS (Apple silicon) | **0.1.293** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_macOS-arm64.dmg) |
+| macOS (Intel) | **0.1.293** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_macOS-x64.dmg) |
+| Ubuntu 24.04 x86_64 | **0.1.293** | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_linux-amd64.deb) |
+| Device firmware | **0.7.143-p4-r341 / R341** | Included in the desktop client · [Four-board OTA bundle](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_OTA.zip) |
 
 Follow up to three Agents with one pet. On the pet screen, move the joystick left or right to switch Agents and up or down to browse session bubbles.
 
-Version 0.1.292 adds Agent tracking for Qoder and Qianwen Office, repositions device status bubbles, improves frame rates on the alternative display and expands component support for streaming audio, including MP3 and AAC.
+Version 0.1.293 fixes missing sessions in custom Codex directories, delayed first sentences in web answers, broken appearance preview fallbacks and misleading firmware update results.
 
-See the [0.1.292 release notes](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.292). The installers include R341 OTA firmware for WiFi6 and Pico boards with v1 and v3 chips. Devices already running the matching R341 image only need the desktop update. After Wi-Fi pairing, the device can disconnect from the computer's USB data connection; it still needs power, and desktop-assisted features still require the client to run. Pico firmware does not include Wi-Fi or Bluetooth. Verify downloads against the SHA-256 shown on the release page.
+See the [0.1.293 release notes](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.293). The installers include R341 OTA firmware for WiFi6 and Pico boards with v1 and v3 chips. Devices already running the matching R341 image only need the desktop update. After Wi-Fi pairing, the device can disconnect from the computer's USB data connection; it still needs power, and desktop-assisted features still require the client to run. Pico firmware does not include Wi-Fi or Bluetooth. Verify downloads against the SHA-256 shown on the release page.
 
 Complete flashing kits are for first installation or factory recovery and erase settings, appearances and components. Match both board model and chip revision; WiFi6 and Pico, and v1 and v3, are not interchangeable. For routine upgrades, use the built-in OTA updater.
 
@@ -38,10 +38,10 @@ For first installation or factory recovery, download the R341 factory kit that m
 
 | Board | Chip revision | R341 factory kit |
 | --- | --- | --- |
-| WiFi6 | v1 | [Download WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_wifi6-v1_FULL-FACTORY.zip) |
-| WiFi6 | v3 | [Download WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_wifi6-v3_FULL-FACTORY.zip) |
-| Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v1_FULL-FACTORY.zip) |
-| Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v3_FULL-FACTORY.zip) |
+| WiFi6 | v1 | [Download WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_wifi6-v1_FULL-FACTORY.zip) |
+| WiFi6 | v3 | [Download WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_wifi6-v3_FULL-FACTORY.zip) |
+| Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_pico-v1_FULL-FACTORY.zip) |
+| Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.293/HachimiDock_0.1.293_pico-v3_FULL-FACTORY.zip) |
 
 ## Creator contributions
 
