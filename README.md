@@ -72,7 +72,11 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 | Pico | v1 | [下载 Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v1_FULL-FACTORY.zip) |
 | Pico | v3 | [下载 Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v3_FULL-FACTORY.zip) |
 
-群友 hans0809 制作了大屏版哈基米机，项目见 [Retro Box X](https://github.com/hans0809/retro-box-x)。
+## 创作者贡献专区
+
+### [Retro Box X](https://github.com/hans0809/retro-box-x)
+
+群友 hans0809 把哈基米机改成了一台多键盘桌面街机。左手用摇杆控制方向，右手用八颗机械键出招；切到演奏模式，同一排按键就能用来弹旋律、录下自己的演奏。休息时还能从 TF 卡播放音乐或轮播照片。想动手复刻的朋友，可以从项目里的零件清单开始，按图制作电路板、打印外壳，再给组装好的机器烧录固件。
 
 ## 你可以用它做什么
 

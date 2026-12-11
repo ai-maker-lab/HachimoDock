@@ -43,7 +43,11 @@ For first installation or factory recovery, download the R341 factory kit that m
 | Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v1_FULL-FACTORY.zip) |
 | Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v3_FULL-FACTORY.zip) |
 
-Community member hans0809 built a large-screen version of HachimoDock. See [Retro Box X](https://github.com/hans0809/retro-box-x).
+## Creator contributions
+
+### [Retro Box X](https://github.com/hans0809/retro-box-x)
+
+Community member hans0809 built a multi-key HachimoDock with a joystick on the left and eight mechanical keys on the right. Use them as arcade controls, then switch to instrument mode to play and record a melody on the same keys. Between games, you can play music or browse photos from a TF card. The project includes a parts list, PCB files, printable enclosure models and firmware for building your own.
 
 ## What you can do
 
