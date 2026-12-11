@@ -28,7 +28,7 @@ See the [0.1.292 release notes](https://github.com/ai-maker-lab/HachimoDock/rele
 
 Complete flashing kits are for first installation or factory recovery and erase settings, appearances and components. Match both board model and chip revision; WiFi6 and Pico, and v1 and v3, are not interchangeable. For routine upgrades, use the built-in OTA updater.
 
-Prebuilt installers support Apple silicon Macs, Windows x64, and Ubuntu 24.04 x86_64. The Mac package is Developer ID signed and Apple notarized; the Windows installer is not Authenticode signed. No service API keys are bundled. See “Source and release provenance” below for the relationship between public source and installers. See [firmware build and flashing](firmware/BUILD.md).
+Prebuilt installers support Apple silicon Macs, Intel Macs, Windows x64, and Ubuntu 24.04 x86_64. The Mac package is Developer ID signed and Apple notarized; the Windows installer is not Authenticode signed. No service API keys are bundled. See “Source and release provenance” below for the relationship between public source and installers. See [firmware build and flashing](firmware/BUILD.md).
 
 ### Complete flashing kits
 
@@ -42,6 +42,8 @@ For first installation or factory recovery, download the R341 factory kit that m
 | WiFi6 | v3 | [Download WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_wifi6-v3_FULL-FACTORY.zip) |
 | Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v1_FULL-FACTORY.zip) |
 | Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v3_FULL-FACTORY.zip) |
+
+Community member hans0809 built a large-screen version of HachimoDock. See [Retro Box X](https://github.com/hans0809/retro-box-x).
 
 ## What you can do
 
