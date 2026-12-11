@@ -57,7 +57,7 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 
 完整烧录包用于新设备或恢复出厂，会清除设置、形象和组件；请同时核对板型和芯片修订版，WiFi6 与 Pico、v1 与 v3 不可混刷。日常升级优先使用客户端内置 OTA。
 
-当前预编译客户端支持 Apple silicon Mac、Windows x64 和 Ubuntu 24.04 x86_64。macOS 包使用 Developer ID 签名并通过 Apple 公证；Windows 安装器未做 Authenticode 签名。发行包不内置服务 Key。公开源码与安装包的关系见下方“源码与发布对应关系”；[PC 构建](pc/README.md)和[固件构建](firmware/BUILD.md)文档以当前公开源码为准。
+当前预编译客户端支持 Apple silicon Mac、Intel Mac、Windows x64 和 Ubuntu 24.04 x86_64。macOS 包使用 Developer ID 签名并通过 Apple 公证；Windows 安装器未做 Authenticode 签名。发行包不内置服务 Key。公开源码与安装包的关系见下方“源码与发布对应关系”；[PC 构建](pc/README.md)和[固件构建](firmware/BUILD.md)文档以当前公开源码为准。
 
 ### 按板型和芯片修订版下载完整烧录包
 
@@ -71,6 +71,8 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 | WiFi6 | v3 | [下载 WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_wifi6-v3_FULL-FACTORY.zip) |
 | Pico | v1 | [下载 Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v1_FULL-FACTORY.zip) |
 | Pico | v3 | [下载 Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v3_FULL-FACTORY.zip) |
+
+群友 hans0809 制作了大屏版哈基米机，项目见 [Retro Box X](https://github.com/hans0809/retro-box-x)。
 
 ## 你可以用它做什么
 
