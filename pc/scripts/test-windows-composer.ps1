@@ -68,6 +68,8 @@ public static class CodexVoiceNative {
     if (ThrowClick) { throw new System.InvalidOperationException("uncertain native input"); }
   }
   public static void PressEnter() { Enters++; }
+  public static bool IsWindow(System.IntPtr window) { return window.ToInt64() == 10; }
+  public static int GetWindowProcessId(System.IntPtr window) { return IsWindow(window) ? 20 : 0; }
   public static bool Foreground = true;
   public static bool ThrowRequest;
   public static int Response = 3;
