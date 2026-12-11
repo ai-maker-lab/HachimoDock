@@ -10,8 +10,13 @@ def test_bounded_news_declaration_rejects_extra_actions_urls_and_categories():
     d=json.loads((root/'pc/application.json').read_text())
     r=json.loads((root/'runtime/widget.json').read_text())
     assert not application_errors(d,r)
-    for field,value in [('engine','pc-app-services-v1'),('service','books'),('autoRead','yes'),('url','https://example.org')]:
+    for field,value in [('engine','pc-app-services-v1'),('service','books'),('autoRead','yes')]:
         bad=copy.deepcopy(d);bad[field]=value;assert application_errors(bad,r)
+    # An unknown metadata field cannot substitute for a required topic query.
+    extra={**copy.deepcopy(d),'url':'https://example.org'}
+    assert not application_errors(extra,r)
+    del extra['content'][0]['query']
+    assert application_errors(extra,r)
     bad=copy.deepcopy(d);bad['content'].append(bad['content'][0]);assert application_errors(bad,r)
     bad=copy.deepcopy(d);bad['content'][0]['query']='https://private.invalid';assert application_errors(bad,r)
     bad=copy.deepcopy(d);bad['content'][1]['id']=bad['content'][0]['id'];assert application_errors(bad,r)

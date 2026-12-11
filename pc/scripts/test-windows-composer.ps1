@@ -103,6 +103,10 @@ public static class WorkBuddyUia {
   public static object[] FindEditable(System.IntPtr window, int budgetMs, int cap) { return new object[0]; }
   public static string DiagnosticSummary() { return "fixture"; }
   public static object[] Buttons = new object[0];
+  public static object[] DoubaoSendButtons = new object[0];
+  public static object[] FindByAutomationId(System.IntPtr window, string id, int budgetMs, int cap) {
+    return window.ToInt64() == 10 && id == "flow-end-msg-send" ? DoubaoSendButtons : new object[0];
+  }
   public static object[] FindBounded(System.IntPtr window, bool rawView, int budgetMs, int maxNodes) { return Buttons; }
   public static object[] FindAtPoints(System.IntPtr window, double[] xRatios, double[] yRatios, int budgetMs) { return new object[0]; }
 }
@@ -398,6 +402,12 @@ foreach ($id in @('deepseek-harness','doubao-work','qianwen-work','antigravity',
   try { Assert-TaskDraftSnapshot $SubmitState ([pscustomobject]$snapshot) } catch { $failure = $_.Exception.Message }
   Assert ($failure.Contains('DESKTOP_TASK_TARGET_CHANGED')) "$id cannot reuse a snapshot after switching"
 }
+Reset-SubmitFixture
+$SubmitState.Agent = 'doubao-work'
+[WorkBuddyUia]::Buttons = @()
+[WorkBuddyUia]::DoubaoSendButtons = @($SubmitButton)
+Assert ((Invoke-SendButton $SubmitState $true $true) -ceq 'send' -and $Invokes -eq 1) 'Doubao resolves its owned Send button by automation ID'
+[WorkBuddyUia]::DoubaoSendButtons = @()
 foreach ($id in @('trae','mimocode','qianwen-work')) {
   Reset-SubmitFixture
   $SubmitState.Agent = $id

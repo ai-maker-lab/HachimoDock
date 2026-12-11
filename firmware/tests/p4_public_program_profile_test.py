@@ -117,6 +117,8 @@ def test_public_candidate_rides_the_verified_chain_and_undefines_only_the_unadmi
     assert v3['build_flags'].split() == [
         '${env:esp32_p4_program_public_candidate.build_flags}',
         '-Wl,--wrap=dl_esp32p4_sr_memcpy',
+        '-Wl,--wrap=memcpy_int16_riscv',
+        '-Wl,--wrap=memzero_int16_riscv',
     ]
     for board in ('esp32_p4_wifi6_system_settings', 'esp32_p4_pico'):
         assert config[f'env:{board}_v3']['build_flags'].split()[0] == '${' + PUBLIC_V3 + '.build_flags}'

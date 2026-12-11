@@ -1,6 +1,7 @@
 """Private same-transaction SDK boundary, counted original forward, no device."""
 from pathlib import Path
 import configparser
+import os
 import subprocess
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -83,7 +84,7 @@ int main(void){
     subprocess.run([str(binary)],check=True,timeout=10)
 
 def test_queue_wrapper_matches_pinned_sdk_tags_signature_and_boundary():
-    sdk=Path.home()/'.platformio/packages/framework-espidf/components/esp_driver_ppa/src'
+    sdk=Path(os.environ.get('PLATFORMIO_CORE_DIR', Path.home()/'.platformio'))/'packages/framework-espidf/components/esp_driver_ppa/src'
     private=(sdk/'ppa_priv.h').read_text();srm=(sdk/'ppa_srm.c').read_text()
     assert 'typedef struct ppa_engine_t ppa_engine_t;' in private
     assert 'typedef struct ppa_trans_s {' in private

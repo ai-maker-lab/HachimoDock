@@ -79,7 +79,7 @@ def test_runtime_owner_negotiates_the_profile_and_keeps_v1_budgets_elsewhere():
         assert key in block,key
     renderer=(ROOT/'firmware/main/pet_p4_renderer.c').read_text()
     assert 'static EXT_RAM_BSS_ATTR uint8_t g_surface_indices[PET_SURFACE_IMAGE_PIXELS];' in renderer
-    assert 'static uint16_t g_surface_colors[PET_SURFACE_IMAGES][256];' in renderer and 'static uint8_t g_surface_alpha[PET_SURFACE_IMAGES][256];' in renderer
+    assert 'static EXT_RAM_BSS_ATTR uint16_t g_surface_colors[PET_SURFACE_IMAGES][256];' in renderer and 'static EXT_RAM_BSS_ATTR uint8_t g_surface_alpha[PET_SURFACE_IMAGES][256];' in renderer
     assert 'g_surface_offsets[PET_P4_MINIAPP_SPRITE_MAX]' in renderer
     validator=(ROOT/'pc/skills/petui/scripts/validate_generated_widget.py').read_text()
     assert "capabilities.get('widgetGraphicsV2')!='p4-graphics-v2'" in validator and 'graphics_limits(runtime)["sceneSprites"]' in validator

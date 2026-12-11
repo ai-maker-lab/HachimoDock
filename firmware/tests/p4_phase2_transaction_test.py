@@ -50,7 +50,9 @@ def begin_binary(tmp_path_factory,request):
 #ifndef PET_P4_CAPABILITY_EXT
 #define PET_P4_CAPABILITY_EXT EXT_VALUE
 #endif
-static struct {bool active,repair_resources,preserve_unchanged,thumb_only;char transfer_id[64],widget_id[48],widget_json[200];unsigned char sprites[128];}g_staging;
+#include "pet_p4_component_metadata.h"
+static char g_builtin_sync_version[48];
+static struct {pet_p4_component_metadata_t package_metadata;bool active,repair_resources,preserve_unchanged,thumb_only;char transfer_id[64],widget_id[48],widget_json[200];unsigned char sprites[128];}g_staging;
 static unsigned g_image_used,g_image_next;static char g_image_id[32];
 static bool g_lan_bundle_owned;
 static void reap_lan_bundle(void) {}
@@ -81,6 +83,7 @@ int main(int argc,char **argv){
  if(mode==8)busy=true;
  if(mode==9)json="{\"transferId\":\"new\",\"widgetId\":\"music-player\"}";
  if(mode==10)g_catalog_recovery_blocked=true;
+ if(mode==11)strcpy(g_builtin_sync_version,"2.7.0");
  if(mode==11)json="{\"transferId\":\"new\",\"widgetId\":\"book\",\"thumbOnly\":true,\"preserveUnchanged\":true}";
  cJSON *p=cJSON_Parse(json);assert(p);
  bool ok=pet_p4_miniapp_install_begin(p,error,sizeof(error));
@@ -90,6 +93,7 @@ int main(int argc,char **argv){
   cJSON *old_request=cJSON_Parse("{\"transferId\":\"accepted\"}");assert(transfer_matches(old_request));cJSON_Delete(old_request);
  }else{assert(ok&&g_staging.active&&!strcmp(g_staging.transfer_id,"new")&&!strcmp(g_staging.widget_id,"book"));
   assert(!g_staging.widget_json[0]&&g_image_used==0&&g_image_next==0&&!g_image_id[0]);
+  assert(!strcmp(g_staging.package_metadata.version, mode==11 ? "2.7.0" : ""));
   assert(g_staging.thumb_only==(mode==11)&&g_staging.preserve_unchanged&&media_resets==PET_P4_CAPABILITY_EXT);}
  cJSON_Delete(p);return 0;
 }

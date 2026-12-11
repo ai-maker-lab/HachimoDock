@@ -20,6 +20,8 @@ typedef struct {unsigned session_queue_count,current_session_index;bool session_
 static pet_p4_runtime_state_t cards;
 static bool g_session_overlay_cache_valid, cache_available=true;
 static uint64_t g_session_overlay_signature,g_session_text_refresh_ms;
+// This fixture exercises the opaque, cacheable card style.
+static bool bubble_dark_glass_style(void){return false;}
 static unsigned selections,rebuilds,copies,local_views,direct_draws;
 static void renderer_bubble_select(const char *owner,unsigned style,const char *title,const char *body,uint64_t now,pet_bubble_text_view_t *out){
  pet_bubble_pixels_select(owner,style,title,body,now,out,NULL);

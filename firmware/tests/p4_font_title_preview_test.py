@@ -16,6 +16,8 @@ def render(tmp, source, label):
     code=code.replace('*g=current;return true;', '*g=f==&pet_p4_font_cn_32?native:current;return true;')
     # All title characters in this fixture exist locally, including the 16px fallbacks.
     code += '\nstatic bool draw_bubble_cell(uint32_t cp,int x,int y,uint16_t color,bool medium){abort();}\n'
+    # This scale-2 fixture must never enter the shared scale-1 glyph shortcut.
+    code += 'static bool draw_shared_small_glyph(uint32_t cp,int x,int y,uint16_t color){abort();}\n'
     for n in ('blend_rgb565','app_clip_contains','blend_px','glyph_alpha_at','scaled_glyph_dsc','scaled_glyph_baseline','draw_lvgl_glyph','glyph_visual_bounds','glyph_width'):
         code+=function(source,n)
     code+='\nint main(int argc,char**argv){assert(argc==4);uint8_t raw[554086],big[30579];FILE*f=fopen(argv[1],"rb");assert(f&&fread(raw,1,sizeof raw,f)==sizeof raw);fclose(f);f=fopen(argv[2],"rb");assert(f&&fread(big,1,sizeof big,f)==sizeof big);fclose(f);for(int i=0;i<480*180;i++)pixels[i]=0xffff;int x=12,y=8;\n'

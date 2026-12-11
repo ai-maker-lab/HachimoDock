@@ -72,6 +72,7 @@ def native(tmp, pub, dependencies=None, config=None):
     model = model.replace("pet_p4_component_metadata_t package_metadata;", "pet_p4_component_metadata_t package_metadata;char community_save[65];")
     model += '''
 #include "pet_p4_community.h"
+static char g_builtin_sync_version[48];
 static const size_t pet_p4_builtin_slice_count=1;
 static const char pet_p4_builtin_index_json[]="{\\"components\\":[{\\"id\\":\\"protected-tool\\"}]}";
 static bool pet_p4_miniapp_storage_busy(void){return false;}
@@ -421,9 +422,11 @@ def test_public_default_and_offline_management(tmp_path,host_crypto):
 def declarative_runtime(tmp_path_factory,host_crypto):
     tmp_path=tmp_path_factory.mktemp("declarative-runtime")
     inc,libs=host_crypto
-    default_wamr=next((WORK/"vendor/wamr").glob("*/core/iwasm/include/wasm_export.h"),None)
     wamr=os.environ.get("WAMR_ROOT")
-    headers=Path(wamr)/"core/iwasm/include" if wamr else default_wamr.parent
+    header=(Path(wamr)/"core/iwasm/include/wasm_export.h" if wamr else
+            next((WORK/"vendor/wamr").glob("*/core/iwasm/include/wasm_export.h"),None))
+    assert header and header.is_file(), "Set WAMR_ROOT to a WAMR checkout containing core/iwasm/include/wasm_export.h"
+    headers=header.parent
     # Unreachable built-in bundle inflation still requires SDK declarations.
     (tmp_path/"miniz.h").write_text("""typedef int tinfl_decompressor;
 typedef int tinfl_status;

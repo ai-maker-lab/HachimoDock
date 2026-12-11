@@ -217,6 +217,14 @@ class ClaimedMechanicsTests(unittest.TestCase):
             write_fixture(root, values)
             return VALIDATOR.validate_widget(root)
 
+    def quality_warnings(self, values):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fixture(root, values)
+            warnings = []
+            self.assertEqual(VALIDATOR.validate_widget(root, publication_warnings=warnings), [])
+            return warnings
+
     def test_shooter_fixture_has_real_mechanics(self) -> None:
         self.assertEqual(self.validate_values(self.values), [])
 
@@ -285,17 +293,17 @@ class ClaimedMechanicsTests(unittest.TestCase):
         errors = self.validate_values(values)
         self.assertTrue(any("不得定义系统导航" in error for error in errors), errors)
 
-    def test_text_only_shooter_is_rejected(self) -> None:
+    def test_text_only_shooter_warns(self) -> None:
         values = copy.deepcopy(self.values)
         runtime = values["runtime/widget.json"]
         assert isinstance(runtime, dict)
         runtime.pop("scene")
-        errors = self.validate_values(values)
+        warnings = self.quality_warnings(values)
         self.assertTrue(
-            any("必须声明真实 scene" in error for error in errors), errors
+            any("必须声明真实 scene" in error for error in warnings), warnings
         )
 
-    def test_shooter_without_projectile_collision_is_rejected(self) -> None:
+    def test_shooter_without_projectile_collision_warns(self) -> None:
         values = copy.deepcopy(self.values)
         runtime = values["runtime/widget.json"]
         assert isinstance(runtime, dict)
@@ -312,9 +320,9 @@ class ClaimedMechanicsTests(unittest.TestCase):
                 and rule.get("entity") == "bullet"
             )
         ]
-        errors = self.validate_values(values)
+        warnings = self.quality_warnings(values)
         self.assertTrue(
-            any("子弹与敌人的 collision" in error for error in errors), errors
+            any("子弹与敌人的 collision" in error for error in warnings), warnings
         )
 
     def test_unsupported_var_field_is_rejected_before_publish(self) -> None:
@@ -391,11 +399,11 @@ class ClaimedMechanicsTests(unittest.TestCase):
         errors = self.validate_values(values)
         self.assertTrue(any("不是有效 PNG 或不存在" in error for error in errors), errors)
 
-    def test_unreferenced_png_candidate_is_rejected(self) -> None:
+    def test_unreferenced_png_candidate_warns(self) -> None:
         values = copy.deepcopy(self.values)
         values["assets/unused.png"] = rgba_png(8, 8)
-        errors = self.validate_values(values)
-        self.assertTrue(any("PNG 素材未被" in error for error in errors), errors)
+        warnings = self.quality_warnings(values)
+        self.assertTrue(any("PNG 素材未被" in error for error in warnings), warnings)
 
     def test_assets_reject_non_png_generation_artifacts(self) -> None:
         values = copy.deepcopy(self.values)
@@ -547,18 +555,18 @@ class LiveDataTests(unittest.TestCase):
             values["runtime/widget.json"][field] = None
             self.assertFalse(self.run_values(values)["ok"])
 
-    def test_dead_controls_and_unreachable_pages_fail_publication_gate(self):
+    def test_dead_controls_and_unreachable_pages_produce_warnings(self):
         values = self.fixture()
         values["runtime/widget.json"]["transitions"][1]["inc"]["page"] = 0
         result = self.run_values(values)
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("next" in e for e in result["errors"]), result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(any("next" in e for e in result["warnings"]), result)
         values = self.fixture()
         values["runtime/widget.json"]["transitions"][0]["inc"]["page"] = -2
         values["runtime/widget.json"]["transitions"][1]["inc"]["page"] = 2
         result = self.run_values(values)
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("不可达" in e for e in result["errors"]), result)
+        self.assertTrue(result["ok"])
+        self.assertTrue(any("不可达" in e for e in result["warnings"]), result)
 
 
 class GameplaySmokeTests(unittest.TestCase):
@@ -579,7 +587,7 @@ class GameplaySmokeTests(unittest.TestCase):
         self.assertTrue(result["resultReached"], result)
         self.assertTrue(result["restartPath"], result)
 
-    def test_velocity_only_input_fails_immediate_feedback_gate(self) -> None:
+    def test_velocity_only_input_warns_about_feedback(self) -> None:
         values = shooter_fixture()
         runtime = values["runtime/widget.json"]
         assert isinstance(runtime, dict)
@@ -610,13 +618,13 @@ class GameplaySmokeTests(unittest.TestCase):
             }
         )
         result = self.smoke_values(values)
-        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["ok"], result)
         self.assertTrue(
-            any("即时可见反馈" in error and "play.jump" in error for error in result["errors"]),
+            any("即时可见反馈" in error and "play.jump" in error for error in result["warnings"]),
             result,
         )
 
-    def test_unreachable_score_rule_fails_real_play_gate(self) -> None:
+    def test_unreachable_score_rule_warns_about_score(self) -> None:
         values = shooter_fixture()
         runtime = values["runtime/widget.json"]
         assert isinstance(runtime, dict)
@@ -630,8 +638,8 @@ class GameplaySmokeTests(unittest.TestCase):
         bullet["active"] = False
         enemy["active"] = False
         result = self.smoke_values(values)
-        self.assertFalse(result["ok"], result)
-        self.assertTrue(any("得分规则" in error for error in result["errors"]), result)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(any("得分规则" in error for error in result["warnings"]), result)
 
     def test_interactive_tool_scene_exercises_every_action_and_tick(self) -> None:
         package = WORKSPACE_ROOT / "pc" / "optional-clawpkgs" / "bloomfrog_companion"
@@ -671,8 +679,8 @@ class GameplaySmokeTests(unittest.TestCase):
                 transition.pop("inc", None)
                 transition.pop("set", None)
         broken = self.smoke_values(values)
-        self.assertFalse(broken["ok"], broken)
-        self.assertTrue(any("feed_pet" in error for error in broken["errors"]), broken)
+        self.assertTrue(broken["ok"], broken)
+        self.assertTrue(any("feed_pet" in error for error in broken["warnings"]), broken)
 
 
 def test_verified_native_wasm_uses_its_canvas_and_input_abi(tmp_path):
