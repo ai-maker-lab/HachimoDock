@@ -14,16 +14,17 @@ The installed app is named **HachimiDock**. Developer documentation may also cal
 
 | Component | Version | Download |
 | --- | --- | --- |
-| Windows x64 | **0.1.287** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.287/HachimiDock_0.1.287_Windows-x64-setup.exe) |
-| macOS (Apple silicon) | **0.1.287** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.287/HachimiDock_0.1.287_macOS-arm64.dmg) |
-| Ubuntu 24.04 x86_64 | **0.1.282** | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.282/HachimiDock_0.1.282_linux-amd64.deb) |
-| Device firmware | **0.7.137-p4-r326 / R326** | Included in the desktop client · [Firmware downloads](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.287) |
+| Windows x64 | **0.1.292** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_Windows-x64-setup.exe) |
+| macOS (Apple silicon) | **0.1.292** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_macOS-arm64.dmg) |
+| macOS (Intel) | **0.1.292** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_macOS-x64.dmg) |
+| Ubuntu 24.04 x86_64 | **0.1.292** | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_linux-amd64.deb) |
+| Device firmware | **0.7.143-p4-r341 / R341** | Included in the desktop client · [Four-board OTA bundle](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_OTA.zip) |
 
 Follow up to three Agents with one pet. On the pet screen, move the joystick left or right to switch Agents and up or down to browse session bubbles.
 
-Version 0.1.287 includes R326 firmware for all four boards with Mirui scenes, sprite stacks, terrain rendering and component credential storage. Update your device firmware before syncing components.
+Version 0.1.292 adds Agent tracking for Qoder and Qianwen Office, repositions device status bubbles, improves frame rates on the alternative display and expands component support for streaming audio, including MP3 and AAC.
 
-See the [0.1.287 release notes](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.287). The installers include R326 OTA firmware for WiFi6 and Pico boards with v1 and v3 chips. Devices already running the matching R326 image only need the desktop update. After Wi-Fi pairing, the device can disconnect from the computer's USB data connection; it still needs power, and desktop-assisted features still require the client to run. Pico firmware does not include Wi-Fi or Bluetooth. Verify downloads against the SHA-256 shown on the release page.
+See the [0.1.292 release notes](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.292). The installers include R341 OTA firmware for WiFi6 and Pico boards with v1 and v3 chips. Devices already running the matching R341 image only need the desktop update. After Wi-Fi pairing, the device can disconnect from the computer's USB data connection; it still needs power, and desktop-assisted features still require the client to run. Pico firmware does not include Wi-Fi or Bluetooth. Verify downloads against the SHA-256 shown on the release page.
 
 Complete flashing kits are for first installation or factory recovery and erase settings, appearances and components. Match both board model and chip revision; WiFi6 and Pico, and v1 and v3, are not interchangeable. For routine upgrades, use the built-in OTA updater.
 
@@ -31,16 +32,16 @@ Prebuilt installers support Apple silicon Macs, Windows x64, and Ubuntu 24.04 x8
 
 ### Complete flashing kits
 
-For first installation or factory recovery, download the R326 factory kit that matches your board and chip revision.
+For first installation or factory recovery, download the R341 factory kit that matches your board and chip revision.
 
 **For your first flash, we recommend using an AI tool such as ChatGPT or WorkBuddy to guide you.** Download and unzip the kit for your board, share its `README-FLASHING-CN.md` with the tool, and tell it your operating system and board model. For example, ask “Can you help me check that this kit matches my connected board, walk me through the first flash, and verify the result?”
 
-| Board | Chip revision | R326 factory kit |
+| Board | Chip revision | R341 factory kit |
 | --- | --- | --- |
-| WiFi6 | v1 | [Download WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.287/HachimiDock_0.1.287_wifi6-v1_FULL-FACTORY.zip) |
-| WiFi6 | v3 | [Download WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.287/HachimiDock_0.1.287_wifi6-v3_FULL-FACTORY.zip) |
-| Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.287/HachimiDock_0.1.287_pico-v1_FULL-FACTORY.zip) |
-| Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.287/HachimiDock_0.1.287_pico-v3_FULL-FACTORY.zip) |
+| WiFi6 | v1 | [Download WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_wifi6-v1_FULL-FACTORY.zip) |
+| WiFi6 | v3 | [Download WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_wifi6-v3_FULL-FACTORY.zip) |
+| Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v1_FULL-FACTORY.zip) |
+| Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.292/HachimiDock_0.1.292_pico-v3_FULL-FACTORY.zip) |
 
 ## What you can do
 
@@ -150,7 +151,7 @@ The paired hardware uses ESP32-P4, 32 MiB Flash, 32 MiB PSRAM and a 480×640 MIP
 
 ### Source and release provenance
 
-The [v0.1.287](https://github.com/ai-maker-lab/HachimoDock/tree/v0.1.287) tag provides the public 0.1.287 / R326 source. The [release metadata](latest-release.json) lists SHA-256 digests for installers and firmware.
+The [release metadata](latest-release.json) lists SHA-256 digests for the installers and firmware.
 
 Resources are stored in ordinary Git; Git LFS is not required. Preserve dependency locks and choose the correct target configuration. Published binaries retain their original build contents even when `main` changes.
 
