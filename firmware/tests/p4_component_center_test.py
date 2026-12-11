@@ -230,6 +230,9 @@ def run_renderer(preview=False):
 #define pet_p4_miniapp_slicing_active() false
 #define pet_p4_miniapp_media_surface_animated() false
 #define pet_p4_conversation_active(state) false
+#define pet_p4_state_approval_pending(state, now) false
+#define pet_component_card_visible(card, now) false
+#define pet_p4_test_message_visible(state, now) false
 #define pet_p4_renderer_appearance_animating() false
 #define pet_p4_renderer_appearance_frame_pending() false
 #define pet_p4_renderer_appearance_frame_due(now) false

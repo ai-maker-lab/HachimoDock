@@ -149,3 +149,33 @@ test("cancelAll notifies Rust to cancel active preview downloads and stops queue
   await new Promise((r) => setTimeout(r, 40));
   assert.deepEqual(actions, ["appearancePreviewCancel"]);
 });
+
+test("evicted in-memory previews refetch while disk-backed previews stay resolved", async () => {
+  const fetched = [];
+  const revoked = [];
+  let sequence = 0;
+  const manager = createCommunityPreviewManager({
+    maxBlobFallbacks: 1,
+    request: async (action, { id }) => {
+      assert.equal(action, "appearancePreviewFetch");
+      fetched.push(id);
+      return id === H3 ? { path: "/cache/clip.mp4", relativePath: "clip.mp4" } : { base64: "YQ==" };
+    },
+    readFileBytes: async () => Uint8Array.of(1),
+    toAssetUrl: (path) => `asset://localhost${path}`,
+    createObjectUrl: () => `blob:preview-${++sequence}`,
+    revokeObjectUrl: (url) => revoked.push(url),
+  });
+  await manager.requestHover(H1);
+  await manager.requestHover(H2);
+  assert.equal(manager.getResolved(H1), null);
+  await manager.requestHover(H1);
+  assert.equal(manager.getBlobFallback(H1), "blob:preview-3");
+  await manager.requestHover(H3);
+  await manager.loadBlobFallback(H3, "clip.mp4");
+  await manager.requestHover(H2);
+  const disk = await manager.requestHover(H3);
+  assert.equal(disk.assetUrl, "asset://localhost/cache/clip.mp4");
+  assert.deepEqual(fetched, [H1, H2, H1, H3, H2]);
+  assert.deepEqual(revoked, [1, 2, 3, 4].map((id) => `blob:preview-${id}`));
+});

@@ -82,10 +82,14 @@ static void *heap_caps_malloc(size_t n,unsigned caps){
   assert(caps==(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));++allocations;
   return fail_alloc?NULL:malloc(n);
 }
-static int xSemaphoreTake(int m,int t){(void)m;(void)t;return 0;}
-static void xSemaphoreGive(int m){(void)m;}
+static bool mutex_owned;
+static unsigned takes,gives,handled;
+static int xSemaphoreGetMutexHolder(int m){assert(m==g_state_mutex);return mutex_owned?1:0;}
+static int xTaskGetCurrentTaskHandle(void){return 1;}
+static int xSemaphoreTake(int m,int t){assert(m==g_state_mutex&&t==20&&!mutex_owned);++takes;return pdTRUE;}
+static void xSemaphoreGive(int m){assert(m==g_state_mutex&&!mutex_owned);++gives;}
 static bool pet_p4_handle_storage_query(int *s,const char *l,pet_p4_query_reply_t *r){
-  (void)s;(void)l;(void)r;assert(0);return false;
+  assert(s==&g_state&&!strcmp(l,"query")&&r);++handled;return true;
 }
 static void cJSON_free(void *p){free(p);}
 static int xQueueSend(int q,const void *r,int t){
@@ -96,6 +100,14 @@ static void reply(const char *line,void *ctx){
 }
 ''' + function + r'''
 int main(void){
+  atomic_store(&g_storage_query_window,true);
+  mutex_owned=true;
+  assert(enqueue_protocol_line("query",reply,(void*)7,NULL));
+  assert(handled==1&&!takes&&!gives&&!allocations);
+  mutex_owned=false;
+  assert(enqueue_protocol_line("query",reply,(void*)7,NULL));
+  assert(handled==2&&takes==1&&gives==1&&!allocations);
+  atomic_store(&g_storage_query_window,false);
   assert(enqueue_protocol_line("hello",reply,(void*)7,NULL));
   assert(g_protocol_budget.bytes==6&&queued.charged_bytes==6);
   assert(queued.enqueued_us==123&&!strcmp(queued.line,"hello"));

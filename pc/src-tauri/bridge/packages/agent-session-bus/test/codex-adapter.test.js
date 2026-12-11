@@ -652,6 +652,64 @@ test("listSessions bounds stale named-index identity scans for large histories",
   });
 });
 
+test("large named histories reuse stats and promote a resumed older rollout by file mtime", async () => {
+  const sessions = {}, index = [];
+  for (let n = 0; n < 256; n++) {
+    const id = `019f0000-0000-7000-8000-${String(n).padStart(12, "0")}`;
+    sessions[`rollout-2026-06-03T12-00-00-${id}.jsonl`] = { meta: { id }, mtimeAgo: n * 1000 };
+    index.push({ id, thread_name: `Thread ${n}`, updated_at: new Date(1).toISOString() });
+  }
+  await withFakeHome({ sessions: { date: sessions }, sessionIndex: index }, async home => {
+    const adapter = makeAdapter(home);
+    const original = fs.statSync;
+    let metadataReads = 0;
+    fs.statSync = function(file, ...args) {
+      if (path.basename(file).startsWith("rollout-")) metadataReads++;
+      return original.call(this, file, ...args);
+    };
+    try {
+      const list = () => adapter.listSessions({ limit: 1 });
+      assert.equal((await list())[0].id, index[0].id);
+      assert.equal(metadataReads, index.length);
+      metadataReads = 0;
+      assert.equal((await list())[0].id, index[0].id);
+      assert.ok(metadataReads <= 1, `reread ${metadataReads} unchanged file stats`);
+      const resumed = path.join(home, ".codex", "sessions", "date", Object.keys(sessions).at(-1));
+      const future = new Date(Date.now() + 1000);
+      fs.utimesSync(resumed, future, future);
+      const deadline = Date.now() + 3000;
+      let latest;
+      do {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        latest = (await list())[0];
+      } while (latest.id !== index.at(-1).id && Date.now() < deadline);
+      assert.equal(latest.id, index.at(-1).id);
+      assert.ok(metadataReads < index.length, "a single resume must not restat the full history");
+      // A dropped watcher event cannot leave stale rankings indefinitely.
+      const other = path.join(home, ".codex", "sessions", "date", Object.keys(sessions)[1]);
+      fs.utimesSync(other, future, new Date(future.getTime() + 1000));
+      const now = Date.now;
+      Date.now = () => now() + 31_000;
+      try { assert.equal((await list())[0].id, index[1].id); }
+      finally { Date.now = now; }
+      // Replacing the watched directory must revalidate the directory identity.
+      const originalDir = path.dirname(other);
+      const retired = path.join(home, "retired");
+      fs.renameSync(originalDir, retired);
+      fs.mkdirSync(originalDir);
+      for (const name of Object.keys(sessions)) fs.writeFileSync(path.join(originalDir, name), "");
+      const reborn = Object.keys(sessions)[2];
+      const rebornPath = path.join(originalDir, reborn);
+      fs.writeFileSync(rebornPath, JSON.stringify({ type: "session_meta", payload: { id: index[2].id } }) + "\n");
+      fs.utimesSync(rebornPath, future, new Date(future.getTime() + 2000));
+      const originalWatch = fs.watch;
+      fs.watch = () => { throw new Error("watch unavailable"); };
+      try { assert.equal((await list())[0].id, index[2].id); }
+      finally { fs.watch = originalWatch; }
+    } finally { fs.statSync = original; }
+  });
+});
+
 test("resolveActive returns newest started session, not oldest recently-written rollout", async () => {
   await withFakeHome({
     sessions: {

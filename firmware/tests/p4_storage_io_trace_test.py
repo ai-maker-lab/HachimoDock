@@ -1,5 +1,6 @@
 """Private physical-HAL observation; no filesystem/device/acoustic acceptance."""
 from pathlib import Path
+import os
 import subprocess
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -86,7 +87,7 @@ def test_cache_hit_phase_coarsening_preserves_actual_bytes_pins_errors_and_io(tm
         subprocess.run([str(binary)],check=True,timeout=10)
 
 def test_private_uniform_cache_runs_original_sdk_cow_gc_and_recovery(tmp_path):
-    sdk=Path.home()/'.platformio/packages/framework-espidf/components/spiffs'
+    sdk=Path(os.environ.get('PLATFORMIO_CORE_DIR', Path.home()/'.platformio'))/'packages/framework-espidf/components/spiffs'
     assert (sdk/'spiffs/src/spiffs_nucleus.c').is_file()
     vendor_common=['cc','-std=c11','-O1','-pthread','-fsanitize=address,undefined','-fno-omit-frame-pointer',
       '-I',str(ROOT/'tests/spiffs_hint_stubs'),'-I',str(sdk/'include'),'-I',str(sdk/'spiffs/src')]

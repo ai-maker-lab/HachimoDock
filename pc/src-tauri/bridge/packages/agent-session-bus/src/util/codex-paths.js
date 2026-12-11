@@ -17,6 +17,56 @@ const sessionIdentityCache = new Map();
 const sessionIndexCache = new Map();
 const modelsCache = new Map();
 
+// Directory mtime alone does not change when an existing rollout is resumed.
+// Watch each busy directory and periodically reconcile every cached stat in
+// case the filesystem coalesced or dropped a notification.
+const watchedStatDirs = new Map();
+const MAX_WATCHED_STAT_DIRS = 256;
+const MAX_CACHED_DIR_FILES = 8192;
+const MAX_CACHED_STATS = 32768;
+const STAT_RECHECK_MS = 30_000;
+
+function watchedStatsForDirectory(dir, now) {
+  let entry = watchedStatDirs.get(dir);
+  let identity;
+  try {
+    const info = fs.statSync(dir);
+    identity = `${info.dev}:${info.ino}`;
+    if (!info.ino) return null;
+  } catch { return null; }
+  if (entry && (entry.identity !== identity || now - entry.checkedAt >= STAT_RECHECK_MS)) {
+    entry.watcher.close();
+    watchedStatDirs.delete(dir);
+    entry = null;
+  }
+  if (!entry) {
+    const stats = new Map();
+    try {
+      const watcher = fs.watch(dir, { persistent: false }, (_event, name) => {
+        if (name) stats.delete(name.toString());
+        else stats.clear();
+      });
+      entry = { watcher, stats, checkedAt: now, identity };
+      watcher.on("error", () => {
+        watcher.close();
+        if (watchedStatDirs.get(dir) === entry) watchedStatDirs.delete(dir);
+      });
+    } catch { return null; }
+  }
+  // Bound both live OS descriptors and retained stat objects across homes.
+  watchedStatDirs.delete(dir);
+  watchedStatDirs.set(dir, entry);
+  let retained = 0;
+  for (const other of watchedStatDirs.values()) retained += other.stats.size;
+  while (watchedStatDirs.size > MAX_WATCHED_STAT_DIRS || retained > MAX_CACHED_STATS) {
+    const [oldDir, oldEntry] = watchedStatDirs.entries().next().value;
+    oldEntry.watcher.close();
+    retained -= oldEntry.stats.size;
+    watchedStatDirs.delete(oldDir);
+  }
+  return entry.stats;
+}
+
 function statSignature(stat) {
   return [
     Number(stat?.size) || 0,
@@ -167,9 +217,24 @@ function listCodexSessions({ cwd, limit = 100, env = process.env } = {}) {
       indexed: index.get(fallbackId) || null, identity: null,
       createdAt: parseRolloutTimestamp(basename), stat: undefined };
   });
+  const directoryStats = new Map();
+  const useWatchCache = files.length >= 128 && index.size > 0;
+  const scanTime = Date.now();
   function loadStat(candidate) {
     if (candidate.stat === undefined) {
-      try { candidate.stat = fs.statSync(candidate.fullPath); } catch { candidate.stat = null; }
+      let stats;
+      if (useWatchCache) {
+        const dir = path.dirname(candidate.fullPath);
+        if (!directoryStats.has(dir)) directoryStats.set(dir, watchedStatsForDirectory(dir, scanTime));
+        stats = directoryStats.get(dir);
+      }
+      candidate.stat = stats?.get(candidate.basename);
+      if (!candidate.stat) {
+        try {
+          candidate.stat = fs.statSync(candidate.fullPath);
+          if (stats && stats.size < MAX_CACHED_DIR_FILES) stats.set(candidate.basename, candidate.stat);
+        } catch { candidate.stat = null; }
+      }
     }
     return candidate.stat;
   }
