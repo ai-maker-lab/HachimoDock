@@ -6,6 +6,7 @@
 
 `runtime/widget.json` 需要 `schema_version: 1`、非空的 `states`、指向已声明状态的
 `initial_state` 和 `dashboard` 对象。即使玩法全部在 WASM 中，设备也会先解析这份清单。
+打包 WASM 组件时，源清单省略的 `engine` 会在包内补为 `p4-bounded-runtime-v4`，显式声明的值会保留。
 PetUI 打包及客户端下发会为省略的 `vars`、`transitions`、`tick` 补上 `{}`、`[]`、`[]`。
 显式写入这些字段时，使用正确的 JSON 类型。
 

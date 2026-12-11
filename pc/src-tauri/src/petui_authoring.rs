@@ -615,6 +615,11 @@ fn pack_with_trace(
         return Err(clawpkg::LEGACY_AUDIO_SYNC_BLOCK.into());
     }
     clawpkg::complete_p4_runtime_containers(&mut widget);
+    if module.is_some() {
+        widget
+            .entry("engine")
+            .or_insert_with(|| json!(clawpkg::P4_RUNTIME_ENGINE_V4));
+    }
     clawpkg::validate_p4_runtime_shell(&Value::Object(widget.clone()))?;
     let require_game = compiled_source && component["kind"] == "game";
     clawpkg::validate_component_services(&Value::Object(widget.clone()), module.as_deref())?;
@@ -1220,6 +1225,7 @@ void hachi_frame(int ms) {{ (void)ms; if ({condition}) hachi_sprite(0, 0, sample
         let entry = component_library::import_hachiapp(&home, &output).unwrap();
         let widget = fs::read(Path::new(&entry.path).join(WIDGET)).unwrap();
         let widget: Value = serde_json::from_slice(&widget).unwrap();
+        assert_eq!(widget["engine"], clawpkg::P4_RUNTIME_ENGINE_V4);
         assert_eq!(widget["hachiCanvas"], clawpkg::HACHI_NATIVE_CANVAS);
         assert_eq!(widget["vars"], json!({}));
         assert_eq!(widget["transitions"], json!([]));
@@ -1228,5 +1234,17 @@ void hachi_frame(int ms) {{ (void)ms; if ({condition}) hachi_sprite(0, 0, sample
             widget["hachiWasm"],
             format!("{:x}", Sha256::digest(&rust_module))
         );
+        let source_path = source.join(WIDGET);
+        let mut source_widget: Value =
+            serde_json::from_slice(&fs::read(&source_path).unwrap()).unwrap();
+        assert!(source_widget.get("engine").is_none());
+
+        source_widget["engine"] = json!("p4-bounded-runtime-v3");
+        fs::write(&source_path, serde_json::to_vec(&source_widget).unwrap()).unwrap();
+        pack(&source, Some(rust_module), &output).unwrap();
+        let entry = component_library::import_hachiapp(&home, &output).unwrap();
+        let widget: Value =
+            serde_json::from_slice(&fs::read(Path::new(&entry.path).join(WIDGET)).unwrap()).unwrap();
+        assert_eq!(widget["engine"], "p4-bounded-runtime-v3");
     }
 }
