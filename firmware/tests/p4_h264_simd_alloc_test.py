@@ -254,6 +254,8 @@ def test_platformio_applies_compatible_linker_only_to_wifi6_v1(tmp_path, monkeyp
                        init_globals={'env': env, 'Import': lambda _: None})
         return env
 
+    # The build hook prepends its linker directory to the process PATH.
+    monkeypatch.setenv('PATH', os.environ['PATH'])
     monkeypatch.setattr(atexit, 'register', lambda *args: None)
     # This fixture only supplies the legacy linker, not the renderer toolchain.
     monkeypatch.setenv('PET_P4_MIRUI_STACK', '0')

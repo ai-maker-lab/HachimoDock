@@ -109,6 +109,8 @@ export function createCommunityPreviewManager(overrides = {}) {
         break;
       }
       if (evictedUrl) revokeObjectUrl(evictedUrl);
+      const entry = resolved.get(oldest);
+      if (entry && !entry.path && !entry.assetUrl) resolved.delete(oldest);
     }
     return url;
   }
