@@ -89,11 +89,12 @@ jobs:
         env:
           VERIFY_INSTALLERS: ${{ inputs.verify_installers }}
         run: |
+          expected=$(python -c 'import json; print(json.load(open("latest-release.json"))["firmwareVersion"], end="")')
+          args=(--manifest latest-release.json --expected-firmware-version "$expected")
           if [[ "$VERIFY_INSTALLERS" == true ]]; then
-            python pc/scripts/stage-release-firmware.py --assets-dir "$RUNNER_TEMP/release-assets"
-          else
-            python pc/scripts/stage-release-firmware.py
+            args+=(--assets-dir "$RUNNER_TEMP/release-assets")
           fi
+          python pc/scripts/stage-release-firmware.py "${args[@]}"
       - name: Install and start the Windows release
         id: windows-installer
         continue-on-error: true
@@ -181,7 +182,7 @@ jobs:
             $env:PETUI_TEST_RESOURCES = Join-Path $env:RUNNER_TEMP 'petui-release-resources'
             ./pc/scripts/test-native-windows.ps1
           } else {
-            ./pc/scripts/test-native-windows.ps1 -Suites 'shared_font::','openai_tts::','component_python::'
+            ./pc/scripts/test-native-windows.ps1 -Suites 'shared_font::','openai_tts::','component_python::','usb_serial::appearance_edit::','usb_serial::appearance_uploads::','appearance_gallery::','follow_transaction::','session_lease::','usb_serial::firmware_transaction::','usb_serial::firmware_chip::','usb_serial::tests::real_firmware_update','usb_serial::tests::firmware_manual_','lan_agent::ota::','wireless_ota::'
           }
       - name: Exercise native fonts, speech, Python components and macOS account storage
         if: runner.os != 'Windows'
@@ -190,6 +191,10 @@ jobs:
           TAURI_CONFIG: '{"bundle":{"resources":[]}}'
         run: |
           set -euo pipefail
+          cargo test --locked --manifest-path pc/src-tauri/Cargo.toml --lib -- \
+            follow_transaction:: session_lease:: usb_serial::appearance_edit:: usb_serial::appearance_uploads:: \
+            usb_serial::firmware_chip:: usb_serial::firmware_transaction:: usb_serial::tests::firmware_manual_ \
+            usb_serial::tests::real_firmware_update lan_agent::ota:: wireless_ota::
           for suite in shared_font:: openai_tts:: component_python:: local_telemetry::accounts::; do
             cargo test --locked --manifest-path pc/src-tauri/Cargo.toml --lib "$suite"
           done

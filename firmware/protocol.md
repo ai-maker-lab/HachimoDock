@@ -6,6 +6,12 @@ For news and watchlist quotes, a connected device Wi-Fi station takes priority e
 
 The device presents an accepted `widget/notify` as a temporary component card. Agent status, task text and their timestamps are independent of this card.
 
+## 实时字幕与音频诊断
+
+Wi-Fi 字幕按当前轮次的播放字节位置推进，USB 接管和配对代次变更会撤销旧轮次。设备按收到的顺序保留最近八条最终字幕。板上回放可记录 `audio/status` 的 `streamUnderruns`、`streamBufferedMs` 和 `streamReceivedBytes`，并按配对 Wi-Fi 状态的 `wirelessRealtimeLastExit` 核对结束原因。
+
+用 `./build firmware wifi6 v3 --rtc-hud-timing --build-id hud-measurement` 可生成单独的 Wi-Fi 6 诊断配置。使用目标板对应的 v1 或 v3；普通四板产物默认关闭测量。该配置在现有 `wifi/query` 的 `wifi/status` 回复中增加 `rtcHudMaxHoldUs` 和 `rtcHudMaxCues`，分别记录自开机以来主任务在取得锁后领取邮箱的最长耗时和一次取出的最多字幕数。渲染诊断的 `renderP95Us` 给出渲染耗时，`renderLifetime.maxGapUs` 给出渲染间隙峰值。
+
 ## Display profile
 
 The four release targets support `auto` (factory default), `nv3049` and
@@ -1244,10 +1250,19 @@ keep the original envelope and uncertain-write behavior.
   when possible; deleting another entry does not interrupt the active app.
   Firmware that advertises `capabilities.widgetDelete=true` implements this
   contract.
+  Replacement, removal and batch removal persist a cleanup intent before
+  catalog publication. Only the selected catalog generation authorizes retiring
+  alarms, network data or private saves. A failure after publication can require
+  recovery on boot. Read back membership and any recovery block before issuing
+  another mutation. A timeout alone does not mean the old version survived.
 - `widget/list`: requires a bounded `requestId` and replies on
   `widget/inventory` with that same identity. P4 advertises
   `capabilities.widgetInventory=true`, `supportsMultiple=true`, and
-  `maxInstalled=32` on 0.7.85+ (16 on earlier builds); the response enumerates the persisted catalog, marks the
+  `maxInstalled=40` on current public builds. Read the reported limit for other
+  builds. `saveCacheSlots` counts the ordinary RAM save slots including the two
+  legacy reservations. `saveCacheFree` is the currently unused subset. Neither
+  field describes filesystem space or the separate scoped program cache.
+  The response enumerates the persisted catalog, marks the
   active component, and uses each bounded runtime title as its optional name.
   Kind and version remain `null` because `component.json` is not persisted.
 - `miniapp/event`: dispatches a declarative action directly to the active app.
@@ -1271,24 +1286,35 @@ keep the original envelope and uncertain-write behavior.
   readable for compatibility; Linux `videos/*.mp4` or `videos/*.wav` assets
   are rejected explicitly.
 - `firmware/begin`, `firmware/chunk`, `firmware/commit`, `firmware/abort`:
-  writes a SHA-256-verified ESP-IDF image to the inactive 3MiB OTA slot in the current factory layout. Legacy devices retain their physical 2.5MiB slots until an explicit USB reprovision; the desktop checks actual slot capacity and retains 128KiB headroom before starting. The
-  desktop uses 4092-byte padding-free decoded chunks when schema 5 and the
+  writes a SHA-256-verified ESP-IDF image to the inactive 3MiB OTA slot in
+  the current factory layout. Legacy devices retain their physical 2.5 MiB
+  slots until an explicit USB reprovision. The desktop and firmware both
+  require at least 128 KiB of free space after the image before erasing a slot.
+  USB checks `firmware/status.nextPartition.size`. Wireless Mode 12 uses
+  read-only record 5 as described in [the adapter](docs/wireless-ota-adapter.md).
+  Every desktop path validates the native image digest, project, revision
+  range and explicit board suffix. A physical board selection applies only
+  to its current USB connection and cannot override a factory board record.
+  The desktop uses 4092-byte padding-free decoded chunks when schema 5 and the
   advertised 4KiB receiver are both present, otherwise it starts at the legacy
   2046-byte size. A transient Base64 rejection retries the same sequence at the
   current size; three repeated rejections reduce it through 2046, 1020, then
   510 bytes without restarting the transaction, and 32 successful chunks
   restore the next larger size. Schema-5 firmware has an idle-clock race, so
   the desktop starts at 510 bytes, promotes through the larger sizes after
-  stable ACK streaks, and automatically rebuilds a transaction if the old
-  firmware clears it. Schema-6 firmware starts directly at 4092 bytes. The firmware
+  stable ACK streaks. Schema-6 firmware starts directly at 4092 bytes. The firmware
   timeout reaper ignores a loop timestamp older than the most recent chunk so
   unsigned subtraction cannot clear a healthy transfer. Before a new update,
-  Pet Manager queries
-  `firmware/status`; if a disconnected host left an active transaction, it
-  aborts that exact reported `transferId` before starting the replacement.
+  Pet Manager queries `firmware/status` and stops if a disconnected host
+  left an active transaction or if the transfer state is unknown.
   Every upload is also pinned to its original USB connection generation, so an
-  old worker cannot resume onto a newly opened serial connection. Lost begin
-  acknowledgements are aborted and retried within the same update action.
+  old worker cannot resume onto a newly opened serial connection. A lost
+  begin acknowledgement stops the update without replay or automatic abort.
+  The desktop never retries a commit after losing its acknowledgement.
+  A missing or malformed USB receipt requires the same board, a new boot ID,
+  the expected validated partition, version and exact candidate ELF digest.
+  Without that evidence the result remains unknown. Read-only checks may
+  continue on the same device without issuing another write.
   During firmware and appearance writes the renderer uses a lightweight
   transfer-only screen that does not read changing assets, instead of leaving
   the previous frame apparently frozen. After reboot the backlight remains
@@ -1316,8 +1342,21 @@ keep the original envelope and uncertain-write behavior.
   `largestPsramBlockBytes`: free PSRAM is not interchangeable with internal/DMA RAM.
 - `system/reset-inputs`: restores the safe SW1/SW2/SW3/encoder defaults and
   replies on `diagnostics/action`. It does not erase appearance assets.
-- `system/reboot`: acknowledges on `diagnostics/action`, then performs a delayed
-  software restart so the response can leave the UART first.
+- `system/reboot` acknowledges scheduling on `diagnostics/action`. Before reset,
+  the board pauses component updates and asks the save workers to checkpoint
+  active and background state. A failed or timed-out checkpoint cancels this
+  reset and sets `runtime.rebootCheckpointFailed`. Confirm a changed `bootId`
+  on reconnect. Watchdog recovery and failed-image rollback remain independent.
+- The runtime counters `inputTxDropped` and `inputTxStaleRoutes` report input
+  events refused by the bounded queue and events with a stale output route.
+  The protocol worker sends queued input in order outside the model lock.
+  Approval and voice confirmations have reserved queue space. A full queue
+  leaves the request or draft pending for another press until its deadline.
+  `inputTxMaxUs` measures maximum worker send time per event.
+  `inputTxP99UpperUs` and `frameGapP99UpperUs` report the p99 bucket upper bound
+  for send time and normal render start intervals since boot, in microseconds.
+  Zero means no samples and -1 means the percentile exceeded 100 ms. Idle
+  render throttling also contributes to the frame interval.
 
 Current Session example:
 
@@ -1390,6 +1429,15 @@ Every phase replies with the current byte and sequence counters:
 ```json
 {"topic":"firmware/ack","payload":{"transferId":"firmware-42","phase":"chunk","ok":true,"receivedBytes":4096,"expectedBytes":1402704,"nextSequence":1,"targetPartition":"ota_1"}}
 ```
+
+During a concurrent OTA operation a USB query can receive a correlated
+`firmware/status` response with `busy=true`. The device omits transfer state
+while busy. Retry the query before deciding whether to submit a mutation.
+
+USB and paired wireless commits must checkpoint component saves before
+selecting a boot slot. An unconfirmed checkpoint rejects the commit and
+leaves the existing boot target unchanged. A duplicate USB commit with the
+same transfer ID can retrieve the cached result during the restart delay.
 
 After commit, the device reboots into the selected slot. A new image remains
 `pending_verify` until repeated LCD render samples stay healthy for 8 seconds;
@@ -2340,6 +2388,12 @@ parser/validator work. It does not enlarge task stacks, change vendor cJSON or
 reset user data. C/Python/JS/serde shared vectors are offline evidence only,
 not a complete linked stack graph, runtime watermark or timing/audio acceptance.
 Private PC JSON, binary assets and legacy identity text do not use this bound.
+
+R344 shares the text precheck, HTTPS endpoint parser and form key validator
+across firmware callers. The 32-container input limit still applies before
+parsing. Both cJSON providers on WiFi6 and Pico check the library nesting limit when
+printing arrays and objects. This internal output check does not change the
+wire format, the protocol schema or the per-message size limits.
 
 Candidate r39 extends the preparse text guard to strict UTF-8 scalars, legal
 JSON string escapes and paired UTF-16 escapes. Raw string controls, overlong/

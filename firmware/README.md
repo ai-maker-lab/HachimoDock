@@ -1,6 +1,6 @@
 # HachimoDock ESP32-P4 固件
 
-当前配套发布固件版本以根目录 [latest-release.json](../latest-release.json) 为准（**0.7.121-p4-r310 / R310**，对应桌面端 **0.1.260**，当前主仓桌面源码 **0.1.261**）。`main` 可包含发布后的修正；源码与已发布二进制的对应关系见 [GitHub Releases](https://github.com/ai-maker-lab/HachimoDock/releases/latest)。默认公开构建和诊断/实验配置应分别看待，不将编译或主机测试作为实机与声学验收。
+已发布的固件及配套桌面版本见 [latest-release.json](../latest-release.json) 和 [GitHub Releases](https://github.com/ai-maker-lab/HachimoDock/releases/latest)。开发中的四套固件版本由 [platformio.ini](platformio.ini) 的 `custom_p4_project_version` 指定。正式发布前还需独立完成实机和声学验收。
 
 本目录是 HachimoDock 当前使用的 ESP32-P4 固件源码，与 [PC 客户端](../pc/) 配合使用：PC 负责 Agent 状态监听、语音识别服务对接、素材预处理与传输；设备负责 USB/Wi-Fi 通信、按键与摇杆输入、屏幕渲染、形象播放及组件运行。
 
@@ -19,6 +19,8 @@
 | USB | Type-C，可通过板上切换电路连接 CH343 USB-UART 或 ESP32-P4 原生 USB HS OTG |
 
 板型、引脚与分区配置以 [boards/](boards/)、[sdkconfig.defaults](sdkconfig.defaults) 和 [partitions.csv](partitions.csv) 为准。不同硬件版本烧录前需核对配置。
+
+R344 继续使用原有的双槽 OTA 布局。16 px 字模采用无损编码，设备自行还原。四套固件构建都在私有目录中统一两份 cJSON 的输出检查和优化选项，保留 SDK 及托管组件的原始文件。可通过 `tools/compress_pico_font.py --check` 核验字模。
 
 ESP32-P4-WIFI6-M 的 M 表示焊接排针，不代表芯片版本。v1 与 v3 使用不同固件镜像，同一种芯片的镜像由 Windows/macOS 共用；v3 的构建与实机验收要求见 [BUILD.md](BUILD.md)。
 
@@ -145,14 +147,14 @@ cd firmware
 
 已完成出厂初始化的设备，优先使用 Pet Manager 内的固件升级。普通 OTA 只写应用分区，保留形象、用户组件和配置；新固件启动后执行内置组件迁移。
 
-需要串口救援时，Windows 可执行以下受保护操作。请将 `COM5` 换为实际端口：
+仅在设备仍可报告身份且需要串口救援时使用下列 Windows 入口。先备份，安装 `esptool==5.4.0`，将端口和目录换为实机对应的四板构建之一。目录须含同批次的 `firmware.bin` 和 `partitions.bin`。
 
 ```powershell
 cd firmware
-.\tools\p4.ps1 flash -Port COM5
+.\tools\p4.ps1 flash -Port COM5 -RecoveryBuildDir C:\verified\wifi6-v3
 ```
 
-工具核对分区布局、校验写入结果并检查启动后的版本。请先确认设备已采用当前 A/B 分区布局。
+旧的覆盖分区表流程已停用。救援工具检查设备身份、板型、芯片、镜像、目标表和实机表，只允许当前双 3 MiB 布局和已确认的启动槽。仅重写该槽的应用，保留引导程序、分区表、OTA 元数据和用户分区。此操作直接覆盖启动应用，断电会影响启动，请优先使用普通 OTA。旧布局、迁移中、回退中或未知状态均停止，先单独备份并校验迁移方案。
 
 ### 首次烧录 / 恢复出厂
 

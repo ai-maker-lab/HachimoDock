@@ -31,3 +31,5 @@ Windows 安装器使用带资源摘要的图标文件创建桌面与开始菜单
 以后新增 DSH 随包文件应更新 Tauri 映射，cross NSIS 会自动采用同一清单。
 
 电脑状态组件使用 `sysinfo`（锁定版本见 Cargo.lock），只启用 system/network 功能；只刷新 CPU、内存与网络计数，不枚举进程、用户名、主机名或文件。上游接口说明见 [System](https://docs.rs/sysinfo/0.39.6/sysinfo/struct.System.html) 与 [Networks](https://docs.rs/sysinfo/0.39.6/sysinfo/struct.Networks.html)。其 MIT 版权声明随 macOS / Windows 安装资源的 `licenses/sysinfo-LICENSE.txt` 一起保留。
+
+Windows 交叉打包会在生成 NSIS 安装器前核对暂存目录的四个 OTA 文件、各板版本、构建号及目标批次的 SHA-256。

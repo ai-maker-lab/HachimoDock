@@ -16,33 +16,6 @@ function Resolve-NormalizedPath {
     }
 }
 
-function Get-ProcessesAtPath {
-    param([Parameter(Mandatory = $true)][string]$ExpectedPath)
-
-    $normalizedExpected = Resolve-NormalizedPath -Path $ExpectedPath
-    if (-not $normalizedExpected) {
-        return @()
-    }
-
-    return @(
-        Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
-            $_.ExecutablePath -and
-            (Resolve-NormalizedPath -Path $_.ExecutablePath).Equals(
-                $normalizedExpected,
-                [System.StringComparison]::OrdinalIgnoreCase
-            )
-        }
-    )
-}
-
-function Stop-ProcessesAtPath {
-    param([Parameter(Mandatory = $true)][string]$ExpectedPath)
-
-    foreach ($process in Get-ProcessesAtPath -ExpectedPath $ExpectedPath) {
-        & "$env:SystemRoot\System32\taskkill.exe" /PID $process.ProcessId /T /F | Out-Null
-    }
-}
-
 function Test-ExclusiveWriteAccess {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -77,29 +50,15 @@ $ownedPaths = @(
     (Join-Path $normalizedInstallDir "bridge\runtime\node.exe")
 )
 
-# Stop the desktop first so it cannot restart the bridge while files are replaced.
-foreach ($ownedPath in $ownedPaths) {
-    Stop-ProcessesAtPath -ExpectedPath $ownedPath
+# Only the application knows whether an OTA, a recording or an edit is pending.
+# Check one snapshot, then require a normal tray exit; never terminate a process tree.
+$targets = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($path in $ownedPaths) { [void]$targets.Add($path) }
+foreach ($process in Get-CimInstance Win32_Process -ErrorAction Stop) {
+    if ($process.ExecutablePath -and $targets.Contains((Resolve-NormalizedPath $process.ExecutablePath))) {
+        throw "Hachimodock is open. Quit from its tray menu and retry."
+    }
 }
-
-$deadline = [DateTime]::UtcNow.AddSeconds(8)
-do {
-    $liveOwnedProcesses = @(
-        foreach ($ownedPath in $ownedPaths) {
-            Get-ProcessesAtPath -ExpectedPath $ownedPath
-        }
-    )
-    $lockedPaths = @($ownedPaths | Where-Object { -not (Test-ExclusiveWriteAccess -Path $_) })
-    if ($liveOwnedProcesses.Count -eq 0 -and $lockedPaths.Count -eq 0) {
-        exit 0
-    }
-    Start-Sleep -Milliseconds 150
-} while ([DateTime]::UtcNow -lt $deadline)
-
-$remaining = @(
-    $ownedPaths | Where-Object {
-        (Get-ProcessesAtPath -ExpectedPath $_).Count -gt 0 -or
-        -not (Test-ExclusiveWriteAccess -Path $_)
-    }
-)
-throw "Pet Manager files remain in use: $($remaining -join ', ')"
+foreach ($path in $ownedPaths) {
+    if (-not (Test-ExclusiveWriteAccess $path)) { throw "A release file is in use: $path" }
+}

@@ -390,6 +390,15 @@ try {
     $report.exeSha256 = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
     if ($ExpectedExeSha256 -and $report.exeSha256 -ne $ExpectedExeSha256) { throw 'Installed EXE digest mismatch' }
     $report.checks.install = $fixed
+    $report.stage = 'installed-ota'
+    $installedOta = Join-Path $install 'firmware\esp32-p4'
+    $report.installedFirmwareSha256 = [ordered]@{}
+    foreach ($name in 'firmware.bin','firmware-v3.bin','firmware-pico-v1.bin','firmware-pico-v3.bin') {
+        $path = Join-Path $installedOta $name
+        $file = Get-Item -LiteralPath $path
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected OTA image' }
+        $report.installedFirmwareSha256[$name] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
 
     $report.stage = 'petui-tool-info'
     $info = (Invoke-SmokeProcess $exe @('--petui','tool-info')) | ConvertFrom-Json

@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { validateBundledP4Firmware } from "./desktop-firmware-batch.mjs";
 import { verifyVoiceRuntime, verifyVoiceBundle } from "./voice-runtime-resources.mjs";
 import { copyDependencyLicenses, copyNodeRuntimeLicense, dependencyLicenseResources } from "./dependency-license-resources.mjs";
 import {desktopBuildPaths,windowsExeIdentity,verifyBuildReceipt,readBuildReceipt,receiptArgument} from './desktop-build-artifact.mjs';
@@ -184,6 +185,9 @@ for (const name of ["firmware-v3.bin", "firmware-pico-v1.bin", "firmware-pico-v3
   copyFileSync(source, destination);
   assertExactFileCopy(source, destination, `Windows 内置固件 ${name}`);
 }
+validateBundledP4Firmware(repositoryRoot, dirname(bundledFirmwareDestination), {
+  manifest: process.env.PET_MANAGER_OTA_MANIFEST, development: flavor === "DEVELOPMENT",
+});
 copyTree(join(refRoot, "dist", "terrier-clips"), join(stageRoot, "terrier-clips"));
 copyTree(
   join(refRoot, "builtin-clawpkgs"),
@@ -333,6 +337,8 @@ try {
   const stagePath = nsiPath(stageRoot);
   const bootstrapperPath = nsiPath(webviewBootstrapper);
   const stopOwnedRuntimesPath = nsiPath(stopOwnedRuntimesScript);
+  const installFilesPath = nsiPath(join(dirname(stopOwnedRuntimesScript), "install-files.ps1"));
+  const removeLoginPath = nsiPath(join(dirname(stopOwnedRuntimesScript), "remove-login.ps1"));
   const outputPath = nsiPath(installerPath);
   const nsi = `Unicode true
 SetCompressor /SOLID lzma
@@ -357,7 +363,19 @@ RequestExecutionLevel user
   Pop $1
   Pop $2
   ${"${If}"} $1 != 0
-    MessageBox MB_ICONSTOP "Hachimodock background services are still running. Close Hachimodock and retry.$\\r$\\n$2"
+    MessageBox MB_ICONSTOP "Quit Hachimodock from the tray and retry.$\\r$\\n$2" /SD IDOK
+    Abort
+  ${"${EndIf}"}
+!macroend
+
+!macro ApplyPackageFiles ACTION
+  File "/oname=$PLUGINSDIR\\install-files.ps1" "${installFilesPath}"
+  nsExec::ExecToStack '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\install-files.ps1" -InstallDir "$INSTDIR" -Operation ${"${ACTION}"} -Payload "$PLUGINSDIR\\payload" -UseRegistration'
+  Pop $1
+  Pop $2
+  ${"${If}"} $1 != 0
+    MessageBox MB_ICONSTOP "Hachimodock could not update the selected folder.$\\r$\\n$2" /SD IDOK
+    SetErrorLevel 1
     Abort
   ${"${EndIf}"}
 !macroend
@@ -413,15 +431,23 @@ Section "Hachimodock" SEC_APP
   ${"${EndIf}"}
 
   !insertmacro StopPetManagerOwnedRuntimes
-  RMDir /r "$INSTDIR"
-  SetOutPath "$INSTDIR"
+  ClearErrors
+  SetOutPath "$PLUGINSDIR\\payload"
   File /r "${stagePath}/*"
-  WriteUninstaller "$INSTDIR\\Uninstall.exe"
+  File "/oname=${shortcutIconName}" "${iconPath}"
+  WriteUninstaller "$PLUGINSDIR\\payload\\Uninstall.exe"
+  ${"${If}"} ${"${Errors}"}
+    SetErrorLevel 1
+    Abort
+  ${"${EndIf}"}
+  SetOutPath "$PLUGINSDIR"
+  !insertmacro ApplyPackageFiles Install
+  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "InstallReceipt" "$2"
+  SetOutPath "$INSTDIR"
   Delete "$SMPROGRAMS\\Pet Manager.lnk"
   Delete "$DESKTOP\\Pet Manager.lnk"
   Delete "$SMPROGRAMS\\HachimiDock.lnk"
   Delete "$DESKTOP\\HachimiDock.lnk"
-  File "/oname=${shortcutIconName}" "${iconPath}"
   CreateShortcut "$SMPROGRAMS\\Hachimodock.lnk" "$INSTDIR\\${appExeName}" "" "$INSTDIR\\${shortcutIconName}" 0
   CreateShortcut "$DESKTOP\\Hachimodock.lnk" "$INSTDIR\\${appExeName}" "" "$INSTDIR\\${shortcutIconName}" 0
 
@@ -445,10 +471,18 @@ SectionEnd
 Section "Uninstall"
   SetRegView 64
   !insertmacro StopPetManagerOwnedRuntimes
+  !insertmacro ApplyPackageFiles Uninstall
+  File "/oname=$PLUGINSDIR\\pet-manager-remove-login.ps1" "${removeLoginPath}"
+  nsExec::ExecToStack '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\pet-manager-remove-login.ps1" -InstallDir "$INSTDIR"'
+  Pop $1
+  Pop $2
+  ${"${If}"} $1 != 0
+    DetailPrint "Could not remove the Hachimodock login item."
+  ${"${EndIf}"}
   Delete "$SMPROGRAMS\\Hachimodock.lnk"
   Delete "$DESKTOP\\Hachimodock.lnk"
   DeleteRegKey HKCU "${"${UNINSTALLKEY}"}"
-  RMDir /r "$INSTDIR"
+  RMDir "$INSTDIR"
 SectionEnd
 `;
   writeFileSync(scriptPath, nsi);

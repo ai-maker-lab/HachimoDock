@@ -1,9 +1,10 @@
 // Local testing builds: retain truthful dirty firmware identity, use only public build inputs.
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {readFileSync,writeFileSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {resolve,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {firmwareManifestPath,validateBundledP4Firmware} from './desktop-firmware-batch.mjs';
 import {desktopBuildPaths,macAppIdentity,windowsExeIdentity} from './desktop-build-artifact.mjs';
 const cwd=fileURLToPath(new URL('..',import.meta.url));
 const target=process.argv[2];
@@ -23,6 +24,12 @@ function run(command,args,env=buildEnv){
   if(r.error||r.status!==0)throw Error(`Build failed: ${command}`);
 }
 run(process.execPath,['scripts/check-public-build-env.mjs']);
+// The exact batch follows this build through preparation and signing/NSIS,
+// including when another board build updates the checkout staging directory.
+const firmwareReceipt=join(paths.releaseRoot,`desktop-ota-${randomUUID()}.json`);
+mkdirSync(paths.releaseRoot,{recursive:true});
+writeFileSync(firmwareReceipt,readFileSync(firmwareManifestPath(repositoryRoot,buildEnv.PET_MANAGER_OTA_MANIFEST)),{flag:'wx'});
+buildEnv.PET_MANAGER_OTA_MANIFEST=firmwareReceipt;
 run(process.execPath,['scripts/prepare-desktop-resources.mjs','--target',target,'--development-firmware']);
 run('./node_modules/.bin/vite',['build']);
 run(process.execPath,['scripts/check-release-csp.mjs']);
@@ -30,6 +37,7 @@ const config=JSON.stringify({build:{beforeBuildCommand:''}});
 if(target==='macos'){
   run('./node_modules/.bin/tauri',['build',...(buildEnv.CARGO_BUILD_TARGET?['--target',buildEnv.CARGO_BUILD_TARGET]:[]),'--bundles','app','--ci','--config',config]);
   const app=join(paths.bundleRoot,'macos',`${productName}.app`);
+  validateBundledP4Firmware(repositoryRoot,join(app,'Contents/Resources/firmware/esp32-p4'),{manifest:firmwareReceipt,development:true});
   const unsignedProof=receipt(macAppIdentity(app,version));
   const proof=receiptPath(); // codesign changes Mach-O signature bytes; retain both identities
   run(process.execPath,['scripts/sign-macos-local-app.mjs',app,'--receipt',unsignedProof,'--output-receipt',proof]);

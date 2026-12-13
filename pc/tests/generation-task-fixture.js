@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
 import * as generationIssues from "../src/lib/generation-issue.js";
+import * as jobs from "../src/lib/appearance-jobs.js";
 import * as image from "../src/lib/avatar-pipeline/image.js";
 
 const source = readFileSync(new URL("../src/lib/generation-task.js", import.meta.url), "utf8");
@@ -17,12 +18,13 @@ export function loadGenerationTaskFixture(context, expose) {
   context.module = { exports: {} };
   context.File = File;
   context.require = name => {
+    if (name === "./appearance-jobs.js") return jobs;
     if (name === "./generation-issue.js") return generationIssues;
     if (name === "./avatar-pipeline/image.js") return image;
     if (!injectedModules.has(name)) throw Error("Unexpected generation dependency: " + name);
     return context;
   };
-  const { code } = transformSync(source + "\n" + expose, { format: "cjs", target: "es2022" });
+  const { code } = transformSync(source + "\n" + expose, { format: "cjs", target: "es2022", supported: { "dynamic-import": false } });
   vm.runInContext(code, context);
   return context.api;
 }

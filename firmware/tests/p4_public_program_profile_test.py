@@ -120,9 +120,12 @@ def test_public_candidate_rides_the_verified_chain_and_undefines_only_the_unadmi
         '-Wl,--wrap=memcpy_int16_riscv',
         '-Wl,--wrap=memzero_int16_riscv',
     ]
+    # Only the verified board and SDK are inherited by production images.
     for board in ('esp32_p4_wifi6_system_settings', 'esp32_p4_pico'):
-        assert config[f'env:{board}_v3']['build_flags'].split()[0] == '${' + PUBLIC_V3 + '.build_flags}'
-        assert config[f'env:{board}_v1']['build_flags'].split()[0] == '${' + PUBLIC + '.build_flags}'
+        for rev in ('v1', 'v3'):
+            target = config[f'env:{board}_{rev}']
+            assert target['extends'] == 'env:esp32_p4_evboard' + ('_v3' if rev == 'v3' else '')
+            assert target['build_flags'].split()[0] == '${shipping_runtime.base}'
     assert (ROOT/'sdkconfig.esp32_p4_program_public_candidate_v3').read_bytes()==(ROOT/'sdkconfig.esp32_p4_evboard_v3').read_bytes()
     # The bundled desktop firmware must carry this label: CMake PROJECT_VER and the evboard label equal the candidate's.
     cmake=(ROOT/'CMakeLists.txt').read_text();assert 'set(PROJECT_VER "'+release+'")' in cmake

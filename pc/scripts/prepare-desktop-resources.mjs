@@ -13,6 +13,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { prepareBuiltInP4Ready } from "./prepare-p4-ready-assets.mjs";
+import { validateBundledP4Firmware } from "./desktop-firmware-batch.mjs";
+import { syncRuntimeMirrors } from "./sync-local-tools.mjs";
 import { cleanSkillBytecode } from "./clean-skill-bytecode.mjs";
 import { prepareVoiceRuntime } from "./voice-runtime-resources.mjs";
 import { copyNodeRuntimeLicense, verifyDesktopLicenseInventory, verifyNodeRuntime } from "./dependency-license-resources.mjs";
@@ -21,6 +23,7 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(scriptDir, "../..");
 // Fail before any resource write if the public dependency grant inventory is incomplete or stale.
 verifyDesktopLicenseInventory(repositoryRoot);
+syncRuntimeMirrors();
 const tauriRoot = join(repositoryRoot, "pc", "src-tauri");
 const bridgeRuntimePackage = join(
   tauriRoot,
@@ -30,7 +33,6 @@ const bridgeRuntimePackage = join(
 );
 const generatedRuntime = join(tauriRoot, "generated-runtime");
 const bundledP4FirmwareDir = join(tauriRoot, "firmware", "esp32-p4");
-const p4Profiles = readFileSync(join(repositoryRoot, "firmware", "platformio.ini"), "utf8");
 const auditedFfmpegBinarySha256 = {
   "macos-arm64": "ec8356f02a301258f9c4737ef3ab034259f4ff9031c905271e07892fa8bdf7c5",
   "windows-x64": "18ac8e4c695148f3e2e20b6a24b3974a7b350b3a6dee1c8a018db5c2d1b3fc4f",
@@ -350,61 +352,6 @@ function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function readNullTerminatedUtf8(bytes) {
-  const end = bytes.indexOf(0);
-  return bytes.subarray(0, end < 0 ? bytes.length : end).toString("utf8").trim();
-}
-
-function readFirmwareBuildId(firmware, version) {
-  const prefix = Buffer.from(`${version}+`, "utf8");
-  const offset = firmware.indexOf(prefix);
-  if (offset < 0) return "";
-  return readNullTerminatedUtf8(firmware.subarray(offset, offset + 128));
-}
-
-function validateBundledP4Firmware(firmwareName, profile, expectedMin, expectedMax) {
-  const bundledP4Firmware = join(bundledP4FirmwareDir, firmwareName);
-  if (!existsSync(bundledP4Firmware)) {
-    throw new Error(`缺少 PC 内置 P4 固件：${bundledP4Firmware}`);
-  }
-  const firmware = readFileSync(bundledP4Firmware);
-  const descriptorOffset = 24 + 8;
-  if (firmware.length < descriptorOffset + 256 || firmware[0] !== 0xe9) {
-    throw new Error("PC 内置 P4 固件不是有效的 ESP-IDF application image");
-  }
-  if (firmware.readUInt16LE(12) !== 18 || firmware.readUInt16LE(15) !== expectedMin
-    || firmware.readUInt16LE(17) !== expectedMax) {
-    throw new Error(`PC 内置固件 ${firmwareName} 的芯片范围不正确`);
-  }
-  const magic = firmware.readUInt32LE(descriptorOffset);
-  if (magic !== 0xabcd5432) {
-    throw new Error("PC 内置 P4 固件缺少有效的 ESP-IDF app descriptor");
-  }
-  const version = readNullTerminatedUtf8(firmware.subarray(descriptorOffset + 16, descriptorOffset + 48));
-  const projectName = readNullTerminatedUtf8(firmware.subarray(descriptorOffset + 48, descriptorOffset + 80));
-  const profileBody = p4Profiles.split(/^\[env:/m)
-    .find((section) => section.startsWith(`${profile}]`));
-  const expectedVersion = profileBody?.match(/^custom_p4_project_version\s*=\s*([\w.-]+)[ \t]*$/m)?.[1];
-  if (projectName !== "pet_manager_p4_runtime") {
-    throw new Error(`PC 内置固件 projectName 异常：${projectName || "(empty)"}`);
-  }
-  if (!expectedVersion || version !== expectedVersion) {
-    throw new Error(`PC 内置固件版本 ${version || "(empty)"} 与源码版本 ${expectedVersion || "(empty)"} 不一致`);
-  }
-  const buildId = readFirmwareBuildId(firmware, version);
-  const cleanBuildPattern = new RegExp(`^${version.replaceAll(".", "\\.")}\\+[0-9a-f]{12}$`);
-  // Explicit development packaging only. Keep the truthful -dirty
-  // identity; ordinary/public builds must still use clean release firmware.
-  const developmentFirmware = process.argv.includes("--development-firmware")
-    && new RegExp(`^${version.replaceAll(".", "\\.")}\\+[0-9a-f]{12}-dirty$`).test(buildId);
-  if (!cleanBuildPattern.test(buildId) && !developmentFirmware) {
-    throw new Error(
-      `PC 内置固件必须来自干净的 12 位 Git 提交，当前 buildId：${buildId || "(missing)"}`,
-    );
-  }
-  return { version, buildId, bytes: firmware.length, sha256: sha256(firmware) };
-}
-
 function ensureBridgeDependencies() {
   const manifest = JSON.parse(readFileSync(join(bridgeRuntimePackage, "package.json"), "utf8"));
   if (Object.keys(manifest.dependencies || {}).every((name) =>
@@ -429,10 +376,10 @@ const voiceRuntime = prepareVoiceRuntime({tauriRoot,target,arch:targetArch});
 if(voiceRuntime.enabled)console.log("Explicit legacy voice bundle requires --config src-tauri/tauri.voice-legacy.conf.json");
 const runtimeName = target === "windows" ? "node.exe" : "node";
 const targetRuntime = join(generatedRuntime, runtimeName);
-const p4Firmware = validateBundledP4Firmware("firmware.bin", "esp32_p4_wifi6_system_settings_v1", 1, 199);
-validateBundledP4Firmware("firmware-v3.bin", "esp32_p4_wifi6_system_settings_v3", 300, 399);
-validateBundledP4Firmware("firmware-pico-v1.bin", "esp32_p4_pico_v1", 1, 199);
-validateBundledP4Firmware("firmware-pico-v3.bin", "esp32_p4_pico_v3", 300, 399);
+const [p4Firmware] = validateBundledP4Firmware(repositoryRoot, bundledP4FirmwareDir, {
+  development: process.argv.includes("--development-firmware"),
+  manifest: process.env.PET_MANAGER_OTA_MANIFEST,
+});
 let sourceRuntime = process.env.PET_MANAGER_NODE_BIN
   ? resolve(process.env.PET_MANAGER_NODE_BIN)
   : process.execPath;

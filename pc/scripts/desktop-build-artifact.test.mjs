@@ -48,6 +48,8 @@ function runTemplate(name,root,{env={},args=[],spawn=()=>({status:0}),extra={}}=
       }
       return spawn(command,args,options);
     },verifyVoiceBundle:()=>({enabled:false}),
+    firmwareManifestPath:()=>{const manifest=path.join(repo,'fixture-ota.json');fs.writeFileSync(manifest,'[]');return manifest;},
+    validateBundledP4Firmware:()=>[],
     desktopBuildPaths:o=>desktopBuildPaths({...o,env,cwd}),macAppIdentity:macIdentity,windowsExeIdentity,
     verifyBuildReceipt,readBuildReceipt,receiptArgument:a=>{const i=a.indexOf('--receipt');return i>=0?receiptArgument(a):env.PET_MANAGER_BUILD_RECEIPT||null;},...extra};
   vm.runInNewContext(source,context,{filename:name,timeout:2000});return {repo,cwd};
@@ -96,6 +98,7 @@ test('actual development entry passes the resolved target and per-build receipts
       }return {status:0};
     }});
     assert.ok(commands.every(c=>c.env.CARGO_TARGET_DIR===shared));
+    assert.ok(commands.filter(c=>c.args[0]?.includes('prepare-desktop-resources')||c.args[0]?.includes('build-windows-nsis')).every(c=>fs.existsSync(c.env.PET_MANAGER_OTA_MANIFEST)));
     const post=commands.filter(c=>c.args[0]?.includes(target==='macos'?'sign-macos':'build-windows-nsis'));
     assert.ok(post.length);assert.ok(post.every(c=>c.args.includes('--receipt')));
     if(target==='macos')assert.ok(post[0].args.includes('--output-receipt'));
