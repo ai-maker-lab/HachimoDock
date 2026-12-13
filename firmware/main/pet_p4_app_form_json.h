@@ -12,12 +12,29 @@ static inline bool pet_form_source_valid(const char *json){
 }
 static inline const cJSON *pet_form_get(const cJSON *o,const char *k){return cJSON_GetObjectItemCaseSensitive(o,k);}
 static inline const char *pet_form_string(const cJSON *o,const char *k){const cJSON*v=pet_form_get(o,k);return cJSON_IsString(v)?v->valuestring:"";}
-static inline bool pet_form_keys(const cJSON *o,const char *const *keys,int count){
-  if(!cJSON_IsObject(o)||cJSON_GetArraySize(o)!=count)return false;
-  const cJSON*v;cJSON_ArrayForEach(v,o){int found=0;for(int i=0;i<count;i++)found+=!strcmp(v->string,keys[i]);if(found!=1)return false;
-    for(const cJSON*p=o->child;p!=v;p=p->next)if(!strcmp(p->string,v->string))return false;}
+#if defined(PET_P4_SHARED_VALIDATORS) && !defined(PET_P4_DEFINE_VALIDATORS)
+bool pet_form_keys(const cJSON *o, const char *const *keys, int count);
+#else
+#ifndef PET_P4_DEFINE_VALIDATORS
+static inline
+#endif
+bool pet_form_keys(const cJSON *o, const char *const *keys, int count) {
+  if (!cJSON_IsObject(o) || cJSON_GetArraySize(o) != count) return false;
+  const cJSON *field;
+  cJSON_ArrayForEach(field, o) {
+    const char *name = field->string;
+    int found = 0;
+    for (int i = 0; i < count; ++i) {
+      if (keys[i][0] == name[0] && !strcmp(name, keys[i])) ++found;
+    }
+    if (found != 1) return false;
+    for (const cJSON *p = o->child; p != field; p = p->next) {
+      if (p->string[0] == name[0] && !strcmp(p->string, name)) return false;
+    }
+  }
   return true;
 }
+#endif
 static inline bool pet_form_id(const char *s,size_t max){
   if(!s||!*s||strlen(s)>max)return false;
   for(;*s;s++)if(!((*s>='a'&&*s<='z')||(*s>='A'&&*s<='Z')||(*s>='0'&&*s<='9')||*s=='_'||*s=='-'||*s=='.'))return false;

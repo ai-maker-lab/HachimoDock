@@ -1,3 +1,4 @@
+#include "pet_p4_text_copy.h"
 #include "pet_component_network_device.h"
 #include "pet_component_usb_tunnel.h"
 #include "pet_component_vault.h"
@@ -59,6 +60,7 @@
 #include "pet_p4_media.h"
 #include "pet_p4_app_host.h"
 #include "pet_p4_app_store.h"
+#include "pet_p4_restart.h"
 #include "pet_p4_ota.h"
 #include "pet_p4_raw_assets.h"
 #include "pet_p4_renderer.h"
@@ -205,25 +207,7 @@ static unsigned long long fnv1a64_file(FILE *file, unsigned long long *size_out)
 }
 
 static void copy_text(char *dest, size_t dest_size, const char *src) {
-  if (!dest || dest_size == 0) return;
-  if (!src) src = "";
-  size_t limit = dest_size - 1;
-  size_t copied = 0;
-  while (src[copied] && copied < limit) {
-    unsigned char lead = (unsigned char) src[copied];
-    size_t width = lead < 0x80 ? 1 : ((lead & 0xE0) == 0xC0 ? 2 : ((lead & 0xF0) == 0xE0 ? 3 : 4));
-    if (copied + width > limit) break;
-    bool valid = true;
-    for (size_t i = 1; i < width; i += 1) {
-      if (!src[copied + i] || (((unsigned char) src[copied + i] & 0xC0) != 0x80)) {
-        valid = false;
-        break;
-      }
-    }
-    copied += valid ? width : 1;
-  }
-  memcpy(dest, src, copied);
-  dest[copied] = '\0';
+  pet_text_copy_prefix(dest, dest_size, src);
 }
 
 static esp_err_t run_spiffs_gc_yielding(void) {
@@ -2902,6 +2886,8 @@ cJSON *pet_p4_widget_inventory(const pet_p4_runtime_state_t *state, const char *
   );
   cJSON_AddBoolToObject(payload, "supportsMultiple", true);
   cJSON_AddNumberToObject(payload, "maxInstalled", pet_p4_miniapp_catalog_capacity());
+  cJSON_AddNumberToObject(payload, "saveCacheSlots", PET_P4_MINIAPP_CATALOG_MAX);
+  cJSON_AddNumberToObject(payload, "saveCacheFree", pet_app_store_free_slots());
   cJSON_AddBoolToObject(payload, "complete", !pet_p4_miniapp_catalog_recovery_blocked());
   cJSON_AddBoolToObject(payload, "recoveryBlocked", pet_p4_miniapp_catalog_recovery_blocked());
   if (!request_id[0] || strlen(request_id) >= 96) {
@@ -4563,6 +4549,13 @@ bool pet_p4_handle_line_with_reply(
     cJSON_Delete(root);
     return false;
   }
+  /* A retransmitted commit still needs the cached response while sealed. */
+  if(pet_restart_frozen()&&strcmp(topic,"firmware/query")&&strcmp(topic,"firmware/commit")
+     &&strcmp(topic,"diagnostics/query")){
+    send_protocol_ack(send_line,ctx,topic,payload,false,"reboot_pending","component checkpoint in progress");
+    cJSON_Delete(root);
+    return false;
+  }
 #if PET_P4_HAS_BLE
   bool ble_request = pet_p4_ble_is_transport(send_line);
 #else
@@ -4874,15 +4867,16 @@ bool pet_p4_handle_line_with_reply(
     }
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
   } else if (strcmp(topic, "audio/play_begin") == 0) {
-    pet_p4_conversation_playback_begin(state, json_string(payload, "sessionId"));
-    esp_err_t play_err = pet_p4_audio_stream_begin(json_string(payload, "sessionId"));
+    const char *session_id = json_string(payload, "sessionId");
+    esp_err_t play_err = pet_p4_audio_stream_begin(session_id);
     if (play_err != ESP_OK) {
-      pet_p4_audio_diagnostic("playback_rejected", json_string(payload, "sessionId"), 0, false);
+      pet_p4_audio_diagnostic("playback_rejected", session_id, 0, false);
       send_protocol_ack(send_line, ctx, topic, payload, false, "audio_playback_failed",
                         "speaker playback is not ready");
       cJSON_Delete(root);
       return false;
     }
+    pet_p4_conversation_playback_begin(state, session_id);
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
   } else if (strcmp(topic, "audio/play_chunk") == 0) {
     if (!pet_p4_audio_stream_matches(json_string(payload, "sessionId"))) {

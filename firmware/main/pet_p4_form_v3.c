@@ -79,7 +79,7 @@ void pet_form3_syllables(const char *digits,char *out,unsigned capacity){
     if(used)out[used++]='|';memcpy(out+used,s,n);used+=n;out[used]=0;
   }
 }
-static void copy_text(char out[64],const char *s){unsigned i=0;for(;i<63&&s[i];i++)out[i]=s[i];out[i]=0;for(i++;i<64;i++)out[i]=0;}
+#include "pet_p4_form_text_copy.h"
 static void encode(uint32_t cp,char out[5]){
   if(cp<0x80){out[0]=(char)cp;out[1]=0;}
   else if(cp<0x800){out[0]=(char)(0xc0|(cp>>6));out[1]=(char)(0x80|(cp&63));out[2]=0;}

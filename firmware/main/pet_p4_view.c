@@ -105,8 +105,9 @@ void pet_p4_build_view_model(const pet_p4_runtime_state_t *state, pet_p4_view_mo
     int cursor = state->conversation_history_cursor;
     if (cursor >= 0 && cursor < (int) state->conversation_history_count) {
       out->conversation_history = true;
-      out->title = state->conversation_history[cursor].user ? "你" : state->conversation_name;
-      out->body = state->conversation_history[cursor].text;
+      const pet_p4_conversation_caption_t *entry = pet_p4_conversation_history_at(state, cursor);
+      out->title = entry->user ? "你" : state->conversation_name;
+      out->body = entry->text;
     }
     out->status = !strcmp(state->conversation_state, "error") ? PET_P4_VIEW_STATUS_ERROR : !strcmp(state->conversation_state, "listening")
       ? PET_P4_VIEW_STATUS_WAITING

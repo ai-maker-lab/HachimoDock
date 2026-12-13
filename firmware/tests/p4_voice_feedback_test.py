@@ -33,6 +33,11 @@ typedef struct { unsigned control; int delta; uint64_t ts_ms; } pet_p4_input_eve
 typedef struct { char action[20], value[20]; } pet_p4_input_binding_t;
 static unsigned g_event_sequence, allowed, refused;
 static atomic_uint g_dropped_events;
+static bool queue_full;
+static bool pet_p4_input_try_decision(pet_p4_send_line_fn send,void *ctx,const char *line){
+  if(queue_full)return false;
+  send(line,ctx);return true;
+}
 const char *pet_p4_boot_identity(void) { return "0123456789abcdef"; }
 static uint64_t now;
 static uint64_t esp_timer_get_time(void) { return now * 1000; }
@@ -81,6 +86,9 @@ int main(void) {
   state.voice_feedback.presented_ms = 30;
   press(&state, 0, 29);  /* Old deferred input. */
   pet_p4_runtime_state_t expired = state;
+  queue_full=true;press(&state,1,35);
+  assert(!allowed&&refused==2&&!memcmp(&state.voice_feedback,&expired.voice_feedback,sizeof state.voice_feedback));
+  queue_full=false;
   press(&state, 1, 35);  /* The encoder can confirm this draft once. */
   press(&state, 0, 36);
   assert(allowed == 1 && refused == 3 && state.voice_feedback.phase == PET_VOICE_SUBMITTING);
@@ -98,3 +106,52 @@ int main(void) {
         str(harness), "-o", str(executable),
     ], check=True)
     subprocess.run([str(executable)], check=True)
+
+
+def test_approval_modal_survives_backpressure_and_retries_once(tmp_path):
+    from p4_render_trace_test import function
+    source = (ROOT / "main/pet_p4_input.c").read_text()
+    protocol = (ROOT / "main/pet_p4_protocol.c").read_text()
+    harness = tmp_path / "approval.c"
+    harness.write_text(r'''
+#include "pet_p4_protocol.h"
+#include "cJSON.h"
+#include <assert.h>
+#include <string.h>
+#include <stdio.h>
+enum {PET_P4_INPUT_GESTURE_SHORT_PRESS,PET_P4_INPUT_GESTURE_HOLD_END};
+typedef struct {unsigned gesture,ts_ms;} pet_p4_input_event_t;
+static bool full;
+static unsigned sent,cues;
+static void copy_text(char *out,size_t cap,const char *in){snprintf(out,cap,"%s",in);}
+static bool approval_decision_for_event(const pet_p4_input_event_t *e,bool *ok){(void)e;*ok=true;return true;}
+static void pet_p4_audio_capture_stop(void){}
+static void pet_p4_audio_play_event_cue(const char *name){assert(!strcmp(name,"permission_approved"));cues++;}
+static void sink(const char *line,void *ctx){
+  pet_p4_runtime_state_t *state=ctx;
+  assert(state->approval_active&&!state->approval_last_decided_id[0]&&!cues);
+  assert(strstr(line,"\"requestId\":\"test-42\"")&&strstr(line,"\"decision\":\"allow\""));sent++;
+}
+static bool pet_p4_input_try_decision(pet_p4_send_line_fn send,void *ctx,const char *line){
+  if(full)return false;
+  send(line,ctx);return true;
+}
+''' + '\n'.join(function(protocol, name) for name in (
+        'pet_p4_state_clear_approval', 'pet_p4_state_approval_pending', 'pet_p4_state_decide_approval')) +
+        function(source, 'send_approval_decision') + function(source, 'handle_approval_input') + r'''
+int main(void){
+  pet_p4_runtime_state_t state={.approval_active=true,.approval_request_id="test-42",.approval_expires_ms=500};
+  pet_p4_input_event_t event={.ts_ms=400};
+  full=true;assert(handle_approval_input(&state,sink,&state,&event));
+  assert(state.approval_active&&!strcmp(state.approval_request_id,"test-42"));
+  assert(!sent&&!cues&&!state.approval_last_decided_id[0]);
+  full=false;assert(handle_approval_input(&state,sink,&state,&event));
+  assert(!state.approval_active&&!strcmp(state.approval_last_decided_id,"test-42"));
+  assert(!handle_approval_input(&state,sink,&state,&event)&&sent==1&&cues==1);
+}
+''')
+    executable = tmp_path / 'approval'
+    vendor = ROOT / 'tests/vendor/cjson'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+                    '-I', ROOT / 'main', '-I', vendor, vendor / 'cJSON.c', harness, '-o', executable], check=True)
+    subprocess.run([executable], check=True)

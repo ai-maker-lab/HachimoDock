@@ -29,6 +29,10 @@ typedef enum {
   PET_APP_STORE_BUSY=2, PET_APP_STORE_UNAVAILABLE=3, PET_APP_STORE_INVALID=4
 } pet_app_store_status_t;
 bool pet_app_store_init(void);
+unsigned pet_app_store_free_slots(void);
+void pet_app_store_retired(const char *id,pet_resource_lease_t lease);
+void pet_app_store_drain(bool enable);
+bool pet_app_store_seal_if_clean(void);
 /* EMPTY means both generations are confirmed missing, never an I/O failure.
  * UNAVAILABLE retains the existing files and suppresses default-value flush. */
 pet_app_store_status_t pet_app_store_load(const char *id, char out[PET_APP_SAVE_BYTES]);
@@ -55,7 +59,7 @@ bool pet_app_store_forget_with_lease(const char *id,pet_resource_lease_t lease);
 
 /* Trusted native namespaces, not wire/package authority. Zero is reserved for
  * legacy widget saves. Separate capacity and filename prefixes preserve legacy
- * IDs, files and all 32 legacy cache slots. Load before update; unreadable saves
+ * IDs, files and all ordinary catalog slots. Load before update; unreadable saves
  * never become empty defaults. Namespace allocation belongs to the platform. */
 pet_app_store_status_t pet_app_store_load_scoped(uint32_t domain,const char *id,
   char out[PET_APP_SAVE_BYTES]);

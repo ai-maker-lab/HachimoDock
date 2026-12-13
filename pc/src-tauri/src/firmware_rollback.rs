@@ -14,6 +14,10 @@ const RECORD_UNAVAILABLE: &str = "firmware_rollback_record_unavailable";
 static UPDATE: Mutex<()> = Mutex::new(());
 static IN_MEMORY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
+pub(crate) fn update_in_progress() -> bool {
+    matches!(UPDATE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
 pub(crate) fn start_update() -> Result<MutexGuard<'static, ()>, String> {
     // The guard carries no data: a panic in an earlier transfer must not report
     // "another transfer is active" until the app restarts.
@@ -83,6 +87,14 @@ pub(crate) fn record(directory: &Path, board_id: &str, sha256: &[u8; 32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_exit_guard_follows_the_shared_transfer_lock() {
+        let guard = start_update().unwrap();
+        assert!(update_in_progress());
+        drop(guard);
+        assert!(!update_in_progress());
+    }
 
     #[test]
     fn rollback_survives_a_new_lookup_and_only_blocks_the_exact_device_and_image() {

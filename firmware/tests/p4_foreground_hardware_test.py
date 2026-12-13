@@ -43,7 +43,9 @@ def test_only_physical_input_calls_meter_authorization():
                and "pet_p4_miniapp_hardware_key(" in p.read_text()}
     assert callers == {"pet_p4_input.c", "pet_p4_miniapp.c"}
     code = (main / "pet_p4_input.c").read_text()
-    physical = code[code.index("while (xQueueReceive(g_event_queue, &event"):]
+    drain = code.index("xQueueReceive(g_event_queue, &event, 0)")
+    assert "remaining=PET_P4_INPUT_QUEUE_LENGTH" in code[code.rfind("for(", 0, drain):drain]
+    physical = code[drain:]
     assert physical.index("handle_approval_input(") < physical.index("pet_p4_miniapp_hardware_key(")
     worker = (main / "pet_p4_audio.c").read_text().split("static void meter_work(void) {", 1)[1].split("static void audio_task", 1)[0]
     assert "pet_mic_peak(samples" in worker and "wipe[i] = 0" in worker

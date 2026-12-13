@@ -25,6 +25,8 @@ def _run_utc_test(tmp_path, extra_prefix='', extra_body='', extra_main='', extra
     source=(ROOT/'main/pet_p4_miniapp_ext.inc').read_text()
     if not local_grants:
         source=source.replace('#include "pet_p4_local_alarm.inc"', NO_LOCAL_GRANTS)
+    from p4_render_trace_test import function
+    checkpoint=function((ROOT/'main/pet_p4_miniapp.c').read_text(),'pet_p4_miniapp_checkpoint')
     top=source[source.index('#if PET_P4_CAPABILITY_EXT'):source.index('static int ext_find_int_var')]+'\n#endif\n'
     a=source.index('#if PET_P4_EVENTS\n/* Alarm bookkeeping');process=source[a:source.index('static pet_cext_publish_ticket_t *g_ext_pending_publish',a)]
     a=source.index('#if PET_P4_EVENTS\n/* Storage-owner checkpoint');save=source[a:source.index('#if PET_P4_EVENTS\n#include "pet_p4_miniapp_alarm_boot.inc"',a)]
@@ -78,11 +80,11 @@ static void copy_utf8(char*out,size_t n,const char*s){snprintf(out,n,"%s",s);}
 static void *heap_caps_calloc(size_t n,size_t s,int caps){assert(!model_depth&&!state_depth&&caps==3);if(oom)return NULL;void*p=calloc(n,s);if(p)live_alloc++;return p;}
 static void heap_caps_free(void*p){assert(!model_depth&&!state_depth);if(p){assert(live_alloc);live_alloc--;}free(p);}
 static bool pet_form_source_valid(const char*s){return s&&s[0]=='{';}
-static bool pet_app_store_read_cached(const char*id,char*out){assert(!model_depth&&!strcmp(id,"parked"));strcpy(out,saved);return saved[0];}
-static bool pet_app_store_update(const char*id,const char*json){assert(!model_depth&&!strcmp(id,"parked"));updates++;if(fail_update)return false;assert(strlen(json)<sizeof saved);strcpy(saved,json);return true;}
+static bool pet_app_store_read_cached(const char*id,char*out){assert(!model_depth&&!strncmp(id,"parked",6));strcpy(out,saved);return saved[0];}
+static bool pet_app_store_update(const char*id,const char*json){assert(!model_depth&&!strncmp(id,"parked",6));updates++;if(fail_update)return false;assert(strlen(json)<sizeof saved);strcpy(saved,json);return true;}
 static bool pet_p4_miniapp_dispatch_action(const char*a,uint64_t now){(void)a;(void)now;dispatches++;return true;}
 static bool pet_cmedia_collect_try(void){return true;}
-''' +extra_prefix+clock+top+process+save+extra_body+r'''
+''' +extra_prefix+clock+top+process+save+"\nstatic bool save_app_runtime(void){return miniapp_ext_hidden_checkpoint();}\n"+checkpoint+extra_body+r'''
 static void sync_clock(uint64_t utc,int offset,uint64_t now){
  char json[128];snprintf(json,sizeof json,"{\"unixSeconds\":%llu,\"utcOffsetMinutes\":%d}",(unsigned long long)utc,offset);
  cJSON*j=cJSON_Parse(json);assert(j&&pet_p4_miniapp_clock_sync(j,now));cJSON_Delete(j);mono=now;
@@ -127,7 +129,19 @@ static void lifecycle(void){
  strcpy(durable,saved); /* existing A/B worker's accepted immutable checkpoint */
  miniapp_runtime_t next={0};next.cext.alarms=configuration();j=cJSON_Parse(durable);assert(miniapp_ext_restore_text(&next,cJSON_GetObjectItemCaseSensitive(j,"alarms")));cJSON_Delete(j);assert(next.cext.alarms.items[0].cancelled);
  pet_p4_miniapp_alarm_policy(true);mono+=1000000;miniapp_ext_process(mono,false);char title[64],notice[PET_CEV_ALARM_TEXT_MAX];assert(!pet_p4_miniapp_alarm_notification(title,notice)&&!dispatches);
- assert(updates==2);pthread_mutex_destroy(atomic_load(&g_ext_lock));free(atomic_load(&g_ext_lock));
+ assert(updates==2);
+ for(unsigned i=1;i<=6;i++){
+   char id[20];snprintf(id,sizeof id,"parked%u",i);
+   ext_alarm_entry_t *item=ext_alarm_entry(id,true);assert(item);item->alarms=e->alarms;item->dirty=true;
+ }
+ bool pinned=true;ext_alarm_entry_t *last=ext_alarm_entry("parked6",false);
+ assert(miniapp_ext_hidden_checkpoint_for("parked6")&&last->retiring&&!last->dirty&&updates==3);
+ assert(!pet_p4_miniapp_alarm_cancel("parked6","timer")&&!last->dirty);
+ miniapp_ext_hidden_release(&pinned);assert(!last->retiring);
+ assert(!pet_p4_miniapp_checkpoint()&&miniapp_ext_hidden_pending()&&updates==7);
+ fail_update=true;assert(!pet_p4_miniapp_checkpoint()&&miniapp_ext_hidden_pending());
+ fail_update=false;assert(pet_p4_miniapp_checkpoint()&&!miniapp_ext_hidden_pending()&&updates==9);
+ pthread_mutex_destroy(atomic_load(&g_ext_lock));free(atomic_load(&g_ext_lock));
 }
 int main(void){char unused[256];(void)miniapp_ext_save_text(unused,sizeof unused);core_deadlines();maximum_save_budget();EXTRA_MAIN lifecycle();puts("UTC, timezone, reboot waiting, cancellation checkpoint and no hidden dispatch OK");}
 '''.replace('EXTRA_MAIN',extra_main)

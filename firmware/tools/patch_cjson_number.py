@@ -8,7 +8,25 @@ PINNED_IDF_CJSON = "298581a04a36c0165da4b0aade235c23088cb2faa58651d720ea2f3706ed
 
 
 def patch(source):
-    if hashlib.sha256(source).hexdigest() not in (PINNED_IDF_CJSON, PINNED_MANAGED_CJSON):
+    # Either archive can satisfy the linker. The SDK copy lacks three checks
+    # present in the managed copy. Require byte identity before optimizing it.
+    if hashlib.sha256(source).hexdigest() == PINNED_IDF_CJSON:
+        setter = b"CJSON_PUBLIC(double) cJSON_SetNumberHelper(cJSON *object, double number)\n{\n"
+        source = source.replace(setter, setter + b"""    if (object == NULL)
+    {
+        return (double)NAN;
+    }
+
+""", 1)
+        guard = b"""    if (output_buffer->depth >= CJSON_NESTING_LIMIT)
+    {
+        return false; /* nesting is too deep */
+    }
+
+"""
+        for marker in (b"    /* Compose the output array. */", b"    /* Compose the output: */"):
+            source = source.replace(marker, guard + marker, 1)
+    if hashlib.sha256(source).hexdigest() != PINNED_MANAGED_CJSON:
         raise ValueError("Review the updated ESP-IDF cJSON number printer")
     original = b'        if ((sscanf((char*)number_buffer, "%lg", &test) != 1) || !compare_double((double)test, d))'
     replacement = b"""        char *end;

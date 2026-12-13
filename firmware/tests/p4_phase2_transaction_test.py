@@ -19,6 +19,8 @@ def compile_c(tmp, text, name, assets=False, resources=False):
       '-Wno-unused-function','-Wno-unused-parameter','-Wno-misleading-indentation',
       '-Wno-deprecated-declarations','-fsanitize=address,undefined','-fno-omit-frame-pointer',
       '-I',str(tmp),'-I',str(ROOT/'main'),'-I',str(vendor),str(src),str(vendor/'cJSON.c')]
+    if 'pet_text_copy_prefix(' in text or 'pet_text_copy_utf8(' in text:
+        command[1:1]=['-include',str(ROOT/'main/pet_p4_text_copy.h')]
     if assets:
         (tmp/'esp_heap_caps.h').write_text('#pragma once\n#include <stdlib.h>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\nvoid *test_heap_caps_calloc(size_t,size_t,unsigned);\n#define heap_caps_calloc test_heap_caps_calloc\n#define heap_caps_free free\n')
         command.append(str(ROOT/'main/pet_p4_assets.c'))

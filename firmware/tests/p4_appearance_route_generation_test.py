@@ -26,7 +26,7 @@ def build(source,out):
  fallback=function(native,'handle_json_frame')+'\n'+frame
  c=FIXTURE.read_text().replace('@@SNAPSHOT@@',text[a:b]).replace('@@OBSERVATION@@',text[x:z]).replace('@@ACTUAL@@','\n'.join(pieces)).replace('@@ENTRY@@',entry).replace('@@QUEUE_GUARD@@',guard).replace('@@FALLBACK@@',fallback);out.mkdir(mode=0o700)
  src=out/'actual.c';src.write_text(c);exe=out/'actual'
- cmd=['/usr/bin/cc','-std=c11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-deprecated-declarations','-fsanitize=address,undefined','-I',str(FIRMWARE/'main'),'-I',str(FIRMWARE/'tests/vendor/cjson'),str(src),str(FIRMWARE/'tests/vendor/cjson/cJSON.c'),str(FIRMWARE/'main/pet_p4_resources.c'),'-o',str(exe)]
+ cmd=['/usr/bin/cc','-std=c11', "-include", "pet_p4_text_copy.h",'-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-deprecated-declarations','-fsanitize=address,undefined','-I',str(FIRMWARE/'main'),'-I',str(FIRMWARE/'tests/vendor/cjson'),str(src),str(FIRMWARE/'tests/vendor/cjson/cJSON.c'),str(FIRMWARE/'main/pet_p4_resources.c'),'-o',str(exe)]
  (out/'home').mkdir(mode=0o700);(out/'tmp').mkdir(mode=0o700)
  env={'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','HOME':str(out/'home'),'TMPDIR':str(out/'tmp'),'LANG':'C','ASAN_OPTIONS':'detect_leaks=0'}
  r=subprocess.run(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=60)

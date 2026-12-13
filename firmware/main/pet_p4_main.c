@@ -34,6 +34,7 @@
 #include "pet_p4_boot_trace.h"
 #include "pet_p4_boot_dma.h"
 #include "pet_p4_app_store.h"
+#include "pet_p4_restart.h"
 
 #include "pet_p4_storage_policy.h"
 #include "mbedtls/base64.h"
@@ -162,6 +163,7 @@ typedef struct {
   /* Trusted internal work only. Wire requests cannot supply this token. */
   uint64_t activation_token;
   uint64_t cursor_token;
+  bool input_wake;
 #if PET_P4_SYSTEM_WIFI
   uint32_t lan_control;
   void *community_job;
@@ -1784,6 +1786,9 @@ static void run_wireless_control(uint32_t token, void *community_job) {
 }
 #endif
 
+#include "pet_p4_restart.inc"
+#include "pet_p4_input_tx.inc"
+
 static void protocol_worker_task(void *arg) {
   (void) arg;
 #if PET_P4_RESET_PHASE_TRACE
@@ -1819,12 +1824,14 @@ static void protocol_worker_task(void *arg) {
     }
     TickType_t until_volume = volume_period - elapsed;
     if (wait > until_volume) wait = until_volume;
+    /* One FIFO item per turn. Always offer a waiting request the next turn. */
+    if(input_tx_process_one())wait=0;
     asset_idle_worker();
 #if PET_P4_EVENTS
     /* Heartbeats can arrive more often than the queue timeout. Admit one
      * pending slice between requests when the audio and protocol lanes idle. */
     static uint64_t alarm_check_after;
-    if (pet_local_alarm_work()) {
+    if (!pet_restart_frozen() && pet_local_alarm_work()) {
       uint64_t now = esp_timer_get_time()/1000ULL;
       if (now >= alarm_check_after && volume_worker_idle() && xSemaphoreTake(g_state_mutex,0)==pdTRUE) {
 #if PET_P4_GAP_PEAK_HOLDER
@@ -1850,6 +1857,7 @@ static void protocol_worker_task(void *arg) {
       screenshot_poll();continue;
     }
     screenshot_poll();
+    if(request.input_wake){atomic_store(&input_tx_wake,false);continue;}
 #if PET_P4_HELLO_ASYNC
     if(request.unsolicited_hello){
       configASSERT(!request.line&&!request.activation_token&&!request.cursor_token&&!request.send_line&&!request.reply_ctx);
@@ -2079,7 +2087,7 @@ static bool usb_protocol_seen(void) {
   portENTER_CRITICAL(&g_rx_health_mutex);
   seen = g_usb_protocol_seen;
   portEXIT_CRITICAL(&g_rx_health_mutex);
-  return seen;
+  return seen && usb_serial_jtag_is_connected();
 }
 
 static void consume_transport_bytes(
@@ -2184,6 +2192,11 @@ static void usb_rx_task(void *arg) {
     pet_p4_wdt_deadlock_feed(PET_DEADLOCK_USB_RX);
     int len = usb_serial_jtag_read_bytes(buf, sizeof(buf), pdMS_TO_TICKS(20));
     if (len >= 0) mark_rx_healthy(true);
+    if(len<=0&&!usb_serial_jtag_is_connected()){
+      portENTER_CRITICAL(&g_rx_health_mutex);
+      g_usb_protocol_seen=false;
+      portEXIT_CRITICAL(&g_rx_health_mutex);
+    }
     if (len > 0) {
       mark_usb_protocol_seen();
       consume_transport_bytes(
@@ -2298,6 +2311,7 @@ static void boot_catalog_with_animation(bool display_ready, unsigned long long *
 }
 
 void app_main(void) {
+  input_tx_owner=xTaskGetCurrentTaskHandle();
 #if PET_P4_SYSTEM_WIFI || PET_P4_COMPONENT_NETWORK
   pet_private_storage_init();
   pet_net_device_seed();
@@ -2607,6 +2621,14 @@ void app_main(void) {
     unsigned long long now_ms = (unsigned long long) (esp_timer_get_time() / 1000ULL);
     pet_p4_diagnostics_process(now_ms, &g_state);
     pet_p4_ota_process(now_ms);
+    if(restart_step(now_ms)){
+      xSemaphoreGive(g_state_mutex);
+#if PET_P4_RESET_PHASE_TRACE
+      pet_reset_phase_leave(&main_state_phase);
+#endif
+      vTaskDelay(pdMS_TO_TICKS(10)+1);
+      continue;
+    }
     pet_p4_asset_transfer_process(&g_state, now_ms);
     pet_p4_native_usb_process(now_ms);
 #if PET_P4_RESET_PHASE_TRACE
@@ -2640,9 +2662,10 @@ void app_main(void) {
 #else
     g_state.ble_only_desktop = false;
 #endif
-    pet_p4_touch_process(&g_state, transport_send_line, NULL);
+    input_tx_begin();
+    pet_p4_touch_process(&g_state, input_tx_capture, NULL);
     pet_net_device_envelope(&g_state.component_card,now_ms,pet_p4_envelope_allowed(&g_state,now_ms));
-    pet_p4_input_process(&g_state, transport_send_line, NULL);
+    pet_p4_input_process(&g_state, input_tx_capture, NULL);
     pet_p4_miniapp_hardware_guard(!strcmp(g_state.screen_page, "app") && !g_state.approval_active
       && !pet_p4_conversation_active(&g_state) && !g_state.asset_transfer_active
       && !pet_p4_ota_transfer_active());
@@ -2670,7 +2693,7 @@ void app_main(void) {
       &&pet_p4_miniapp_instrument_config(&instrument_effect,&instrument_ambience);
     bool slicing_open=!strcmp(g_state.screen_page,"app")&&pet_p4_miniapp_slicing_active();
     if((instrument_open||slicing_open) && pet_p4_audio_music_active())
-      pet_p4_media_stop_background(transport_send_line,NULL);
+      pet_p4_media_stop_background(input_tx_capture,NULL);
     pet_p4_audio_instrument_set(instrument_open&&!g_state.asset_transfer_active
       &&!pet_p4_ota_transfer_active()&&!pet_p4_conversation_active(&g_state)
       &&!pet_p4_audio_conversation_active(),
@@ -2868,6 +2891,7 @@ void app_main(void) {
       }
     }
 #endif
+    input_tx_flush();
     if (keep_lcd_awake) {
       esp_err_t keepalive_err = pet_p4_lcd_keep_awake();
       if (keepalive_err != ESP_OK) {
@@ -2891,6 +2915,7 @@ void app_main(void) {
 #endif
       esp_err_t err;
       xSemaphoreTake(g_render_mutex, portMAX_DELAY);
+      input_frame_start();
       err = pet_p4_renderer_render(g_render_state, &render_view, now_ms);
       bool draft_drawn = err == ESP_OK && pet_p4_renderer_voice_draft_drawn();
       xSemaphoreGive(g_render_mutex);

@@ -77,8 +77,11 @@ class HostSurfaceSnapshotTest(unittest.TestCase):
         path = tmp / 'surface.c'
         path.write_text(code)
         cls.binary = tmp / 'surface'
+        # Historical fixtures contain the complete copy routine in the extracted body.
+        copy_header = (['-include', str(MINIAPP.with_name('pet_p4_text_copy.h'))]
+                       if 'pet_text_copy_utf8(' in helpers else [])
         subprocess.run([
-            'cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+            'cc', *copy_header, '-std=c11', '-Wall', '-Wextra', '-Werror',
             '-Wno-misleading-indentation', '-fsanitize=address,undefined', '-g',
             '-I', str(ROOT / 'main'), '-I', str(ROOT / 'tests/vendor/cjson'),
             str(path), '-o', str(cls.binary),

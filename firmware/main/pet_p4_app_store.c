@@ -28,7 +28,8 @@
 #include <unistd.h>
 #include <errno.h>
 
-#define SLOTS 32
+#include "pet_p4_catalog_profile.h"
+#define SLOTS PET_P4_MINIAPP_CATALOG_MAX
 #define SCOPED_SLOTS 8
 #ifndef PET_APP_SAVE_ROOT
 #define PET_APP_SAVE_ROOT "/spiffs"
@@ -59,6 +60,50 @@ static EXT_RAM_BSS_ATTR save_t saves[SLOTS+SCOPED_SLOTS];
 static SemaphoreHandle_t lock;
 static TaskHandle_t worker;
 static uint8_t flush_cursor;
+static _Atomic bool draining;
+static _Atomic bool sealed;
+void pet_app_store_drain(bool enable){
+  if(!lock)return;
+  xSemaphoreTake(lock,portMAX_DELAY);
+  draining=enable;
+  if(!enable)sealed=false;
+  xSemaphoreGive(lock);
+}
+bool pet_app_store_seal_if_clean(void){
+  if(!lock)return false;
+  xSemaphoreTake(lock,portMAX_DELAY);
+  bool clean=draining;
+  for(unsigned i=0;clean&&i<SLOTS+SCOPED_SLOTS;i++)
+    clean=!saves[i].dirty&&!saves[i].loading&&!saves[i].epoch_pending;
+  if(clean)sealed=true;
+  xSemaphoreGive(lock);
+  return clean;
+}
+static bool valid_id(const char *id);
+
+unsigned pet_app_store_free_slots(void){
+  unsigned free_slots=0;
+  if(!lock)return 0;
+  xSemaphoreTake(lock,portMAX_DELAY);
+  for(unsigned i=0;i<SLOTS;i++)if(!saves[i].id[0])++free_slots;
+  xSemaphoreGive(lock);
+  return free_slots;
+}
+
+/* The caller has retired ALL consumers and still owns the storage lane.
+ * This evicts RAM only. The saved generations must remain on disk. */
+void pet_app_store_retired(const char *id,pet_resource_lease_t lease){
+  if(!lock||!valid_id(id)||lease.kind!=PET_RESOURCE_STORAGE_WORK||
+     !pet_resources_device_current(lease))return;
+  xSemaphoreTake(lock,portMAX_DELAY);
+  for(unsigned i=0;i<SLOTS+SCOPED_SLOTS;i++){
+    save_t *s=&saves[i];
+    if(!strcmp(id,s->id)&&s->loaded&&!s->dirty&&!s->deleted&&!s->epoch_pending&&
+       !s->loading&&!s->load_failed&&!s->pin_serial)memset(s,0,sizeof(*s));
+  }
+  xSemaphoreGive(lock);
+}
+
 static uint64_t next_pin_serial;
 #if PET_APP_SAVE_OWNED_PENDING_ENABLED
 /* One stable, worker-owned copy. Moving the snapshot out of the 4KiB worker
@@ -464,7 +509,7 @@ static void flush_one(void){
       xSemaphoreTake(lock,portMAX_DELAY);
       /* A cold load owns this slot until its disk sequence is reconciled.
        * Concurrent updates may proceed, but cannot flush a guessed sequence. */
-      bool ready=saves[i].dirty&&!saves[i].loading&&!saves[i].load_failed&&now_ms()-saves[i].dirty_since>=30000;
+      bool ready=saves[i].dirty&&!saves[i].loading&&!saves[i].load_failed&&(draining||now_ms()-saves[i].dirty_since>=30000);
       xSemaphoreGive(lock);
       if(!ready)continue;
       save_io_t io __attribute__((cleanup(save_io_end)))={0};
@@ -472,7 +517,7 @@ static void flush_one(void){
       /* Uninstall can retire this key between the scan and IO admission.
        * Capture only while holding the same storage lease as the write. */
       xSemaphoreTake(lock,portMAX_DELAY);
-      ready=saves[i].dirty&&!saves[i].loading&&!saves[i].load_failed&&now_ms()-saves[i].dirty_since>=30000;
+      ready=saves[i].dirty&&!saves[i].loading&&!saves[i].load_failed&&(draining||now_ms()-saves[i].dirty_since>=30000);
       if(ready){pending=saves[i];pending.file_slot^=1;}
       xSemaphoreGive(lock);
       if(!ready)continue;
@@ -514,7 +559,8 @@ static void save_worker(void *arg){
   configASSERT(io_registered);(void)io_registered;
 #endif
   for(;;){
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    bool urgent=draining&&!sealed;
+    vTaskDelay(pdMS_TO_TICKS(urgent?20:1000));
 #if PET_APP_SAVE_OWNED_PENDING_ENABLED
     save_stack_sample_due=false;
 #endif
@@ -639,7 +685,7 @@ bool pet_app_store_read_cached(const char *id,char out[PET_APP_SAVE_BYTES]){
 }
 static bool update_in_domain(uint32_t domain,const char *id,const char *json,bool require_loaded){
   if(!lock||!valid_id(id)||!json||!json[0]||strlen(json)>=PET_APP_SAVE_BYTES)return false;
-  xSemaphoreTake(lock,portMAX_DELAY);int i=domain?lookup_slot(domain,id):find_slot(id);bool ok=i>=0&&!saves[i].load_failed;
+  xSemaphoreTake(lock,portMAX_DELAY);int i=domain?lookup_slot(domain,id):find_slot(id);bool ok=!sealed&&i>=0&&!saves[i].load_failed;
   if(ok&&require_loaded)ok=saves[i].loaded&&!saves[i].loading&&saves[i].domain==domain&&!strcmp(saves[i].id,id);
   if(ok&&strcmp(saves[i].json,json)){
     save_t *s=&saves[i];s->domain=domain;snprintf(s->id,48,"%s",id);snprintf(s->json,sizeof(s->json),"%s",json);s->seq++;if(!s->seq)s->seq=1;
@@ -713,7 +759,7 @@ pet_app_checkpoint_status_t pet_app_store_checkpoint_scoped(uint32_t domain,cons
 void pet_app_store_forget(const char *id){
   if (!lock || !valid_id(id)) return;
   xSemaphoreTake(lock,portMAX_DELAY);int i=find_slot(id);
-  if(i>=0){save_t *s=&saves[i];snprintf(s->id,48,"%s",id);s->json[0]=0;s->seq++;s->loaded=true;s->dirty=true;s->deleted=true;s->epoch_pending=true;s->forget_serial++;s->load_failed=false;s->dirty_since=0;}
+  if(!sealed&&i>=0){save_t *s=&saves[i];snprintf(s->id,48,"%s",id);s->json[0]=0;s->seq++;s->loaded=true;s->dirty=true;s->deleted=true;s->epoch_pending=true;s->forget_serial++;s->load_failed=false;s->dirty_since=0;}
   xSemaphoreGive(lock);
 }
 

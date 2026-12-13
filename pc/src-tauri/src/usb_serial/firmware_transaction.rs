@@ -76,7 +76,6 @@ pub(super) enum FirmwareCommandError {
 // A desktop image ceiling never enlarges an existing device's physical slot.
 // Check its current table before any stale-transfer abort or begin/erase.
 pub(super) fn ensure_device_firmware_headroom(status:&Value,image_bytes:usize)->Result<(),String> {
-    const MIN_HEADROOM:u64=131_072;
     let size=status.pointer("/nextPartition/size").and_then(Value::as_u64)
         .filter(|v|*v>0 && *v<=P4_FIRMWARE_MAX_IMAGE_SIZE as u64 && *v%4096==0)
         .ok_or("无法确认设备实际 OTA 分区容量；未开始更新，也未清除任何传输")?;
@@ -84,6 +83,14 @@ pub(super) fn ensure_device_firmware_headroom(status:&Value,image_bytes:usize)->
     let running=status.pointer("/runningPartition/label").and_then(Value::as_str);
     if status["supported"]!=true || !matches!(next,Some("ota_0"|"ota_1")) || !matches!(running,Some("ota_0"|"ota_1")) || next==running {
         return Err("设备未提供独立的 OTA 更新槽，未开始更新".into());
+    }
+    ensure_ota_capacity(size, image_bytes)
+}
+
+pub(crate) fn ensure_ota_capacity(size: u64, image_bytes: usize) -> Result<(), String> {
+    const MIN_HEADROOM: u64 = 131_072;
+    if size == 0 || size > P4_FIRMWARE_MAX_IMAGE_SIZE as u64 || size % 4096 != 0 {
+        return Err("无法确认设备实际 OTA 分区容量".into());
     }
     if image_bytes==0 || (image_bytes as u64).checked_add(MIN_HEADROOM).is_none_or(|need|need>size) {
         return Err("设备当前 OTA 分区余量不足，须保留至少 128 KiB。普通 OTA 不会扩大分区；如需调整，请使用完整 USB 初始化流程（会清空设备资源）。此次未开始更新。".into());
@@ -327,14 +334,16 @@ pub(super) fn parse_esp_idf_app_descriptor(firmware: &[u8]) -> Result<EspIdfAppD
 pub(crate) fn inspect_firmware_image(
     path: &std::path::Path,
     target: super::firmware_chip::P4ChipTarget,
+    board: super::firmware_chip::P4BoardModel,
 ) -> Result<FirmwareImageInfo, String> {
-    let (info, _) = read_firmware_image(path, target)?;
+    let (info, _) = read_firmware_image(path, target, board)?;
     Ok(info)
 }
 
 pub(crate) fn read_firmware_image(
     path: &std::path::Path,
     target: super::firmware_chip::P4ChipTarget,
+    board: super::firmware_chip::P4BoardModel,
 ) -> Result<(FirmwareImageInfo, Vec<u8>), String> {
     use std::io::Read;
     if !path.is_file() {
@@ -354,12 +363,49 @@ pub(crate) fn read_firmware_image(
     let range = super::firmware_chip::firmware_chip_range(&firmware)?;
     super::firmware_chip::validate_firmware_chip(range, target)?;
     let descriptor = parse_esp_idf_app_descriptor(&firmware)?;
+    if !board.image_version_matches(&descriptor.version) {
+        return Err("固件板型标记缺失或不匹配".into());
+    }
+    // ESP-IDF appends its native digest after the final segment. Check the same
+    // immutable bytes on every path, including manually selected USB images.
+    let end = firmware.len() - 32;
+    if firmware[23] != 1 || <[u8; 32]>::from(Sha256::digest(&firmware[..end])) != firmware[end..] {
+        return Err("固件校验失败，镜像摘要缺失或不匹配".into());
+    }
     Ok((FirmwareImageInfo {
         version: descriptor.version,
         project_name: descriptor.project_name,
         bytes: firmware.len() as u64,
         sha256: Sha256::digest(&firmware).into(),
     }, firmware))
+}
+
+pub(super) const COMMIT_UNKNOWN: &str = "firmware_commit_unconfirmed";
+
+pub(super) fn matches_new_identity(
+    identity: &Value, board: &str, previous_boot: &str, expected_elf: &[u8],
+) -> bool {
+    let boot = identity["bootId"].as_str().unwrap_or_default();
+    identity["engine"] == "p4-evidence-identity-v1"
+        && identity["boardDeviceId"] == board
+        && !board.is_empty() && !previous_boot.is_empty()
+        && boot.len() == 16 && boot.bytes().all(|b| b.is_ascii_hexdigit())
+        && boot != previous_boot
+        && expected_elf.len() == 32 && expected_elf.iter().any(|&byte| byte != 0)
+        && identity["appElfSha256"] == expected_elf.iter().map(|b| format!("{b:02x}")).collect::<String>()
+}
+
+#[test]
+fn lost_commit_requires_exact_image_and_a_new_boot_on_the_expected_board() {
+    let mut identity = serde_json::json!({"engine":"p4-evidence-identity-v1", "boardDeviceId":"p4-one",
+        "bootId":"aaaa1111aaaa1111", "appElfSha256":"22".repeat(32)});
+    let previous = "eeee1111eeee1111";
+    assert!(matches_new_identity(&identity, "p4-one", previous, &[0x22;32]));
+    assert!(!matches_new_identity(&identity, "p4-two", previous, &[0x22;32]));
+    assert!(!matches_new_identity(&identity, "p4-one", "aaaa1111aaaa1111", &[0x22;32]));
+    assert!(!matches_new_identity(&identity, "p4-one", previous, &[0x12;32]));
+    identity["appElfSha256"] = Value::Null;
+    assert!(!matches_new_identity(&identity, "p4-one", previous, &[0x22;32]));
 }
 
 pub(super) fn evaluate_firmware_validation(

@@ -120,6 +120,7 @@ static void *native_route_context(void) {
   uint32_t c=atomic_load_explicit(&g_connection_generation,memory_order_acquire);
   return c==UINT32_MAX?NULL:(void*)(uintptr_t)(c+1U);
 }
+void *pet_p4_native_usb_route_snapshot(void){return native_route_context();}
 bool pet_p4_native_usb_route_current(void *route) {
   return route&&route==native_route_context();
 }

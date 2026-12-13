@@ -95,7 +95,7 @@ def test_command_scope_and_suspension_integration_leave_render_cadence_unchanged
     worker = main.split("static void protocol_worker_task(", 1)[1].split("static bool consume_byte(", 1)[0]
     # Alarm maintenance temporarily owns the state mutex before dequeue. It
     # releases the storage lane on admission and the state mutex even on refusal.
-    alarm = worker.split("if (pet_local_alarm_work())", 1)[1].split("if (xQueueReceive", 1)[0]
+    alarm = worker.split("if (!pet_restart_frozen() && pet_local_alarm_work())", 1)[1].split("if (xQueueReceive", 1)[0]
     assert alarm.count("xSemaphoreTake(g_state_mutex") == alarm.count("xSemaphoreGive(g_state_mutex)") == 1
     assert alarm.index("xSemaphoreTake(g_state_mutex") < alarm.index("pet_p4_miniapp_storage_lane_enter()") < alarm.index("pet_local_alarm_run();")
     assert alarm.index("pet_local_alarm_run();") < alarm.index("pet_p4_miniapp_storage_lane_leave()") < alarm.index("xSemaphoreGive(g_state_mutex)")
@@ -142,6 +142,8 @@ static uint64_t now = 1000;
 static uint32_t g_worker_locked_topic_hash;
 static uint32_t pet_topic_hash(const char *topic, unsigned n) { assert(topic && n); return 7; }
 static uint64_t esp_timer_get_time(void) { return now * 1000; }
+static bool checkpoint;
+static bool pet_restart_frozen(void) { return checkpoint; }
 static bool pet_local_alarm_work(void) { return work; }
 static bool volume_worker_idle(void) { return idle; }
 static bool pet_p4_ota_active(void) { return ota; }
@@ -168,7 +170,8 @@ static void step(void) {
 }
 int main(void) {
   idle = available = admitted = true; step(); assert(!takes);
-  work = true; idle = false; step(); assert(!takes);
+  work = checkpoint = true; step(); assert(!takes && !runs);
+  checkpoint = false; idle = false; step(); assert(!takes);
   idle = true; available = false; step(); assert(!takes);
   available = true; g_state.asset_transfer_active = true; step();
   g_state.asset_transfer_active = false; ota = true; step();

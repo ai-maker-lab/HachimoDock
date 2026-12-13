@@ -23,7 +23,7 @@ def test_local_program_consent_reboot_revoke_and_registry(tmp_path):
     (tmp_path/'local_input.inc').write_text(input_source[first:input_source.index('#endif',first)])
     worker=(main/'pet_p4_main.c').read_text()
     first=worker.index('    static uint64_t alarm_check_after;')
-    (tmp_path/'local_worker.inc').write_text(worker[first:worker.index('#endif\n    if (xQueueReceive',first)])
+    (tmp_path/'local_worker.inc').write_text('#define pet_restart_frozen() false\n'+worker[first:worker.index('#endif\n    if (xQueueReceive',first)])
     package=json.loads((ROOT.parent/'pc/skills/petui/contracts/component-program-v1.json').read_text())['runtime']
     package['program']['background']=True
     package['program']['timers']=[dict(id=1,delayMs=100,intervalMs=100,words=[1])]

@@ -12,23 +12,48 @@ sys.path.insert(0, str(Path(__file__).parents[1] / 'tools'))
 import preserving_ota as ota
 
 
-def image():
-    data = bytearray(256)
+def image(elf=b'\x00' * 32):
+    data = bytearray(288)
     data[0] = 0xE9
     struct.pack_into('<H', data, 12, 18)
     struct.pack_into('<HH', data, 15, 300, 399)
-    data[48:58] = b'0.7.104-p4'
-    return bytes(data)
+    data[23] = 1
+    struct.pack_into('<I', data, 28, 256)
+    data[32:36] = bytes.fromhex('3254cdab')
+    struct.pack_into('<32s32s', data, 48, b'0.7.104-p4-wifi6', b'pet_manager_p4_runtime')
+    data[176:208] = elf
+    return bytes(data) + hashlib.sha256(data).digest()
 
 
 def test_image_identity_gates():
     raw = image()
     digest = hashlib.sha256(raw).hexdigest()
-    assert ota.validate_image(raw, '0.7.104-p4', digest, 302) == (300, 399)
-    for version, sha, revision in [('wrong', digest, 302), ('0.7.104-p4', 'wrong', 302),
-                                   ('0.7.104-p4', digest, 103)]:
+    assert ota.validate_image(raw, '0.7.104-p4-wifi6', digest, 302, 'wifi6') == (300, 399)
+    for version, sha, revision in [('wrong', digest, 302), ('0.7.104-p4-wifi6', 'wrong', 302),
+                                   ('0.7.104-p4-wifi6', digest, 103)]:
         with pytest.raises(ValueError):
-            ota.validate_image(raw, version, sha, revision)
+            ota.validate_image(raw, version, sha, revision, 'wifi6')
+
+
+def test_physical_board_confirmation_cannot_override_or_infer():
+    identity = {'engine': 'p4-evidence-identity-v1', 'boardDeviceId': 'b', 'hardwareBoardModel': 'wifi6'}
+    assert ota.board_model(identity, 'b', None) == 'wifi6'
+    assert ota.board_model(None, 'b', 'pico') == 'pico'
+    for observed,board,manual in ((None, 'b', None), (identity, 'b', 'pico'), (identity, 'other', 'wifi6')):
+        with pytest.raises(ValueError):
+            ota.board_model(observed, board, manual)
+    raw = image()
+    with pytest.raises(ValueError):
+        ota.validate_image(raw, '0.7.104-p4-wifi6', hashlib.sha256(raw).hexdigest(), 302, 'pico')
+
+
+def test_headroom_and_inactive_slot_required():
+    for size in (0x280000, 0x300000):
+        status = {'nextPartition': {'label': 'ota_1', 'size': size}}
+        assert ota.inactive_partition(status, 'ota_0', size - 131072) == 'ota_1'
+        for bad,running,length in (({}, 'ota_0', 1), (status, 'ota_1', 1), (status, 'ota_0', size - 131071)):
+            with pytest.raises(ValueError):
+                ota.inactive_partition(bad, running, length)
 
 
 def test_ack_correlation_matches_actual_firmware():
@@ -44,7 +69,7 @@ def test_lost_commit_never_repeats_or_aborts(tmp_path):
     raw = image()
     path = tmp_path / 'app.bin'
     path.write_bytes(raw)
-    opts = SimpleNamespace(board='b', image=path, version='0.7.104-p4',
+    opts = SimpleNamespace(board='b', image=path, version='0.7.104-p4-wifi6',
                            sha256=hashlib.sha256(raw).hexdigest())
 
     class Fake:
@@ -55,11 +80,14 @@ def test_lost_commit_never_repeats_or_aborts(tmp_path):
             self.calls.append(topic)
             if topic == 'diagnostics/query':
                 return {'ok': True, 'boardDeviceId': 'b', 'bootCount': 8,
-                        'runtime': {'firmware': '0.7.103-p4', 'chipRevision': 302},
+                        'runtime': {'firmware': '0.7.103-p4', 'chipRevision': 302, 'runningPartition': 'ota_0'},
                         'memory': {k: 100 for k in ('freeInternalBytes', 'minimumFreeInternalBytes',
                                    'largestInternalBlockBytes', 'freeDmaBytes', 'freePsramBytes')}}
+            if topic == 'debug/identity':
+                return {'engine':'p4-evidence-identity-v1','boardDeviceId':'b','hardwareBoardModel':'wifi6'}
             if topic == 'firmware/query':
-                return {'supported': True, 'active': False, 'pendingVerify': False}
+                return {'supported': True, 'active': False, 'pendingVerify': False,
+                        'nextPartition': {'label': 'ota_1', 'size': 0x300000}}
             if topic == 'widget/list':
                 return {'ok': True, 'complete': True, 'items': []}
             if topic == 'firmware/commit':
@@ -81,9 +109,9 @@ def test_lost_commit_never_repeats_or_aborts(tmp_path):
 @pytest.mark.parametrize('same_version,lost_ack', [(False, False), (True, False), (True, True)])
 def test_catalog_migration_failure_keeps_observation_without_reflashing(tmp_path, monkeypatch, same_version, lost_ack):
     target_elf = 'bb' * 32
-    raw = image()[:176] + bytes.fromhex(target_elf) + image()[208:]
+    raw = image(bytes.fromhex(target_elf))
     path=tmp_path/'app.bin';path.write_bytes(raw)
-    opts=SimpleNamespace(board='b',image=path,version='0.7.104-p4',sha256=hashlib.sha256(raw).hexdigest())
+    opts=SimpleNamespace(board='b',image=path,version='0.7.104-p4-wifi6',sha256=hashlib.sha256(raw).hexdigest())
     if same_version:
         opts.expected_running_elf = 'aa' * 32
     monkeypatch.setattr(ota.time,'sleep',lambda _:None)
@@ -105,9 +133,9 @@ def test_catalog_migration_failure_keeps_observation_without_reflashing(tmp_path
             if topic == 'debug/identity':
                 new_boot = self.diags > 2
                 return {'engine':'p4-evidence-identity-v1','boardDeviceId':'b','bootId':'new' if new_boot else 'old',
-                        'appElfSha256':target_elf if new_boot else opts.expected_running_elf}
+                        'hardwareBoardModel':'wifi6','appElfSha256':target_elf if new_boot else 'aa' * 32}
             if topic=='firmware/query':
-                return {'supported':True,'active':False,'pendingVerify':False,'nextPartition':{'label':'ota_1'}}
+                return {'supported':True,'active':False,'pendingVerify':False,'nextPartition':{'label':'ota_1','size':0x300000}}
             if topic=='widget/list':
                 self.lists+=1
                 return {'ok':True,'complete':True,'items':[{'id':'original'}]+([{'id':'new-builtin'}] if self.lists>1 else [])}

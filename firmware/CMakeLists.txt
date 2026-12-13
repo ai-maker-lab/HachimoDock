@@ -85,7 +85,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/tools/jpeg_v1_security.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/tools/h264_pre_v3.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/tools/h264_simd.cmake")
 
-if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" OR "$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
   # The JSON printer rereads one finite decimal it has just produced with %g.
   # Use the same conversion as the JSON reader, avoiding the full scanf engine.
   function(pet_patch_json_number component output)
@@ -118,14 +118,16 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
     set_property(TARGET ${json_target} PROPERTY SOURCES "${json_fixed_sources}")
   endfunction()
   pet_patch_json_number(json pet_p4_json_number.c)
-  # Both WiFi6 revisions can resolve cJSON from either static library at link time.
+  # All four profiles can resolve cJSON from either static library at link time.
   if(TARGET __idf_espressif__cjson)
     pet_patch_json_number(espressif__cjson pet_p4_managed_json_number.c)
   endif()
+endif()
 
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
   # Size-optimize network/configuration and peripheral control libraries.
   # Audio DSP, media decoders, pixel loops and VM execution keep their profile.
-  foreach(component esp-tls lwip espressif__esp_hosted nvs_flash json protobuf-c protocomm esp_netif
+  foreach(component esp-tls lwip espressif__esp_hosted nvs_flash protobuf-c protocomm esp_netif
       esp_lcd esp_driver_i2c esp_driver_gpio
       esp_http_client esp_http_server esp_https_ota http_parser)
     idf_component_get_property(network_target ${component} COMPONENT_LIB)

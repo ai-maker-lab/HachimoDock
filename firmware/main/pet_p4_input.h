@@ -32,6 +32,8 @@ typedef struct {
 
 esp_err_t pet_p4_input_init(void);
 esp_err_t pet_p4_input_reset_config(void);
+/* Main owns the queue. Consume a pending decision only after a full copy. */
+bool pet_p4_input_try_decision(pet_p4_send_line_fn send_line,void *ctx,const char *line);
 void pet_p4_input_process(
   pet_p4_runtime_state_t *state,
   pet_p4_send_line_fn send_line,

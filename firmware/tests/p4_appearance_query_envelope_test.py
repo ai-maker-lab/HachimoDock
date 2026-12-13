@@ -27,6 +27,8 @@ def query_binary(tmp_path_factory):
   code+=function(s,name)+"\n"
  code+=(FIX/"appearance_query_suffix.inc").read_text();(b/"query.c").write_text(code)
  argv=["/usr/bin/cc","-std=gnu11","-O1","-g","-Wall","-Wextra","-Werror","-Wno-unused-parameter","-Wno-deprecated-declarations","-fsanitize=address,undefined","-fno-omit-frame-pointer","-I",str(ROOT/"main"),"-I",str(ROOT/"tests/vendor/cjson"),str(b/"query.c"),str(ROOT/"tests/vendor/cjson/cJSON.c"),"-o",str(b/"query")]
+ if 'pet_text_copy_prefix(' in s:
+  argv[1:1]=['-include',str(MAIN/'pet_p4_text_copy.h')]
  (b/"invocation.json").write_text(json.dumps({"argv":argv,"cwd":str(b),"sourceSHA256":hashlib.sha256((MAIN/"pet_p4_protocol.c").read_bytes()).hexdigest()},indent=2))
  r=subprocess.run(argv,cwd=b,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60);(b/"compile.log").write_text(r.stdout);assert r.returncode==0,r.stdout
  return b/"query"

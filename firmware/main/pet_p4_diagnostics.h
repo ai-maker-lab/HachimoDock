@@ -42,6 +42,7 @@ void pet_p4_diagnostics_process(
   const pet_p4_runtime_state_t *state
 );
 bool pet_p4_diagnostics_reboot_pending(void);
+void pet_p4_input_tx_observe(cJSON *runtime);
 /* Call from the existing serialized device control owner. */
 bool pet_p4_diagnostics_schedule_reboot(const pet_p4_runtime_state_t *state);
 

@@ -77,7 +77,8 @@ def test_actual_query_releases_diagnostics_before_sending_or_detaching(tmp_path)
 #define pdTRUE 1
 #define portMAX_DELAY 0xffffffffu
 typedef void(*pet_p4_send_line_fn)(const char*,void*);
-typedef struct{unsigned value;}pet_p4_runtime_state_t;
+typedef struct{unsigned value;const char *board_device_id,*current_session_agent;}pet_p4_runtime_state_t;
+static const char *pet_p4_boot_identity(void){return "0011223344556677";}
 static unsigned held,sends,prepared;static int g_diagnostics_mutex=1;static bool fail_prepare;
 static int xSemaphoreTake(int m,unsigned wait){assert(m==1&&wait==portMAX_DELAY&&!held);held=1;return pdTRUE;}
 static void xSemaphoreGive(int m){assert(m==1&&held);held=0;}
@@ -87,13 +88,20 @@ static char *prepare_status(const cJSON *request,const pet_p4_runtime_state_t *s
  cJSON *p=cJSON_CreateObject();assert(p);cJSON_AddNumberToObject(p,"value",state->value);
  char *s=cJSON_PrintUnformatted(p);cJSON_Delete(p);assert(s);return s;
 }
-static void send(const char *line,void *ctx){assert(!held&&ctx==(void*)17&&strstr(line,"42"));sends++;}
-''' + branch + r'''
+static void send(const char *line,void *ctx){
+ assert(!held&&ctx==(void*)17&&strstr(line,"42"));
+ if(strstr(line,"currentSessionAgent")){
+   assert(strstr(line,"board-42")&&strstr(line,"codex")&&strstr(line,"0011223344556677"));
+   assert(strstr(line,"nonce")&&strstr(line,"diagnostics/status"));
+ }
+ sends++;
+}
+''' + function(diagnostics, 'add_request_id') + function(diagnostics, 'prepare_topic') + branch + r'''
   }
   handled=false;xSemaphoreGive(g_diagnostics_mutex);return handled;
 }
 int main(void){
- pet_p4_runtime_state_t state={42};cJSON *p=cJSON_CreateObject();assert(p);
+ pet_p4_runtime_state_t state={42,"board-42","codex"};cJSON *p=cJSON_CreateObject();assert(p);
  pet_p4_query_reply_t reply={0};
  assert(pet_p4_diagnostics_handle_topic_with_reply("diagnostics/query",p,&state,send,(void*)17,&reply));
  assert(!held&&prepared==1&&reply.diagnostic_query);
@@ -116,6 +124,15 @@ int main(void){
  assert(prepared==3&&sends==2&&!held&&!strcmp(reply.line,"occupied"));
  assert(!pet_p4_diagnostics_handle_topic_with_reply(NULL,p,&state,send,(void*)17,NULL));
  assert(!pet_p4_diagnostics_handle_topic_with_reply("diagnostics/query",NULL,&state,send,(void*)17,NULL));
+ reply.line=NULL;
+ cJSON_AddBoolToObject(p,"followOnly",true);
+ cJSON_AddStringToObject(p,"requestId","nonce");
+ assert(pet_p4_diagnostics_handle_topic_with_reply("diagnostics/query",p,&state,send,(void*)17,&reply));
+#if PET_P4_QUERY_REPLY_DEFERRED
+ assert(reply.line&&strstr(reply.line,"currentSessionAgent"));
+ send(reply.line,(void*)17);cJSON_free(reply.line);
+#endif
+ assert(prepared==3&&sends==3&&!held);
  cJSON_Delete(p);return 0;
 }
 '''

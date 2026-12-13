@@ -77,7 +77,7 @@ def test_refresh_and_fixed_housekeeping_have_no_model_store_lock_or_new_task():
         assert flag in refresh
     store=(ROOT/'main/pet_p4_app_store.c').read_text()
     worker=_c_function(store,'save_worker')
-    assert worker.index('vTaskDelay(pdMS_TO_TICKS(1000))')<worker.index('flush_one();')<worker.index('pet_app_store_housekeeping();')
+    assert worker.index('vTaskDelay(pdMS_TO_TICKS(urgent?20:1000))')<worker.index('flush_one();')<worker.index('pet_app_store_housekeeping();')
     assert 'xSemaphoreTake' not in worker and 'portENTER_CRITICAL' not in worker
     assert '__attribute__((weak)) void pet_app_store_housekeeping(void){}' in store
     main=(ROOT/'main/pet_p4_main.c').read_text()
@@ -125,16 +125,23 @@ def test_actual_worker_calls_housekeeping_only_after_flush_and_default_off(tmp_p
     source.write_text(r'''
 #include <assert.h>
 #include <setjmp.h>
+#include <stdbool.h>
+static bool draining,sealed;
 static jmp_buf done;
 static unsigned sleeps,flushed,maintained;
 #define pdMS_TO_TICKS(n) (n)
-static void vTaskDelay(unsigned ticks){assert(ticks==1000);if(++sleeps==2)longjmp(done,1);}
+static void vTaskDelay(unsigned ticks){assert(ticks==(draining&&!sealed?20:1000));if(++sleeps==2)longjmp(done,1);}
 static void flush_one(void){assert(sleeps==1&&!maintained);flushed++;}
 #if PET_P4_DIAGNOSTIC_STORAGE_CACHED
 static void pet_app_store_housekeeping(void){assert(sleeps==1&&flushed==1&&!maintained);maintained++;}
 #endif
 '''+body+r'''
-int main(void){if(!setjmp(done))save_worker(0);assert(sleeps==2&&flushed==1&&maintained==PET_P4_DIAGNOSTIC_STORAGE_CACHED);return 0;}
+static void run(void){
+ sleeps=flushed=maintained=0;
+ if(!setjmp(done))save_worker(0);
+ assert(sleeps==2&&flushed==1&&maintained==PET_P4_DIAGNOSTIC_STORAGE_CACHED);
+}
+int main(void){run();draining=true;run();sealed=true;run();return 0;}
 ''')
     for flag in (0,1):
         binary=tmp_path/f'worker-{flag}'

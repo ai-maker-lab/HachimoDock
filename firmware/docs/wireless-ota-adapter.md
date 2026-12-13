@@ -35,14 +35,22 @@ bundled Wi-Fi 6 image for the chip revision read from the authenticated peer.
   committed partition address and native digest.
 - The LAN driver must classify a missing/malformed authenticated response as
   unknown and close the original link. Do not automatically retry, resume, or
-  send another mutation to resolve an unknown result. A missing commit receipt
-  remains unknown in the current desktop adapter.
+  send another mutation to resolve an unknown result. For a missing commit receipt,
+  observe a new valid boot on the alternate slot with the exact native digest.
+  Keep the result unknown if this evidence is incomplete.
 
 The initial mode-12 message and response have zero request bytes and one
 admission byte. Subsequent records carry a big-endian 16-bit length, AES-GCM
 ciphertext and a 16-byte tag under the paired session key. The length is AAD.
 The first nonce byte is 2 for commands or 3 for responses. The last four nonce
 bytes are the big-endian record ordinal, starting at zero. The command byte
-selects identity (0), boot (1), begin (2), raw chunk (3) or commit (4).
+selects identity (0), boot (1), begin (2), raw chunk (3), commit (4) or capacity (5).
 The response starts with 1 and its typed body or 0 and an error message. The
 connection closes after a rejection, commit, revocation, timeout or link loss.
+
+Command 5 is a read-only capacity query. The one-byte request returns the
+normal result byte and the unsigned big-endian 32-bit size of the inactive
+application slot. The device checks the 128 KiB reserve again before beginning
+any USB or Wi-Fi transfer. Only an explicit unknown-command rejection enables
+legacy handling. The second slot address identifies the layout. From the first
+slot use the 2.5 MiB common lower bound and fall back to USB if insufficient.

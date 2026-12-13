@@ -32,7 +32,7 @@ mod firmware_diagnostics;
 mod firmware_chip;
 pub(crate) use firmware_chip::{board_model_from_device, bundled_resource_for_device, P4BoardModel, P4ChipTarget, BOARD_MODEL_REQUIRED};
 use firmware_chip::chip_target_from_device;
-use firmware_chip::{firmware_chip_range, validate_firmware_chip};
+use firmware_chip::firmware_chip_range;
 mod native_usb_protocol;
 mod transaction_waiters;
 pub(crate) mod transfer_log;
@@ -51,6 +51,8 @@ mod query_duplex_tests;
 mod appearance_commit_acceptance;
 mod appearance_safety;
 mod appearance_activation_evidence;
+pub(crate) mod appearance_edit;
+pub(crate) mod appearance_uploads;
 mod inbound_owner;
 #[cfg(test)]
 mod lifecycle_safety_tests;
@@ -84,17 +86,18 @@ use connection_handle::{open_serial_pair_with_retry, ProbedSerialPort, UsbConnec
 use firmware_transaction::{
     evaluate_firmware_validation, firmware_chunk_error_is_retryable, firmware_base64_rejection_unapplied,
     firmware_corruption_fallback_size, firmware_recovery_chunk_size, initial_firmware_chunk_size,
-    parse_esp_idf_app_descriptor, preferred_firmware_chunk_size,
+    preferred_firmware_chunk_size,
     FirmwareCommandError, VerifiedFirmware,
     P4_FIRMWARE_CHUNK_ACK_TIMEOUT,
     P4_FIRMWARE_CHUNK_MAX_ATTEMPTS, P4_FIRMWARE_COMMIT_ACK_TIMEOUT,
     P4_FIRMWARE_CORRUPTION_RETRIES_BEFORE_FALLBACK,
-    P4_FIRMWARE_MAX_IMAGE_SIZE, P4_FIRMWARE_RECONNECT_TIMEOUT,
+    P4_FIRMWARE_RECONNECT_TIMEOUT,
 };
-pub(crate) use firmware_transaction::{inspect_firmware_image, read_firmware_image};
+pub(crate) use firmware_transaction::{ensure_ota_capacity, inspect_firmware_image, read_firmware_image};
 pub use firmware_transaction::FirmwareUpdateResult;
 #[cfg(test)]
 use firmware_transaction::{
+    parse_esp_idf_app_descriptor, P4_FIRMWARE_MAX_IMAGE_SIZE,
     ESP_APP_DESC_MAGIC, ESP_APP_DESC_SIZE, ESP_IMAGE_HEADER_SIZE, ESP_IMAGE_SEGMENT_HEADER_SIZE,
     P4_FIRMWARE_CHUNK_SIZE, P4_FIRMWARE_FALLBACK_CHUNK_SIZE, P4_FIRMWARE_FAST_CHUNK_SIZE,
     P4_FIRMWARE_PROJECT_NAME, P4_FIRMWARE_RECOVERY_SUCCESS_STREAK, P4_FIRMWARE_SAFE_CHUNK_SIZE,
@@ -4958,6 +4961,11 @@ impl UsbSerialManager {
         self.send_device_payload_and_wait_scoped(expected_board_device_id, None, request_topic, response_topic, payload)
     }
 
+    pub(crate) fn follow_observation(&self, board: &str, generation: u64) -> Result<serde_json::Value, String> {
+        self.send_device_payload_and_wait_scoped(board, Some(generation), "diagnostics/query",
+            "diagnostics/status", serde_json::json!({"followOnly": true}))
+    }
+
     pub(crate) fn test_message_exchange(&self, board: &str, connection: u64, payload: serde_json::Value) -> Result<serde_json::Value, String> {
         self.send_device_payload_and_wait_scoped(board, Some(connection), "ui/test-message", "ui/test-message/status", payload)
     }
@@ -5226,30 +5234,16 @@ impl UsbSerialManager {
             ));
         }
         // Validate the image before any abort, erase or upload side effect.
-        let firmware = std::fs::read(firmware_path)
-            .map_err(|error| format!("read firmware {}: {error}", firmware_path.display()))?;
-        if firmware.is_empty() || firmware.len() > P4_FIRMWARE_MAX_IMAGE_SIZE {
-            return Err(format!("firmware image must be 1..={} bytes, got {}",
-                P4_FIRMWARE_MAX_IMAGE_SIZE, firmware.len()));
-        }
-        ota_diagnostic.snapshot.total_bytes = firmware.len() as u64;
-        let descriptor = parse_esp_idf_app_descriptor(&firmware)?;
-        let digest = Sha256::digest(&firmware);
-        let sha256 = format!("{digest:x}");
-        let digest = digest.into();
+        let board = board_model_from_device(&status.capabilities, confirmed_board_model)?;
+        let chip_target = self.firmware_chip_target(&expected_board_device_id)?;
+        let (descriptor, firmware) = read_firmware_image(firmware_path, chip_target, board)?;
+        ota_diagnostic.snapshot.total_bytes = descriptor.bytes;
+        let digest = descriptor.sha256;
+        let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
         if let Some(directory) = rollback_directory {
             crate::firmware_rollback::ensure_allowed(directory, &expected_board_device_id, &digest)?;
         }
-        let identifies_board = descriptor.version.ends_with("-wifi6") || descriptor.version.ends_with("-pico");
-        if identifies_board {
-            let board = board_model_from_device(&status.capabilities, confirmed_board_model)?;
-            if !board.image_version_matches(&descriptor.version) {
-                return Err("固件板型与当前 USB 设备不匹配".into());
-            }
-        }
         let chip_range = firmware_chip_range(&firmware)?;
-        let chip_target = self.firmware_chip_target(&expected_board_device_id)?;
-        validate_firmware_chip(chip_range, chip_target)?;
         // Capacity and idle must come from one observation on the same wire.
         // A second query adds a failure point on older firmware and can mix
         // capacity from one snapshot with the transfer state of another.
@@ -5300,6 +5294,13 @@ impl UsbSerialManager {
         );
         on_progress(0, total_bytes, "begin");
 
+        // An asynchronous hardware probe may now contradict a manual choice.
+        let (current, generation) = self.connected_board_snapshot(&expected_board_device_id)?;
+        if generation != firmware_connection_id || current.boot_id != status.boot_id
+            || board_model_from_device(&current.capabilities, confirmed_board_model)? != board
+        {
+            return Err("USB 设备连接或板型已切换".into());
+        }
         let begin_payload = serde_json::json!({
             "transferId": transfer_id,
             "size": total_bytes,
@@ -5503,24 +5504,40 @@ impl UsbSerialManager {
         on_progress(total_bytes, total_bytes, "verify");
         let commit_payload = serde_json::json!({ "transferId": transfer_id });
         ota_diagnostic.request(firmware_diagnostics::Phase::Commit, Some(expected_next_sequence), total_bytes, total_bytes, 1);
-        let commit_ack = self.send_firmware_command_and_wait(
+        let commit = self.send_firmware_command_and_wait(
             &expected_board_device_id, firmware_connection_id, "firmware/commit",
             &commit_payload, &transfer_id, "commit", expected_next_sequence,
             total_bytes, P4_FIRMWARE_COMMIT_ACK_TIMEOUT,
-        ).map_err(|error| {
-            transfer_log::record("firmware", "transaction_stopped_no_replay",
-                serde_json::json!({"transferId": transfer_id.as_str(), "phase":"commit", "error":error.to_string()}));
-            format!("firmware commit failed: {error}; no replay or automatic abort; read-only reconciliation required")
-        })?;
+        );
+        let confirmed = match commit {
+            Ok(ref ack) if ack["sha256"] == sha256 && ack["targetPartition"] == target_partition
+                && ack["version"] == descriptor.version && ack["projectName"] == descriptor.project_name
+                && ack["bytes"] == total_bytes => true,
+            Err(FirmwareCommandError::Rejected(reason)) => return Err(format!("firmware commit failed: {reason}")),
+            _ => false,
+        };
+        // Never replay a commit. A missing/malformed receipt needs stronger
+        // proof than a version string. Older boards may lack that proof.
+        if !confirmed {
+            transfer_log::record("firmware", "commit_unconfirmed",
+                serde_json::json!({"transferId": transfer_id.as_str()}));
+            if status.boot_id.is_empty() || firmware[176..208].iter().all(|&v| v == 0)
+                || actual_ota_status["nextPartition"]["label"] != target_partition
+            {
+                return Err(firmware_transaction::COMMIT_UNKNOWN.into());
+            }
+        }
         let _same_port_scope = OtaSerialRebindScope(&self.ota_serial_rebind);
         *self.ota_serial_rebind.lock().map_err(|e| e.to_string())? = OtaSerialRebind {
             original_generation: firmware_connection_id,
             rebound_generation: 0,
         };
-        ota_diagnostic.ack(firmware_diagnostics::Phase::Commit, expected_next_sequence, total_bytes);
-        transfer_log::record("firmware", "commit_acknowledged",
-            serde_json::json!({"transferId":transfer_id.as_str(),"attempt":1,"ack":commit_ack}));
-        on_progress(total_bytes, total_bytes, "reboot");
+        if confirmed {
+            ota_diagnostic.ack(firmware_diagnostics::Phase::Commit, expected_next_sequence, total_bytes);
+            transfer_log::record("firmware", "commit_acknowledged",
+                serde_json::json!({"transferId":transfer_id.as_str(),"attempt":1}));
+        }
+        on_progress(total_bytes, total_bytes, if confirmed { "reboot" } else { "validate" });
 
         ota_diagnostic.snapshot.phase = firmware_diagnostics::Phase::Validate;
         ota_diagnostic.snapshot.stage = firmware_diagnostics::Stage::ValidateBoot;
@@ -5531,11 +5548,15 @@ impl UsbSerialManager {
             &original_version,
             &original_partition,
             baseline_boot_count,
+            (!confirmed).then_some((status.boot_id.as_str(), &firmware[176..208])),
             &mut reconnect,
             &on_progress,
             total_bytes,
         )
         .map_err(|error| {
+            if !confirmed {
+                return firmware_transaction::COMMIT_UNKNOWN.to_owned();
+            }
             if error == crate::firmware_rollback::ROLLED_BACK {
                 if let Some(directory) = rollback_directory {
                     crate::firmware_rollback::record(directory, &expected_board_device_id, &digest);
@@ -5658,6 +5679,7 @@ impl UsbSerialManager {
         original_version: &str,
         original_partition: &str,
         baseline_boot_count: u64,
+        unconfirmed: Option<(&str, &[u8])>,
         reconnect: &mut R,
         on_progress: &F,
         total_bytes: u64,
@@ -5750,6 +5772,17 @@ impl UsbSerialManager {
                     baseline_boot_count,
                 ) {
                     Ok(Some(verified)) => {
+                        if let Some((old_boot, elf)) = unconfirmed {
+                            let identity = self.send_device_payload_and_wait_scoped(
+                                expected_board_device_id, Some(connection_id), "debug/identity",
+                                "debug/identity", serde_json::json!({}),
+                            )?;
+                            if !firmware_transaction::matches_new_identity(&identity, expected_board_device_id, old_boot, elf)
+                                || !self.inbound_owner.is_current(connection_id)
+                            {
+                                return Err(firmware_transaction::COMMIT_UNKNOWN.into());
+                            }
+                        }
                         if let Ok((_dispatch, mut conn)) = self.inbound_owner.connection(&self.connection) {
                             if let Some(c) = conn.as_mut().filter(|c|
                                 c.connected && c.connection_id == connection_id
@@ -7017,16 +7050,33 @@ impl UsbSerialManager {
     )->Result<(u32,u64),String>
     where F:Fn(u32,u32,u64),
     {
-        self.install_widget_clawpkg_with_title(expected_board_device_id,widget_id,widget_dir,binding_overrides,None,on_progress)
+        self.install_widget_clawpkg_with_title(expected_board_device_id,None,widget_id,widget_dir,binding_overrides,None,on_progress)
+    }
+
+    // Legacy static dashboards still use control/command. Both writes must
+    // stay on the same link as the user's install confirmation.
+    pub(crate) fn install_static_widget(
+        &self, board: &str, expected_link: &str, write: &str, switch: &str,
+    ) -> Result<(), String> {
+        let _guard = self.asset_transfer_guard.lock().map_err(|e| e.to_string())?;
+        let (status, connection) = self.connected_link_snapshot(board)?;
+        if status.connection_id != expected_link {
+            return Err("设备连接已切换，请重新确认安装目标".into());
+        }
+        let send = |command: &str| self.send_inner("control/command",
+            &serde_json::json!({"command":command}), true, Some(board), Some(connection), None);
+        send(write)?;
+        let _ = send(switch);
+        Ok(())
     }
 
     pub(crate) fn install_widget_clawpkg_with_title<F>(
-        &self, board: &str, id: &str, dir: &std::path::Path,
+        &self, board: &str, expected_link: Option<&str>, id: &str, dir: &std::path::Path,
         overrides: &std::collections::HashMap<String, String>,
         title: Option<&ComponentCenterTitle>, on_progress: F,
     ) -> Result<(u32, u64), String>
     where F: Fn(u32, u32, u64) {
-        self.install_widget_clawpkg_mode(board, id, dir, overrides, on_progress, false, title)
+        self.install_widget_clawpkg_mode(board, id, dir, overrides, on_progress, false, title, expected_link)
     }
 
     pub(crate) fn repair_center_thumb(&self, board: &str,id: &str,files: &[(String,Vec<u8>)]) -> Result<(),String> {
@@ -7044,7 +7094,7 @@ impl UsbSerialManager {
         if self.link_status().capabilities["widgetResourceIntegrity"]!="p4-resource-integrity-v1"{
             return Err("设备尚不支持保留配置的资源恢复".into());
         }
-        self.install_widget_clawpkg_mode(board,id,dir,&std::collections::HashMap::new(),|_,_,_|{},true,None)
+        self.install_widget_clawpkg_mode(board,id,dir,&std::collections::HashMap::new(),|_,_,_|{},true,None,None)
     }
 
     pub(crate) fn prepare_widget_delivery(
@@ -7288,6 +7338,7 @@ impl UsbSerialManager {
     fn install_widget_clawpkg_mode<F>(
         &self,expected_board_device_id:&str,widget_id:&str,widget_dir:&std::path::Path,
         binding_overrides:&std::collections::HashMap<String,String>,on_progress:F,repair_resources:bool,center_title:Option<&ComponentCenterTitle>,
+        expected_link:Option<&str>,
     )->Result<(u32,u64),String> where F:Fn(u32,u32,u64) {
         use base64::Engine;
         crate::program_autostart::native::component_changed(widget_id,false);
@@ -7296,6 +7347,9 @@ impl UsbSerialManager {
             .lock()
             .map_err(|error| error.to_string())?;
         let (install_status,connection_id)=self.connected_link_snapshot(expected_board_device_id)?;
+        if expected_link.is_some_and(|id| id != install_status.connection_id) {
+            return Err("设备连接已切换，请重新确认安装目标".into());
+        }
         let is_ble = install_status.transport == "ble" || crate::ble_transport::is_ble_generation(connection_id);
         let _ble_bulk = BleBulkGuard::acquire(&self.ble_bulk_active, is_ble);
         let begin_ack_timeout = if is_ble { WIDGET_BEGIN_ACK_TIMEOUT.max(Duration::from_secs(5)) } else { WIDGET_BEGIN_ACK_TIMEOUT };
@@ -8703,6 +8757,7 @@ fn p4_ready_manifest(
 }
 
 pub(crate) fn prepared_p4_pack_identity(appearance_dir: &Path) -> Result<String, String> {
+    appearance_edit::require_ready(appearance_dir)?;
     let (root, profile) = p4_existing_ready_profile(appearance_dir);
     let manifest = p4_ready_manifest(&root, profile)?;
     manifest["packId"].as_str().filter(|id| id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -8712,6 +8767,14 @@ pub(crate) fn prepared_p4_pack_identity(appearance_dir: &Path) -> Result<String,
 fn load_p4_pack_from_profile_root(
     profile_root: &Path,
     profile: P4ReadyProfile,
+) -> Result<(Vec<AppearanceAssetEntry>, PreparedP4Appearance), String> {
+    inspect_p4_payloads(profile_root, profile, |path| std::fs::read(path))
+}
+
+fn inspect_p4_payloads(
+    profile_root: &Path,
+    profile: P4ReadyProfile,
+    mut read_payload: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
 ) -> Result<(Vec<AppearanceAssetEntry>, PreparedP4Appearance), String> {
     let manifest_path = profile_root.join("p4").join("manifest.json");
     let manifest = p4_ready_manifest(profile_root, profile)?;
@@ -8733,8 +8796,28 @@ fn load_p4_pack_from_profile_root(
         source_path: manifest_path,
         device_path: "p4/manifest.json".to_string(),
     }];
-    let mut seen_paths = HashSet::new();
-    seen_paths.insert("p4/manifest.json".to_string());
+    // Retain manifest order for transfer. Aliases may share a payload only
+    // when their role and every expected video property agree.
+    #[derive(PartialEq)]
+    enum Expected { Video(u64, u64), Audio }
+    let mut expected = HashMap::new();
+    let mut register = |family: &str, path: &str, spec: Expected| -> Result<(), String> {
+        if path == "p4/manifest.json" { return Err("P4 manifest cannot be a media file".into()); }
+        if let Some(previous) = expected.get(path) {
+            if *previous != spec {
+                return Err(format!("P4 ready family {family} has conflicting metadata for {path}"));
+            }
+            return Ok(());
+        }
+        assets.push(AppearanceAssetEntry {
+            family_name: family.to_owned(),
+            kind: match spec { Expected::Video(..) => "p4-h264", Expected::Audio => "p4-audio" },
+            source_path: p4_ready_asset_path(profile_root, path)?,
+            device_path: path.to_owned(),
+        });
+        expected.insert(path.to_owned(), spec);
+        Ok(())
+    };
 
     for family in families {
         let family_name = family
@@ -8789,63 +8872,39 @@ fn load_p4_pack_from_profile_root(
         }
         let _ = family_fps;
 
-        let source_path = p4_ready_asset_path(profile_root, &device_path)?;
-        let stream_bytes = std::fs::read(&source_path).map_err(|error| {
-            format!(
-                "read P4 ready video failed {}: {}",
-                source_path.display(),
-                error
-            )
-        })?;
-        let actual =
-            parse_p4_h264_stream(&stream_bytes, P4_APPEARANCE_WIDTH, coded_height)?;
-        if u64::from(actual.frames) != frame_count
-            || u64::from(actual.stream_bytes) != expected_stream_bytes
-        {
-            return Err(format!(
-                "P4 ready family {family_name} frame index does not match {}",
-                source_path.display()
-            ));
-        }
-        if seen_paths.insert(device_path.clone()) {
-            assets.push(AppearanceAssetEntry {
-                family_name: family_name.clone(),
-                kind: "p4-h264",
-                source_path,
-                device_path,
-            });
-        }
-
-        if let Some(audio_device_path) = family
-            .get("audioPath")
-            .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
-        {
-            let audio_source_path = p4_ready_asset_path(profile_root, audio_device_path)?;
-            validate_p4_audio_wav(&std::fs::read(&audio_source_path).map_err(|error| {
-                format!(
-                    "read P4 ready audio failed {}: {}",
-                    audio_source_path.display(),
-                    error
-                )
-            })?)?;
-            if seen_paths.insert(audio_device_path.to_string()) {
-                assets.push(AppearanceAssetEntry {
-                    family_name: family_name.clone(),
-                    kind: "p4-audio",
-                    source_path: audio_source_path,
-                    device_path: audio_device_path.to_string(),
-                });
-            }
+        register(&family_name, &device_path, Expected::Video(frame_count, expected_stream_bytes))?;
+        if let Some(audio) = family.get("audioPath").and_then(|v| v.as_str()).filter(|p| !p.is_empty()) {
+            register(&family_name, audio, Expected::Audio)?;
         }
     }
 
-    let pack_id = p4_pack_id_from_assets(&assets)?;
-    let mut identity_manifest = manifest.clone();
+    let pack_id = appearance_transaction::p4_pack_id_from_manifest(&manifest)?;
+    let mut identity_manifest = manifest;
     identity_manifest["packId"] = serde_json::Value::String(String::new());
     let manifest_identity =
         crate::json_canonical::canonical_vec(&identity_manifest).map_err(|error| error.to_string())?;
-    let computed_pack_id = compute_p4_pack_id(&assets[1..], &manifest_identity)?;
+    let mut digest = appearance_transaction::p4_pack_digest(&manifest_identity);
+    let mut ordered: Vec<_> = assets[1..].iter().collect();
+    ordered.sort_unstable_by(|a, b| a.device_path.cmp(&b.device_path));
+    for asset in ordered {
+        // Validate and hash the same bytes, holding just one media file at once.
+        let bytes = read_payload(&asset.source_path).map_err(|error| {
+            format!("read P4 ready asset failed {}: {error}", asset.source_path.display())
+        })?;
+        match expected[&asset.device_path] {
+            Expected::Video(frames, size) => {
+                let actual = parse_p4_h264_stream(&bytes, P4_APPEARANCE_WIDTH, coded_height)?;
+                if u64::from(actual.frames) != frames || u64::from(actual.stream_bytes) != size {
+                    return Err(format!("P4 ready family {} frame index does not match {}",
+                        asset.family_name, asset.source_path.display()));
+                }
+            }
+            Expected::Audio => validate_p4_audio_wav(&bytes)?,
+        }
+        appearance_transaction::p4_pack_digest_file(&mut digest, &asset.device_path, bytes.len() as u64);
+        digest.update(&bytes);
+    }
+    let computed_pack_id = format!("{:x}", digest.finalize());
     if computed_pack_id != pack_id {
         return Err(format!(
             "P4 ready pack checksum mismatch: manifest={pack_id} computed={computed_pack_id}"
@@ -8858,6 +8917,7 @@ fn load_p4_pack_from_profile_root(
 fn load_prepared_p4_appearance_pack(
     appearance_dir: &Path,
 ) -> Result<Vec<AppearanceAssetEntry>, String> {
+    appearance_edit::require_ready(appearance_dir)?;
     let (root, profile) = p4_existing_ready_profile(appearance_dir);
     load_p4_pack_from_profile_root(&root, profile)
     .map(|(assets, _)| assets)
@@ -8871,6 +8931,7 @@ fn load_prepared_p4_appearance_pack(
 pub(crate) fn prepared_p4_lan_files(
     appearance_dir: &Path,
 ) -> Result<(PreparedP4Appearance, Vec<(String, PathBuf)>), String> {
+    appearance_edit::require_ready(appearance_dir)?;
     let (root, profile) = p4_existing_ready_profile(appearance_dir);
     let (assets, prepared) = load_p4_pack_from_profile_root(&root, profile)
         .map_err(|_| "设备素材未准备好，请在形象画廊重新保存或导入形象。")?;
@@ -8880,11 +8941,13 @@ pub(crate) fn prepared_p4_lan_files(
 pub fn inspect_prepared_p4_appearance(
     appearance_dir: &Path,
 ) -> Result<PreparedP4Appearance, String> {
+    appearance_edit::require_ready(appearance_dir)?;
     let (root, profile) = p4_existing_ready_profile(appearance_dir);
     load_p4_pack_from_profile_root(&root, profile).map(|(_, prepared)| prepared)
 }
 
 pub fn prepared_p4_requires_system_cues(appearance_dir: &Path) -> Result<bool, String> {
+    appearance_edit::require_ready(appearance_dir)?;
     let (root, profile) = p4_existing_ready_profile(appearance_dir);
     let manifest = p4_ready_manifest(&root, profile)?;
     Ok(manifest["systemCues"] == true)
@@ -8961,6 +9024,20 @@ pub(crate) fn prepare_p4_appearance_from_source(
             )
         })?)
         .map_err(|error| format!("parse appearance manifest failed: {error}"))?;
+    let result = prepare_p4_manifest(appearance_dir, app_data_dir, bundled_clips, &manifest, false)?;
+    appearance_edit::clear_pending(appearance_dir)?;
+    Ok(result)
+}
+
+// The caller holds p4_ready_prepare_lock. The editor can verify a proposed
+// manifest using the existing encoder and disk cache before publishing source changes.
+fn prepare_p4_manifest(
+    appearance_dir: &Path,
+    app_data_dir: &Path,
+    bundled_clips: Option<&Path>,
+    manifest: &serde_json::Value,
+    publishing_edit: bool,
+) -> Result<PreparedP4Appearance, String> {
     let families = manifest
         .get("families")
         .and_then(|value| value.as_array())
@@ -9094,6 +9171,7 @@ pub(crate) fn prepare_p4_appearance_from_source(
         return Ok(existing);
     }
 
+    if publishing_edit { appearance_edit::mark_pending(appearance_dir)?; }
     let backup = ready_base.join(format!(".replace-{}", uuid::Uuid::new_v4().simple()));
     if final_root.exists() {
         std::fs::rename(&final_root, &backup)
@@ -11045,7 +11123,12 @@ manager.activate_memory_test_connection();
                     cancel_reader:Arc::new(AtomicBool::new(false)),capture_active:Arc::new(AtomicBool::new(false)),
                 });
                 manager.activate_memory_test_connection();
-                let error=manager.install_widget_clawpkg_mode("p4-mask-test","synthetic-mask",dir.path(),&HashMap::new(),|_,_,_|{},repair,None).unwrap_err();
+                if count == 17 && !repair {
+                    let stale=manager.install_widget_clawpkg_with_title("p4-mask-test",Some("old-link"),"synthetic-mask",dir.path(),&HashMap::new(),None,|_,_,_|{}).unwrap_err();
+                    assert!(stale.contains("连接已切换"));
+                    assert!(manager.install_static_widget("p4-mask-test","old-link","write","switch").unwrap_err().contains("连接已切换"));
+                }
+                let error=manager.install_widget_clawpkg_mode("p4-mask-test","synthetic-mask",dir.path(),&HashMap::new(),|_,_,_|{},repair,None,None).unwrap_err();
                 assert!(error.contains("16 项接收边界"),"count={count} repair={repair}: {error}");
             }
         }
@@ -12397,6 +12480,55 @@ manager.activate_memory_test_connection();
     }
 
     #[test]
+    fn shared_ready_media_is_read_once_but_every_family_still_has_to_match() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path();
+        std::fs::create_dir_all(staging.join("p4")).unwrap();
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../public/terrier-clips");
+        let profile = P4_BUILTIN_READY_PROFILE;
+        let source = p4_ready_profile_root(&bundled, profile);
+        let manifest = p4_ready_manifest(&source, profile).unwrap();
+        let family = &manifest["families"][0];
+        std::fs::copy(source.join(family["path"].as_str().unwrap()), staging.join("p4/video.h264")).unwrap();
+        let wav = p4_test_wav();
+        std::fs::write(staging.join("p4/audio.wav"), &wav).unwrap();
+        let first = P4FrameSpec {
+            family_name: "first".into(), device_path: "p4/video.h264".into(),
+            frames: family["frames"].as_u64().unwrap() as u32,
+            stream_bytes: family["streamBytes"].as_u64().unwrap() as u32,
+            fps: family["fps"].as_u64().unwrap() as u32,
+            frame_duration_ms: family["frameDurationMs"].as_u64().unwrap() as u32,
+            duration_ms: family["durationMs"].as_u64().unwrap() as u32,
+            audio_device_path: Some("p4/audio.wav".into()),
+        };
+        let second = P4FrameSpec { family_name: "second".into(), ..first.clone() };
+        let specs = [first, second];
+        let generated = collect_p4_asset_pack(staging, &specs, 640, manifest["height"].as_u64().unwrap() as u32, profile.fps).unwrap();
+        let mut reads = Vec::new();
+        let (assets, summary) = inspect_p4_payloads(staging, profile, |path| {
+            reads.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+            std::fs::read(path)
+        }).unwrap();
+        assert_eq!(reads, ["audio.wav", "video.h264"]);
+        assert_eq!(summary.pack_id, p4_pack_id_from_assets(&generated).unwrap());
+        assert_eq!(summary.file_count, 3);
+        assert_eq!(assets[1].device_path, "p4/video.h264");
+        let mut changed = wav.clone();
+        changed[44] ^= 1;
+        std::fs::write(staging.join("p4/audio.wav"), &changed).unwrap();
+        assert!(load_p4_pack_from_profile_root(staging, profile).unwrap_err().contains("checksum mismatch"));
+        changed[22] = 2;
+        std::fs::write(staging.join("p4/audio.wav"), changed).unwrap();
+        assert!(load_p4_pack_from_profile_root(staging, profile).is_err());
+        std::fs::write(staging.join("p4/audio.wav"), wav).unwrap();
+        assert!(load_p4_pack_from_profile_root(staging, profile).is_ok());
+        let mut conflicting = p4_ready_manifest(staging, profile).unwrap();
+        conflicting["families"][1]["streamBytes"] = serde_json::json!(1);
+        std::fs::write(staging.join("p4/manifest.json"), conflicting.to_string()).unwrap();
+        assert!(load_p4_pack_from_profile_root(staging, profile).unwrap_err().contains("conflicting metadata"));
+    }
+
+    #[test]
     fn p4_h264_accepts_native_baseline_sps_and_rejects_unsupported_profiles() {
         let baseline = vec![
             0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xda, 0x02, 0x80, 0xbf, 0xe5, 0x84, 0, 0, 3, 0, 4,
@@ -13536,6 +13668,7 @@ manager.activate_memory_test_connection();
                             if reply["active"] == true && reply.get("transferId").is_none() {
                                 reply["transferId"] = self.transfer_id.clone();
                                 reply["expectedBytes"] = self.transfer_size.clone();
+                                self.received = reply["receivedBytes"].as_u64().unwrap_or(self.received);
                             }
                             reply["requestId"] = p["requestId"].clone();
                             resolve_firmware_status(&self.statuses, "firmware/status", &reply);
@@ -13660,7 +13793,39 @@ manager.activate_memory_test_connection();
     }
 
     #[test]
+    fn firmware_manual_rejects_unknown_image_board_and_bad_digest_before_begin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firmware.bin");
+        for (version, confirmed, corrupt, reason) in [
+            ("0.7.103-p4-test", Some("wifi6"), false, "板型标记"),
+            ("0.7.103-p4-r40-pico", Some("wifi6"), false, "板型标记"),
+            ("0.7.103-p4-r40-wifi6", None, false, BOARD_MODEL_REQUIRED),
+            ("0.7.103-p4-r40-wifi6", Some("wifi6"), true, "镜像摘要"),
+        ] {
+            let (manager, trace) = firmware_once_test_manager(vec![]);
+            let mut image = app_image_fixture(P4_FIRMWARE_PROJECT_NAME, version);
+            image[12..14].copy_from_slice(&18u16.to_le_bytes());
+            image[15..17].copy_from_slice(&1u16.to_le_bytes());
+            image[17..19].copy_from_slice(&199u16.to_le_bytes());
+            image[23] = 1;
+            image.extend_from_slice(&Sha256::digest(&image));
+            if corrupt { image[180] ^= 1; }
+            std::fs::write(&path, image).unwrap();
+            let error = manager.update_firmware(&path, "p4-board-a", Some("1"), confirmed, None,
+                |_,_,_| panic!("must not begin"), || panic!("must not reconnect")).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(trace.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn real_firmware_update_never_restarts_aborts_or_replays_unknown_steps() {
+        let mut image = app_image_fixture(P4_FIRMWARE_PROJECT_NAME,"0.7.103-p4-r40-wifi6");
+        image[12..14].copy_from_slice(&18u16.to_le_bytes());
+        image[15..17].copy_from_slice(&103u16.to_le_bytes());
+        image[17..19].copy_from_slice(&103u16.to_le_bytes());
+        image[23] = 1;
+        image.extend_from_slice(&Sha256::digest(&image));
         for phase in ["begin-metadata", "begin-rejected", "chunk-mismatch", "chunk-timeout",
             "chunk-ok-missing", "chunk-ok-null", "chunk-ok-string-false", "chunk-ok-string-true",
             "chunk-ok-number", "chunk-progress-next", "chunk-progress-bytes", "chunk-progress-duplicate",
@@ -13688,7 +13853,7 @@ manager.activate_memory_test_connection();
                     "chunk-ok-number" => Some(serde_json::json!({"ok":0,"error":"firmware chunk base64 mismatch"})),
                     "chunk-base64-known" => Some(serde_json::json!({"ok":false,"error":"firmware chunk base64 mismatch"})),
                     "chunk-progress-next" => Some(serde_json::json!({"ok":false,"error":"firmware chunk base64 mismatch","nextSequence":1})),
-                    "chunk-progress-bytes" => Some(serde_json::json!({"ok":false,"error":"firmware chunk base64 mismatch","receivedBytes":288})),
+                    "chunk-progress-bytes" => Some(serde_json::json!({"ok":false,"error":"firmware chunk base64 mismatch","receivedBytes":image.len()})),
                     "chunk-progress-duplicate" => Some(serde_json::json!({"ok":false,"error":"firmware chunk base64 mismatch","duplicate":true})),
                     "chunk-progress-size" => Some(serde_json::json!({"ok":false,"error":"firmware chunk base64 mismatch","chunkBytes":1})),
                     "chunk-progress-null" => Some(serde_json::json!({"ok":false,"error":"firmware chunk base64 mismatch","receivedBytes":null})),
@@ -13699,7 +13864,7 @@ manager.activate_memory_test_connection();
                 script.push(("firmware/query",Some(serde_json::json!({"active":false}))));
             }
             if phase=="chunk-timeout-applied" {
-                script.push(("firmware/query",Some(serde_json::json!({"active":true,"nextSequence":1,"receivedBytes":288}))));
+                script.push(("firmware/query",Some(serde_json::json!({"active":true,"nextSequence":1,"receivedBytes":image.len()}))));
             }
             if phase=="chunk-timeout-unchanged" {
                 script.push(("firmware/query",Some(serde_json::json!({"active":true,"nextSequence":0,"receivedBytes":0}))));
@@ -13713,15 +13878,11 @@ manager.activate_memory_test_connection();
             let expected = script.iter().map(|(topic,_)|*topic).collect::<Vec<_>>();
             let (manager, trace) = firmware_once_test_manager(script);
             let dir = tempfile::tempdir().unwrap();let image_path = dir.path().join("firmware.bin");
-            let mut image = app_image_fixture(P4_FIRMWARE_PROJECT_NAME,"0.7.103-p4-test");
-            image[12..14].copy_from_slice(&18u16.to_le_bytes());
-            image[15..17].copy_from_slice(&103u16.to_le_bytes());
-            image[17..19].copy_from_slice(&103u16.to_le_bytes());
-            std::fs::write(&image_path,image).unwrap();
+            std::fs::write(&image_path,&image).unwrap();
             let started = Instant::now();
-            let error = manager.update_firmware(&image_path,"p4-board-a",None,None,None,|_,_,_|{},
+            let error = manager.update_firmware(&image_path,"p4-board-a",Some("1"),Some("wifi6"),None,|_,_,_|{},
                 ||panic!("unknown/rejected transaction must not reconnect or validate")).unwrap_err();
-            let reason = match phase {"begin-metadata"=>"targetPartition", "begin-rejected"=>"another firmware transfer is active",
+            let reason = match phase {"commit-timeout"=>firmware_transaction::COMMIT_UNKNOWN, "begin-metadata"=>"targetPartition", "begin-rejected"=>"another firmware transfer is active",
                 "chunk-mismatch"=>"firmware transferId mismatch", "commit-rejected"|"chunk-base64-known"|"chunk-timeout-applied"|"chunk-timeout-unchanged"=>"commit rejected",
                 p if p.starts_with("chunk-ok-") || p.starts_with("chunk-progress-") => "result unknown", _=>"timed out"};
             assert!(error.contains(reason),"{phase}: {error}");

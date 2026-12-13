@@ -53,5 +53,8 @@ def test_flash_wrappers_default_off_without_imports_and_no_retry_or_grant(tmp_pa
     for forbidden in ('malloc(', 'calloc(', 'printf(', 'portENTER', 'xTaskCreate', 'vTaskDelay', 'wdt_hal_', 'esp_task_wdt_', 'REG_WRITE', 'while(', 'for('):
         assert forbidden not in source
     config=(ROOT/'platformio.ini').read_text()
-    assert config.count('-DPET_P4_FLASH_PHASE_TRACE=1')==1
+    experiments, shipping = config.split('[shipping_runtime]')
+    assert experiments.count('-DPET_P4_FLASH_PHASE_TRACE=1') == 1
+    assert shipping.count('-DPET_P4_FLASH_PHASE_TRACE=1') == 1
+    assert '-DPET_P4_FLASH_PHASE_TRACE' in shipping.split('[shipping_lean_flags]')[1].split('build_flags =')[0].split()
     assert '"pet_p4_flash_phase.c"' in (ROOT/'main/CMakeLists.txt').read_text()

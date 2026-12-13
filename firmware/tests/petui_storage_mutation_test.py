@@ -175,6 +175,18 @@ static uint32_t cleanup_guard(uint32_t *sequence){return *sequence;}
 static bool pet_file_cleanup_prepare(pet_file_cleanup_plan_t *plan,const char *root,pet_file_cleanup_target_t *targets,size_t n,uint32_t seq){(void)root;(void)targets;(void)n;assert(!held&&commits);plan->sequence=seq;return true;}
 static bool pet_file_cleanup_remove_at(pet_file_cleanup_plan_t *plan,size_t index){(void)index;assert(!held&&g_storage_lane.occupied&&g_catalog_sequence==plan->sequence);cleanups++;return true;}
 #define g_storage_resource_lease 1
+enum { RETIRE_REPLACE=1, RETIRE_PRESERVE, RETIRE_ERASE };
+static bool pending_retire;
+static bool catalog_intent_prepare(unsigned kind,const miniapp_catalog_item_t *item,uint64_t slots){
+ assert(!held&&!critical&&!pending_retire&&item&&kind&&!slots);pending_retire=true;return true;
+}
+static void catalog_intent_abort(void){assert(!held);if(!g_catalog_recovery_blocked)pending_retire=false;}
+static bool catalog_intent_clear(void){assert(!held&&pending_retire);pending_retire=false;return true;}
+static bool retire_services(unsigned slot,const char *id,const miniapp_catalog_item_t *replacement){
+ assert(!held&&pending_retire&&slot<PET_P4_MINIAPP_CATALOG_MAX&&id&&*id);
+ (void)replacement;return true;
+}
+static void pet_app_store_retired(const char *id,int lease){assert(!held&&id&&lease&&!pending_retire);}
 static unsigned syncs,fail_sync;
 static int durable_counter;
 static bool pet_app_store_preserve_with_lease(const char *id,int lease){
@@ -195,7 +207,7 @@ static void reset(void){
  g_runtime.active=true;strcpy(g_runtime.widget_id,"garden");g_runtime.counter=10;
  g_staging.active=true;strcpy(g_staging.transfer_id,"transfer");strcpy(g_staging.widget_id,"garden");
  strcpy(g_staging.widget_json,"{}");g_staging.widget_len=2;strcpy(g_staging.buttons_json,"{}");g_staging.buttons_len=2;
- syncs=fail_sync=0;wasm_fail=vault_fail=fail_final_capture=false;durable_counter=-1;io_calls=commits=cleanups=forgets=vault_forgets=0;audio=fail_load=fail_save=fail_schema=forget_fail=false;g_catalog_seed_pending=false;fail_io=0;g_catalog_recovery_blocked=false;
+ pending_retire=false;syncs=fail_sync=0;wasm_fail=vault_fail=fail_final_capture=false;durable_counter=-1;io_calls=commits=cleanups=forgets=vault_forgets=0;audio=fail_load=fail_save=fail_schema=forget_fail=false;g_catalog_seed_pending=false;fail_io=0;g_catalog_recovery_blocked=false;
  work_current=true;revoke_restore=revoke_commit=false;requires_touch=false;realtime_audio=false;
 }
 int main(void){
@@ -319,9 +331,11 @@ int main(void){
  reset();wasm_fail=true;assert(pet_storage_lane_enter(&g_storage_lane));
  assert(!remove_component("book",error,sizeof(error),false)&&strstr(error,"private data cleanup"));
  assert(!remove_component("book",error,sizeof(error),false)&&commits==1);
- wasm_fail=false;vault_fail=true;
+ assert(g_catalog_recovery_blocked&&pending_retire&&!vault_forgets);
+ reset();vault_fail=true;
  assert(!remove_component("book",error,sizeof(error),false)&&commits==1&&vault_forgets==1);
- vault_fail=false;assert(remove_component("book",error,sizeof(error),false)&&commits==1&&vault_forgets==2);
+ assert(g_catalog_recovery_blocked&&pending_retire);
+ vault_fail=false;assert(!remove_component("book",error,sizeof(error),false)&&commits==1&&vault_forgets==1);
  assert(pet_storage_lane_leave(&g_storage_lane));
  // A durable catalog deletion with a failed save-clear intent is partial,
  // never reported as successful clear-save. The retained lease still closes.

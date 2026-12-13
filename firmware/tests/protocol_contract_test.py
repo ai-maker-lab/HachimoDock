@@ -2614,17 +2614,14 @@ def test_windows_tooling_forces_utf8_and_ascii_paths():
     assert '$resolved.Length -gt 48' in shared
     assert 'Join-Path $resolvedRoot ".tooling"' not in shared
 
-    assert 'Get-DevicePartitionLayout' in p4_tool
-    assert 'Assert-CurrentAbLayout' in p4_tool
-    assert 'Get-HachimoEsptoolPath' in p4_tool
-    assert 'image-info' in p4_tool
+    assert 'preserving_flash.py' in p4_tool and '-RecoveryBuildDir' in p4_tool
+    assert 'write-flash' not in p4_tool and '0x510000' not in p4_tool
     assert 'Read-P4HelloVersion' in p4_tool
     assert p4_tool.count("4000000") >= 2
     assert '[System.IO.File]::ReadAllBytes($lockPath)' in p4_tool
     assert '[System.IO.File]::WriteAllBytes($lockPath, $originalLock)' in p4_tool
     assert 'factory-flash' in p4_tool
     assert '$FactoryReset' in p4_tool
-    assert '0x820000' not in p4_tool.split('write-flash', 1)[1]
 
     assert '$env:USERPROFILE' not in migration
     assert 'Resolve-HachimoPlatformIoCoreDir' in migration

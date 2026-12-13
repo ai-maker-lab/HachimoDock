@@ -774,7 +774,7 @@ void pet_p4_touch_process(
   }
   atomic_store_explicit(&g_touch_context, context, memory_order_relaxed);
 #endif
-  while (xQueueReceive(g_touch_queue, &sample, 0) == pdTRUE) {
+  for(unsigned remaining=PET_P4_TOUCH_QUEUE_LENGTH;remaining&&xQueueReceive(g_touch_queue, &sample, 0)==pdTRUE;--remaining) {
     bool test = state && !pet_p4_conversation_active(state) && !strcmp(state->screen_page, "touch_test");
     bool component = state && !pet_p4_conversation_active(state) && !strcmp(state->screen_page,"app")
       && pet_p4_miniapp_slicing_active();

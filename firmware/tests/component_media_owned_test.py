@@ -210,7 +210,7 @@ static void miniapp_runtime_unlock(void){pthread_mutex_unlock(&model_mutex);}
 static void copy_utf8(char *d,size_t n,const char *s){snprintf(d,n,"%s",s);}
 static pet_cev_clock_snapshot_t miniapp_utc_snapshot(uint64_t now){(void)now;return (pet_cev_clock_snapshot_t){0};}
 static pet_cev_bus_t g_ext_bus;
-typedef struct{char widget_id[PET_CEV_WIDGET_ID_MAX],title[64];pet_cev_alarm_set_t alarms;bool used,dirty;uint64_t revision;} ext_alarm_entry_t;
+''' + next(line for line in miniapp_source.splitlines() if line.endswith('} ext_alarm_entry_t;')) + r'''
 static ext_alarm_entry_t g_ext_alarms[PET_CEV_COMPONENTS];
 static bool g_ext_background_notify,g_ext_notice_pending;
 static char g_ext_notice_title[64],g_ext_notice_text[PET_CEV_ALARM_TEXT_MAX],g_ext_notice_id[PET_CEV_WIDGET_ID_MAX],g_ext_notice_alarm[PET_CEV_NAME_MAX];

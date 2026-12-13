@@ -62,7 +62,7 @@ int pet_form2_operation(const pet_form_t *f,const pet_form_text_config_t *t,cons
   for(unsigned i=0;i<PET_FORM_V2_ACTIONS;i++){const char *a=i<6?f->actions[i]:t->extra_actions[i-6];if(!name(a,47))return -1;if(!strcmp(a,action))return (int)i;}
   return -1;
 }
-static void copy_text(char out[64],const char *s){unsigned i=0;for(;i<63&&s[i];i++)out[i]=s[i];out[i]=0;for(i++;i<64;i++)out[i]=0;}
+#include "pet_p4_form_text_copy.h"
 static bool committed(const pet_form_t *f,const pet_form_text_config_t *t,const pet_form_value_t v[PET_FORM_VARS]){
   if(!v||!shape(f,t))return false;
   for(unsigned i=0;i<f->count;i++)if((t->text_mask&(1U<<i))&&!pet_form_utf8(v[f->fields[i].var].text,63,NULL,NULL,NULL))return false;

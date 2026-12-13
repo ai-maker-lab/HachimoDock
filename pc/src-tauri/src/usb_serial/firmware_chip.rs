@@ -242,3 +242,55 @@ mod tests {
         );
     }
 }
+
+/// Acceptance input for scripts/build/delivery.py. The four image hashes bind
+/// the executed routing checks to both installed payloads at promotion time.
+#[test]
+#[ignore = "Requires an explicit four-image directory and a fresh report path"]
+fn shipping_image_matrix_receipt() {
+    use serde_json::json;
+    use std::{collections::BTreeMap, fs, path::PathBuf};
+    let directory = PathBuf::from(std::env::var_os("P4_ROUTING_IMAGES").expect("P4_ROUTING_IMAGES"));
+    let output = PathBuf::from(std::env::var_os("P4_ROUTING_REPORT").expect("P4_ROUTING_REPORT"));
+    let cases = [
+        ("wifi6", 103, "firmware.bin"),
+        ("wifi6", 302, "firmware-v3.bin"),
+        ("pico", 103, "firmware-pico-v1.bin"),
+        ("pico", 302, "firmware-pico-v3.bin"),
+    ];
+    let mut digests = BTreeMap::new();
+    let mut profiles = BTreeMap::new();
+    let (mut matches, mut rejected) = (0, 0);
+    for (board, rev, expected) in cases {
+        let caps = json!({"firmwareUpdate":{"hardwareBoardModel":board,"chipRevision":rev}});
+        let model = board_model_from_device(&caps, None).unwrap();
+        let target = chip_target_from_device(&caps, None).unwrap();
+        assert_eq!(bundled_resource_for_device(model, target), format!("firmware/esp32-p4/{expected}"));
+        let other = if board == "pico" { "wifi6" } else { "pico" };
+        assert!(board_model_from_device(&caps, Some(other)).is_err());
+        for (_, _, name) in cases {
+            let check = super::firmware_transaction::read_firmware_image(&directory.join(name), target, model);
+            assert_eq!(check.is_ok(), expected == name, "{board}/{rev}/{name}");
+            if let Ok((info, bytes)) = check {
+                matches += 1;
+                let digest = info.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                digests.insert(name, digest);
+                let range = firmware_chip_range(&bytes).unwrap();
+                profiles.insert(name, json!({
+                    "version": info.version, "bytes": info.bytes, "boardModel": model.as_str(),
+                    "minChipRevision": range.min, "maxChipRevision": range.max
+                }));
+            } else {
+                rejected += 1;
+            }
+        }
+    }
+    assert_eq!((matches, rejected), (4, 12));
+    assert!(board_model_from_device(&json!({"firmwareUpdate":{"boardModel":"wifi6"}}), None).is_err());
+    assert!(chip_target_from_device(&json!({}), None).is_err());
+    let file = fs::OpenOptions::new().create_new(true).write(true).open(output).unwrap();
+    serde_json::to_writer_pretty(file, &json!({
+        "test":"p4-shipping-matrix-v1", "firmwareSha256":digests, "profiles":profiles,
+        "matches":matches, "rejected":rejected, "unknownRejected":true, "conflictRejected":true
+    })).unwrap();
+}

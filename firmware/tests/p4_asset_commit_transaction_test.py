@@ -237,7 +237,7 @@ int main(int argc,char**argv){
  tmp=tmp_path_factory.mktemp('commit-c')
  (tmp/'esp_heap_caps.h').write_text('#pragma once\n#include <stdlib.h>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\nvoid *test_heap_caps_calloc(size_t,size_t,unsigned);\n#define heap_caps_calloc test_heap_caps_calloc\n#define heap_caps_free free\n')
  src=tmp/'commit.c';src.write_text(fixture);exe=tmp/'commit'
- cmd=['/usr/bin/cc','-std=c11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter',
+ cmd=['/usr/bin/cc','-std=c11', "-include", "pet_p4_text_copy.h",'-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter',
   '-Wno-unused-variable','-Wno-misleading-indentation','-Wno-deprecated-declarations','-fsanitize=address,undefined','-fno-omit-frame-pointer',
   '-I',str(tmp),'-I',str(SRC),'-I',str(ROOT/'main'),'-I',str(ROOT/'tests/vendor/cjson'),
   str(src),str(ROOT/'tests/vendor/cjson/cJSON.c'),str(ROOT/'main/pet_p4_assets.c'),

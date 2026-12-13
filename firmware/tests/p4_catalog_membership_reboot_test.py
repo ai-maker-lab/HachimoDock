@@ -194,6 +194,21 @@ static bool local_alarm_retire(unsigned slot,const char *id,const miniapp_catalo
  assert(!require_unlocked || write_lane_unlocked());
  retire_calls++;return !refuse_retirement;
 }
+#define RETIRE_BATCH 4
+#define g_storage_resource_lease 1
+static const char *checkpoint_id;
+static bool miniapp_ext_hidden_checkpoint_for(const char *id){checkpoint_id=id;return true;}
+static void miniapp_ext_hidden_release(bool *reserved){(void)reserved;checkpoint_id=NULL;}
+static bool pet_app_store_preserve_with_lease(const char *id,int lease){assert(id&&lease&&checkpoint_id==id);return true;}
+static void pet_app_store_retired(const char *id,int lease){assert(id&&lease);}
+static bool catalog_intent_prepare(unsigned kind,const void *item,uint64_t removed){
+ assert(kind==RETIRE_BATCH&&!item&&removed);return true;
+}
+static void catalog_intent_abort(void){}
+static bool catalog_intent_clear(void){return true;}
+static bool retire_services(unsigned slot,const char *id,const miniapp_catalog_item_t *replacement){
+ return local_alarm_retire(slot,id,replacement);
+}
 static void miniapp_ext_forget_events(const char *id){
  assert(catalog_find(g_catalog,g_catalog_count,id)>=0 && retire_calls>forgotten);forgotten++;
 }
@@ -330,9 +345,10 @@ int main(int argc,char **argv){
   strcpy(registered_program,"extra-default");assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"not_committed")&&!writes);
   assert(!retire_calls&&!forgotten);
   registered_program[0]=0;refuse_retirement=true;
-  assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"not_committed")&&!writes&&g_catalog_count==4&&!forgotten);
-  refuse_retirement=false;assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"committed"));
-  assert(retire_calls==2 && forgotten==1);cJSON_Delete(p);
+  assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"unknown")&&writes&&g_catalog_count==4&&!forgotten);
+  assert(g_catalog_recovery_blocked&&retire_calls==1);
+  refuse_retirement=false;assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"not_committed"));
+  assert(retire_calls==1 && !forgotten);cJSON_Delete(p);
  }else if(!strcmp(test,"dispatcher-unlocked")){
   cJSON *p=plan("[\"extra-default\"]","[\"keep-b\",\"keep-a\"]");
   assert(pet_storage_lane_enter(&lane));require_unlocked=true;
@@ -472,7 +488,7 @@ int main(int argc,char **argv){
     src=out/'catalog.c';exe=out/'catalog'
     src.write_text(prelude + f'\n#define PET_P4_COMMIT_LEAN_IO {request.param}\n#define PET_P4_SYSTEM_WIFI {request.param}\n' + body + tail)
     vendor=ROOT/'tests/vendor/cjson'
-    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-error=deprecated-declarations','-fsanitize=address,undefined','-I',str(vendor),'-I',str(ROOT/'main'),str(src),str(vendor/'cJSON.c'),str(ROOT/'main/pet_p4_storage_lane.c'),'-lz','-o',str(exe)],check=True,capture_output=True,text=True)
+    subprocess.run(['cc','-std=c11', "-include", "pet_p4_text_copy.h",'-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-error=deprecated-declarations','-fsanitize=address,undefined','-I',str(vendor),'-I',str(ROOT/'main'),str(src),str(vendor/'cJSON.c'),str(ROOT/'main/pet_p4_storage_lane.c'),'-lz','-o',str(exe)],check=True,capture_output=True,text=True)
     return exe
 
 @pytest.mark.parametrize('scenario',['atomic','invalid','stale','unknown','noop','inspect','cursor','old-schema','empty','fresh','repair-damaged-wasm','navigation','wire','sequence-upgrade','seventeen-ab','twentyeight-ab','seed-interrupted','dispatcher-unlocked','background-protect'])

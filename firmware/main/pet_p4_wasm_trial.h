@@ -18,6 +18,10 @@ bool pet_p4_wasm_validate_install(const char *id, const uint8_t *module, size_t 
                                   bool radio, char *error, size_t error_size);
 void pet_p4_wasm_trial_diagnostics(cJSON *parent);
 void pet_p4_wasm_reserve_worker(void);
+void pet_p4_wasm_checkpoint_request(uint32_t serial);
+void pet_p4_wasm_checkpoint_release(uint32_t serial);
+bool pet_p4_wasm_hold_guests(void);
+bool pet_p4_wasm_checkpoint_ready(uint32_t serial);
 void pet_p4_wasm_trial_tick(bool visible);
 bool pet_p4_wasm_trial_pointer_active(void);
 bool pet_p4_wasm_trial_pointer(const pet_p4_pointer_event_t *event);

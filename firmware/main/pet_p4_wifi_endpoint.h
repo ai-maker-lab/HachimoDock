@@ -17,29 +17,37 @@ static inline bool pet_wifi_hostname_letter(unsigned char c) {
 
 /* The transport supports public HTTPS DNS names on port 443. The endpoint
  * is a complete GET target, with no authority overrides or credentials. */
-static inline bool pet_wifi_endpoint_parse(const char *url, pet_wifi_endpoint_t *out) {
+#if defined(PET_P4_SHARED_VALIDATORS) && !defined(PET_P4_DEFINE_VALIDATORS)
+bool pet_wifi_endpoint_parse(const char *url, pet_wifi_endpoint_t *out);
+#else
+#ifndef PET_P4_DEFINE_VALIDATORS
+static inline
+#endif
+bool pet_wifi_endpoint_parse(const char *url, pet_wifi_endpoint_t *out) {
   static const char scheme[] = "https://";
   if (!url || strncmp(url, scheme, sizeof(scheme) - 1)) return false;
   const char *host = url + sizeof(scheme) - 1;
-  size_t size = 0, label = 0, dots = 0;
-  bool tld_has_letter = false;
-  while (host[size] && host[size] != '/' && host[size] != '?') {
+  size_t size = 0, label = 0;
+  bool has_dot = false, tld_has_letter = false;
+  for (; size < sizeof(out->host); ++size) {
     const unsigned char c = host[size];
-    if (size >= sizeof(out->host) - 1) return false;
-    if (c == '.') {
+    if (pet_wifi_hostname_letter(c)) {
+      if (++label > 63) return false;
+      tld_has_letter = true;
+    } else if (!c || c == '/' || c == '?') {
+      break;
+    } else if (c == '.') {
       if (!label || host[size - 1] == '-') return false;
-      dots++;
+      has_dot = true;
       label = 0;
       tld_has_letter = false;
     } else {
-      const bool letter = pet_wifi_hostname_letter(c);
-      if (!(letter || (c >= '0' && c <= '9') || (c == '-' && label))) return false;
+      if (!((c >= '0' && c <= '9') || (c == '-' && label))) return false;
       if (++label > 63) return false;
-      tld_has_letter |= letter;
     }
-    size++;
   }
-  if (!dots || !label || !tld_has_letter || host[size - 1] == '-') return false;
+  if (size == sizeof(out->host) || !has_dot || !label ||
+      !tld_has_letter || host[size - 1] == '-') return false;
   const char *target = host + size;
   const bool prefix_slash = *target != '/';
   size_t length = 0;
@@ -51,14 +59,16 @@ static inline bool pet_wifi_endpoint_parse(const char *url, pet_wifi_endpoint_t 
   }
   if (!prefix_slash && target[1] == '/') return false;
   if (out) {
-    for (size_t i = 0; i < size; ++i)
-      out->host[i] = pet_wifi_hostname_letter(host[i]) ? host[i] | 32 : host[i];
+    /* The validated DNS alphabet allows only letters, digits, '-' and '.'.
+     * The non-letters already have bit 0x20 set, so only capitals change. */
+    for (size_t i = 0; i < size; ++i) out->host[i] = host[i] | 0x20;
     out->host[size] = 0;
     if (prefix_slash) out->path[0] = '/';
     memcpy(out->path + prefix_slash, target, length + 1);
   }
   return true;
 }
+#endif
 
 /* Host byte order. Exclude private, special-use and non-unicast addresses.
  * After validation connect to this exact address, retaining hostname TLS. */

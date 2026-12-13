@@ -3,6 +3,7 @@ param(
     [ValidateSet("doctor", "setup", "test", "build", "flash", "factory", "factory-flash", "monitor")]
     [string]$Action = "doctor",
     [string]$Port = "",
+    [string]$RecoveryBuildDir = "",
     [string]$PlatformIoCoreDir = "",
     [switch]$SkipBuild,
     [switch]$FactoryReset,
@@ -24,7 +25,9 @@ $coreDir = Resolve-HachimoPlatformIoCoreDir `
     -RepoRoot $repoRoot `
     -RequestedPath $PlatformIoCoreDir
 $python = Get-HachimoPythonPath
-$buildDir = Join-Path $projectRoot ".pio\build\esp32_p4_evboard"
+if ($Action -eq "flash" -and $RecoveryBuildDir.Trim()) {
+    $RecoveryBuildDir = (Resolve-Path -LiteralPath $RecoveryBuildDir).Path
+}
 
 function Invoke-CheckedCommand {
     param(
@@ -64,61 +67,6 @@ function Invoke-FirmwareBuild {
         if ($null -ne $originalLock) {
             [System.IO.File]::WriteAllBytes($lockPath, $originalLock)
         }
-    }
-}
-
-function Assert-FirmwareOutputs {
-    foreach ($name in @("bootloader.bin", "firmware.bin", "partitions.bin", "ota_data_initial.bin")) {
-        $path = Join-Path $buildDir $name
-        if (-not (Test-Path -LiteralPath $path)) {
-            throw "Missing firmware build output: $path"
-        }
-    }
-}
-
-function Get-DevicePartitionLayout {
-    param(
-        [Parameter(Mandatory = $true)][string]$SerialPort,
-        [Parameter(Mandatory = $true)][string]$Esptool
-    )
-
-    $safePort = $SerialPort -replace "[^A-Za-z0-9._-]", "_"
-    $dumpPath = Join-Path $buildDir "device-partitions-$safePort.bin"
-    $partitionTool = Join-Path $coreDir `
-        "packages\framework-espidf\components\partition_table\gen_esp32part.py"
-    if (-not (Test-Path -LiteralPath $partitionTool)) {
-        throw "ESP-IDF partition tool was not found: $partitionTool"
-    }
-
-    Invoke-CheckedCommand -Label "Partition table read" -Command {
-        & $Esptool --chip esp32p4 --port $SerialPort --baud 921600 `
-            --connect-attempts 5 --before default-reset --after no-reset `
-            read-flash 0x8000 0x1000 $dumpPath
-    } | Out-Host
-
-    $layout = (& $python $partitionTool $dumpPath | Out-String)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to decode the device partition table."
-    }
-    return $layout
-}
-
-function Assert-CurrentAbLayout {
-    param([Parameter(Mandatory = $true)][string]$Layout)
-
-    $hasOta0 = $Layout -match "(?m)^ota_0,app,ota_0,0x10000,(2560K|0x280000),"
-    $hasOta1 = $Layout -match "(?m)^ota_1,app,ota_1,0x290000,(2560K|0x280000),"
-    $hasStorage = $Layout -match "(?m)^storage,data,spiffs,0x520000,(9088K|0x8E0000),"
-    $hasAppearance0 = $Layout -match "(?m)^appearance0,data,64,0xe00000,(9M|9216K|0x900000),"
-    $hasAppearance1 = $Layout -match "(?m)^appearance1,data,65,0x1700000,(9M|9216K|0x900000),"
-    $legacy20 = ($Layout -match "(?m)^storage,data,spiffs,0x520000,(7040K|0x6E0000),") -and
-        ($Layout -match "(?m)^appearance0,data,64,0xc00000,(10M|0xA00000),") -and
-        ($Layout -match "(?m)^appearance1,data,65,0x1600000,(10M|0xA00000),")
-    if ($hasOta0 -and $hasOta1 -and $legacy20) {
-        throw "Legacy 20MiB appearance layout detected. Refusing partition-table overwrite: back up and migrate storage/appearances with the preservation tool first. OTA does not update the partition table; do not format SPIFFS."
-    }
-    if (-not ($hasOta0 -and $hasOta1 -and $hasStorage -and $hasAppearance0 -and $hasAppearance1)) {
-        throw "Device layout is not the current 18MiB appearance layout. Refusing preserving flash; inspect and migrate with verified backups. No automatic format or factory reset."
     }
 }
 
@@ -173,43 +121,19 @@ function Read-P4HelloVersion {
     }
 }
 
-function Get-ProjectVersion {
-    $cmake = Get-Content -LiteralPath (Join-Path $projectRoot "CMakeLists.txt") -Raw
-    if ($cmake -notmatch 'set\(PROJECT_VER\s+"([^"]+)"\)') {
-        throw "PROJECT_VER was not found in CMakeLists.txt."
-    }
-    return $Matches[1]
-}
-
 function Invoke-PreservingFlash {
-    if (-not $Port.Trim()) {
-        throw "flash requires -Port COMx."
+    if (-not $Port.Trim() -or -not $RecoveryBuildDir.Trim() -or $FactoryReset) {
+        throw "Preserving recovery requires -Port and -RecoveryBuildDir for an exact board build. Do not combine with -FactoryReset."
     }
-    if (-not $SkipBuild) {
-        Invoke-FirmwareBuild
+    $target = (Resolve-Path -LiteralPath $RecoveryBuildDir).Path
+    $image = Join-Path $target "firmware.bin"
+    $descriptor = [System.IO.File]::ReadAllBytes($image)
+    $version = [System.Text.Encoding]::ASCII.GetString($descriptor, 48, 32).Split([char]0)[0]
+    Invoke-CheckedCommand -Label "Preserving P4 recovery" -Command {
+        & $python (Join-Path $PSScriptRoot "preserving_flash.py") --port $Port --build-dir $target
     }
-    Assert-FirmwareOutputs
-
-    $esptool = Get-HachimoEsptoolPath -PlatformIoCoreDir $coreDir
-    $layout = Get-DevicePartitionLayout -SerialPort $Port -Esptool $esptool
-    Assert-CurrentAbLayout -Layout $layout
-
-    $firmware = Join-Path $buildDir "firmware.bin"
-    Invoke-CheckedCommand -Label "Firmware image validation" -Command {
-        & $esptool image-info $firmware
-    }
-    Invoke-CheckedCommand -Label "Firmware flash" -Command {
-        & $esptool --chip esp32p4 --port $Port --baud 921600 `
-            --connect-attempts 10 --before default-reset --after hard-reset `
-            write-flash -z --flash-mode dio --flash-freq 80m --flash-size 32MB `
-            0x2000 (Join-Path $buildDir "bootloader.bin") `
-            0x10000 $firmware `
-            0x8000 (Join-Path $buildDir "partitions.bin") `
-            0x510000 (Join-Path $buildDir "ota_data_initial.bin")
-    }
-
     if (-not $NoVerify) {
-        Read-P4HelloVersion -SerialPort $Port -ExpectedVersion (Get-ProjectVersion)
+        Read-P4HelloVersion -SerialPort $Port -ExpectedVersion $version
     }
 }
 

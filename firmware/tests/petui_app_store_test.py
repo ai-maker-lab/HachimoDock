@@ -49,13 +49,13 @@ static int pet_p4_audio_playback_active(void){return playback;}
     source=source.replace('f=fopen(path,"rb");','f=read_open(path);')
     source=source.replace('f=fopen(path,"wb");','f=write_open(path);')
     source=source.replace('fsync(fileno(f))','sync_snapshot(f)')
-    source=source.replace('#define SLOTS 32',r'''
+    source=source.replace('#define SLOTS PET_P4_MINIAPP_CATALOG_MAX',r'''
 static FILE *read_open(const char *path);
 static FILE *write_open(const char *path);
 static int sync_snapshot(FILE *file);
-#define SLOTS 32''')
+#define SLOTS PET_P4_MINIAPP_CATALOG_MAX''')
     if native_cache:
-        source=source.replace('#define SLOTS 32',r'''
+        source=source.replace('#define SLOTS PET_P4_MINIAPP_CATALOG_MAX',r'''
 static uint32_t save_cache_epoch,save_cache_next,save_cache_begins,save_cache_ends;
 bool pet_storage_io_register(pet_storage_io_actor_t actor,void *task){assert(actor==PET_STORAGE_IO_SAVE&&task);return true;}
 uint32_t pet_storage_io_begin(uint32_t duration){
@@ -68,7 +68,7 @@ bool pet_storage_io_stop(uint32_t epoch){
  if(epoch!=save_cache_epoch)return false;
  save_cache_epoch=0;save_cache_ends++;return true;
 }
-#define SLOTS 32''')
+#define SLOTS PET_P4_MINIAPP_CATALOG_MAX''')
         source='\n'.join('#define '+name+' 1' for name in (
             'PET_P4_STORAGE_IO_TRACE_ENABLE','PET_P4_STORAGE_PAGE_CACHE_ENABLE',
             'PET_P4_STORAGE_PAGE_CACHE_APPLY','PET_P4_STORAGE_PAGE_CACHE_STRIDE_HASH',
@@ -195,12 +195,12 @@ int main(void){
  // A cold explicit forget followed by immediate reinstall/update cannot clear
  // the independent deletion epoch or revive either old high-seq generation.
  assert(!pet_app_store_read("epoch-case",out));assert(pet_app_store_update("epoch-case","{\"old\":99}"));
- int ei=find_slot("epoch-case");saves[ei].seq=100;clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
- assert(pet_app_store_update("epoch-case","{\"old\":100}"));clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ int ei=find_slot("epoch-case");saves[ei].seq=100;clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
+ assert(pet_app_store_update("epoch-case","{\"old\":100}"));clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  memset(saves,0,sizeof(saves));pet_app_store_forget("epoch-case");ei=find_slot("epoch-case");
  assert(saves[ei].epoch_pending&&pet_app_store_load("epoch-case",out)==PET_APP_STORE_EMPTY);
  assert(pet_app_store_update("epoch-case","{\"new\":1}"));assert(saves[ei].epoch_pending&&!saves[ei].deleted);
- clock_us+=31000000;for(int k=0;k<40;k++)flush_one();assert(!saves[ei].dirty&&!saves[ei].epoch_pending&&saves[ei].epoch==1);
+ clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();assert(!saves[ei].dirty&&!saves[ei].epoch_pending&&saves[ei].epoch==1);
  memset(saves,0,sizeof(saves));assert(pet_app_store_read("epoch-case",out)&&!strcmp(out,"{\"new\":1}"));
  // An epoch-only committed deletion is authoritative across reboot. Legacy
  // A/B bytes can still physically exist: they cannot bypass this marker.
@@ -211,7 +211,7 @@ int main(void){
  // Simulate old bytes left physically present after interrupted reclamation.
  old_file=fopen(stale_path,"wb");assert(old_file);assert(fwrite(stale_bytes,1,stale_size,old_file)==stale_size);assert(!fclose(old_file));
  memset(saves,0,sizeof(saves));assert(pet_app_store_load("epoch-case",out)==PET_APP_STORE_EMPTY);
- assert(pet_app_store_update("epoch-case","{\"new\":2}"));clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ assert(pet_app_store_update("epoch-case","{\"new\":2}"));clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  memset(saves,0,sizeof(saves));assert(pet_app_store_read("epoch-case",out)&&!strcmp(out,"{\"new\":2}"));
  // Actual explicit-delete storage-lease API makes intent durable before ACK,
  // without waiting for the ordinary deferred snapshot worker.
@@ -224,10 +224,10 @@ int main(void){
  // to another app type. A pinned live owner blocks clearing its checkpoint.
  assert(pet_app_store_load_scoped(PET_PROGRAM_SAVE_DOMAIN,"record-log",out)==PET_APP_STORE_EMPTY);
  assert(pet_app_store_update_scoped(PET_PROGRAM_SAVE_DOMAIN,"record-log","row-one"));
- clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  assert(pet_app_store_load_scoped(PET_PROGRAM_SAVE_DOMAIN,"record-other",out)==PET_APP_STORE_EMPTY);
  assert(pet_app_store_update_scoped(PET_PROGRAM_SAVE_DOMAIN,"record-other","private"));
- clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  pet_app_store_pin_t record_pin={0};
  assert(pet_app_store_pin_scoped(PET_PROGRAM_SAVE_DOMAIN,"record-log",&record_pin,&record_pin));
  assert(save_io_begin(&delete_io,NULL));
@@ -299,10 +299,29 @@ int main(void){
  flush_one();assert(!access(path,F_OK)&&!memcmp(&deferred,&saves[0],sizeof(deferred)));
  assert(pet_fs_activity_idle_epoch(&after_audio)&&after_audio==before_audio);
  playback=0;flush_one();assert(access(path,F_OK));memset(saves,0,sizeof(saves));assert(!pet_app_store_read("garden",out));
- // Match the full catalog capacity; visiting the seventeenth saved app must not lose progress.
+ // Cold-load the full visible catalog and keep both reserved slots available.
  memset(saves,0,sizeof(saves));
- for(int i=0;i<32;i++){char id[48];snprintf(id,sizeof(id),"app-%02d",i);assert(pet_app_store_update(id,"{\"count\":7}"));}
- for(int i=0;i<32;i++){char id[48];snprintf(id,sizeof(id),"app-%02d",i);assert(pet_app_store_read(id,out)&&!strcmp(out,"{\"count\":7}"));}
+ assert(SLOTS>=42&&pet_app_store_free_slots()==SLOTS);
+ for(int i=0;i<40;i++){char id[48];snprintf(id,sizeof(id),"save-%02d",i);assert(pet_app_store_load(id,out)==PET_APP_STORE_EMPTY);}
+ assert(pet_app_store_free_slots()==SLOTS-40);
+ assert(pet_app_store_update("save-03","{\"count\":42}"));
+ assert(pet_app_store_update("save-39","{\"count\":7}"));
+ pet_app_store_drain(true);
+ playback=1;flush_one();assert(!pet_app_store_seal_if_clean());
+ playback=0;flush_one();assert(!pet_app_store_seal_if_clean());
+ flush_one();assert(pet_app_store_seal_if_clean());
+ assert(!pet_app_store_update("save-39","{}"));
+ pet_app_store_drain(false);
+ save_io_t retirement={0};assert(save_io_begin(&retirement,NULL));
+ pet_app_store_retired("save-03",retirement.lease);save_io_end(&retirement);
+ assert(pet_app_store_free_slots()==SLOTS-39);
+ assert(pet_app_store_read("save-03",out)&&strstr(out,"42"));
+ memset(saves,0,sizeof(saves));
+ assert(pet_app_store_read("save-39",out)&&strstr(out,"7"));
+ // Exercise the physical limit, including both reserved slots.
+ memset(saves,0,sizeof(saves));
+ for(int i=0;i<SLOTS;i++){char id[48];snprintf(id,sizeof(id),"app-%02d",i);assert(pet_app_store_update(id,"{\"count\":7}"));}
+ for(int i=0;i<SLOTS;i++){char id[48];snprintf(id,sizeof(id),"app-%02d",i);assert(pet_app_store_read(id,out)&&!strcmp(out,"{\"count\":7}"));}
  assert(!pet_app_store_update("overflow","{}"));
  // The optimization guard never changes save behavior and fails closed on
  // overlapping writers or exhausted epochs; all write failures close it.
@@ -371,7 +390,7 @@ int main(void){
  assert(pet_app_store_read("live",out)&&!strcmp(out,"{\"count\":101}"));
  clock_us+=31000000;audio=1;before_write=writes;flush_one();assert(writes==before_write);
  assert(pet_app_store_checkpoint_scoped(1,"live","{\"v\":7}")==PET_APP_CHECKPOINT_PENDING);
- audio=0;for(int k=0;k<40;k++)flush_one();
+ audio=0;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  assert(pet_app_store_checkpoint_scoped(1,"live","{\"v\":7}")==PET_APP_CHECKPOINT_DURABLE);
  assert(pet_app_store_checkpoint_scoped(2,"live","{\"v\":8}")==PET_APP_CHECKPOINT_DURABLE);
  char domain_path[64];scoped_path_for("live",1,1,path);scoped_path_for("live",2,1,domain_path);
@@ -414,7 +433,7 @@ int main(void){
  pet_program_snapshot_t cached_seed={.schema=1,.cells=1};cached_reads=reads;
  assert(pet_program_persistence_load_cached("program-case",&program_image,&cached_seed)==PET_PROGRAM_SAVE_VALUE&&reads==cached_reads);
  assert(cached_seed.revision==committed.revision&&!memcmp(cached_seed.values,committed.values,sizeof(cached_seed.values)));
- clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  assert(pet_program_persistence_checkpoint("program-case",&committed)==PET_APP_CHECKPOINT_DURABLE);
  memset(saves,0,sizeof(saves));
  assert(pet_program_persistence_load("program-case",&program_image,&seed)==PET_PROGRAM_SAVE_VALUE);
@@ -455,7 +474,7 @@ int main(void){
  assert(pet_program_host_take_report(&host,activated,&report)==PET_RUNTIME_OK);
  assert(pet_program_host_snapshot(&host,activated,&committed)==PET_RUNTIME_OK&&committed.values[0]==6);
  assert(pet_program_persistence_enqueue("activation-case",&committed));
- clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  assert(pet_program_persistence_checkpoint("activation-case",&committed)==PET_APP_CHECKPOINT_DURABLE);
  assert(pet_program_host_cancel(&host,activated)==PET_RUNTIME_OK);
  memset(saves,0,sizeof(saves));assert(pet_program_activation_discard(&prepared));assert(save_io_begin(&program_io,NULL));
@@ -477,7 +496,7 @@ int main(void){
  // older on-disk seed 6. Publication itself performs no filesystem work.
  assert(pet_program_host_snapshot(&host,activated,&committed)==PET_RUNTIME_OK&&committed.values[0]==8);
  assert(pet_program_persistence_enqueue("activation-case",&committed));
- clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  assert(pet_program_persistence_checkpoint("activation-case",&committed)==PET_APP_CHECKPOINT_DURABLE);
  assert(pet_program_activation_discard(&prepared));assert(save_io_begin(&program_io,NULL));
  assert(pet_program_activation_prepare(&prepared,"activation-case",identity_hash,43,install_image,install_length,program_io.lease)==PET_PROGRAM_PREPARED&&prepared.has_seed);
@@ -506,7 +525,7 @@ int main(void){
  enqueue(activated,1,2);complete(activated);assert(pet_program_host_take_report(&host,activated,&report)==PET_RUNTIME_OK);
  assert(pet_program_host_project_current(&host,activated,ui_base,&ui)==PET_RUNTIME_OK&&ui.values[1]==10);
  assert(pet_program_host_snapshot(&host,activated,&committed)==PET_RUNTIME_OK&&committed.values[0]==10);
- assert(pet_program_persistence_enqueue("activation-case",&committed));clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ assert(pet_program_persistence_enqueue("activation-case",&committed));clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  assert(pet_program_persistence_checkpoint("activation-case",&committed)==PET_APP_CHECKPOINT_DURABLE);
  assert(pet_program_host_cancel(&host,activated)==PET_RUNTIME_OK);pet_program_ui_snapshot_t kept_ui=ui;
  assert(pet_program_host_project_current(&host,activated,ui_base,&ui)==PET_RUNTIME_STOPPED&&!memcmp(&kept_ui,&ui,sizeof(ui)));
@@ -518,7 +537,7 @@ int main(void){
  pet_resources_device_revoke(program_io.owner);
  assert(pet_program_activation_publish(&prepared,&host,"activation-case",identity_hash,44,1,&activated)==PET_RUNTIME_DENIED);
  assert(!host.runtime.active&&host.runtime.state.cells[0]==10);save_io_end(&program_io);
- // Native capacity never consumes legacy 32 entries. All-eight pinned or
+ // Native capacity never consumes legacy catalog entries. All-eight pinned or
  // dirty/loading/failed exhaustion refuses, never silently losing live data.
  memset(saves,0,sizeof(saves));
  pet_app_store_pin_t pins[8]={0};
@@ -527,7 +546,7 @@ int main(void){
    assert(pet_app_store_pin_scoped(domain,"native",&pins[domain-1],&pins[domain-1]));
  }
  assert(pet_app_store_load_scoped(9,"native",out)==PET_APP_STORE_UNAVAILABLE);
- for(int k=0;k<32;k++){char id[48];snprintf(id,sizeof(id),"kept-%02d",k);assert(pet_app_store_update(id,"{}"));}
+ for(int k=0;k<SLOTS;k++){char id[48];snprintf(id,sizeof(id),"kept-%02d",k);assert(pet_app_store_update(id,"{}"));}
  assert(!pet_app_store_update("kept-overflow","{}"));
  assert(pet_app_store_checkpoint_scoped(1,"native","{}")==PET_APP_CHECKPOINT_ABSENT);
  #if PET_APP_SCOPED_RECLAIM_REVIEWED
@@ -548,7 +567,7 @@ int main(void){
  assert(pet_app_store_update_scoped(9,"native","{\"keep\":81}"));
  assert(pet_app_store_unpin(&pins[0]));
  assert(pet_app_store_load_scoped(10,"native",out)==PET_APP_STORE_UNAVAILABLE); // dirty
- clock_us+=31000000;for(int k=0;k<40;k++)flush_one();
+ clock_us+=31000000;for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  assert(pet_app_store_checkpoint_scoped(9,"native","{\"keep\":81}")==PET_APP_CHECKPOINT_DURABLE);
  assert(pet_app_store_load_scoped(10,"native",out)==PET_APP_STORE_EMPTY);
  assert(pet_app_store_load_scoped(9,"native",out)==PET_APP_STORE_VALUE&&!strcmp(out,"{\"keep\":81}"));
@@ -588,7 +607,7 @@ int main(void){
  // Restart must recover the first P4S2, including both high-index extrema.
  pet_program_snapshot_t newer=committed;newer.revision++;newer.values[255]=1234;
  assert(pet_program_persistence_enqueue("program-case",&newer));clock_us+=31000000;
- for(int k=0;k<40;k++)flush_one();
+ for(int k=0;k<SLOTS+SCOPED_SLOTS;k++)flush_one();
  assert(pet_program_persistence_checkpoint("program-case",&newer)==PET_APP_CHECKPOINT_DURABLE);
  int wide_slot=lookup_slot(PET_PROGRAM_SAVE_DOMAIN,"program-case");assert(wide_slot>=0);
  scoped_path_for("program-case",PET_PROGRAM_SAVE_DOMAIN,saves[wide_slot].file_slot,path);

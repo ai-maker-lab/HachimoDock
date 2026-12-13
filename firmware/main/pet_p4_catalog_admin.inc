@@ -1,6 +1,6 @@
-/* Included only by miniapp: bounded metadata CAS, no resource or save cleanup.
- * The catalog membership itself is the uninstall tombstone, sealed in the same
- * alternating generation as order/active/cursor, never a second sidecar write. */
+/* Membership is sealed with order/active/cursor. The separate retirement
+ * intent authorizes retrying service cleanup, never a membership change.
+ * Preserved private saves are checkpointed before publication. */
 static void catalog_digest(char out[9]) {
   uint32_t hash=2166136261U;
   char part[192];
@@ -64,6 +64,9 @@ fail:cJSON_Delete(root);return NULL;
 const char *pet_p4_miniapp_catalog_reconcile(const cJSON *request,char *error,size_t error_size){
   const char *result="not_committed";
   pet_storage_scope_t storage __attribute__((cleanup(storage_scope_finish)))={0};
+#if PET_P4_EVENTS
+  bool pin_hidden __attribute__((cleanup(miniapp_ext_hidden_release)))=false;
+#endif
   if(g_catalog_recovery_blocked||g_staging.active||storage_audio_busy()||!storage_scope_begin(&storage,false)){
     set_error(error,error_size,"catalog unavailable or audio busy");return result;
   }
@@ -128,26 +131,45 @@ const char *pet_p4_miniapp_catalog_reconcile(const cJSON *request,char *error,si
   const int generation=g_catalog_file_generation;const uint32_t sequence=g_catalog_sequence;
   if(!pet_storage_scope_advance(&storage,PET_STORAGE_PREPARE)||!pet_storage_scope_unlock(&storage)||!storage_work_current())return result;
 #if PET_P4_EVENTS
-  /* Removing membership also retires local consent. Saves and resources
-   * stay on disk. A failed retirement leaves the catalog unpublished. */
-  for(size_t i=0;i<g_catalog_count;i++) {
-    if(removed[i]&&!local_alarm_retire(g_catalog[i].slot,g_catalog[i].widget_id,NULL)) {
-      set_error(error,error_size,"local permission retirement failed");return result;
-    }
-  }
+  pin_hidden=removed_count!=0;
 #endif
+  uint64_t retired=0;
+  for(size_t i=0;i<g_catalog_count;i++)
+    if(removed[i]){
+#if PET_P4_EVENTS
+      if(!miniapp_ext_hidden_checkpoint_for(g_catalog[i].widget_id)){
+        set_error(error,error_size,"hidden alarm checkpoint failed; prior membership retained");return "not_committed";
+      }
+#endif
+      if(!pet_app_store_preserve_with_lease(g_catalog[i].widget_id,g_storage_resource_lease)){
+        set_error(error,error_size,"pending save unavailable; prior membership retained");return "not_committed";
+      }
+      retired|=UINT64_C(1)<<g_catalog[i].slot;
+    }
+  if(retired&&!catalog_intent_prepare(RETIRE_BATCH,NULL,retired)){
+    set_error(error,error_size,"catalog retirement intent unavailable");return result;
+  }
   miniapp_catalog_commit_t commit;
   if(!write_catalog_snapshot_at(next,count,active,cursor,false,generation,sequence,&commit)){
+    if(retired)catalog_intent_abort();
     if(g_catalog_recovery_blocked){
       set_error(error,error_size,"catalog write outcome unknown; inspect only, do not replay");return "unknown";
     }
     set_error(error,error_size,"catalog not committed; prior membership retained");return "not_committed";
   }
   (void)pet_storage_scope_advance(&storage,PET_STORAGE_DURABLE);
+  bool cleanup_ok=true;
+  for(size_t i=0;i<g_catalog_count&&cleanup_ok;i++){
+    if(removed[i]){
+      cleanup_ok=retire_services(g_catalog[i].slot,g_catalog[i].widget_id,NULL);
+      if(cleanup_ok)pet_app_store_retired(g_catalog[i].widget_id,g_storage_resource_lease);
+    }
+  }
+  if(cleanup_ok&&retired)cleanup_ok=catalog_intent_clear();
   bool relocked=pet_storage_scope_lock(&storage);
   bool current=relocked&&storage_work_current();
   char now[9];catalog_digest(now);
-  if(!current||strcmp(before,now)){
+  if(!cleanup_ok||!current||strcmp(before,now)){
     g_catalog_recovery_blocked=true;
     /* Quarantine the durable unpublished result, then release the physical job.
      * No further mutation may overwrite either generation before recovery. */

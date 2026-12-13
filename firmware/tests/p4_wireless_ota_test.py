@@ -52,6 +52,9 @@ static struct {
   unsigned next_sequence;
 } g_commit_result;
 static uint8_t stream_byte = 0x55;
+static bool g_ota_io_lent=true,checkpoint_ok;
+static bool pet_restart_prepare_ota(void){return checkpoint_ok;}
+static void pet_restart_cancel_ota(void){}
 static int xSemaphoreTake(int m, int wait) {assert(m && !locked); (void)wait; locked = true; return 1;}
 static void xSemaphoreGive(int m) {assert(m && locked); locked = false;}
 static bool pet_p4_is_wifi6_hardware(void) {return wifi6;}
@@ -183,6 +186,11 @@ int main(void) {
   locked = false;
   strcpy(partition_descriptor.version, "0.7.103-p4-r279-wifi6");
 
+  assert(!pet_p4_wireless_ota_begin(&peer, &offer));
+  assert(!pet_p4_wireless_ota_chunk(&peer, offer.transfer_id, 0, data, sizeof(data)));
+  assert(pet_p4_wireless_ota_commit(&peer, offer.transfer_id, &receipt));
+  assert(!g_active && !boot_switches && !g_restart_at_ms);
+  checkpoint_ok=true;
   assert(!pet_p4_wireless_ota_begin(&peer, &offer));
   assert(!pet_p4_wireless_ota_chunk(&peer, offer.transfer_id, 0, data, sizeof(data)));
   assert(!pet_p4_wireless_ota_commit(&peer, offer.transfer_id, &receipt));

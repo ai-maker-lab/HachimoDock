@@ -110,7 +110,7 @@ def test_real_install_delete_abort_before_catalog_and_stop_on_publish_failure(tm
             adapters=r'''
 typedef struct{miniapp_runtime_t *next;bool prepared;}pet_cext_publish_ticket_t;
 static bool local_alarm_retire(unsigned slot,const char *id,const miniapp_catalog_item_t *replacement){
- assert(!held && !critical && g_storage_lane.occupied && id && id[0]);
+ assert(!held && !critical && g_storage_lane.occupied && id && id[0] && commits);
  if(replacement) assert(replacement->slot==slot && !strcmp(replacement->widget_id,id));
  return true; /* This media fixture has no scheduled alarms. */
 }
@@ -129,9 +129,13 @@ static bool miniapp_ext_prepare(miniapp_runtime_t *next,size_t slot,uint8_t gene
 static bool miniapp_ext_commit(pet_cext_publish_ticket_t*t){assert(held&&!critical&&commits==1&&pending==t&&t->prepared);if(media_fail_commit)return false;media_commits++;pending=NULL;t->prepared=false;return true;}
 static bool miniapp_ext_abort(pet_cext_publish_ticket_t*t){assert(pending==t&&t->prepared&&!critical);media_aborts++;pending=NULL;t->prepared=false;return true;}
 static void miniapp_ext_installed(const miniapp_runtime_t*r){(void)r;assert(commits==1&&!pending);}
+static bool miniapp_ext_hidden_checkpoint_for(const char *id){assert(id&&!held);return true;}
+static void miniapp_ext_hidden_release(bool *reserved){(void)reserved;}
 static void miniapp_ext_removed(const char*id,size_t slot){(void)id;(void)slot;assert(commits==1&&!pending);media_removed++;}
 '''
             source=source[:at]+adapters+source[at:]
+            source=source.replace("static bool retire_services(", "static bool local_alarm_retire(unsigned,const char*,const miniapp_catalog_item_t*);\nstatic bool retire_services(")
+            source=source.replace("(void)replacement;return true;", "return local_alarm_retire(slot,id,replacement);")
             source=source.replace('static void reset(void){','static void reset(void){\n assert(!pending);media_fail_prepare=media_fail_commit=false;media_prepares=media_commits=media_aborts=media_removed=0;')
             cases=r'''
  // Prepare failure is before the irreversible catalog write and preserves runtime.

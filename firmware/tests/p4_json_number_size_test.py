@@ -1,4 +1,4 @@
-"""Compare the complete SDK printer output before and after the WiFi6 size change."""
+"""Compare the complete SDK printer output for the WiFi6 and Pico profiles."""
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +14,45 @@ from patch_cjson_number import patch
 def test_unreviewed_json_source_is_rejected():
     with pytest.raises(ValueError, match="Review"):
         patch(b"unreviewed")
+
+
+def test_providers_share_number_and_print_guards(tmp_path):
+    core = Path(os.environ.get("PLATFORMIO_CORE_DIR", FW.parents[1] / "toolchains/platformio/v1"))
+    sdk = core / "packages/framework-espidf/components/json/cJSON/cJSON.c"
+    managed = FW / "tests/vendor/cjson/cJSON.c"
+    if not sdk.is_file():
+        pytest.skip("requires the pinned local ESP-IDF cJSON source")
+    normalized = patch(sdk.read_bytes())
+    assert normalized == patch(managed.read_bytes())
+    optimized = tmp_path / "optimized.c"
+    optimized.write_bytes(normalized)
+    driver = tmp_path / "guards.c"
+    driver.write_text(r"""
+#include "cJSON.h"
+#include <assert.h>
+#include <math.h>
+
+int main(void) {
+    assert(isnan(cJSON_SetNumberHelper(NULL, 1.0)));
+    for (int array = 0; array <= 1; ++array) {
+        cJSON *value = cJSON_CreateNumber(42);
+        for (int depth = 1; depth <= CJSON_NESTING_LIMIT + 1; ++depth) {
+            cJSON *parent = array ? cJSON_CreateArray() : cJSON_CreateObject();
+            assert(array ? cJSON_AddItemToArray(parent, value)
+                         : cJSON_AddItemToObject(parent, "key", value));
+            value = parent;
+            char *text = cJSON_PrintUnformatted(value);
+            assert((text != NULL) == (depth <= CJSON_NESTING_LIMIT));
+            cJSON_free(text);
+        }
+        cJSON_Delete(value);
+    }
+}
+""")
+    binary = tmp_path / "guards"
+    subprocess.run(["cc", "-std=c11", "-Os", "-DCJSON_NESTING_LIMIT=3", "-I", str(sdk.parent),
+                    str(driver), str(optimized), "-lm", "-o", str(binary)], check=True)
+    subprocess.run([binary], check=True)
 
 
 @pytest.mark.parametrize("provider", ["sdk", "managed"])

@@ -69,7 +69,8 @@ static pet_resource_broker_t broker;
 static pet_resource_owner_t g_storage_resource_owner;
 static pet_resource_lease_t g_storage_resource_lease;
 static pet_resource_realtime_t realtime;
-static bool g_catalog_recovery_blocked;
+static bool g_catalog_recovery_blocked,catalog_guests_held;
+static void pet_p4_wasm_checkpoint_request(uint32_t ticket){(void)ticket;assert(false);}
 static pet_resource_result_t pet_resources_device_owner_open(uint32_t mask,pet_resource_owner_t *out){return pet_resources_owner_open(&broker,mask,out);}
 static pet_resource_result_t pet_resources_device_acquire(pet_resource_owner_t owner,pet_resource_kind_t kind,uint32_t units,pet_resource_lease_t *out){return pet_resources_try_acquire(&broker,owner,kind,units,out);}
 static bool pet_resources_device_current(pet_resource_lease_t lease){return pet_resources_current(&broker,lease);}

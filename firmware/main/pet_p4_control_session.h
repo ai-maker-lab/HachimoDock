@@ -24,4 +24,5 @@ bool pet_control_session_payload(const void *route,const struct cJSON *payload);
 void pet_control_session_capabilities(const void *route,struct cJSON *capabilities);
 bool pet_control_session_snapshot(const void *route,pet_control_session_snapshot_t *out);
 bool pet_control_session_framed(const void *route);
+unsigned pet_control_session_epoch(const void *route);
 #endif

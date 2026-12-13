@@ -402,6 +402,7 @@ bool pet_p4_miniapp_storage_lane_configure(pet_storage_lock_fn unlock,
 bool pet_p4_miniapp_storage_lane_enter(void);
 bool pet_p4_miniapp_storage_lane_leave(void);
 bool pet_p4_miniapp_storage_busy(void);
+bool pet_p4_miniapp_checkpoint(void);
 /* Write an unpublished font chunk while this command owns physical storage. */
 bool pet_p4_miniapp_stage_font_chunk(FILE *file, const uint8_t *bytes, size_t size);
 

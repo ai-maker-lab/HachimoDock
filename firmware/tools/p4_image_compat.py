@@ -1,5 +1,6 @@
 """Pure ESP image-header validation shared by factory packaging and flashing."""
 
+import hashlib
 import re
 
 
@@ -21,6 +22,19 @@ def image_revision_range(data: bytes, offset: int = 0) -> tuple[int, int]:
     if minimum > maximum or not (maximum < 200 or 300 <= minimum <= maximum < 400):
         raise ValueError("固件必须限定 v1 或 v3 芯片范围，不能跨版本烧录")
     return minimum, maximum
+
+
+def verified_application_version(image, board, revision):
+    version = image_application_version(image)
+    lo, hi = image_revision_range(image)
+    segment_size = int.from_bytes(image[28:32], 'little')
+    if (board not in ('wifi6', 'pico') or not version.endswith('-' + board)
+            or (revision is not None and not lo <= revision <= hi)
+            or not 256 <= segment_size <= len(image) - 64
+            or image[80:112].split(b'\0')[0] != b'pet_manager_p4_runtime'
+            or image[23] != 1 or hashlib.sha256(image[:-32]).digest() != image[-32:]):
+        raise ValueError('Invalid image, project, board, chip revision or digest')
+    return version
 
 
 def factory_revision_range(data: bytes) -> tuple[int, int]:

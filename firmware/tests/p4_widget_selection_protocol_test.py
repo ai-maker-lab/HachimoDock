@@ -53,6 +53,8 @@ static miniapp_catalog_item_t g_catalog[4]={
  {.widget_id="user-a",.resource_state=1},{.widget_id="fixture",.resource_state=1}};
 static size_t g_catalog_count=4,g_catalog_selected=2;
 static bool g_catalog_recovery_blocked;
+static bool pet_restart_frozen(void){return false;}
+static unsigned pet_app_store_free_slots(void){return 40;}
 static struct {bool active;char widget_id[48];unsigned runtime_cookie;}g_runtime={true,"user-z",12345};
 static unsigned lock_depth,forbidden_calls;
 static void miniapp_runtime_lock(void){assert(!lock_depth);lock_depth++;}

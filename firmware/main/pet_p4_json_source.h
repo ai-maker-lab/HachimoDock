@@ -41,11 +41,25 @@ static inline bool pet_json_hex4(const uint8_t *p,uint32_t *out){
  * mandatory at raw transport/file boundaries; binary data never enters here.
  */
 #define PET_JSON_SOURCE_MAX_DEPTH 32U
-static inline bool pet_json_source_text_limit_bytes(const void *data,size_t length,size_t max_depth){
+#if defined(PET_P4_SHARED_VALIDATORS) && !defined(PET_P4_DEFINE_VALIDATORS)
+bool pet_json_source_text_limit_bytes(const void *data, size_t length, size_t max_depth);
+#else
+#ifndef PET_P4_DEFINE_VALIDATORS
+static inline
+#endif
+bool pet_json_source_text_limit_bytes(const void *data, size_t length, size_t max_depth){
+  /* Regular ASCII text advances identically inside and outside strings. */
+  static const uint8_t structural[128] = {
+    ['"'] = 1, ['\\'] = 1, ['['] = 1, [']'] = 1, ['{'] = 1, ['}'] = 1
+  };
   if(!data)return false;
   const uint8_t*p=data;bool quoted=false;size_t depth=0;
   for(size_t i=0;i<length;){
     unsigned c=p[i];
+    if (c >= 32 && c < 128 && !structural[c]) {
+      ++i;
+      continue;
+    }
     if(c<128){
       if(!c)return false;
       if(!quoted){
@@ -94,6 +108,7 @@ static inline bool pet_json_source_text_limit_bytes(const void *data,size_t leng
   }
   return !quoted&&(!max_depth||!depth);
 }
+#endif
 static inline bool pet_json_source_text_bytes(const void *data,size_t length){
   return pet_json_source_text_limit_bytes(data,length,0);
 }

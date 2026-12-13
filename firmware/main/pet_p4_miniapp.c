@@ -1,3 +1,4 @@
+#include "pet_p4_text_copy.h"
 #include "pet_component_network_device.h"
 #include "pet_component_vault.h"
 #include "pet_p4_wasm_trial.h"
@@ -918,6 +919,7 @@ static void miniapp_runtime_unlock(void) {
       || xSemaphoreGiveRecursive(g_runtime_mutex)!=pdTRUE)abort();
 }
 static pet_storage_lane_t g_storage_lane;
+static bool catalog_guests_held;
 static pet_resource_owner_t g_storage_resource_owner;
 static pet_resource_lease_t g_storage_resource_lease;
 /* This slot owns only bounded metadata; package bytes are prepared by the
@@ -966,6 +968,10 @@ static bool storage_scope_begin(pet_storage_scope_t *scope,bool activation_job){
 }
 static void storage_scope_finish(pet_storage_scope_t *scope){
   if(!scope->active)return;
+  if(catalog_guests_held){
+    catalog_guests_held=false;
+    pet_p4_wasm_checkpoint_request(0);
+  }
   if(!pet_storage_scope_finish(scope)){
     g_catalog_recovery_blocked=true;
     ESP_LOGE(TAG,"storage ownership invariant failed; further catalog mutations blocked");
@@ -1071,16 +1077,7 @@ static bool safe_widget_id(const char *value) {
 }
 
 static void copy_utf8(char *dest, size_t dest_size, const char *src) {
-  size_t len;
-  if (!dest || dest_size == 0) return;
-  if (!src) src = "";
-  len = strlen(src);
-  if (len >= dest_size) {
-    len = dest_size - 1;
-    while (len > 0 && (((unsigned char) src[len] & 0xc0U) == 0x80U)) len -= 1;
-  }
-  memcpy(dest, src, len);
-  dest[len] = '\0';
+  pet_text_copy_utf8(dest, dest_size, src);
 }
 
 static int32_t clamp_i64(long long value) {
@@ -2980,6 +2977,9 @@ static bool save_app_runtime_workspace(miniapp_save_workspace_t *workspace){
 
 #if PET_P4_EVENTS
 static bool miniapp_ext_hidden_checkpoint(void);
+static bool miniapp_ext_hidden_pending(void);
+static bool miniapp_ext_hidden_checkpoint_for(const char *retiring_id);
+static void miniapp_ext_hidden_release(bool *reserved);
 #endif
 static bool save_app_runtime(void){
   PET_WIDGET_TRACE_SCOPE(trace_save, PET_WTRACE_SAVE_RESTORE);
@@ -2998,6 +2998,22 @@ static bool save_app_runtime(void){
   bool saved=save_app_runtime_workspace(workspace);
   heap_caps_free(workspace);
   return saved;
+}
+
+bool pet_p4_miniapp_checkpoint(void){
+#if PET_P4_EVENTS
+  /* Capture bounded slices across restart_step turns. Do not seal the RAM
+   * store until every hidden alarm has enqueued its current revision. */
+  for(unsigned n=0;n<4&&miniapp_ext_hidden_pending();n++)
+    if(!miniapp_ext_hidden_checkpoint())return false;
+  if(miniapp_ext_hidden_pending())return false;
+#endif
+  if(!save_app_runtime())return false;
+#if PET_COMPONENT_BACKGROUND_ENABLED
+  for(unsigned i=0;i<PET_PROGRAM_REGISTRY_SLOTS;i++)
+    if(!background_checkpoint_one())return false;
+#endif
+  return true;
 }
 
 static bool restore_app_runtime_buffer(miniapp_runtime_t *r,bool cached_only,char *json){
@@ -8515,6 +8531,8 @@ static miniapp_catalog_snapshot_t *catalog_latest_snapshot(miniapp_catalog_snaps
   *sequence=latest?latest->sequence:0;return latest;
 }
 
+#include "pet_p4_catalog_retire.inc"
+
 __attribute__((optimize("Oz")))
 esp_err_t pet_p4_miniapp_init(void) {
   if(!miniapp_runtime_lock_init())return ESP_ERR_NO_MEM;
@@ -8560,6 +8578,11 @@ esp_err_t pet_p4_miniapp_init(void) {
   if(snapshot0->parsed)center_thumb_catalog(0,snapshot0->items,snapshot0->count,false);
   if(snapshot1->parsed)center_thumb_catalog(1,snapshot1->items,snapshot1->count,false);
   selected=catalog_latest_snapshot(snapshot0,snapshot1,&highest_seen_sequence);
+  if(!catalog_intent_recover(selected,selected==snapshot0?snapshot1:snapshot0)){
+    g_catalog_recovery_blocked=true;
+    free(snapshot0);free(snapshot1);
+    return ESP_ERR_INVALID_STATE;
+  }
 
   if (selected) {
     miniapp_catalog_snapshot_t *backup = selected == snapshot0 ? snapshot1 : snapshot0;
@@ -10101,14 +10124,13 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
   }
   const char *next_cursor=g_staging.repair_resources&&g_catalog_selected<g_catalog_count
     ?g_catalog[g_catalog_selected].widget_id:g_staging.widget_id;
-  if(
-#if PET_P4_EVENTS
-       !local_alarm_retire(slot,g_staging.widget_id,&next_catalog[catalog_index]) ||
-#endif
+  bool replace=!new_component&&!g_staging.repair_resources;
+  if((replace&&!catalog_intent_prepare(RETIRE_REPLACE,&next_catalog[catalog_index],0))||
        !write_catalog_snapshot_at(next_catalog,next_count,
        g_staging.repair_resources&&prior_active[0]?prior_active:g_staging.widget_id,
        next_cursor,g_builtin_sync_in_progress&&g_catalog_seed_pending,
        base_generation,base_sequence,&commit)){
+    if(replace)catalog_intent_abort();
 #if PET_P4_CAPABILITY_EXT
     if(ext_swap)(void)miniapp_ext_abort(&media_ticket);
 #endif
@@ -10117,7 +10139,18 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
       : "component catalog not committed; existing package preserved");return false;
   }
   (void)pet_storage_scope_advance(&storage,PET_STORAGE_DURABLE);
+  bool retired=!replace||retire_services(slot,g_staging.widget_id,&next_catalog[catalog_index]);
   (void)pet_storage_scope_lock(&storage);
+  if(!retired){
+    g_catalog_recovery_blocked=true;
+    (void)pet_storage_scope_advance(&storage,PET_STORAGE_PUBLISHED);
+    (void)pet_storage_scope_advance(&storage,PET_STORAGE_CLEANUP);
+    (void)pet_storage_scope_unlock(&storage);
+#if PET_P4_CAPABILITY_EXT
+    if(ext_swap)(void)miniapp_ext_abort(&media_ticket);
+#endif
+    free(next);set_error(error,error_size,"component committed; settings recovery required");return false;
+  }
   (void)save_app_runtime();merge_live_persistent_runtime(next);
 #if PET_P4_CAPABILITY_EXT
   if(ext_swap&&!miniapp_ext_commit(&media_ticket)){
@@ -10161,6 +10194,9 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
   (void)pet_storage_scope_advance(&storage,PET_STORAGE_CLEANUP);
   (void)pet_storage_scope_unlock(&storage);
   free(next);
+  if(replace&&!catalog_intent_clear()){
+    set_error(error,error_size,"component committed; settings cleanup not confirmed");return false;
+  }
   ESP_LOGI(TAG, "installed bounded component id=%s slot=%u package-generation=%u catalog-generation=%d sequence=%u catalog=%u states=%u vars=%u transitions=%u ticks=%u",
            g_runtime.widget_id, (unsigned int) slot, (unsigned int) package_generation,
            g_catalog_file_generation, (unsigned int) g_catalog_sequence,
@@ -10669,6 +10705,12 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
       ||!pet_storage_scope_unlock(&storage)){
     set_error(error,error_size,"storage command owner was not current");return false;
   }
+#if PET_P4_EVENTS
+  bool pin_hidden __attribute__((cleanup(miniapp_ext_hidden_release)))=preserve_save&&!removing_active;
+  if(pin_hidden&&!miniapp_ext_hidden_checkpoint_for(widget_id)){
+    set_error(error,error_size,"hidden alarm checkpoint failed; original component retained");return false;
+  }
+#endif
   if(preserve_save&&!pet_app_store_preserve_with_lease(widget_id,g_storage_resource_lease)){
     set_error(error,error_size,"private save checkpoint failed; original component retained");return false;
   }
@@ -10717,19 +10759,11 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
     free(next_runtime);set_error(error,error_size,"deletion cancelled before catalog commit; original component preserved");return false;
   }
 #endif
-  if (
-#if PET_P4_EVENTS
-      !local_alarm_retire(removed_slot,widget_id,NULL) ||
-#endif
-#if PET_COMPONENT_NETWORK_ENABLED
-      !pet_net_device_forget(widget_id) ||
-#endif
-#if PET_P4_SCOPED_WRITE
-      !pet_private_retire_component(widget_id) ||
-#endif
+  if (!catalog_intent_prepare(preserve_save?RETIRE_PRESERVE:RETIRE_ERASE,&g_catalog[catalog_index],0) ||
       !write_catalog_snapshot_at(next_catalog, next_count, next_active_id,
                                  next_count?next_catalog[next_selected].widget_id:NULL,false,
                                  base_generation,base_sequence,&commit)) {
+    catalog_intent_abort();
 #if PET_P4_CAPABILITY_EXT
     if(removing_active)(void)miniapp_ext_abort(&media_ticket);
 #endif
@@ -10793,7 +10827,12 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
   miniapp_ext_removed(widget_id, removed_slot);
 #endif
 
+  if(!retire_services(removed_slot,widget_id,NULL)){
+    g_catalog_recovery_blocked=true;
+    set_error(error,error_size,"component removed; settings recovery required");return false;
+  }
   if(preserve_save&&removing_active&&!pet_app_store_preserve_with_lease(widget_id,g_storage_resource_lease)){
+    g_catalog_recovery_blocked=true;
     set_error(error,error_size,"component removed; final save checkpoint unconfirmed; inspect before retry");return false;
   }
   pet_file_cleanup_target_t targets[MINIAPP_DELETE_TARGETS];
@@ -10807,6 +10846,7 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
     package_cleanup_ok=storage_work_current()&&pet_file_cleanup_remove_at(&cleanup,0);
   }
   if (!preserve_save&&!pet_app_store_forget_with_lease(widget_id,g_storage_resource_lease)){
+    g_catalog_recovery_blocked=true;
     set_error(error,error_size,"component removed; private save clear intent could not be made durable; inspect before retry");
     return false;
   }
@@ -10820,9 +10860,14 @@ static bool remove_component(const char *widget_id, char *error, size_t error_si
       package_cleanup_ok=storage_work_current()&&pet_file_cleanup_remove_at(&cleanup,target);
   }
   if (!preserve_save && (!pet_p4_wasm_forget_save(widget_id) || !pet_component_vault_forget(widget_id))) {
-    set_error(error,error_size,"component removed; private data cleanup failed; retry removal");
+    g_catalog_recovery_blocked=true;
+    set_error(error,error_size,"component removed; private data cleanup failed; reboot for recovery");
     return false;
   }
+  if(!catalog_intent_clear()){
+    set_error(error,error_size,"component removed; cleanup not confirmed");return false;
+  }
+  if(preserve_save)pet_app_store_retired(widget_id,g_storage_resource_lease);
   if (!package_cleanup_ok) {
     ESP_LOGW(TAG, "component id=%s removed; staging cleanup was incomplete", widget_id);
   }

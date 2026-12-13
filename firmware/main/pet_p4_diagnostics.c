@@ -3,6 +3,7 @@
 
 
 #include "pet_p4_diagnostics.h"
+#include "pet_p4_restart.h"
 #include "pet_p4_widget_data.h"
 #include "pet_p4_lcd.h"
 #include "pet_p4_device_wifi.h"
@@ -689,6 +690,7 @@ static char *prepare_status(
     }
 #endif
   }
+  pet_p4_input_tx_observe(runtime);
   cJSON_AddNumberToObject(runtime, "inputDroppedEvents", pet_p4_input_dropped_events());
 #if PET_PROGRAM_PHASE_TRACE
   pet_program_phase_t program_peak={0};
@@ -836,6 +838,7 @@ static char *prepare_status(
     "imageState",
     image_state_err == ESP_OK ? ota_state_name(image_state) : "unavailable"
   );
+  cJSON_AddBoolToObject(runtime, "rebootCheckpointFailed", pet_restart_failed());
   cJSON_AddBoolToObject(runtime, "rebootPending", g_reboot_at_ms != 0);
 #if PET_P4_GAP_PEAK_HOLDER
   {
@@ -871,6 +874,7 @@ cJSON *pet_p4_diagnostics_lan_snapshot(const pet_p4_runtime_state_t *state) {
   cJSON_AddBoolToObject(payload, "ok", true);
   cJSON_AddStringToObject(payload, "boardDeviceId", state->board_device_id);
   cJSON_AddStringToObject(payload, "bootId", pet_p4_boot_identity());
+  cJSON_AddStringToObject(runtime, "currentSessionAgent", state->current_session_agent);
   cJSON_AddNumberToObject(payload, "bootCount", g_boot_record.boot_count);
   cJSON_AddNumberToObject(payload, "faultResetCount", g_boot_record.fault_reset_count);
   cJSON_AddStringToObject(payload, "lastResetReason", reset_reason_name((esp_reset_reason_t)g_boot_record.last_reset_reason));
@@ -986,7 +990,20 @@ bool pet_p4_diagnostics_handle_topic_with_reply(
   }
   if (strcmp(topic, "diagnostics/query") == 0) {
     if (reply) reply->diagnostic_query = true;
-    char *line = prepare_status(payload, state);
+    char *line = NULL;
+    if (state && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "followOnly"))) {
+      // Small read-only receipt. Do not scan storage or build full diagnostics on every switch.
+      cJSON *proof = cJSON_CreateObject();
+      cJSON *runtime = proof ? cJSON_AddObjectToObject(proof, "runtime") : NULL;
+      if (runtime) {
+        add_request_id(proof, payload);
+        cJSON_AddStringToObject(proof, "boardDeviceId", state->board_device_id);
+        cJSON_AddStringToObject(proof, "bootId", pet_p4_boot_identity());
+        cJSON_AddStringToObject(runtime, "currentSessionAgent", state->current_session_agent);
+        cJSON_AddBoolToObject(proof, "ok", true);
+        line = prepare_topic("diagnostics/status", proof);
+      } else cJSON_Delete(proof);
+    } else line = prepare_status(payload, state);
     /* No mutable state or diagnostics lock escapes with this serialization.
      * Allocation failure preserves old no-response semantics, never retries. */
     xSemaphoreGive(g_diagnostics_mutex);
@@ -1088,7 +1105,13 @@ void pet_p4_diagnostics_process(
   }
   xSemaphoreGive(g_diagnostics_mutex);
   if (!restart) return;
-  if (pet_p4_ota_active() || (state && state->asset_transfer_active)
+  bool busy=pet_p4_ota_active() || (state && state->asset_transfer_active);
+  pet_restart_result_t checkpoint=busy?PET_RESTART_WAIT:pet_restart_diagnostic_poll();
+  if(checkpoint==PET_RESTART_ERROR){
+    atomic_store_explicit(&g_reboot_pending,false,memory_order_release);
+    return;
+  }
+  if (checkpoint!=PET_RESTART_READY
 #if PET_P4_SYSTEM_WIFI
       || !pet_device_wifi_prepare_reboot()
 #endif

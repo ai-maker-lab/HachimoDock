@@ -37,6 +37,9 @@ static void pet_p4_font_delivery_expire(void){assert(held);font_expiry_checks++;
 static void observe(uint64_t now){assert(held&&now==200);processes++;}
 static void pet_p4_diagnostics_process(uint64_t now,int *s){assert(s==&g_state);observe(now);}
 static void pet_p4_ota_process(uint64_t now){observe(now);}
+static bool restart_step(uint64_t now){assert(now==200);return false;}
+static void xSemaphoreGive(int lock){(void)lock;assert(0);}
+#define vTaskDelay(x) ((void)0)
 static void pet_p4_asset_transfer_process(int *s,uint64_t now){assert(s==&g_state);observe(now);}
 static void pet_p4_native_usb_process(uint64_t now){observe(now);}
 static pet_program_runtime_result_t enqueue(void *ctx,uint64_t generation,uint64_t sequence,const pet_program_event_t *event){

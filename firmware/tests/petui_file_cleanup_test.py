@@ -279,6 +279,9 @@ typedef sprite_t pet_p4_miniapp_sprite_t;
 typedef struct{uint8_t count;size_t data_length,wasm_size;sprite_t items[PET_P4_MINIAPP_SPRITE_MAX];uint8_t pixels[128];} pet_p4_miniapp_sprite_pack_t;
 #define HACHI_WASM_FILE_INDEX 254u
 static uint32_t g_catalog_sequence=4;
+static bool g_catalog_recovery_blocked;
+static bool catalog_intent_clear(void){assert(!g_catalog_recovery_blocked);return true;}
+static void pet_app_store_retired(const char *id,int lease){assert(id&&lease);}
 static char g_storage_failure[160];
 static bool storage_work_current(void){return true;}
 /* This file tests standalone cleanup/persistence, not the admitted spare-write

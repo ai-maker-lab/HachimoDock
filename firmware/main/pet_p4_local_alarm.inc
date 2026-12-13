@@ -111,8 +111,8 @@ static bool local_alarm_write(unsigned slot, const local_alarm_record_t *r) {
   nvs_close(h);
   return ok;
 }
-/* Before a real replace/delete, including preserve-save deletion. If flash
- * cannot confirm retirement the catalog transaction may not proceed. */
+/* After durable replacement or deletion, including preserve-save deletion.
+ * A failed retirement keeps the journal for replay before boot activation. */
 static bool local_alarm_retire(unsigned slot, const char *id, const miniapp_catalog_item_t *replacement) {
   local_alarm_record_t retired = {0};
 #if PET_COMPONENT_BACKGROUND_ENABLED

@@ -2,6 +2,7 @@
  * The initial request and reply already use nonce domains 0 and 1. Each
  * subsequent record binds its length and uses domains 2 (rx) and 3 (tx). */
 #include "esp_chip_info.h"
+#include "esp_ota_ops.h"
 #include "pet_p4_wireless_ota.h"
 
 #define LAN_OTA_MODE 12
@@ -52,6 +53,17 @@ static size_t ota_wire_request(const pet_p4_wireless_ota_peer_t *peer, uint8_t *
       ota_wire_put_u32(plain + 18, boot.address);
       memcpy(plain + 22, boot.digest, sizeof(boot.digest));
       reply_size = 54;
+    }
+  } else if (plain[0] == 5 && size == 1) {
+    // Additive read-only query. The boot reply remains unchanged for older hosts.
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+    if (running && next && next->address != running->address && next->size) {
+      ota_wire_put_u32(plain + 1, next->size);
+      reply_size = 5;
+      error = NULL;
+    } else {
+      error = "firmware partition capacity unavailable";
     }
   } else if (plain[0] == 2 && size == 141) {
     pet_p4_wireless_ota_offer_t offer = {.prior.valid = true};

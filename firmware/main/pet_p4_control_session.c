@@ -4,7 +4,7 @@
 #include <string.h>
 #include "cJSON.h"
 _Static_assert(ATOMIC_BOOL_LOCK_FREE==2,"framing observation must be lock-free");
-typedef struct {const void *route;_Atomic bool framed;char nonce[PET_CONTROL_NONCE_BYTES+1];} session_t;
+typedef struct {const void *route;_Atomic bool framed;atomic_uint epoch;char nonce[PET_CONTROL_NONCE_BYTES+1];} session_t;
 static session_t g_control_route_sessions[2];
 static bool g_control_route_sessions_ready;
 bool pet_control_sessions_init(const void *uart,const void *jtag){
@@ -26,6 +26,7 @@ bool pet_control_session_negotiate(const void *route,bool proposed,const char *e
   if(!g_control_route_sessions_ready)return false;
   if(proposed&&(!engine||strcmp(engine,PET_CONTROL_INTEGRITY_ENGINE)||!nonce_valid(nonce)))return false;
   session_t *s=find(route);if(!s)return true; /* Unsupported route stays plain. */
+  if(!proposed||strcmp(s->nonce,nonce))atomic_fetch_add(&s->epoch,1);
   if(proposed)memcpy(s->nonce,nonce,PET_CONTROL_NONCE_BYTES+1);else memset(s->nonce,0,sizeof(s->nonce));
   atomic_store_explicit(&s->framed,proposed,memory_order_release);return true;
 }
@@ -53,6 +54,9 @@ bool pet_control_session_snapshot(const void *route,pet_control_session_snapshot
   if(s){value.supported=true;value.framed=atomic_load_explicit(&s->framed,memory_order_acquire);
     if(value.framed)memcpy(value.nonce,s->nonce,sizeof(value.nonce));}
   *out=value;return true;
+}
+unsigned pet_control_session_epoch(const void *route){
+  session_t *s=find(route);return s?atomic_load(&s->epoch):0;
 }
 bool pet_control_session_framed(const void *route){
   session_t *s=find(route);return s&&atomic_load_explicit(&s->framed,memory_order_acquire);

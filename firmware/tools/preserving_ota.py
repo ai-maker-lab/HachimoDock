@@ -10,26 +10,45 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import struct
 import subprocess
 import sys
 import time
 import uuid
 
+from p4_image_compat import image_revision_range, verified_application_version
 from runtime_memory_probe import sanitize
 
 
-def validate_image(image, version, digest, revision):
-    if len(image) < 256 or image[0] != 0xE9 or struct.unpack_from('<H', image, 12)[0] != 18:
-        raise ValueError('Not an ESP32-P4 application image')
-    low, high = struct.unpack_from('<HH', image, 15)
-    if not low <= revision <= high:
-        raise ValueError('Image and actual chip revision do not match')
-    if image[48:80].split(b'\0')[0].decode() != version:
-        raise ValueError('Unexpected image version')
+def validate_image(image, version, digest, revision, model):
+    if type(revision) is not int or verified_application_version(image, model, revision) != version:
+        raise ValueError('Unexpected image version or unavailable revision')
     if hashlib.sha256(image).hexdigest() != digest:
         raise ValueError('Unexpected image hash')
-    return low, high
+    return image_revision_range(image)
+
+
+def board_model(identity, board_id, confirmed):
+    if identity is not None and (identity.get('engine') != 'p4-evidence-identity-v1'
+                                 or identity.get('boardDeviceId') != board_id):
+        raise ValueError('Board identity changed')
+    detected = identity.get('hardwareBoardModel') if identity else None
+    if detected is not None and confirmed is not None and confirmed != detected:
+        raise ValueError('Physical board selection conflicts with hardware identity')
+    model = confirmed if detected is None else detected
+    if model not in ('wifi6', 'pico'):
+        raise ValueError('Confirm the physical board with --board-model wifi6 or pico')
+    return model
+
+
+def inactive_partition(status, running, image_size):
+    partition = status.get('nextPartition') or {}
+    target = partition.get('label')
+    size = partition.get('size')
+    if (running not in ('ota_0', 'ota_1') or target not in ('ota_0', 'ota_1') or target == running
+            or type(size) is not int or not 0 < size <= 0x300000 or size % 4096
+            or image_size + 131072 > size):
+        raise ValueError('Inactive application partition or 128 KiB OTA headroom could not be verified')
+    return target
 
 
 def matches_response(message, topic, payload, reply, request_id):
@@ -89,8 +108,16 @@ def upgrade(link, opts, save):
     if before.get('boardDeviceId') != opts.board:
         raise ValueError('Unexpected board; no update started')
     image = opts.image.read_bytes()
-    low, high = validate_image(image, opts.version, opts.sha256, before['runtime']['chipRevision'])
     expected_running_elf = getattr(opts, 'expected_running_elf', None)
+    try:
+        identity = link.request('debug/identity', {}, 'debug/identity', 5)
+    except TimeoutError:
+        # Legacy peers may lack debug/identity. They require explicit physical confirmation.
+        if expected_running_elf is not None:
+            raise
+        identity = None
+    model = board_model(identity, opts.board, getattr(opts, 'board_model', None))
+    low, high = validate_image(image, opts.version, opts.sha256, before['runtime']['chipRevision'], model)
     initial_identity = None
     target_elf = None
     if expected_running_elf is not None:
@@ -98,7 +125,7 @@ def upgrade(link, opts, save):
             raise ValueError('Expected running ELF must be a lowercase SHA-256 digest')
         # ESP image header + segment header + esp_app_desc_t app_elf_sha256 offset.
         target_elf = image[176:208].hex()
-        initial_identity = link.request('debug/identity', {}, 'debug/identity')
+        initial_identity = identity
         if (initial_identity.get('engine') != 'p4-evidence-identity-v1'
                 or initial_identity.get('boardDeviceId') != opts.board
                 or not initial_identity.get('bootId')
@@ -112,9 +139,7 @@ def upgrade(link, opts, save):
     if not status.get('supported') or status.get('active') or status.get('pendingVerify'):
         raise ValueError('OTA unavailable/busy/pending verification')
     original_partition = before['runtime'].get('runningPartition')
-    target_partition = status.get('nextPartition', {}).get('label')
-    if initial_identity and (target_partition not in ('ota_0', 'ota_1') or target_partition == original_partition):
-        raise ValueError('Inactive application partition could not be verified')
+    target_partition = inactive_partition(status, original_partition, len(image))
     catalog = link.request('widget/list', {}, 'widget/inventory')
     if not catalog.get('complete') or not catalog.get('ok'):
         raise ValueError('Incomplete inventory; no update started')
@@ -228,6 +253,7 @@ def main():
     for name in ('port', 'board', 'version', 'sha256'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--image', type=Path, required=True)
+    parser.add_argument('--board-model', choices=('wifi6', 'pico'), help='Confirm physical board for this connection')
     parser.add_argument('--expected-running-elf',
                         help='Verify the old and new ELF digests, including for a same-version build')
     parser.add_argument('--output-dir', type=Path, required=True)

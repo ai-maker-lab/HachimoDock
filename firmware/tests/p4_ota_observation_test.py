@@ -176,7 +176,13 @@ def test_ota_cache_is_default_off_not_a_validation_or_flash_authority():
     commit=_c_function(text,'commit_transfer')
     assert commit.index('esp_ota_end(')<commit.index('esp_ota_get_partition_description(')<commit.index('esp_ota_set_boot_partition(')<commit.index('observe_boot_result(')
     assert '#define PET_P4_OTA_METADATA_CACHED 0' in (ROOT/'main/pet_p4_ota.h').read_text()
-    assert (ROOT/'platformio.ini').read_text().count('-DPET_P4_OTA_METADATA_CACHED=1')==1
+    from configparser import ConfigParser
+    config = ConfigParser(interpolation=None)
+    config.read(ROOT / "platformio.ini")
+    owners = {section for section in config.sections()
+              if any("-DPET_P4_OTA_METADATA_CACHED=1" in value.split()
+                     for _, value in config.items(section))}
+    assert owners == {"env:esp32_p4_ota_metadata_probe", "shipping_runtime"}
 
 
 def test_ota_io_lending_never_inverts_state_and_ota_mutexes(tmp_path):
@@ -212,7 +218,7 @@ typedef void (*pet_p4_ota_io_end_fn)(void*);
 #define PET_P4_OTA_FAILED_BOOT_RESTART_MS 20000ULL
 static int g_ota_mutex=1;
 static bool ota_held, state_held=true;
-static unsigned main_loop_checks, sent_replies;
+static unsigned main_loop_checks, sent_replies, busy_replies, takes;
 static char last_reply[128];
 static pet_p4_ota_io_begin_fn g_ota_io_begin;
 static pet_p4_ota_io_end_fn g_ota_io_end;
@@ -224,7 +230,7 @@ static unsigned long long g_runtime_first_healthy_ms, g_runtime_last_healthy_ms,
 static char g_transfer_id[64]="tx-1";
 typedef struct { char *line; } ota_buffered_reply_t;
 static int xSemaphoreTake(int m, int wait) {
-  assert(m==1 && g_transfer_id[0]);
+  assert(m==1 && g_transfer_id[0]); takes++;
   if (ota_held) {
     /* Non-blocking main-loop / renderer checks must never block when g_ota_mutex is busy! */
     assert(wait==0);
@@ -236,6 +242,9 @@ static int xSemaphoreTake(int m, int wait) {
 static void xSemaphoreGive(int m) { assert(m==1 && ota_held); ota_held=false; }
 static const char *json_string(const cJSON *o,const char *k){(void)o;(void)k;return "tx-1";}
 static unsigned long long json_u64(const cJSON *o,const char *k,unsigned long long f){(void)o;(void)k;(void)f;return 0;}
+static void send_ota_busy(const char *topic,const cJSON *r,pet_p4_send_line_fn s,void *c){
+ assert(ota_held&&state_held&&r&&s&&!c&&!strncmp(topic,"firmware/",9));busy_replies++;
+}
 static void send_status_locked(const cJSON *r,pet_p4_send_line_fn s,void *c){(void)r;if(s)s("{\"topic\":\"firmware/status\"}",c);}
 static void send_chunk_ack(pet_p4_send_line_fn s,void *c,const char *t,bool ok,const char *e,unsigned long long seq,size_t b,bool d){
   (void)t;(void)ok;(void)e;(void)seq;(void)b;(void)d;if(s)s("{\"topic\":\"firmware/ack\",\"phase\":\"chunk\"}",c);
@@ -301,6 +310,12 @@ static void capture_reply(const char *line, void *ctx) {
 int main(void) {
   cJSON dummy={0};
   assert(pet_p4_ota_io_configure(io_begin, io_end, NULL));
+  ota_held=true; /* Wireless commit waiting for main while USB owns state. */
+  assert(!pet_p4_ota_handle_topic("widget/list",&dummy,capture_reply,NULL)&&!takes);
+  assert(pet_p4_ota_handle_topic("firmware/query",&dummy,capture_reply,NULL));
+  assert(pet_p4_ota_handle_topic("firmware/commit",&dummy,capture_reply,NULL));
+  assert(busy_replies==2&&takes==2&&ota_held&&state_held&&!sent_replies);
+  ota_held=false;
   assert(pet_p4_ota_handle_topic("firmware/begin", &dummy, capture_reply, NULL));
   assert(state_held && !ota_held && pet_p4_ota_active() && pet_p4_ota_transfer_active());
   assert(strstr(last_reply, "\"begin\"") != NULL);

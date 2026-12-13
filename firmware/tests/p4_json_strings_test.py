@@ -235,6 +235,8 @@ def test_actual_protocol_entry_refuses_before_transport_registration_or_topic_di
 typedef void(*pet_p4_send_line_fn)(const char*,void*);
 typedef struct{char board_device_id[48];bool lan_client_connected;} pet_p4_runtime_state_t;
 static unsigned app_transports,media_transports,acks;
+static bool checkpoint;
+static bool pet_restart_frozen(void){return checkpoint;}
 static bool is_ble;
 static bool pet_p4_ble_is_transport(pet_p4_send_line_fn f){(void)f;return is_ble;}
 static uint32_t pet_p4_ble_reply_epoch(void){return 0;}
@@ -280,6 +282,10 @@ int main(void){
  assert(app_transports==2&&media_transports==2&&acks==6);
  assert(!pet_p4_handle_line(&state,invalid,pet_p4_native_usb_send_json_line,(void*)(uintptr_t)8));
  assert(app_transports==2&&media_transports==2&&acks==7);
+ checkpoint=true;
+ assert(!pet_p4_handle_line(&state,"{\"topic\":\"widget/delete\",\"payload\":{}}",NULL,NULL));
+ assert(app_transports==2&&media_transports==2&&acks==8);
+ checkpoint=false;
 #if PET_P4_HAS_BLE
  /* BLE heartbeats must never clobber an active Wi-Fi LAN app.* route. */
  is_ble=true;state.lan_client_connected=true;

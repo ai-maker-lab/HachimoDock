@@ -131,6 +131,7 @@ typedef struct {
   char conversation_id[PET_P4_DEVICE_ID_MAX];
   char conversation_playback_id[128];
   bool conversation_user;
+  uint8_t conversation_history_head;
   unsigned long long conversation_caption_since_ms;
   pet_p4_conversation_caption_t conversation_history[PET_P4_CONVERSATION_HISTORY_MAX];
   unsigned int conversation_history_count;

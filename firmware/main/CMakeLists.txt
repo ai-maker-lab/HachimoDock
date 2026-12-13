@@ -44,6 +44,7 @@ endif()
 idf_component_register(
   SRCS
     "pet_p4_main.c"
+    "pet_p4_validators.c"
     "pet_component_vault.c"
     ${settings_sources}
     "pet_p4_wasm_trial.c"
@@ -183,6 +184,9 @@ idf_component_register(
     spiffs
     tinyusb
 )
+
+target_compile_definitions(${COMPONENT_LIB} PRIVATE PET_P4_SHARED_VALIDATORS=1)
+set_source_files_properties("pet_p4_validators.c" PROPERTIES COMPILE_OPTIONS "-O2")
 
 if(ble_desktop_source STREQUAL "pet_p4_ble.c")
   target_compile_definitions(${COMPONENT_LIB} PRIVATE PET_P4_HAS_BLE=1)
@@ -688,6 +692,8 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED
     "pet_p4_wifi_data.c" "pet_p4_wifi_data_cache.c" "pet_p4_wifi_data_sources.c"
     "pet_p4_live_tls.c" "pet_p4_mqtt_feed.c" "pet_p4_ota.c" "pet_p4_ble.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-functions-called-once")
+  # Manifest/catalog parsing shares register prologues on the Wi-Fi release profiles.
+  set_property(SOURCE "pet_p4_assets.c" APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
   # SDK certificate, provisioning and host RPC parsers are control-plane code.
   # Keep primitive ciphers, packet movement, BLE controller and media separately optimized.
   if(TARGET mbedx509)
@@ -724,7 +730,9 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED
         APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-small-functions")
     endif()
   endforeach()
-  foreach(client_component mqtt esp_http_client esp-tls nvs_flash app_update json protobuf-c
+  # Both cJSON archives must keep the SDK's -Os profile. Using -Oz and
+  # save/restore stubs on only one makes JSON cost depend on link order.
+  foreach(client_component mqtt esp_http_client esp-tls nvs_flash app_update protobuf-c
       esp_netif tcp_transport http_parser esp_http_server spiffs esp_partition esp_https_ota
       wifi_provisioning espressif__esp_wifi_remote console vfs esp_event)
     idf_component_get_property(client_lib ${client_component} COMPONENT_LIB)
@@ -750,7 +758,7 @@ if("$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
     "pet_p4_live_tls.c" "pet_p4_private_feed.c" "pet_p4_mqtt_feed.c" "pet_p4_wifi_data.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore")
   foreach(usb_client mqtt esp_http_client esp-tls tcp_transport http_parser
-      json nvs_flash app_update esp_netif vfs)
+      nvs_flash app_update esp_netif vfs)
     idf_component_get_property(usb_lib ${usb_client} COMPONENT_LIB)
     get_target_property(usb_type ${usb_lib} TYPE)
     if(usb_type STREQUAL "STATIC_LIBRARY")

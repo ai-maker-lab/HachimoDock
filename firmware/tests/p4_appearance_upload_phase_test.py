@@ -63,6 +63,8 @@ def build_upload_binary(B):
  (B/'freertos/task.h').write_text('#pragma once\nvoid vTaskDelay(unsigned);\n')
  (B/'esp_partition.h').write_text('#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#define ESP_OK 0\n#define ESP_PARTITION_TYPE_DATA 1\n#define ESP_PARTITION_SUBTYPE_ANY 2\ntypedef struct {uint32_t address,size;unsigned slot;}esp_partition_t;\nconst esp_partition_t*esp_partition_find_first(unsigned,unsigned,const char*);\nint esp_partition_read(const esp_partition_t*,size_t,void*,size_t);\nint esp_partition_write(const esp_partition_t*,size_t,const void*,size_t);\nint esp_partition_erase_range(const esp_partition_t*,size_t,size_t);\n')
  cmd=['/usr/bin/cc','-std=gnu11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-Wno-unused-parameter','-Wno-misleading-indentation','-Wno-deprecated-declarations','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(B),'-I',str(S),'-I',str(ROOT/'main'),'-I',str(ROOT/'tests/vendor/cjson'),str(B/'upload.c'),str(S/'pet_p4_raw_assets.c'),str(ROOT/'main/pet_p4_resources.c'),str(ROOT/'tests/vendor/cjson/cJSON.c'),'-o',str(B/'upload')]
+ if 'pet_text_copy_prefix(' in code:
+  cmd[1:1]=['-include',str(S/'pet_p4_text_copy.h')]
  (B/'compile-invocation.json').write_text(json.dumps({'argv':cmd,'cwd':str(B),'sources':{'upload.c':hashlib.sha256(fixture.encode()).hexdigest(),'raw':hashlib.sha256((S/'pet_p4_raw_assets.c').read_bytes()).hexdigest()}},indent=2))
  r=subprocess.run(cmd,cwd=B,env={**os.environ,'HOME':str(B),'TMPDIR':str(B)},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60)
  (B/'compile.log').write_text(r.stdout)

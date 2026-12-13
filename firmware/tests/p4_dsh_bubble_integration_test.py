@@ -16,7 +16,7 @@ def compile_run(tmp_path, source, *extra):
     path = tmp_path / "test.c"
     path.write_text(source)
     binary = tmp_path / "test"
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+    subprocess.run(["cc", "-std=c11", "-include", "pet_p4_text_copy.h", "-Wall", "-Wextra", "-Werror",
                     "-I", str(ROOT / "main"),
                     "-I", str(ROOT / "tests/vendor/cjson"),
                     str(path), *map(str, extra), "-o", str(binary)], check=True)

@@ -18,7 +18,7 @@ static void ext_lock(void) {
 static void ext_unlock(void) { xSemaphoreGive(atomic_load(&g_ext_lock)); }
 #if PET_P4_EVENTS
 static EXT_RAM_BSS_ATTR pet_cev_bus_t g_ext_bus;
-typedef struct { char widget_id[PET_CEV_WIDGET_ID_MAX]; char title[64]; pet_cev_alarm_set_t alarms; uint64_t revision,serial; bool used,dirty; } ext_alarm_entry_t;
+typedef struct { char widget_id[PET_CEV_WIDGET_ID_MAX]; char title[64]; pet_cev_alarm_set_t alarms; uint64_t revision,serial; bool used,dirty,retiring; } ext_alarm_entry_t;
 static EXT_RAM_BSS_ATTR ext_alarm_entry_t g_ext_alarms[PET_CEV_COMPONENTS];
 static uint64_t g_ext_alarm_serial;
 static bool miniapp_ext_hidden_checkpoint(void);
@@ -60,11 +60,12 @@ bool pet_p4_miniapp_alarm_cancel(const char *widget_id, const char *alarm_id) {
   bool cancelled = false;
   miniapp_runtime_lock();
   ext_lock();
+  ext_alarm_entry_t *entry = ext_alarm_entry(widget_id, false);
+  if(entry&&entry->retiring){ext_unlock();miniapp_runtime_unlock();return false;}
   if (g_runtime.active && !strcmp(g_runtime.widget_id, widget_id)) {
     pet_cev_alarm_set_t *set = &g_runtime.cext.alarms;
     for (unsigned i = 0; i < set->count; i++) if (!strcmp(set->items[i].id, alarm_id)) { pet_cev_alarms_cancel(set, i); cancelled = true; }
   }
-  ext_alarm_entry_t *entry = ext_alarm_entry(widget_id, false);
   if (entry && entry->revision!=UINT64_MAX) for (unsigned i = 0; i < entry->alarms.count; i++) if (!strcmp(entry->alarms.items[i].id, alarm_id)) { pet_cev_alarms_cancel(&entry->alarms, i); entry->dirty=true;entry->revision++;cancelled = true; }
   local_alarm_cancel_job(widget_id, alarm_id);
   if (!strcmp(g_ext_notice_id, widget_id) && !strcmp(g_ext_notice_alarm, alarm_id)) { g_ext_notice_pending = false; g_ext_notice_id[0] = 0; }
@@ -216,7 +217,7 @@ static void miniapp_ext_process(uint64_t now_ms, bool visible) {
   /* Hidden components: tick their table copy; background alarms raise one bubble each. */
   for (unsigned i = 0; i < PET_CEV_COMPONENTS; i++) {
     ext_alarm_entry_t *e = &g_ext_alarms[i];
-    if (!e->used || (active_id[0] && !strcmp(e->widget_id, active_id))) continue;
+    if (!e->used || e->retiring || (active_id[0] && !strcmp(e->widget_id, active_id))) continue;
     uint32_t prior=e->alarms.clock_changes;
     (void)pet_cev_alarms_tick_clock(&e->alarms, now_ms,&clock);
     if(prior!=e->alarms.clock_changes&&e->revision!=UINT64_MAX){e->dirty=true;e->revision++;}
@@ -369,15 +370,37 @@ static bool miniapp_ext_install_chunk(const cJSON *payload, const char *path, co
  * allocated outside model/ext locks; stale snapshots cannot overwrite cancel. */
 typedef struct {char id[PET_CEV_WIDGET_ID_MAX],alarms[PET_CEV_SAVE_TEXT_MAX],json[PET_APP_SAVE_BYTES];uint64_t revision,serial;} ext_alarm_checkpoint_t;
 static unsigned g_ext_checkpoint_cursor;
-static bool miniapp_ext_hidden_checkpoint(void){
-  bool pending=false;ext_lock();for(unsigned i=0;i<PET_CEV_COMPONENTS;i++)pending|=g_ext_alarms[i].used&&g_ext_alarms[i].dirty;ext_unlock();
-  if(!pending)return true;
+/* One storage owner pins the exact removals until publication or abort.
+ * Stop clock ticks and edits for those IDs during the unlocked file writes. */
+static void miniapp_ext_hidden_release(bool *reserved){
+  if(!*reserved)return;
+  ext_lock();
+  for(unsigned i=0;i<PET_CEV_COMPONENTS;i++)g_ext_alarms[i].retiring=false;
+  ext_unlock();
+}
+static bool miniapp_ext_hidden_pending(void){
+  bool pending=false;
+  ext_lock();
+  for(unsigned i=0;i<PET_CEV_COMPONENTS;i++)pending|=g_ext_alarms[i].used&&g_ext_alarms[i].dirty;
+  ext_unlock();
+  return pending;
+}
+static bool miniapp_ext_hidden_checkpoint_for(const char *retiring_id){
+  if(retiring_id){
+    ext_lock();
+    ext_alarm_entry_t *entry=ext_alarm_entry(retiring_id,false);
+    if(entry)entry->retiring=true;
+    bool pending=entry&&entry->dirty;
+    ext_unlock();
+    if(!pending)return true;
+  }else if(!miniapp_ext_hidden_pending())return true;
   ext_alarm_checkpoint_t *w=heap_caps_calloc(1,sizeof(*w),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(!w)return false;
   uint64_t now=esp_timer_get_time()/1000ULL;pet_cev_clock_snapshot_t clock=miniapp_utc_snapshot(now);
   bool captured=false;unsigned slot=0;ext_lock();
   for(unsigned n=0;n<PET_CEV_COMPONENTS;n++){
     unsigned i=(g_ext_checkpoint_cursor+n)%PET_CEV_COMPONENTS;ext_alarm_entry_t *e=&g_ext_alarms[i];
     if(!e->used||!e->dirty)continue;
+    if(retiring_id?strcmp(e->widget_id,retiring_id)!=0:e->retiring)continue;
     slot=i;g_ext_checkpoint_cursor=(i+1)%PET_CEV_COMPONENTS;copy_utf8(w->id,sizeof(w->id),e->widget_id);w->revision=e->revision;w->serial=e->serial;
     captured=pet_cev_alarms_serialize_clock(&e->alarms,now,&clock,w->alarms,sizeof(w->alarms))>0;break;
   }
@@ -388,8 +411,10 @@ static bool miniapp_ext_hidden_checkpoint(void){
     if(cJSON_IsObject(saved)&&cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(saved,"version"))&&cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(saved,"vars"))){
       cJSON *alarms=cJSON_CreateString(w->alarms);
       if(alarms){
-        if(cJSON_HasObjectItem(saved,"alarms"))cJSON_ReplaceItemInObjectCaseSensitive(saved,"alarms",alarms);else cJSON_AddItemToObject(saved,"alarms",alarms);
-        if(cJSON_PrintPreallocated(saved,w->json,sizeof(w->json),false)){
+        bool added=cJSON_HasObjectItem(saved,"alarms")
+          ?cJSON_ReplaceItemInObjectCaseSensitive(saved,"alarms",alarms):cJSON_AddItemToObject(saved,"alarms",alarms);
+        if(!added)cJSON_Delete(alarms);
+        if(added&&cJSON_PrintPreallocated(saved,w->json,sizeof(w->json),false)){
           ext_lock();ext_alarm_entry_t *e=&g_ext_alarms[slot];
           if(e->used&&e->serial==w->serial&&e->revision==w->revision&&!strcmp(e->widget_id,w->id)){
             accepted=pet_app_store_update(w->id,w->json);if(accepted)e->dirty=false;
@@ -401,6 +426,7 @@ static bool miniapp_ext_hidden_checkpoint(void){
   }
   cJSON_Delete(saved);heap_caps_free(w);return accepted;
 }
+static bool miniapp_ext_hidden_checkpoint(void){return miniapp_ext_hidden_checkpoint_for(NULL);}
 #endif
 static bool miniapp_ext_save_text(char *out, size_t cap) {
 #if PET_P4_EVENTS

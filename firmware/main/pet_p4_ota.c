@@ -3,6 +3,7 @@
 // This control path is paced by flash writes and transport acknowledgements.
 #pragma GCC optimize ("Oz")
 #include "pet_p4_ota.h"
+#include "pet_p4_restart.h"
 #include "pet_p4_wireless_ota.h"
 
 #include <limits.h>
@@ -442,9 +443,9 @@ static const char *begin_transfer(const char *transfer_id, const char *sha256,
     clear_transfer(false);
     return "invalid metadata or no inactive OTA partition";
   }
-  if (size > g_update_partition->size) {
+  if (size > g_update_partition->size || g_update_partition->size - size < 128u * 1024u) {
     clear_transfer(false);
-    return "firmware image exceeds OTA partition";
+    return "insufficient OTA headroom";
   }
   if (check_revision) {
     esp_chip_info_t chip_info;
@@ -736,11 +737,18 @@ static const char *commit_transfer(bool wireless, uint8_t *installed_digest) {
     }
   }
 #endif
+  /* A USB request must already have released the model lock. The paired
+   * socket owner never holds it. Timeouts leave the old boot target intact. */
+  if((!wireless&&!g_ota_io_lent)||!pet_restart_prepare_ota()){
+    clear_transfer(false);
+    return "component save checkpoint failed; boot target unchanged";
+  }
   esp_err_t boot_err = esp_ota_set_boot_partition(g_update_partition);
 #if PET_P4_OTA_METADATA_CACHED
   observe_boot_result(boot_err,g_update_partition);
 #endif
   if (boot_err != ESP_OK) {
+    pet_restart_cancel_ota();
     clear_transfer(false);
     return esp_err_to_name(boot_err);
   }
@@ -1001,15 +1009,35 @@ void pet_p4_wireless_ota_close(const uint8_t owner[PET_P4_WIRELESS_OTA_OWNER_BYT
 }
 #endif
 
+/* State-lane callers must never wait for the wireless owner. It can be
+ * waiting for main to checkpoint saves under the same state mutex. A busy
+ * response cannot sample any mutable transfer fields without the OTA lock. */
+static void send_ota_busy(const char *topic,const cJSON *request,pet_p4_send_line_fn send_line,void *ctx){
+  cJSON *reply=cJSON_CreateObject();
+  if(!reply)return;
+  bool query=!strcmp(topic,"firmware/query");
+  const char *key=query?"requestId":"transferId";
+  cJSON_AddStringToObject(reply,key,json_string(request,key));
+  cJSON_AddBoolToObject(reply,"ok",false);
+  cJSON_AddBoolToObject(reply,"busy",true);
+  cJSON_AddStringToObject(reply,"error","firmware OTA busy");
+  if(!query)cJSON_AddStringToObject(reply,"phase",topic+strlen("firmware/"));
+  if(!strcmp(topic,"firmware/chunk"))cJSON_AddNumberToObject(reply,"seq",(double)json_u64(request,"seq",ULLONG_MAX));
+  send_topic(send_line,ctx,query?"firmware/status":"firmware/ack",reply);
+}
+
 bool pet_p4_ota_handle_topic(
   const char *topic,
   const cJSON *payload,
   pet_p4_send_line_fn send_line,
   void *ctx
 ) {
-  if (!topic) return false;
+  if (!topic || strncmp(topic,"firmware/",9)) return false;
   bool handled = true;
-  if (!g_ota_mutex || xSemaphoreTake(g_ota_mutex, portMAX_DELAY) != pdTRUE) return false;
+  if (!g_ota_mutex || xSemaphoreTake(g_ota_mutex, 0) != pdTRUE) {
+    send_ota_busy(topic,payload,send_line,ctx);
+    return true;
+  }
   if (!g_initialized) {
     const char *transfer_id = json_string(payload, "transferId");
     if (strcmp(topic, "firmware/query") == 0) {

@@ -129,7 +129,7 @@ int main(void){
 '''
     src=tmp_path/'slot_query.c';binary=tmp_path/'slot_query';src.write_text(code)
     vendor=ROOT/'tests/vendor/cjson'
-    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-deprecated-declarations',
+    subprocess.run(['cc','-std=c11', "-include", "pet_p4_text_copy.h",'-Wall','-Wextra','-Werror','-Wno-deprecated-declarations',
                     '-fsanitize=address,undefined','-I',str(ROOT/'main'),'-I',str(vendor),
                     str(src),str(ROOT/'main/pet_p4_resources.c'),str(vendor/'cJSON.c'),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True,timeout=10)

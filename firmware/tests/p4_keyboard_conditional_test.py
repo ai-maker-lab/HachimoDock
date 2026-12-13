@@ -32,6 +32,9 @@ def test_all_configuration_writers_share_the_device_state_mutex():
     # Guard the premise of the conditional update if either transport or local
     # input is moved to another task. NimBLE's radio task only reads the layout.
     main = (MAIN / "pet_p4_main.c").read_text()
+    checkpoint = main.split('if(restart_step(now_ms)){', 1)[1].split('    }', 1)[0]
+    assert checkpoint.index('xSemaphoreGive(g_state_mutex);') < checkpoint.index('continue;')
+    main = main.replace(checkpoint, '')  # Inspect the ordinary path to local input.
     for call in ("pet_p4_handle_line(&g_state,", "pet_p4_handle_line_with_reply(&g_state,",
                  "pet_p4_lan_control_run(&g_state,", "pet_p4_touch_process(&g_state,",
                  "pet_p4_input_process(&g_state,"):

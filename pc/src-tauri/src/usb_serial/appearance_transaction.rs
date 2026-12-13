@@ -273,7 +273,7 @@ pub(super) fn should_retry_appearance_with_legacy_full_sync(error: &str) -> bool
     )
 }
 
-fn p4_pack_digest(manifest_identity: &[u8]) -> Sha256 {
+pub(super) fn p4_pack_digest(manifest_identity: &[u8]) -> Sha256 {
     let mut digest = Sha256::new();
     digest.update(b"pet-manager-p4-pack-v1\0");
     digest.update((manifest_identity.len() as u64).to_le_bytes());
@@ -281,7 +281,7 @@ fn p4_pack_digest(manifest_identity: &[u8]) -> Sha256 {
     digest
 }
 
-fn p4_pack_digest_file(digest: &mut Sha256, path: &str, size: u64) {
+pub(super) fn p4_pack_digest_file(digest: &mut Sha256, path: &str, size: u64) {
     digest.update((path.len() as u64).to_le_bytes());
     digest.update(path.as_bytes());
     digest.update(size.to_le_bytes());
@@ -380,6 +380,10 @@ pub(super) fn p4_pack_id_from_assets(assets: &[AppearanceAssetEntry]) -> Result<
             .map_err(|error| format!("read P4 pack manifest failed: {error}"))?,
     )
     .map_err(|error| format!("parse P4 pack manifest failed: {error}"))?;
+    p4_pack_id_from_manifest(&value)
+}
+
+pub(super) fn p4_pack_id_from_manifest(value: &Value) -> Result<String, String> {
     value
         .get("packId")
         .and_then(Value::as_str)

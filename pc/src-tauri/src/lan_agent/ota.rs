@@ -9,7 +9,6 @@ use ring::{
     aead,
     rand::{SecureRandom, SystemRandom},
 };
-use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     net::{Shutdown, TcpStream},
@@ -39,7 +38,7 @@ pub(super) fn bundled_wifi6_status(app: &tauri::AppHandle, board_id: &str) -> (O
                         usb_serial::bundled_resource_for_device(board, target),
                     )
                     .ok()?;
-                    let info = usb_serial::inspect_firmware_image(&path, target).ok()?;
+                    let info = usb_serial::inspect_firmware_image(&path, target, board).ok()?;
                     board
                         .image_version_matches(&info.version)
                         .then_some(info)
@@ -245,12 +244,51 @@ pub(crate) struct WirelessUpdateResult {
     font_sync_pending: bool,
 }
 
+fn ensure_wireless_capacity(running: u32, reported: Option<u32>, bytes: usize) -> Result<(), String> {
+    // Both published layouts start at 0x10000. Only the second slot's
+    // address distinguishes them. Use their common lower bound on old peers.
+    let known = match running {
+        0x310000 => Some(0x300000),
+        0x290000 => Some(0x280000),
+        0x10000 => None,
+        _ => return Err("wireless_ota_capacity_unknown".into()),
+    };
+    if let Some(size) = reported {
+        if !matches!(size, 0x280000 | 0x300000) || known.is_some_and(|value| value != size) {
+            return Err("wireless_ota_capacity_unknown".into());
+        }
+    }
+    let capacity = reported.or(known);
+    let result = usb_serial::ensure_ota_capacity(capacity.unwrap_or(0x280000).into(), bytes);
+    if capacity.is_none() && result.is_err() {
+        return Err("wireless_ota_capacity_unknown".into());
+    }
+    result
+}
+
+#[test]
+fn wireless_ota_capacity_respects_both_layouts_and_does_not_guess_a_larger_slot() {
+    for size in [0x280000, 0x300000] {
+        let max = size as usize - 131072;
+        assert!(ensure_wireless_capacity(0x10000, Some(size), max).is_ok());
+        assert!(ensure_wireless_capacity(0x10000, Some(size), max + 1).is_err());
+        assert!(ensure_wireless_capacity(0x10000 + size, None, max).is_ok());
+        assert!(ensure_wireless_capacity(0x10000 + size, None, max + 1).is_err());
+    }
+    assert!(ensure_wireless_capacity(0x10000, None, 0x260000).is_ok());
+    assert!(ensure_wireless_capacity(0x10000, None, 0x260001).is_err());
+    assert!(ensure_wireless_capacity(0x290000, Some(0x300000), 1).is_err());
+    assert!(ensure_wireless_capacity(0x10000, Some(0), 1).is_err());
+    assert!(ensure_wireless_capacity(0xdead, Some(0x300000), 1).is_err());
+}
+
 fn install_firmware(
     app: &tauri::AppHandle,
     usb: &usb_serial::UsbSerialManager,
     expected_board_device_id: &str,
     expected_boot_id: &str,
-    selected: Option<(&std::path::Path, &str)>,
+    selected: Option<&std::path::Path>,
+    update_id: Option<&str>,
 ) -> Result<WirelessUpdateResult, String> {
     let _update = firmware_rollback::start_update()?;
     let _foreground = super::widget_data::foreground()?;
@@ -258,7 +296,7 @@ fn install_firmware(
         let _ = app.emit(
             "lan-firmware-update-progress",
             serde_json::json!({
-                "stage": stage, "percent": percent, "updateId": selected.map(|(_, id)| id),
+                "stage": stage, "percent": percent, "updateId": update_id,
             }),
         );
     };
@@ -277,6 +315,17 @@ fn install_firmware(
     let mut link = Link::open(&peer).map_err(error_text)?;
     let revision = link.revision;
     let id = link.id.clone();
+    let boot = link.query_boot().map_err(error_text)?;
+    if boot.id != expected_boot_id || !boot.valid {
+        return Err(error_text(Error::Device));
+    }
+    let capacity = match link.request(vec![5]) {
+        Ok(data) => Some(u32::from_be_bytes(data.try_into().map_err(|_| error_text(malformed()))?)),
+        // Older Mode 12 implementations explicitly reject unknown commands
+        // and close this read-only connection. Never infer capacity on IO loss.
+        Err(Error::Rejected(message)) if message == "invalid wireless OTA record" => None,
+        Err(error) => return Err(error_text(error)),
+    };
     link.close();
     if id != expected_board_device_id {
         return Err(error_text(Error::Device));
@@ -284,10 +333,10 @@ fn install_firmware(
     let target = P4ChipTarget::Revision(revision);
     let board = P4BoardModel::Wifi6;
     let path = match selected {
-        Some((path, _)) => path.to_owned(),
+        Some(path) => path.to_owned(),
         None => crate::bundled_p4_firmware_path(app, usb_serial::bundled_resource_for_device(board, target))?,
     };
-    let (info, bytes) = usb_serial::read_firmware_image(&path, target)?;
+    let (info, bytes) = usb_serial::read_firmware_image(&path, target, board)?;
     if !board.image_version_matches(&info.version) {
         return Err("固件的板型标记不匹配。".into());
     }
@@ -296,18 +345,8 @@ fn install_firmware(
     {
         return Err("设备固件已是最新版本。".into());
     }
-    // Current bundled ESP images append the native digest after the final segment.
-    let end = bytes
-        .len()
-        .checked_sub(32)
-        .filter(|end| *end >= 24)
-        .ok_or_else(|| error_text(Error::Image))?;
-    let digest: [u8; 32] = bytes[end..]
-        .try_into()
-        .map_err(|_| error_text(Error::Image))?;
-    if bytes[23] != 1 || <[u8; 32]>::from(Sha256::digest(&bytes[..end])) != digest {
-        return Err(error_text(Error::Image));
-    }
+    ensure_wireless_capacity(boot.partition, capacity, bytes.len())?;
+    let digest = bytes[bytes.len()-32..].try_into().map_err(|_| error_text(Error::Image))?;
     let sha256 = info.sha256;
     let image = wireless_ota::VerifiedImage::new(&bytes, sha256, digest, revision)
         .map_err(error_text)?;
@@ -374,6 +413,7 @@ pub(crate) async fn lan_update_bundled_firmware(
     app_handle: tauri::AppHandle,
     expected_board_device_id: String,
     expected_boot_id: String,
+    update_id: Option<String>,
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
 ) -> Result<WirelessUpdateResult, String> {
     let usb = usb_manager.inner().clone();
@@ -384,6 +424,7 @@ pub(crate) async fn lan_update_bundled_firmware(
             &expected_board_device_id,
             &expected_boot_id,
             None,
+            update_id.as_deref(),
         )
     })
     .await
@@ -408,6 +449,6 @@ pub(crate) async fn lan_update_firmware_file(
     }
     let usb = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        install_firmware(&app_handle, &usb, &expected_board_device_id, &expected_boot_id, Some((&path, &update_id)))
+        install_firmware(&app_handle, &usb, &expected_board_device_id, &expected_boot_id, Some(&path), Some(&update_id))
     }).await.map_err(|_| "无线升级任务未完成。")?
 }

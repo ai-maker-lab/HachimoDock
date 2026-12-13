@@ -72,7 +72,7 @@ def test_holder_instrumentation_is_flag_gated_and_placed_around_the_existing_loc
     assert idle.index('xSemaphoreTake(g_state_mutex,portMAX_DELAY)') < idle.index('worker_locked_begin();') < idle.index('pet_p4_asset_transfer_cleanup_worker(&g_state)') < idle.index('worker_locked_end();') < idle.index('xSemaphoreGive(g_state_mutex)')
     assert 'g_worker_locked_topic_hash=pet_topic_hash("asset/idle-cleanup"' in idle
     assert 'worker_locked_end();g_worker_locked_topic_hash=0;' in idle
-    alarm=function(main,'protocol_worker_task').split('if (pet_local_alarm_work())',1)[1].split('if (xQueueReceive',1)[0]
+    alarm=function(main,'protocol_worker_task').split('if (!pet_restart_frozen() && pet_local_alarm_work())',1)[1].split('if (xQueueReceive',1)[0]
     activation=function(main,'run_component_activation')
     for scoped, operation in ((alarm,'pet_local_alarm_run();'), (activation,'pet_p4_miniapp_activation_run(token)')):
         assert scoped.count('#if PET_P4_GAP_PEAK_HOLDER') == 2

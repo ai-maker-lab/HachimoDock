@@ -1,5 +1,6 @@
 
 
+#include "pet_p4_text_copy.h"
 #include "pet_p4_stats.h"
 
 #include <stdbool.h>
@@ -9,25 +10,7 @@
 #include "cJSON.h"
 
 static void copy_text(char *dest, size_t dest_size, const char *src) {
-  if (!dest || dest_size == 0) return;
-  if (!src) src = "";
-  size_t limit = dest_size - 1;
-  size_t copied = 0;
-  while (src[copied] && copied < limit) {
-    unsigned char lead = (unsigned char) src[copied];
-    size_t width = lead < 0x80 ? 1 : ((lead & 0xE0) == 0xC0 ? 2 : ((lead & 0xF0) == 0xE0 ? 3 : 4));
-    if (copied + width > limit) break;
-    bool valid = true;
-    for (size_t i = 1; i < width; i += 1) {
-      if (!src[copied + i] || (((unsigned char) src[copied + i] & 0xC0) != 0x80)) {
-        valid = false;
-        break;
-      }
-    }
-    copied += valid ? width : 1;
-  }
-  memcpy(dest, src, copied);
-  dest[copied] = '\0';
+  pet_text_copy_prefix(dest, dest_size, src);
 }
 
 static const cJSON *object_item(const cJSON *object, const char *key) {

@@ -1078,16 +1078,20 @@ static void send_input_event(
     cJSON_Delete(payload);
     return;
   }
-  cJSON_AddStringToObject(root, "topic", "input/event");
-  cJSON_AddNumberToObject(payload, "version", PET_P4_INPUT_CONFIG_VERSION);
-  cJSON_AddNumberToObject(payload, "seq", ++g_event_sequence);
-  cJSON_AddStringToObject(payload, "boardDeviceId", state ? state->board_device_id : "");
-  cJSON_AddStringToObject(payload, "control", control_name(event->control));
-  cJSON_AddStringToObject(payload, "gesture", gesture ? gesture : "");
-  cJSON_AddNumberToObject(payload, "delta", event->delta);
-  cJSON_AddStringToObject(payload, "event", event_name ? event_name : "");
-  cJSON_AddStringToObject(payload, "context", state ? state->screen_page : "main");
-  cJSON_AddStringToObject(payload, "action", resolved_action);
+  if(!cJSON_AddStringToObject(root, "topic", "input/event")
+      ||!cJSON_AddNumberToObject(payload, "version", PET_P4_INPUT_CONFIG_VERSION)
+      ||!cJSON_AddNumberToObject(payload, "seq", ++g_event_sequence)
+      ||!cJSON_AddStringToObject(payload, "boardDeviceId", state ? state->board_device_id : "")
+      ||!cJSON_AddStringToObject(payload, "control", control_name(event->control))
+      ||!cJSON_AddStringToObject(payload, "gesture", gesture ? gesture : "")
+      ||!cJSON_AddNumberToObject(payload, "delta", event->delta)
+      ||!cJSON_AddStringToObject(payload, "event", event_name ? event_name : "")
+      ||!cJSON_AddStringToObject(payload, "context", state ? state->screen_page : "main")
+      ||!cJSON_AddStringToObject(payload, "action", resolved_action)){
+    cJSON_Delete(payload);
+    cJSON_Delete(root);
+    return;
+  }
   bool confirm_voice = false;
   uint64_t now = 0;
   pet_voice_feedback_t *const voice = state ? &state->voice_feedback : NULL;
@@ -1126,25 +1130,26 @@ static void send_input_event(
     cJSON_AddNumberToObject(payload, "sessionCount", state->session_queue_count);
   }
   if (binding && binding->value[0]) cJSON_AddStringToObject(payload, "value", binding->value);
-  cJSON_AddBoolToObject(payload, "handledLocally", handled_locally);
-  cJSON_AddNumberToObject(payload, "tsMs", (double) event->ts_ms);
-  cJSON_AddNumberToObject(
-    payload,
-    "dropped",
-    atomic_load_explicit(&g_dropped_events, memory_order_relaxed)
-  );
-  cJSON_AddItemToObject(root, "payload", payload);
+  if (!cJSON_AddBoolToObject(payload, "handledLocally", handled_locally)
+      || !cJSON_AddNumberToObject(payload, "tsMs", (double) event->ts_ms)
+      || !cJSON_AddNumberToObject(payload, "dropped", atomic_load_explicit(&g_dropped_events, memory_order_relaxed))
+      || !cJSON_AddItemToObject(root, "payload", payload)) {
+    cJSON_Delete(payload);
+    cJSON_Delete(root);
+    return;
+  }
   line = cJSON_PrintUnformatted(root);
   if (line && send_line) {
-    if (confirm_voice) pet_voice_feedback_confirmed(&state->voice_feedback, now);
-    send_line(line, ctx);
+    if (!confirm_voice) send_line(line, ctx);
+    else if (pet_p4_input_try_decision(send_line,ctx,line))
+      pet_voice_feedback_confirmed(&state->voice_feedback, now);
   }
   cJSON_free(line);
   cJSON_Delete(root);
 }
 
 /* R5 DSH approval: exactly one decision per pending request, then clear. */
-static void send_approval_decision(
+static bool send_approval_decision(
   pet_p4_send_line_fn send_line,
   void *ctx,
   const char *request_id,
@@ -1152,21 +1157,25 @@ static void send_approval_decision(
 ) {
   cJSON *root = cJSON_CreateObject();
   cJSON *payload = cJSON_CreateObject();
-  char *line;
   if (!root || !payload) {
     cJSON_Delete(root);
     cJSON_Delete(payload);
-    return;
+    return false;
   }
-  cJSON_AddStringToObject(root, "topic", "approval/decision");
-  cJSON_AddStringToObject(payload, "requestId", request_id ? request_id : "");
-  cJSON_AddStringToObject(payload, "decision", allow ? "allow" : "deny");
-  cJSON_AddStringToObject(payload, "source", "esp32");
-  cJSON_AddItemToObject(root, "payload", payload);
-  line = cJSON_PrintUnformatted(root);
-  if (line && send_line) send_line(line, ctx);
+  cJSON *topic=cJSON_AddStringToObject(root, "topic", "approval/decision");
+  cJSON *identity=cJSON_AddStringToObject(payload, "requestId", request_id);
+  cJSON *decision=cJSON_AddStringToObject(payload, "decision", allow ? "allow" : "deny");
+  cJSON *source=cJSON_AddStringToObject(payload, "source", "esp32");
+  if (!topic||!identity||!decision||!source||!cJSON_AddItemToObject(root,"payload",payload)) {
+    cJSON_Delete(root);
+    cJSON_Delete(payload);
+    return false;
+  }
+  char *line=cJSON_PrintUnformatted(root);
+  bool accepted=line&&pet_p4_input_try_decision(send_line,ctx,line);
   cJSON_free(line);
   cJSON_Delete(root);
+  return accepted;
 }
 
 /* Resolve an approval decision from the configured button bindings rather than
@@ -1227,18 +1236,17 @@ static bool handle_approval_input(
   }
   if (event->gesture != PET_P4_INPUT_GESTURE_SHORT_PRESS) return true;
   if (!approval_decision_for_event(event, &allow)) return true;
-  if (!pet_p4_state_decide_approval(
-        state,
-        event->ts_ms,
-        request_id,
-        sizeof(request_id)
-      )) {
+  if (!pet_p4_state_approval_pending(state,event->ts_ms)) {
+    pet_p4_state_clear_approval(state);
     /* Expired modal: the pending state was dropped without a late decision. */
     (void) pet_p4_audio_play_event_cue("permission_expired");
     state->last_update_ms = event->ts_ms;
     return true;
   }
-  send_approval_decision(send_line, ctx, request_id, allow);
+  /* The queued copy owns the exact ID before the modal or cue changes.
+   * If publication fails, the user can still decide while it is pending. */
+  if (!send_approval_decision(send_line,ctx,state->approval_request_id,allow)) return true;
+  if (!pet_p4_state_decide_approval(state,event->ts_ms,request_id,sizeof(request_id))) return true;
   (void) pet_p4_audio_play_event_cue(
     allow ? "permission_approved" : "permission_denied"
   );
@@ -1988,7 +1996,7 @@ void pet_p4_input_process(
   const bool keyboard_connected = pet_ble_keyboard_connected();
 #endif
   static unsigned envelope_press;
-  while (xQueueReceive(g_event_queue, &event, 0) == pdTRUE) {
+  for(unsigned remaining=PET_P4_INPUT_QUEUE_LENGTH;remaining&&xQueueReceive(g_event_queue, &event, 0)==pdTRUE;--remaining) {
     pet_p4_miniapp_hardware_guard(state && !strcmp(state->screen_page, "app")
       && !state->approval_active && !pet_p4_conversation_active(state)
       && !state->asset_transfer_active && !pet_p4_ota_transfer_active());

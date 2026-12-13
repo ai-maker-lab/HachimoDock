@@ -18,6 +18,7 @@ typedef bool (*pet_p4_native_protocol_enqueue_fn)(
 );
 
 bool pet_p4_native_usb_route_current(void *route);
+void *pet_p4_native_usb_route_snapshot(void);
 /* Only physical input bindings can enqueue these preset taps. */
 bool pet_p4_native_voice_key_profile_valid(const char *profile);
 bool pet_p4_native_voice_key_tap(const char *profile);

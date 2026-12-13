@@ -99,6 +99,37 @@ enum { FRAME_PIXELS = HACHI_NATIVE_W * HACHI_NATIVE_H };
 static bool started, attempted;
 static SemaphoreHandle_t worker_gate;
 static bool worker_requested;
+static atomic_uint save_request,save_ack;
+void pet_p4_wasm_checkpoint_request(uint32_t serial){
+  pthread_mutex_lock(&start_lock);
+  if(serial)atomic_store(&save_ack,0);
+  atomic_store(&save_request,serial);
+  if(!worker_requested)atomic_store(&save_ack,serial);
+  pthread_mutex_unlock(&start_lock);
+}
+void pet_p4_wasm_checkpoint_release(uint32_t serial){
+  unsigned expected=serial;
+  (void)atomic_compare_exchange_strong(&save_request,&expected,0);
+}
+bool pet_p4_wasm_checkpoint_ready(uint32_t serial){
+  return serial&&atomic_load(&save_ack)==serial;
+}
+/* Storage lifetime owns the high bit. Controlled restart only acquires
+ * its own ticket after observing the storage lane empty under the model lock. */
+bool pet_p4_wasm_hold_guests(void){
+  static uint32_t sequence;
+  uint32_t ticket=UINT32_C(0x80000000)|(++sequence);
+  pet_p4_wasm_checkpoint_request(ticket);
+  int64_t end=esp_timer_get_time()+900000;
+  while(!pet_p4_wasm_checkpoint_ready(ticket)){
+    if(esp_timer_get_time()>=end){
+      pet_p4_wasm_checkpoint_release(ticket);
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(10)+1);
+  }
+  return true;
+}
 static const char *TAG = "wasm-trial";
 
 typedef struct { char id[48]; hachi_saves_t slots; } save_record_t;
@@ -115,15 +146,23 @@ static bool read_save(nvs_handle_t handle, const char *key, const char *id, save
       && memchr(record->id,0,sizeof(record->id)) && !strcmp(record->id,id);
 }
 
-static hachi_saves_t load_save(const char *id) {
-  save_record_t record={0};
+/* Only NOT_FOUND means empty. Never run a writable guest on an unknown base. */
+static bool load_save(const char *id, hachi_saves_t *out) {
   nvs_handle_t handle;
   char key[16];
   save_key(id,key);
-  if(nvs_open("hachiwasm",NVS_READONLY,&handle)!=ESP_OK)return record.slots;
-  bool valid=read_save(handle,key,id,&record);
+  *out=(hachi_saves_t){0};
+  esp_err_t err=nvs_open("hachiwasm",NVS_READONLY,&handle);
+  if(err!=ESP_OK)return err==ESP_ERR_NVS_NOT_FOUND;
+  save_record_t record={0};
+  size_t n=sizeof(record);
+  err=nvs_get_blob(handle,key,&record,&n);
   nvs_close(handle);
-  return valid?record.slots:(hachi_saves_t){0};
+  if(err==ESP_ERR_NVS_NOT_FOUND)return true;
+  if(err!=ESP_OK || n!=sizeof(record) || !memchr(record.id,0,sizeof(record.id))
+      || strcmp(record.id,id))return false;
+  *out=record.slots;
+  return true;
 }
 
 static bool write_save(const char *id, const hachi_saves_t *slots) {
@@ -148,17 +187,90 @@ static pthread_mutex_t save_lock = PTHREAD_MUTEX_INITIALIZER;
 static char receiver_save_owner[48];
 static char save_owner[sizeof(((save_record_t *)0)->id)];
 
-static hachi_saves_t bind_worker_save(const char *id, bool receiver) {
-  pthread_mutex_lock(&save_lock);
-  hachi_saves_t slots = load_save(id);
-  snprintf(receiver ? receiver_save_owner : save_owner, sizeof save_owner, "%s", id);
-  pthread_mutex_unlock(&save_lock);
-  return slots;
+/* Reserve the handoff slot before a guest starts. A failed write can stop
+ * admission of another guest, never the running inbox or the entire worker.
+ * The save generation is unique even when a package ID/revision is reused. */
+enum { SAVE_HANDOFF_COUNT=6, SAVE_MAX_RETRIES=3 };
+typedef struct {
+  save_record_t record;
+  unsigned revision;
+  uint64_t generation;
+  unsigned retries;
+  bool dirty, bound;
+} save_handoff_t;
+typedef struct { unsigned index, revision; uint64_t generation; } save_binding_t;
+static save_handoff_t handoffs[SAVE_HANDOFF_COUNT];
+static uint64_t next_save_generation;
+
+static bool persist_handoff(save_handoff_t *h) {
+  if(!h->dirty)return true;
+  if(!write_save(h->record.id,&h->record.slots))return false;
+  h->dirty=false;
+  if(!h->bound)memset(h,0,sizeof(*h));
+  return true;
 }
 
-static bool flush_worker_save(const char *id, const hachi_saves_t *slots) {
+static bool save_retry_pending(bool force) {
   pthread_mutex_lock(&save_lock);
-  bool ok = (strcmp(save_owner, id) && strcmp(receiver_save_owner, id)) || write_save(id, slots);
+  bool ready=true;
+  for(unsigned i=0;i<SAVE_HANDOFF_COUNT;i++){
+    save_handoff_t *h=&handoffs[i];
+    if(!h->dirty||h->bound)continue;
+    if(!force && h->retries>=SAVE_MAX_RETRIES){ready=false;continue;}
+    if(!force)++h->retries;
+    if(!persist_handoff(h))ready=false;
+    if(!force)break;
+  }
+  pthread_mutex_unlock(&save_lock);
+  return ready;
+}
+
+static bool bind_worker_save(const char *id,bool receiver,unsigned revision,
+                             save_binding_t *binding,hachi_saves_t *out) {
+  pthread_mutex_lock(&save_lock);
+  save_handoff_t *slot=NULL;
+  bool ok=false;
+  for(unsigned i=0;i<SAVE_HANDOFF_COUNT;i++){
+    save_handoff_t *h=&handoffs[i];
+    if(!strcmp(h->record.id,id)){
+      if(h->bound||!persist_handoff(h))goto done;
+      slot=h;break;
+    }
+    if(!slot&&!h->record.id[0])slot=h;
+  }
+  if(!slot||next_save_generation==UINT64_MAX||!load_save(id,out))goto done;
+  *slot=(save_handoff_t){.revision=revision,.generation=++next_save_generation,.bound=true};
+  slot->record.slots=*out;
+  snprintf(slot->record.id,sizeof slot->record.id,"%s",id);
+  *binding=(save_binding_t){(unsigned)(slot-handoffs),revision,slot->generation};
+  snprintf(receiver ? receiver_save_owner : save_owner,sizeof save_owner,"%s",id);
+  ok=true;
+done:
+  pthread_mutex_unlock(&save_lock);
+  return ok;
+}
+
+static bool flush_worker_save(const char *id,save_binding_t binding,
+                              const hachi_saves_t *slots,bool release) {
+  pthread_mutex_lock(&save_lock);
+  bool ok=true;
+  save_handoff_t *h=&handoffs[binding.index];
+  if(h->bound&&h->revision==binding.revision&&h->generation==binding.generation&&
+      !strcmp(h->record.id,id)){
+    /* The same record holds the last confirmed value or the newest pending
+     * value. A failed commit may already have changed NVS. While dirty even
+     * reverting to the original value must write and confirm it again. */
+    if(slots&&(h->dirty||memcmp(slots,&h->record.slots,sizeof(*slots)))){
+      h->record.slots=*slots;
+      h->dirty=true;
+      h->retries=0;
+      ok=persist_handoff(h);
+    }
+    if(release){
+      h->bound=false;
+      if(!h->dirty)memset(h,0,sizeof(*h));
+    }
+  }
   pthread_mutex_unlock(&save_lock);
   return ok;
 }
@@ -166,6 +278,8 @@ static bool flush_worker_save(const char *id, const hachi_saves_t *slots) {
 bool pet_p4_wasm_forget_save(const char *id) {
   if (!id || !*id || strlen(id) >= sizeof(save_owner)) return false;
   pthread_mutex_lock(&save_lock);
+  for(unsigned i=0;i<SAVE_HANDOFF_COUNT;i++)
+    if(!strcmp(handoffs[i].record.id,id))memset(&handoffs[i],0,sizeof(handoffs[i]));
   if (!strcmp(receiver_save_owner,id)) receiver_save_owner[0] = 0;
   if (strcmp(save_owner, id) == 0) save_owner[0] = 0;
 
@@ -388,12 +502,13 @@ static void module_hash(const uint8_t *bytes, size_t size, char hash[65]) {
 typedef struct {
   hachi_runtime_t runtime;
   pet_net_lease_t lease;
-  hachi_saves_t saves, persisted;
+  hachi_saves_t saves;
+  save_binding_t binding;
   char id[48], hash[65];
   uint8_t *module;
   uint64_t last_write_ms;
   unsigned session, revision;
-  bool resident;
+  bool resident,initialized;
 } wasm_guest_t;
 
 /* save_lock serializes owner revocation with the entire NVS operation.
@@ -430,16 +545,20 @@ done:
 }
 
 static bool checkpoint_guest(wasm_guest_t *g) {
-  if (!g->id[0] || !memcmp(&g->saves,&g->persisted,sizeof g->saves)) return true;
-  if (!flush_worker_save(g->id,&g->saves)) {
+  if (!g->initialized) return true;
+  if (!flush_worker_save(g->id,g->binding,&g->saves,false)) {
     remember_failure(g->id,g->hash,"save persistence failed; retrying");
     return false;
   }
-  g->persisted=g->saves;
   return true;
 }
 
 static void close_guest(wasm_guest_t *g) {
+  if(g->id[0]){
+    /* A failed guest init must not commit partial writes. */
+    if(!flush_worker_save(g->id,g->binding,g->initialized?&g->saves:NULL,true))
+      remember_failure(g->id,g->hash,"save pending after exit");
+  }
   if (g->lease.generation) pet_net_device_activate(NULL,NULL,&g->lease);
   hachi_close(&g->runtime);
   free(g->module);
@@ -501,22 +620,35 @@ static void *worker(void *arg) {
   static EXT_RAM_BSS_ATTR wasm_guest_t foreground, receiver;
   wasm_guest_t *active=&foreground;
   unsigned session=0, loaded_revision=0;
-  uint64_t prior_ms=0, receiver_ms=0;
+  uint64_t prior_ms=0, receiver_ms=0, retry_ms=0;
   uint64_t frame_started_ms = 0;
   unsigned fast_continuations = 0;
+  unsigned checked=0;
   while (true) {
+    unsigned ticket=atomic_load(&save_request);
+    if(ticket){
+      if(ticket!=checked){
+        checked=ticket;
+        if(checkpoint_guest(&foreground)&&checkpoint_guest(&receiver)&&
+           ((ticket&UINT32_C(0x80000000))||save_retry_pending(true)))
+          atomic_store(&save_ack,ticket);
+      }
+      vTaskDelay(pdMS_TO_TICKS(10)+1);
+      continue;
+    }
     install_check_t *check;
     if (xQueueReceive(install_checks, &check, 0) == pdTRUE) check_install(check);
     unsigned target=atomic_load(&requested);
     unsigned revision=atomic_load(&requested_revision);
     unsigned wait_ms = revision ? 30 : 80;
+    if(active->runtime.instance && active==&foreground &&
+       !pet_p4_wasm_package(NULL,0,NULL,active->revision,NULL,NULL)){
+      close_guest(active);
+    }
     if (target!=session) {
       frame_started_ms = 0;
       fast_continuations = 0;
-      if (!checkpoint_guest(active)) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-        continue;
-      }
+      if(active==&receiver)(void)checkpoint_guest(active);
       close_guest(&foreground);
       active=&foreground;
       session=target;
@@ -545,15 +677,13 @@ static void *worker(void *arg) {
           receiver.runtime.screen=drawing;
           atomic_store(&failed_session,0);
         } else {
-          if (!checkpoint_guest(active)) {
+          close_guest(active);
+          if(!bind_worker_save(id,resident,revision,&active->binding,&active->saves)){
+            remember_failure(id,hash,"save unavailable; retry after storage recovery");
+            atomic_store(&failed_session,session);
             cJSON_Delete(policy);
-            active=&foreground;
-            session=0;
-            vTaskDelay(pdMS_TO_TICKS(500));
             continue;
           }
-          close_guest(active);
-          active->saves=active->persisted=bind_worker_save(id,resident);
           snprintf(active->id,sizeof active->id,"%s",id);
           snprintf(active->hash,sizeof active->hash,"%s",hash);
           active->resident=resident;
@@ -576,6 +706,7 @@ static void *worker(void *arg) {
           if (ready && module && hachi_open_bound(&active->runtime,module,bytes,drawing,FRAME_PIXELS,
               &active->saves,read_host,esp_random,service,&active->lease,guest_credential,active,error,sizeof error)) {
             atomic_store(&failed_session,0);
+            active->initialized=true;
             active->runtime.media_allowed=radio;
           } else {
             remember_failure(id,hash,error);
@@ -589,6 +720,10 @@ static void *worker(void *arg) {
     }
     uint64_t clock_ms=esp_timer_get_time()/1000;
     service_receiver(&receiver,active!=&receiver,clock_ms,&receiver_ms);
+    if(clock_ms-retry_ms>=5000){
+      retry_ms=clock_ms;
+      (void)save_retry_pending(false);
+    }
     if (active==&foreground && clock_ms-foreground.last_write_ms>=2000) {
       checkpoint_guest(&foreground);
       foreground.last_write_ms=clock_ms;
@@ -767,7 +902,12 @@ bool pet_p4_wasm_validate_install(const char *id, const uint8_t *module, size_t 
     return false;
   }
   atomic_init(&check->owners, 2);
-  check->saves = load_save(id);
+  if(!load_save(id,&check->saves)){
+    release_install_check(check);
+    release_install_check(check);
+    snprintf(error,error_size,"WASM save unavailable; existing package preserved");
+    return false;
+  }
   check->radio = radio;
   check->size = size;
   memcpy(check->bytes, module, size);

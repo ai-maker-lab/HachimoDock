@@ -98,7 +98,7 @@ int main(void){
     src.write_text(prefix+types+runtime+actual+main)
     flags=['-DPET_P4_LONGTEXT=1','-DPET_COMPONENT_PROGRAM_ENABLED=1','-DPET_VARIABLE_OWNERS_ENABLED=1']
     sources=['pet_p4_surface.c','pet_p4_canvas.c','pet_p4_component_program.c','pet_p4_program_core.c','pet_p4_variable_owners.c']
-    subprocess.run(['cc','-std=c11','-Wno-deprecated-declarations','-fsanitize=address,undefined',*flags,'-I'+str(FW/'main'),'-I'+str(VENDOR),str(src),*[str(FW/'main'/s)for s in sources],str(VENDOR/'cJSON.c'),'-lm','-o',str(exe)],check=True)
+    subprocess.run(['cc','-std=c11', "-include", "pet_p4_text_copy.h",'-Wno-deprecated-declarations','-fsanitize=address,undefined',*flags,'-I'+str(FW/'main'),'-I'+str(VENDOR),str(src),*[str(FW/'main'/s)for s in sources],str(VENDOR/'cJSON.c'),'-lm','-o',str(exe)],check=True)
     def check(runtime):
         result=subprocess.run([str(exe)],input=json.dumps(runtime),text=True,capture_output=True,check=True)
         assert result.stdout.strip()in ('0','1'),result.stderr

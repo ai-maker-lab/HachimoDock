@@ -96,6 +96,7 @@ static bool pet_p4_miniapp_active(void){return true;}
 static void send_protocol_ack_if_requested(pet_p4_send_line_fn sender,void*route,const char*topic,const cJSON*payload){(void)sender;(void)route;(void)topic;(void)payload;}
 static void pet_app_host_transport(pet_p4_send_line_fn sender,void*route,const char*board){(void)sender;(void)route;(void)board;business_effects++;}
 static void pet_p4_media_transport(pet_p4_send_line_fn sender,void*route){(void)sender;(void)route;business_effects++;}
+static bool pet_restart_frozen(void){return false;}
 @@ENTRY@@
 static pet_p4_runtime_state_t *g_state=&state;
 static _Atomic uint32_t g_connection_generation;

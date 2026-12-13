@@ -6,7 +6,7 @@ from p4_appearance_upload_phase_test import appearance_upload_binary,run_upload_
 ROOT=Path(__file__).resolve().parents[1]
 def run_c(tmp_path,code,name,resources=False):
     src=tmp_path/(name+'.c');src.write_text(code);exe=tmp_path/name
-    command=['cc','-std=c11','-O2','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-misleading-indentation','-Wno-deprecated-declarations','-fsanitize=address,undefined','-I',str(ROOT/'main'),'-I',str(ROOT/'tests/vendor/cjson'),str(src),str(ROOT/'tests/vendor/cjson/cJSON.c')]
+    command=['cc','-std=c11', "-include", "pet_p4_text_copy.h",'-O2','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-misleading-indentation','-Wno-deprecated-declarations','-fsanitize=address,undefined','-I',str(ROOT/'main'),'-I',str(ROOT/'tests/vendor/cjson'),str(src),str(ROOT/'tests/vendor/cjson/cJSON.c')]
     if resources:command.append(str(ROOT/'main/pet_p4_resources.c'))
     if name=='native':
         (tmp_path/'esp_heap_caps.h').write_text('#pragma once\n#include <stdlib.h>\n#define MALLOC_CAP_SPIRAM 1\n#define MALLOC_CAP_8BIT 2\n#define heap_caps_calloc(n,z,c) calloc(n,z)\n#define heap_caps_free free\n')
