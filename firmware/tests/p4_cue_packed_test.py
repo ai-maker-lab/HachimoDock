@@ -113,7 +113,7 @@ int main(int argc,char **argv){
    * Python oracle files; startup's fixed factory data are not the only vectors. */
   FILE *f=fopen(argv[3+PET_CUE_PACKED_COUNT],"rb");assert(f);uint8_t planes[2048],pcm[2048];
   size_t size=fread(planes,1,sizeof planes,f);assert(size>0 && !(size&1) && !ferror(f) && !fclose(f));
-  (void)restore_pcm(pcm,planes,size);compare_file(argv[4+PET_CUE_PACKED_COUNT],pcm,size);
+  (void)restore_pcm(pcm,planes,size,PET_CUE_MAX_DELTA_ORDER);compare_file(argv[4+PET_CUE_PACKED_COUNT],pcm,size);
   assert(pet_p4_system_cue_legacy("done",UINT64_C(0x392e208e77b6a2a4)));
   assert(pet_p4_system_cue_legacy("error",UINT64_C(0x85ab7ddd599f8277)));
   assert(!pet_p4_system_cue_legacy("done",UINT64_C(12345)));

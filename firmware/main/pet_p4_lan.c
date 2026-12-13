@@ -404,6 +404,10 @@ static void lan_touch_client_seen(uint32_t request_generation) {
 // Exposed only in local Wi-Fi diagnostics; the radio rejection is unchanged.
 static atomic_uint auth_failed, session_changed, status_encode_failed, reply_failed;
 void pet_p4_lan_add_diagnostics(cJSON *out) {
+#if CONFIG_PET_P4_RTC_HUD_TIMING
+  cJSON_AddNumberToObject(out, "rtcHudMaxHoldUs", atomic_load(&rtc_hud_max_hold_us));
+  cJSON_AddNumberToObject(out, "rtcHudMaxCues", atomic_load(&rtc_hud_max_cues));
+#endif
   cJSON_AddNumberToObject(out, "lanAuthFailures", atomic_load(&auth_failed));
   cJSON_AddNumberToObject(out, "lanSessionChanges", atomic_load(&session_changed));
   cJSON_AddNumberToObject(out, "lanStatusEncodeFailures", atomic_load(&status_encode_failed));

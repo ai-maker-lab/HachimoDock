@@ -12,11 +12,11 @@
 #include <string.h>
 extern const unsigned char metrics_columns_packed[] asm("_binary_pet_cn_metrics_columns_deflate_start");
 extern const unsigned char metrics_columns_packed_end[] asm("_binary_pet_cn_metrics_columns_deflate_end");
-_Static_assert(PET_FONT_METRIC_COLUMNS_FORMAT == 1U, "Unknown metric column format");
-_Static_assert(PET_FONT_METRIC_COLUMNS_STRIDE == 8U, "Unknown metric record stride");
+_Static_assert(PET_FONT_METRIC_COLUMNS_FORMAT == 2U, "Unknown metric column format");
+_Static_assert(PET_FONT_METRIC_COLUMNS_STRIDE == 6U, "Unknown metric record stride");
 _Static_assert(PET_FONT_METRIC_COLUMNS_RECORDS == PET_FONT_METRIC_RECORDS, "Metric record count mismatch");
-_Static_assert(PET_FONT_METRIC_COLUMNS_BYTES == PET_FONT_METRIC_COLUMNS_RECORDS * 8U, "Metric column length mismatch");
-_Static_assert(PET_FONT_METRIC_COLUMNS_BYTES == sizeof(pet_font_metrics), "Metric output ABI mismatch");
+_Static_assert(PET_FONT_METRIC_COLUMNS_BYTES == PET_FONT_METRIC_COLUMNS_RECORDS * 6U, "Metric column length mismatch");
+_Static_assert(PET_FONT_METRIC_COLUMNS_RECORDS * 8U == sizeof(pet_font_metrics), "Metric output ABI mismatch");
 _Static_assert(PET_FONT_METRIC_COLUMNS_BYTES <= sizeof(pet_font_bitmap), "Bitmap scratch too small");
 _Static_assert(PET_FONT_METRIC_COLUMNS_ORIGINAL_ADLER == PET_FONT_METRIC_ADLER, "Original metrics identity mismatch");
 
@@ -52,28 +52,31 @@ static bool prepare_metrics_columns(void) {
       || decoded != PET_FONT_METRIC_COLUMNS_BYTES
       || tinfl_get_adler32(&inflater) != PET_FONT_METRIC_COLUMNS_ADLER
       || metrics_columns_crc(scratch, decoded) != PET_FONT_METRIC_COLUMNS_CRC) goto failed;
+  uint32_t index = 0;
   for (size_t i = 0; i < PET_FONT_METRIC_COLUMNS_RECORDS; ++i) {
-    uint8_t record[8];
+    uint16_t advance = scratch[i] | ((uint16_t)scratch[PET_FONT_METRIC_COLUMNS_RECORDS + i] << 8);
+    if (advance >= (1U << 12)) goto failed;
+    uint32_t word = index | ((uint32_t)advance << 20);
+    uint8_t record[8] = {word, word >> 8, word >> 16, word >> 24};
+    for (size_t col = 4; col < 8; ++col)
+      record[col] = scratch[(col - 2) * PET_FONT_METRIC_COLUMNS_RECORDS + i];
     for (size_t col = 0; col < 8; ++col) {
-      record[col] = scratch[col * PET_FONT_METRIC_COLUMNS_RECORDS + i];
       canonical_crc = metrics_columns_crc_step(canonical_crc, record[col]);
       adler_a += record[col];
       if (adler_a >= 65521U) adler_a -= 65521U;
       adler_b += adler_a;
       if (adler_b >= 65521U) adler_b -= 65521U;
     }
-    uint32_t word = (uint32_t)record[0] | ((uint32_t)record[1] << 8)
-      | ((uint32_t)record[2] << 16) | ((uint32_t)record[3] << 24);
-    uint32_t index = word & UINT32_C(0xfffff);
     uint8_t width = record[4], height = record[5];
     uint32_t length = ((uint32_t)width * height + 7U) / 8U;
     int8_t ox, oy;
     memcpy(&ox, record + 6, 1); memcpy(&oy, record + 7, 1);
     if (index >= PET_FONT_BITMAP_BYTES || length > PET_FONT_BITMAP_BYTES - index) goto failed;
     pet_font_metrics[i] = (lv_font_fmt_txt_glyph_dsc_t){
-      .bitmap_index=index, .adv_w=word >> 20, .box_w=width, .box_h=height, .ofs_x=ox, .ofs_y=oy};
+      .bitmap_index=index, .adv_w=advance, .box_w=width, .box_h=height, .ofs_x=ox, .ofs_y=oy};
+    index += length;
   }
-  if ((canonical_crc ^ UINT32_MAX) != PET_FONT_METRIC_COLUMNS_ORIGINAL_CRC
+  if (index != PET_FONT_BITMAP_BYTES || (canonical_crc ^ UINT32_MAX) != PET_FONT_METRIC_COLUMNS_ORIGINAL_CRC
       || ((adler_b << 16) | adler_a) != PET_FONT_METRIC_COLUMNS_ORIGINAL_ADLER) goto failed;
   return true;
 failed:

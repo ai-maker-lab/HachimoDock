@@ -5,6 +5,7 @@ use crate::model_issue::{self, TTS};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::json;
+use std::borrow::Cow;
 
 use crate::doubao_tts::DoubaoTtsConfig;
 use crate::voice_chat_settings::custom_speech_endpoint;
@@ -66,11 +67,13 @@ where
     let json_bytes = model_issue::read_response(TTS,resp, 12 * 1024 * 1024).await?;
     let reply: serde_json::Value = serde_json::from_slice(&json_bytes)
         .map_err(|_| "语音合成响应格式无效")?;
+    drop(json_bytes);
     model_issue::check_reply(TTS,&reply)?;
     let data = reply["choices"][0]["message"]["audio"]["data"].as_str()
         .ok_or("语音合成响应缺少音频")?;
     let encoded = data.strip_prefix("data:audio/wav;base64,").unwrap_or(data);
     let bytes = STANDARD.decode(encoded).map_err(|_| "语音合成的音频编码无效")?;
+    drop(reply);
     if bytes.len() > MAX_WAV_BYTES { return Err("语音合成音频超过大小上限".into()); }
     let pcm =
         parse_wav_to_pcm16mono16k(&bytes).map_err(|e| format!("解析语音合成音频失败: {e}"))?;
@@ -125,7 +128,7 @@ where F: FnMut(&[u8]) -> Fut, Fut: std::future::Future<Output=Result<(), String>
     Ok(pcm.len())
 }
 
-fn parse_wav_to_pcm16mono16k(bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn parse_wav_to_pcm16mono16k(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("响应不是 WAV 音频".into());
     }
@@ -170,6 +173,13 @@ fn parse_wav_to_pcm16mono16k(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() % (2 * usize::from(channels)) != 0 {
         return Err("WAV 包含不完整的采样".into());
     }
+    if data.is_empty() {
+        return Err("音频内容为空".into());
+    }
+    // Validated little-endian mono PCM already has the player's wire format.
+    if channels == 1 && sample_rate == TARGET_RATE {
+        return Ok(Cow::Borrowed(data));
+    }
     // Mono-ize (average channels), then linear-resample to 16 kHz.
     let samples: Vec<i16> = if channels == 1 {
         data.chunks_exact(2)
@@ -190,10 +200,7 @@ fn parse_wav_to_pcm16mono16k(bytes: &[u8]) -> Result<Vec<u8>, String> {
             })
             .collect()
     };
-    if samples.is_empty() {
-        return Err("音频内容为空".into());
-    }
-    let out = resample_linear(&samples, sample_rate, TARGET_RATE);
+    let out = if sample_rate == TARGET_RATE { samples } else { resample_linear(&samples, sample_rate, TARGET_RATE) };
     if out.is_empty() {
         return Err("音频内容为空".into());
     }
@@ -201,7 +208,7 @@ fn parse_wav_to_pcm16mono16k(bytes: &[u8]) -> Result<Vec<u8>, String> {
     for s in out {
         v.extend_from_slice(&s.to_le_bytes());
     }
-    Ok(v)
+    Ok(Cow::Owned(v))
 }
 
 fn resample_linear(src: &[i16], from: u32, to: u32) -> Vec<i16> {
@@ -314,7 +321,19 @@ mod tests {
     #[test]
     fn rejects_non_pcm_format_and_partial_samples() {
         let mut wav = b"RIFF&\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80>\0\0\0}\0\0\x02\0\x10\0data\x02\0\0\0\x01\0".to_vec();
-        assert_eq!(parse_wav_to_pcm16mono16k(&wav).unwrap(), [1, 0]);
+        let pcm = parse_wav_to_pcm16mono16k(&wav).unwrap();
+        assert_eq!(pcm.as_ref(), [1, 0]);
+        assert_eq!(pcm.as_ptr(), wav[44..].as_ptr());
+        let mut stereo = wav.clone();
+        stereo[22] = 2;
+        stereo[32] = 4;
+        stereo[4] = 40;
+        stereo[40] = 4;
+        stereo.extend([3, 0]);
+        assert_eq!(parse_wav_to_pcm16mono16k(&stereo).unwrap().as_ref(), [2, 0]);
+        let mut empty = wav[..44].to_vec();
+        empty[40] = 0;
+        assert!(parse_wav_to_pcm16mono16k(&empty).is_err());
         wav[20] = 3;
         assert!(parse_wav_to_pcm16mono16k(&wav).is_err());
         wav[20] = 1;

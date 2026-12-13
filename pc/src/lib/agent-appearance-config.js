@@ -61,7 +61,7 @@ const AGENT_OPTIONS = [
   {
     id: "devin",
     label: "Devin",
-    detail: "Devin 云端会话状态与气泡；向 Devin Desktop 当前对话追加语音草稿",
+    detail: "跟随 Devin 云端会话状态与气泡，Windows 版可向 Devin Desktop 当前对话追加语音草稿",
   },
   {
     id: "kiro",
@@ -72,6 +72,11 @@ const AGENT_OPTIONS = [
     id: "opencode",
     label: "OpenCode",
     detail: "通过 OpenCode V2 事件流跟随本地或远程会话状态；暂不支持语音输入",
+  },
+  {
+    id: "mico",
+    label: "MiCO",
+    detail: "跟随 MiCO Desktop 任务状态及可用的标题，暂不支持语音输入",
   },
 ];
 

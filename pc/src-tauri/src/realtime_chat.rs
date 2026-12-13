@@ -1223,13 +1223,21 @@ impl Player {
     }
 
     async fn pcm(&self, epoch: u64, bytes: &[u8]) -> Result<(), String> {
-        for chunk in bytes.chunks(8000).filter(|c| !c.is_empty()) {
-            let permit = self.pcm_budget.clone().acquire_many_owned(chunk.len().max(FRAME_BYTES) as u32).await
-                .map_err(|_| "设备播放通道已关闭")?;
-            if self.epoch.load(Ordering::SeqCst) != epoch { return Err("本轮播放已取消".into()); }
-            self.enqueue(Some(epoch), PlayerCmd::Pcm(chunk.to_vec(), permit)).map_err(|_| "设备播放通道已关闭")?;
+        for chunk in bytes.chunks(8000) {
+            self.pcm_chunk(epoch, chunk).await?;
         }
         Ok(())
+    }
+
+    // Move a callback's owned block directly into the queue. Larger responses
+    // still acquire one bounded permit per slice before copying that slice.
+    async fn pcm_chunk(&self, epoch: u64, chunk: impl AsRef<[u8]> + Into<Vec<u8>>) -> Result<(), String> {
+        let len = chunk.as_ref().len();
+        debug_assert!((1..=8000).contains(&len));
+        let permit = self.pcm_budget.clone().acquire_many_owned(len.max(FRAME_BYTES) as u32).await
+            .map_err(|_| "设备播放通道已关闭")?;
+        if self.epoch.load(Ordering::SeqCst) != epoch { return Err("本轮播放已取消".into()); }
+        self.enqueue(Some(epoch), PlayerCmd::Pcm(chunk.into(), permit)).map_err(|_| "设备播放通道已关闭".into())
     }
 
     fn send(&self, cmd: PlayerCmd) -> Result<(), ()> {
@@ -2388,10 +2396,17 @@ async fn speak_one_logged(tts: &mut DoubaoTtsClient, sender: &Player, text: &str
                 diagnostics::record(session_id, "tts_first_pcm", json!({"elapsedMs":started.elapsed().as_millis()}));
                 ready.await?;
                 sender.enqueue(Some(epoch), PlayerCmd::Subtitle(text.to_owned())).map_err(|_| "设备播放字幕队列不可用")?;
-                let (head, tail) = bytes.split_at(bytes.len().min(8000));
+                if bytes.len() <= 8000 {
+                    sender.pcm_chunk(epoch, bytes).await?;
+                    accepted();
+                    return Ok(());
+                }
+                let (head, tail) = bytes.split_at(8000);
                 sender.pcm(epoch, head).await?;
                 accepted();
                 sender.pcm(epoch, tail).await
+            } else if !bytes.is_empty() && bytes.len() <= 8000 {
+                sender.pcm_chunk(epoch, bytes).await
             } else { sender.pcm(epoch, &bytes).await }
         }
     }).await;
@@ -3358,6 +3373,28 @@ mod tests {
             tx.send(Input::Pcm(frame(0),Some(false))).await.unwrap();
             assert!(await_with_capture(std::future::pending::<Result<(),String>>(),&mut rx,&mut deferred,true,FINAL_CAPTURE_LIMIT).await.is_err());
             assert_eq!(deferred.len(),FINAL_CAPTURE_LIMIT);
+        });
+    }
+
+    #[test]
+    fn player_moves_owned_pcm_and_preserves_queue_limits_and_epoch() {
+        let (player, rx) = Player::channel(Arc::new(Mutex::new(Default::default())));
+        tauri::async_runtime::block_on(async {
+            let bytes = vec![42u8; 8000];
+            let ptr = bytes.as_ptr();
+            player.pcm_chunk(0, bytes).await.unwrap();
+            assert_eq!(player.pcm_budget.available_permits(), 56000);
+            match rx.recv().unwrap() {
+                (0, PlayerCmd::Pcm(chunk, _permit)) => assert_eq!(chunk.as_ptr(), ptr),
+                _ => panic!("expected PCM"),
+            }
+            assert_eq!(player.pcm_budget.available_permits(), 64000);
+            player.pcm(0, &[1; 8002]).await.unwrap();
+            assert!(matches!(rx.recv().unwrap(), (0, PlayerCmd::Pcm(chunk, _)) if chunk.len() == 8000));
+            assert!(matches!(rx.recv().unwrap(), (0, PlayerCmd::Pcm(chunk, _)) if chunk.len() == 2));
+            player.send(PlayerCmd::Flush).unwrap();
+            assert!(player.pcm_chunk(0, vec![1u8; 640]).await.is_err());
+            assert_eq!(player.pcm_budget.available_permits(), 64000);
         });
     }
 

@@ -145,7 +145,7 @@ pub fn set_exit_reasons(reasons:Vec<String>){
 pub fn request_exit(app:&AppHandle)->bool{
     if APPROVED.load(Ordering::SeqCst){return false;}
     let mut reasons=REASONS.lock().map(|s|s.clone()).unwrap_or_default();
-    if app.state::<crate::usb_serial::UsbSerialManager>().transfer_in_progress(){reasons.push("设备仍在传输数据，请勿中断固件或资源写入".into());}
+    if crate::firmware_rollback::update_in_progress() || app.state::<crate::usb_serial::UsbSerialManager>().transfer_in_progress(){reasons.push("设备仍在传输数据，请勿中断固件或资源写入".into());}
     if crate::realtime_chat::status().active{reasons.push("实时对话仍在进行".into());}
     if crate::component_media::is_playing() || crate::component_audio::active_for_exit(){reasons.push("组件音频仍在播放，退出将停止播放".into());}
     if reasons.is_empty(){return false;}

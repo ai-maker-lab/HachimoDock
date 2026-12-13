@@ -76,6 +76,8 @@ function isNewTurnStartSignal(payload) {
 function shouldPreserveTerminalState(payload, incomingState, previousState) {
   if (!TERMINAL_TURN_STATES.has(previousState)) return false;
   if (TERMINAL_TURN_STATES.has(incomingState)) return false;
+  // MiCO has already lingered a finished card before explicitly retiring it.
+  if (payload.source === "mico" && payload.event === "mico_idle" && incomingState === "idle") return false;
   // Devin reports authoritative cloud snapshots, including resumed sessions.
   if (payload.source === "devin" && payload.event === "CloudStatus") return false;
   return !isNewTurnStartSignal(payload);
@@ -130,6 +132,7 @@ class SessionMetricsTracker {
     this.sessionEventSequence = 0;
     this.sessionEventStreamId = crypto.randomUUID();
     this.sessionEventLog = [];
+    this.sessionEventWaiters = new Map();
     this.sessionEventSignatures = new Map();
     this.workbuddyTurns = new Map();
   }
@@ -333,6 +336,7 @@ class SessionMetricsTracker {
     const statuses = [];
     for (const [key, record] of this.sessions.entries()) {
       if (!key.startsWith(prefix)) continue;
+      if (normalizedSource === "mico" && record.lastState === "idle") continue;
       statuses.push({
         id: key.slice(prefix.length),
         ...(record.dshLifecycle || {}),
@@ -401,6 +405,26 @@ class SessionMetricsTracker {
     };
   }
 
+  waitForSessionEvents(source, options = {}) {
+    const result = this.sessionEvents(source, options);
+    const { waitMs, signal } = options;
+    if (!(waitMs > 0) || !Number.isFinite(options.cursor) || result.reset || result.events.length
+      || signal?.aborted || this.sessionEventWaiters.size >= 32) return result;
+    // The initial read and waiter registration run in the same JS turn.
+    // Each wake reuses the cursor reader, including its overflow/reset rules.
+    return new Promise(resolve => {
+      const wake = () => {
+        clearTimeout(timer);
+        this.sessionEventWaiters.delete(wake);
+        signal?.removeEventListener("abort", wake);
+        resolve(this.sessionEvents(source, options));
+      };
+      const timer = setTimeout(wake, Math.min(waitMs, 2000));
+      this.sessionEventWaiters.set(wake, normalizeLower(source));
+      signal?.addEventListener("abort", wake, { once: true });
+    });
+  }
+
   _statusToEventSession(status) {
     return {
       id: status.id,
@@ -462,6 +486,9 @@ class SessionMetricsTracker {
     this.sessionEventLog.push(event);
     if (this.sessionEventLog.length > this.sessionEventLimit) {
       this.sessionEventLog.splice(0, this.sessionEventLog.length - this.sessionEventLimit);
+    }
+    for (const [wake, watched] of this.sessionEventWaiters) {
+      if (watched === event.source) wake();
     }
   }
 

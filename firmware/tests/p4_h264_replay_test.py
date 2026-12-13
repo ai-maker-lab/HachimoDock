@@ -53,7 +53,8 @@ def test_wifi6_targets_use_same_scalar_deblocking_and_serial_decode(tmp_path):
     config.read(ROOT / 'platformio.ini')
     for board_family in ('v1', 'v3'):
         section = config[f'env:esp32_p4_wifi6_system_settings_{board_family}']
-        assert '${wifi6_h264_decode.build_flags}' in section['build_flags'].split()
+        assert '${shipping_runtime.wifi6}' in section['build_flags'].split()
+    assert '${wifi6_h264_decode.build_flags}' in config['shipping_runtime']['wifi6'].split()
     flags = config['wifi6_h264_decode']['build_flags'].split()
     for flag in ('H264_SCALAR_HOR_LUMA', 'H264_SERIAL_DECODE', 'H264_PANIC_TRACE'):
         assert f'-DPET_P4_{flag}=1' in flags

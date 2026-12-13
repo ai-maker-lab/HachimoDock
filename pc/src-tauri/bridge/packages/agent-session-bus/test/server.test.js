@@ -254,6 +254,33 @@ test("GET /agent/sessions returns sessions for known agent", async () => {
   }
 });
 
+test("DSH performs one strict read, distinguishes outages from an empty live registry, and recovers", async () => {
+  const adapter = new MockAdapter({ agentId: "deepseek-harness" });
+  let probes = 0, reads = 0;
+  adapter.isAvailable = async () => { probes++; return { ready: false }; };
+  adapter.listSessions = async options => {
+    assert.deepEqual(options, { limit: 20, strict: true });
+    if (++reads === 1) throw new Error("DSH snapshot unavailable");
+    return reads === 2 ? [] : [{ id: "restored", name: "Task" }];
+  };
+  const { bus, port } = await startBus({ adapter });
+  try {
+    const read = () => jsonRequest(port, "GET", "/agent/sessions?agentId=deepseek-harness");
+    const offline = await read();
+    assert.equal(offline.status, 503);
+    assert.deepEqual(offline.body, { ok: false, code: "SESSION_SNAPSHOT_INCOMPLETE" });
+    const empty = await read();
+    assert.equal(empty.status, 200);
+    assert.equal(empty.body.ready, true);
+    assert.deepEqual(empty.body.sessions, []);
+    assert.equal((await read()).body.sessions[0].id, "restored");
+    assert.equal(probes, 0);
+    assert.equal(reads, 3);
+  } finally {
+    await bus.stop();
+  }
+});
+
 test("GET /agent/sessions scans Claude transcripts without an installed CLI", async () => {
   const adapter = new MockAdapter({ agentId: "claude-code", tokensPerSecond: 60 });
   adapter.isAvailable = async () => ({ ready: false, reason: "CLI unavailable" });

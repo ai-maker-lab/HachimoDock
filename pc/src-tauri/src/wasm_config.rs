@@ -192,50 +192,65 @@ fn config_file_path(home: &Path, widget_id: &str) -> Result<PathBuf, String> {
         .join(format!("{widget_id}.json")))
 }
 
-pub(crate) fn load_local(home: &Path, widget_id: &str) -> BTreeMap<String, String> {
-    let Ok(path) = config_file_path(home, widget_id) else {
-        return BTreeMap::new();
+// Keep the original slot map readable. After a layout-aware save, don't load
+// a different version's slots if a component has reassigned their meanings.
+fn scoped_path(path: PathBuf, layout: Option<&str>, writing: bool) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let Some(layout) = layout else { return Ok(path) };
+    let dir = path.with_extension("layouts");
+    if !writing && !dir.try_exists().map_err(|e| format!("检查本机组件配置失败：{e}"))? {
+        return Ok(path);
+    }
+    Ok(dir.join(format!("{:x}.json", Sha256::digest(layout.as_bytes()))))
+}
+
+pub(crate) fn load_local(home: &Path, widget_id: &str, layout: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let path = scoped_path(config_file_path(home, widget_id)?, layout, false)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(format!("读取本机组件配置失败：{error}")),
     };
-    let Ok(bytes) = fs::read(path) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(k, v)| {
-            k.parse::<u8>().is_ok_and(|s| (s as usize) < MAX_SLOTS)
-                && v.len() <= MAX_SLOT_BYTES
-                && !v.bytes().any(|b| b == 0)
-        })
-        .collect()
+    let slots = serde_json::from_slice(&bytes).map_err(|_| "本机组件配置损坏，请先备份并恢复配置文件")?;
+    validate_slot_map(&slots)?;
+    Ok(slots)
 }
 
 pub(crate) fn save_local(
     home: &Path,
     widget_id: &str,
     slots: &BTreeMap<String, String>,
+    layout: Option<&str>,
 ) -> Result<(), String> {
-    let _ = validate_slot_map(slots)?;
-    let path = config_file_path(home, widget_id)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建组件配置目录失败: {e}"))?;
-    }
-    let clean: BTreeMap<String, String> = slots
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("写入本地组件配置失败: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("保存本地组件配置失败: {e}"))?;
-    Ok(())
+    validate_slot_map(slots)?;
+    let path = scoped_path(config_file_path(home, widget_id)?, layout, true)?;
+    // Empty strings explicitly clear a device value. Missing keys leave it intact.
+    crate::component_app::atomic(&path, slots)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn offline_configuration_roundtrips_and_reports_damaged_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let id = "test-config";
+        assert!(load_local(home, id, None).unwrap().is_empty());
+        let slots = BTreeMap::from([("1".into(), "本机".into()), ("0".into(), String::new())]);
+        save_local(home, id, &slots, None).unwrap();
+        assert_eq!(load_local(home, id, None).unwrap(), slots);
+        assert_eq!(load_local(home, id, Some("original")).unwrap(), slots);
+        save_local(home, id, &slots, Some("original")).unwrap();
+        assert_eq!(load_local(home, id, Some("original")).unwrap(), slots);
+        assert!(load_local(home, id, Some("reassigned")).unwrap().is_empty());
+        let path = config_file_path(home, id).unwrap();
+        fs::write(&path, b"{").unwrap();
+        assert!(load_local(home, id, None).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{");
+    }
 
     #[test]
     fn validates_generic_wasm_config_and_rejects_bad_slots() {

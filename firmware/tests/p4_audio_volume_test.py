@@ -165,7 +165,14 @@ def test_worker_services_volume_under_heartbeats_and_bounds_busy_checks(tmp_path
 #include <stdint.h>
 #include <setjmp.h>
 typedef uint32_t TickType_t;
-typedef int pet_p4_protocol_request_t;
+#include <stdatomic.h>
+typedef struct { bool input_wake; } pet_p4_protocol_request_t;
+static atomic_bool input_tx_wake;
+static unsigned pending_input, polls;
+static bool input_tx_process_one(void) {
+    if (!pending_input) return false;
+    return --pending_input > 0;
+}
 #define pdTRUE 1
 #define pdMS_TO_TICKS(ms) (ms)
 #define portMAX_DELAY UINT32_MAX
@@ -190,8 +197,15 @@ static void volume_worker_idle_commit(void) {
     assert(now_ms == (++commit_checks) * 1000);
     if (!busy && dirty && now_ms - dirty_since >= 1000) { dirty = false; ++saves; }
 }
-static int xQueueReceive(int queue, int *request, TickType_t wait) {
-    (void)queue; (void)request;
+static int xQueueReceive(int queue, pet_p4_protocol_request_t *request, TickType_t wait) {
+    (void)queue;
+    request->input_wake = atomic_load(&input_tx_wake);
+    if (!wait) {
+        assert(pending_input && !now_ms);
+        ++polls;
+        return request->input_wake ? pdTRUE : 0;
+    }
+    assert(!pending_input && !request->input_wake);
     if (now_ms == 5000) longjmp(finished, 1);
     assert(wait > 0 && wait <= 1000 - now_ms % 1000);
     if (g_screenshot.raw) assert(wait <= 100);
@@ -212,7 +226,9 @@ static void run(unsigned rate, bool screenshot, bool fast_probe) {
     lan_checks = commit_checks = applies = saves = dirty_since = 0;
     lan_pending = busy = true; dirty = !PET_P4_SYSTEM_WIFI;
     g_screenshot.raw = screenshot; probe = fast_probe;
+    pending_input = 4; polls = 0; atomic_store(&input_tx_wake, true);
     if (!setjmp(finished)) worker();
+    assert(polls == 3 && !pending_input);
     assert(received == (rate ? 5000 / rate : 0));
     assert(commit_checks == 5 && saves == 1 && !dirty);
     assert(lan_checks == (PET_P4_SYSTEM_WIFI ? 5 : 0));

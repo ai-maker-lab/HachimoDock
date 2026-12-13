@@ -48,18 +48,19 @@ test("the fixed Agent order lists WorkBuddy first and puts Antigravity after MiM
       "devin",
       "kiro",
       "opencode",
+      "mico",
     ],
   );
   assert.deepEqual(
     FIXED_AGENT_OPTIONS.map((agent) => agent.label),
     [
       "WorkBuddy", "ChatGPT（Codex）", "DeepSeek Harness", "MiMo Desktop / MiMoCode",
-      "Antigravity", "Claude", "豆包工作", "千问办公", "TRAE", "Qoder", "Cursor", "OpenClaw", "Hermes Agent", "Devin", "Kiro", "OpenCode",
+      "Antigravity", "Claude", "豆包工作", "千问办公", "TRAE", "Qoder", "Cursor", "OpenClaw", "Hermes Agent", "Devin", "Kiro", "OpenCode", "MiCO",
     ],
   );
   assert.equal(
     FIXED_AGENT_OPTIONS.find((agent) => agent.id === "devin").detail,
-    "Devin 云端会话状态与气泡；向 Devin Desktop 当前对话追加语音草稿",
+    "跟随 Devin 云端会话状态与气泡，Windows 版可向 Devin Desktop 当前对话追加语音草稿",
   );
 });
 

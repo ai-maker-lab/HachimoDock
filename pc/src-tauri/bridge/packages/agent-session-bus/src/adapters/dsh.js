@@ -67,14 +67,14 @@ class DshAdapter extends BaseAdapter {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       return {
         ready: false,
-        reason: `DSH 桥接插件 /health 返回 HTTP ${response.statusCode}`,
+        reason: `DSH 桥接插件 /sessions 返回 HTTP ${response.statusCode}`,
       };
     }
     let payload;
     try {
       payload = JSON.parse(response.body);
     } catch {
-      return { ready: false, reason: "DSH 桥接插件 /health 未返回 JSON" };
+      return { ready: false, reason: "DSH 桥接插件 /sessions 未返回 JSON" };
     }
     if (!payload || !Array.isArray(payload.sessions) || payload.version !== 2) {
       const error = payload && typeof payload.error === "string" ? payload.error.trim() : "";
@@ -119,8 +119,9 @@ class DshAdapter extends BaseAdapter {
       throw new Error("DSH snapshot unavailable");
     }
     const rows = payload && Array.isArray(payload.sessions) ? payload.sessions : [];
-    return rows
-      .map(normalizeSession)
+    const normalized = rows.map(normalizeSession);
+    if (strict && normalized.some(row => !row)) throw new Error("DSH snapshot unavailable");
+    return normalized
       .filter(Boolean)
       .sort((left, right) => right.lastModified - left.lastModified)
       .slice(0, safeLimit);

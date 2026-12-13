@@ -74,7 +74,7 @@ int main(void) {
     assert(pet_p4_conversation_update(&state, "rtc-1", "listening", "小西", text, true, true, 20000 + i));
   }
   assert(state.conversation_history_count == PET_P4_CONVERSATION_HISTORY_MAX);
-  assert(!strcmp(state.conversation_history[0].text, "caption-12"));
+  assert(!strcmp(pet_p4_conversation_history_at(&state, 0)->text, "caption-12"));
   char utf8[901];
   for (int i = 0; i < 300; i++) memcpy(utf8 + i * 3, "蛙", 3);
   utf8[900] = 0;
@@ -86,8 +86,17 @@ int main(void) {
   assert(!pet_p4_conversation_queue_cue(&state, "rtc-1-turn2", 100, "overflow"));
   assert(pet_p4_conversation_update(&state, "rtc-1", "error", "小西", "连接失败", false, false, 40000));
   assert(!state.conversation_cue_count && state.conversation_error_until_ms == 48000);
+  assert(!pet_p4_conversation_queue_cue(&state, "rtc-1-turn2", 0, "旧字幕"));
   pet_p4_conversation_advance(&state, 100000, true, 40001);
   assert(!strcmp(state.conversation_text, "连接失败"));
+  pet_p4_conversation_playback_begin(&state, "rtc-1-turn3");
+  assert(pet_p4_conversation_update(&state, "rtc-1", "listening", "", "", true, false, 41000));
+  assert(!pet_p4_conversation_queue_cue(&state, "rtc-1-turn3", 0, "旧字幕"));
+  assert(!pet_p4_conversation_queue_cue(&state, "", 0, "无播放"));
+  pet_p4_conversation_playback_begin(&state, "rtc-1-turn4");
+  assert(pet_p4_conversation_queue_cue(&state, "rtc-1-turn4", 0, "新字幕"));
+  pet_p4_conversation_advance(&state, 0, true, 41001);
+  assert(!strcmp(state.conversation_text, "新字幕"));
   assert(pet_p4_conversation_update(&state, "rtc-1", "ended", "", "", false, false, 50000));
   assert(!pet_p4_conversation_active(&state) && !state.conversation_history_count);
   assert(!state.conversation_history[0].text[0] && !state.conversation_cues[0].text[0]);

@@ -12,9 +12,15 @@ PR12 source: head `85e194d9d970513c6a475a33ce8cabe0c5c72603`, original `firmware
 
 ## Startup and memory
 
-Startup is latched and runs before tasks/render: reconstruct metric columns into the existing metrics array using the first 169,664 bytes of the existing bitmap buffer; rebuild kerning; inflate the unchanged bitmap; inflate native32. All stages reuse the same inflater, with no new scratch BSS or malloc. Any failure clears original bitmap/metrics/kerning and native32, and cannot retry. Native32 adds a 30,579-byte PSRAM bitmap plus two latch bytes and alignment.
+R343 reconstructs 21,208 original metric records from six byte columns in 127,248 bytes of the existing bitmap buffer. Each bitmap offset follows from the preceding glyph dimensions. The encoder checks that property for every original record and the decoder verifies the canonical checksum. The four release profiles then decode the 16 px bitmap, rebuild kerning, and decode the native 32 px font before input, audio or rendering starts.
 
-Original bitmap stays 463,438 packed bytes. Original metrics stay on disk unchanged (57,581 bytes); gated columns are 27,793 bytes, saving 29,788. Native32 identity stream is 14,768 bytes; original descriptor/cmap arrays remain lossless and uncompressed. The .deflate file is a reproducibility artifact: its bytes enter firmware once through the gated C initializer, not through a second CMake binary embedding.
+The predictive bitmap pass uses temporary PSRAM for its probabilities and borrows the two unpublished kerning arrays to order glyphs by size. A failed stage clears the published outputs. The 32 px glyph data enter the firmware once through the gated C initializer.
+
+In R344 the 16 px predictor stream occupies 281,158 bytes. The decoder packs
+each row into a 32-bit accumulator with at most seven pending bits and 24 new
+pixels. It writes each of the 554,086 output bytes once, including the zero
+padding at the end of a glyph. The encoder and decoder preserve the original
+bitmap order, metrics and kerning.
 
 CMake intentionally embeds old and column metric inputs. Final V1 AND V3 linked ELF/map must prove old metrics absent when native32 is enabled, and columns/native32 absent when disabled. Isolated RISC-V section-GC verification is only supporting evidence: its stubbed ROM/font callbacks do not replace final firmware budget checks. Both OTA images must still satisfy actual slot/headroom budgets before any profile is enabled.
 
@@ -37,4 +43,4 @@ For a real SDK object check, expand the PIO profile macros in addition to CCDB a
 
 该结果属于离线候选验收。默认开关仍为 0；未刷机、未运行静默 HIL，实机字体效果及帧耗时尚未验收。
 
-R285 的 A1 回退位图以逐字形的列序存储（447,181 B），在启动时用 34 B 局部缓冲还原为原始字节。完整位图、映射、字距及原生 32 像素字库继续进行原样回归校验。 当前构建将相邻四列作为一组，压缩后为 411,680 B。设备仍用同一块 34 B 局部缓冲还原 554,086 B 位图，并在启动时校验完整内容。
+R285 的 A1 回退位图以逐字形的列序存储（447,181 B），在启动时用 34 B 局部缓冲还原为原始字节。后续的四列分组方案压缩到 411,680 B。R343 起使用上文的预测编码。完整位图、映射、字距及原生 32 像素字库继续进行原样回归校验。

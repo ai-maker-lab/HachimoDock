@@ -58,7 +58,7 @@ tinfl_status tinfl_decompress(tinfl_decompressor*r,const uint8_t*src,size_t*in,u
  calls++;assert(r==&inflater&&start==out);
  assert(flags==(TINFL_FLAG_PARSE_ZLIB_HEADER|TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF));
  assert(!pet_p4_font_bitmap_init());
- const size_t expected[]={0,169664,554086,30579};assert(calls<4&&*length==expected[calls]);
+ const size_t expected[]={0,PET_FONT_METRIC_COLUMNS_BYTES,554086,30579};assert(calls<4&&*length==expected[calls]);
  assert(out==(calls<3?pet_font_bitmap:pet_font_native32_bitmap));
  z_stream z={0};z.next_in=(void*)src;z.avail_in=(uInt)*in;z.next_out=out;z.avail_out=(uInt)*length;
  assert(inflateInit(&z)==Z_OK);int result=inflate(&z,Z_FINISH);*in=z.total_in;*length=z.total_out;r->adler=(unsigned)z.adler;assert(inflateEnd(&z)==Z_OK);

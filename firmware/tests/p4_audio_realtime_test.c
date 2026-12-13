@@ -232,6 +232,10 @@ static void actual_write_completion(void) {
   atomic_store(&g_stream_tail,PET_P4_AUDIO_STREAM_RING_BYTES-2);
   assert(pet_p4_audio_stream_push_session("replacement",fresh,sizeof(fresh))==ESP_OK);
   assert(ring[PET_P4_AUDIO_STREAM_RING_BYTES-2]==1&&ring[PET_P4_AUDIO_STREAM_RING_BYTES-1]==2&&ring[0]==3&&ring[1]==4);
+  assert(pet_p4_audio_stream_end() == ESP_OK);
+  uint8_t drained[sizeof(fresh)] = {0};
+  stream_drain_step(drained, sizeof(drained));
+  assert(!memcmp(drained, fresh, sizeof(fresh)) && !stream_buffered());
   atomic_store(&g_stream_tail,4);size_t head=atomic_load(&g_stream_head);
   unsigned received=atomic_load(&g_stream_received_bytes);
   assert(pet_p4_audio_stream_push_session("replacement",fresh,sizeof(fresh))==ESP_ERR_NO_MEM);

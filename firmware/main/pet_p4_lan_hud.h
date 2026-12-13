@@ -4,15 +4,14 @@
 #include <string.h>
 
 /* RTC kind 7, rtcKey bit 2. Fixed fields match the USB conversation limits.
- * All mailbox calls run under its short critical section; apply also owns the
- * state mutex. Only bounded memory operations are permitted in this helper.
+ * The socket and main task share the mailbox under a short critical section.
+ * The main task applies its snapshot while holding only the state mutex.
  * The authenticated socket/boot owns the mailbox, never an arbitrary JSON id. */
 enum { PET_LAN_HUD_KIND = 7, PET_LAN_HUD_BYTES = 644, PET_LAN_CAPTION_KIND = 9, PET_LAN_CAPTION_BYTES = 8 + 512 };
 _Static_assert(PET_P4_SPEECH_MAX == PET_LAN_CAPTION_BYTES - 8, "RTC caption text width");
 typedef struct {
   uint8_t body[PET_LAN_HUD_BYTES];
   uint8_t final[PET_LAN_HUD_BYTES];
-  char displayed[64];
   uint32_t turn;
   unsigned cue_head, cue_count;
   pet_p4_conversation_cue_t cues[PET_P4_CONVERSATION_CUES_MAX];
@@ -38,17 +37,6 @@ static inline bool pet_lan_hud_cue(pet_lan_hud_t *h, uint32_t turn, uint32_t off
   memcpy(h->cues[slot].text, text, (size_t)(end - text) + 1);
   ++h->cue_count;
   return true;
-}
-
-static inline void pet_lan_hud_advance(pet_lan_hud_t *h, pet_p4_runtime_state_t *s,
-                                       unsigned played, uint64_t now) {
-  if (!h->live || !h->bound || strcmp(s->conversation_id, (const char *)h->body + 4)) return;
-  while (h->cue_count && played > h->cues[h->cue_head].offset_bytes) {
-    pet_p4_conversation_update(s, (const char *)h->body + 4, "speaking", "", h->cues[h->cue_head].text,
-                               false, true, now);
-    h->cue_head = (h->cue_head + 1) % PET_P4_CONVERSATION_CUES_MAX;
-    --h->cue_count;
-  }
 }
 
 static inline void pet_lan_hud_begin(pet_lan_hud_t *h) {
@@ -102,33 +90,63 @@ static inline bool pet_lan_hud_update(pet_p4_runtime_state_t *s, const uint8_t *
       (const char *)body + 68, (const char *)body + 132, body[1] & 1, body[1] & 2, now);
 }
 
-static inline void pet_lan_hud_apply(pet_lan_hud_t *h, pet_p4_runtime_state_t *s,
-                                    uint64_t now, bool usb) {
-  if (usb) pet_lan_hud_end(h);
-  if ((!h->live && !h->terminal) || !h->bound) {
-    if (h->displayed[0] && !strcmp(s->conversation_id, h->displayed))
-      pet_p4_conversation_clear(s);
-    h->displayed[0] = 0;
-  } else if (h->dirty) {
-    const char *id = (const char *)h->body + 4;
-    /* Retire A before processing B's terminal packet, which cannot itself
-     * clear an unrelated id. Never clear a replacement USB conversation. */
-    if (h->displayed[0] && strcmp(h->displayed, id)) {
-      if (!strcmp(s->conversation_id, h->displayed)) pet_p4_conversation_clear(s);
-      h->displayed[0] = 0;
-    }
-    /* End before first consumption must never briefly reopen hidden UI. */
-    if (h->body[0] != 4 && (!pet_p4_conversation_active(s) || strcmp(s->conversation_id, id)))
-      pet_p4_conversation_update(s, id, "preparing", (const char *)h->body + 68, "", false, false, now);
-    if (h->body[0] != 4 && h->final_pending) pet_lan_hud_update(s, h->final, now);
-    if (pet_lan_hud_update(s, h->body, now)) {
-      memcpy(h->displayed, id, sizeof(h->displayed));
-      if (h->body[0] == 4) pet_lan_hud_end(h);
-    }
+/* Owned by the main state task. No multi-kilobyte snapshots on its stack. */
+typedef struct {
+  uint8_t body[PET_LAN_HUD_BYTES], final[PET_LAN_HUD_BYTES];
+  char displayed[64], cue_text[PET_P4_CONVERSATION_CUES_MAX][PET_P4_SPEECH_MAX];
+  unsigned cue_count;
+  bool bound, dirty, final_pending, keepalive;
+} pet_lan_hud_batch_t;
+
+/* Drain pending events in one mailbox transaction. Reading the DAC counter
+ * while this transaction owns the turn prevents a changed turn using its clock. */
+static inline void pet_lan_hud_take(pet_lan_hud_t *h, pet_lan_hud_batch_t *batch,
+                                    const pet_p4_runtime_state_t *s, unsigned played, bool revoke) {
+  if (revoke) pet_lan_hud_end(h);
+  batch->bound = (h->live || h->terminal) && h->bound;
+  batch->dirty = batch->bound && h->dirty;
+  batch->cue_count = 0;
+  if (batch->dirty) {
+    memcpy(batch->body, h->body, sizeof(batch->body));
+    batch->final_pending = h->final_pending;
+    if (h->final_pending) memcpy(batch->final, h->final, sizeof(batch->final));
     h->dirty = h->final_pending = false;
+    /* A successful end retires the mailbox before the socket can offer more
+     * frames. A different USB conversation retains ownership. */
+    if (h->body[0] == 4 && (!s->conversation_id[0] ||
+        !strcmp(s->conversation_id, (const char *)h->body + 4) ||
+        !strcmp(s->conversation_id, batch->displayed))) pet_lan_hud_end(h);
   }
-  /* Shared conversation expiry uses generic host activity. Do not refresh
-   * usb_client_last_seen_ms: this authenticated owner is still a LAN client. */
-  if ((h->live || h->terminal) && h->displayed[0] && !strcmp(s->conversation_id, h->displayed))
+  batch->keepalive = h->live || h->terminal;
+  if (!h->live || !h->cue_count || (!batch->dirty &&
+      strcmp(s->conversation_id, (const char *)h->body + 4))) return;
+  while (h->cue_count && played > h->cues[h->cue_head].offset_bytes) {
+    const char *text = h->cues[h->cue_head].text;
+    memcpy(batch->cue_text[batch->cue_count++], text, strlen(text) + 1);
+    h->cue_head = (h->cue_head + 1) % PET_P4_CONVERSATION_CUES_MAX;
+    --h->cue_count;
+  }
+}
+
+static inline void pet_lan_hud_apply(pet_lan_hud_batch_t *batch, pet_p4_runtime_state_t *s, uint64_t now) {
+  if (!batch->bound) {
+    if (batch->displayed[0] && !strcmp(s->conversation_id, batch->displayed))
+      pet_p4_conversation_clear(s);
+    batch->displayed[0] = 0;
+  } else if (batch->dirty) {
+    const char *id = (const char *)batch->body + 4;
+    if (batch->displayed[0] && strcmp(batch->displayed, id)) {
+      if (!strcmp(s->conversation_id, batch->displayed)) pet_p4_conversation_clear(s);
+      batch->displayed[0] = 0;
+    }
+    if (batch->body[0] != 4 && (!pet_p4_conversation_active(s) || strcmp(s->conversation_id, id)))
+      pet_p4_conversation_update(s, id, "preparing", (const char *)batch->body + 68, "", false, false, now);
+    if (batch->body[0] != 4 && batch->final_pending) pet_lan_hud_update(s, batch->final, now);
+    if (pet_lan_hud_update(s, batch->body, now)) memcpy(batch->displayed, id, sizeof(batch->displayed));
+  }
+  /* A live paired LAN owner refreshes the generic host clock, never the USB clock. */
+  if (batch->keepalive && batch->displayed[0] && !strcmp(s->conversation_id, batch->displayed))
     s->host_last_seen_ms = now;
+  for (unsigned i = 0; i < batch->cue_count; ++i)
+    pet_p4_conversation_update(s, batch->displayed, "speaking", "", batch->cue_text[i], false, true, now);
 }

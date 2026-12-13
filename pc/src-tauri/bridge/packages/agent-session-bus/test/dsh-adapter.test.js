@@ -231,12 +231,13 @@ test('strict monitor polling distinguishes empty live registry from outage witho
   const { adapter } = await fixture(t, (_, res) => {
     if (mode === 'empty') res.end(JSON.stringify({ version: 2, sessions: [] }))
     else if (mode === 'bad-version') res.end(JSON.stringify({ version: 1, sessions: [] }))
+    else if (mode === 'broken-row') res.end(JSON.stringify({ version: 2, sessions: [{id: 'ok'}, {}] }))
     else if (mode === 'denied') { res.statusCode = 401; res.end('private-auth-detail') }
     else res.end('private-invalid-json')
   })
   adapter.log = () => assert.fail('strict polling must not log raw endpoint or credential errors')
   assert.deepEqual(await adapter.listSessions({ strict: true }), [])
-  for (mode of ['bad-version', 'denied', 'invalid']) {
+  for (mode of ['bad-version', 'broken-row', 'denied', 'invalid']) {
     await assert.rejects(adapter.listSessions({ strict: true }), { message: 'DSH snapshot unavailable' })
   }
   adapter._auth = () => { throw Error('private-path/private-token') }

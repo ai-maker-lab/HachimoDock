@@ -106,7 +106,8 @@ static bool prepare_bitmap_after_columns(void) {
   pet_font_probability_t *scratch = heap_caps_malloc(contexts * sizeof(*scratch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!scratch) return false;
   bool ok = pet_font_decode_predictive(predictive_start, predictive_end - predictive_start,
-      pet_font_metrics, PET_FONT_METRIC_RECORDS, pet_font_bitmap, sizeof(pet_font_bitmap), scratch);
+      pet_font_metrics, PET_FONT_METRIC_RECORDS, pet_font_bitmap, sizeof(pet_font_bitmap), scratch,
+      pet_font_kern_left, pet_font_kern_right);
   heap_caps_free(scratch);
   if (!ok) return false;
   uint32_t hash = UINT32_C(2166136261);
@@ -165,7 +166,7 @@ bool pet_p4_font_bitmap_init(void){
   attempted=true;
 #if PET_FONT_NATIVE_32
   /* Columns borrow the existing bitmap output only before bitmap decode. */
-  ready=prepare_metrics_columns()&&prepare_kerning()&&prepare_bitmap_after_columns()
+  ready=prepare_metrics_columns()&&prepare_bitmap_after_columns()&&prepare_kerning()
     &&pet_p4_font_native32_prepare(&inflater);
 #else
   size_t consumed=(size_t)(font_packed_end-font_packed),decoded=sizeof(pet_font_bitmap);

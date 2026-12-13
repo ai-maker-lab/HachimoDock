@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   fetchAgentBusStatus,
+  fetchAgentSessions,
   fetchAgentSessionEvents,
 } from "./agent-bus-client.js";
 
@@ -47,6 +48,22 @@ test("Agent Bus client normalizes adapters and encodes ordered Session cursors",
   }
 });
 
+
+test("failed, malformed and mismatched snapshots cannot clear confirmed sessions", async () => {
+  const previous = globalThis.window;
+  let body;
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => body } };
+  try {
+    for (body of [{}, {ok: false, sessions: []}, {ready: false, sessions: []}, {agentId: "codex", sessions: []}]) {
+      await assert.rejects(fetchAgentSessions("deepseek-harness"), /会话列表暂不可用/);
+    }
+    body = {ready: true, sessions: []};
+    assert.deepEqual(await fetchAgentSessions("deepseek-harness"), []);
+    await assert.rejects(fetchAgentSessionEvents("codex"), /会话事件暂不可用/);
+    body = {ready: false, sessions: [{id: "desktop"}]};
+    assert.deepEqual(await fetchAgentSessions("codex"), body.sessions);
+  } finally { globalThis.window = previous; }
+});
 
 test("cancelled Agent read never resolves with stale IPC data", async () => {
   const previous = globalThis.window;

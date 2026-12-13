@@ -126,6 +126,11 @@ typedef struct { char action[20], value[20]; } pet_p4_input_binding_t;
 static unsigned g_event_sequence, confirms, sent_lines;
 static uint64_t last_press_ms, last_now_ms;
 static atomic_uint g_dropped_events;
+static bool queue_full;
+static bool pet_p4_input_try_decision(pet_p4_send_line_fn send,void *ctx,const char *line){
+  if(queue_full)return false;
+  send(line,ctx);return true;
+}
 static bool ota_active, audio_conv_active, state_conv_active, usb_connected;
 const char *pet_p4_boot_identity(void) { return "0123456789abcdef"; }
 static uint64_t now = 500;

@@ -1721,6 +1721,8 @@ function publishClawdState(config, payload) {
           status, event,
           content: compactHookText(payload.display_content, 240) || ({working:"正在处理", speaking:"正在回复", waiting_user:"等待确认", done:"已完成", error:"出错了", idle:"等待任务", sleeping:"会话已结束"}[status] || ""),
           updatedAtMs: Date.now() }
+    : source === "mico"
+      ? micoDisplay(payload, status, event)
     : source === "kiro"
       ? buildKiroHookDisplay(payload, status, event)
     : source === "opencode"
@@ -1892,6 +1894,18 @@ const HERMES_CAPTIONS = Object.freeze({
 function hermesDisplay(status, event) {
   return {title: "Hermes Agent", content: HERMES_CAPTIONS[event] || "正在处理任务",
     status, event, updatedAtMs: Date.now()};
+}
+const MICO_CAPTIONS = Object.freeze({
+  mico_claimed: "已领取任务", mico_task_started: "正在处理任务", mico_running: "正在处理任务", mico_done: "任务已完成",
+  mico_failed: "任务执行失败", mico_cancelled: "任务已停止", mico_idle: "等待任务",
+});
+function micoDisplay(payload, status, event) {
+  // A MiCO issue can run several attempts back to back; the card shows which round this is.
+  const round = Number.isInteger(payload?.round) && payload.round > 1 ? payload.round : 0;
+  const content = (event === "mico_running" || event === "mico_task_started") && round ? `正在处理（第 ${round} 次）`
+    : event === "mico_done" && round ? "本次已完成" : MICO_CAPTIONS[event] || "正在处理任务";
+  return {title: compactHookText(payload?.session_title, 120) || "MiCO",
+    content, status, event, updatedAtMs: Date.now()};
 }
 function buildKiroHookDisplay(payload, status, event) {
   const cwd = typeof payload?.cwd === "string" ? payload.cwd : "";
@@ -2426,6 +2440,10 @@ function resolveConfig() {
       enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("hermes")
         || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "hermes",
     },
+    mico: {
+      enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("mico")
+        || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "mico",
+    },
     dsh: {
       enabled: require("../../../agents/dsh-status-monitor").isDshFollowEnabled(),
     },
@@ -2740,6 +2758,19 @@ async function main() {
     }
   }
 
+  let micoMonitor = { stop() {} };
+  if (config.mico.enabled) {
+    try {
+      micoMonitor = require("../../../agents/mico-monitor").startMicoMonitor({
+        onState: (payload) => publishClawdState({ publisher, metricsTracker, includeRaw: false }, payload),
+        onUnavailable: () => log("warn", "MiCO daemon log unavailable"),
+      });
+    } catch {
+      log("warn", "MiCO monitor not started");
+    }
+  }
+
+
   const dshMonitor = require("../../../agents/dsh-status-monitor").startDshMonitor({
     enabled: config.dsh.enabled,
     onState: (payload, options) => publisher.publishSource(enrichPayloadMetrics(metricsTracker, payload), options),
@@ -2791,6 +2822,7 @@ async function main() {
       CursorAgentAdapter,
       DesktopComposerAdapter,
       KiroAdapter,
+      MicoAdapter,
       OpenCodeAdapter,
       HermesAdapter,
     } = busModule;
@@ -2807,6 +2839,7 @@ async function main() {
           new DshAdapter({ log: busLog }),
           new CursorAgentAdapter({ log: busLog }),
           new KiroAdapter({ log: busLog }),
+          new MicoAdapter({ log: busLog }),
           new OpenCodeAdapter({ log: busLog }),
           new HermesAdapter({ log: busLog }),
           ...["trae", "qoder", "doubao-work", "qianwen-work", "antigravity"].map(
@@ -2819,7 +2852,7 @@ async function main() {
       // DSH has authoritative live snapshots with epoch/revision. A slower
       // polling cache must never overlay a newer turn or plugin incarnation.
       sessionStatusProvider: (agentId) => agentId === "deepseek-harness" ? [] : metricsTracker.sessionStatuses(agentId),
-      sessionEventProvider: (agentId, options) => metricsTracker.sessionEvents(agentId, options),
+      sessionEventProvider: (agentId, options) => metricsTracker.waitForSessionEvents(agentId, options),
       log: busLog,
     });
     try {
@@ -2874,6 +2907,7 @@ async function main() {
     mimoDesktopMonitor.stop();
     antigravityMonitor.stop();
     hermesMonitor.stop();
+    micoMonitor.stop();
     dshMonitor.stop();
     server.stop();
     publisher.stop();

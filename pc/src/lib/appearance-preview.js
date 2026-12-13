@@ -73,15 +73,7 @@ export function resolveGalleryPreviewMedia(record) {
 }
 
 export function resolveGeneratedPreviewMedia(record) {
-  return mediaFromFamily(pickPreviewFamily(record?.families), record) ||
-    mediaFromSourcePreview(record) ||
-    mediaFromSourceImage(record) || {
-      kind: "empty",
-      src: "",
-      path: "",
-      mime: "",
-      label: record?.name || "Preview",
-    };
+  return resolveGalleryPreviewMedia(record);
 }
 
 export function resolveDashboardPreviewMedia(record) {

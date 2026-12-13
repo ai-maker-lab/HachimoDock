@@ -1,11 +1,11 @@
 
 
+import { assertNoActiveAction } from "./appearance-jobs.js";
 import {saveGlobalAudioCue,removeGlobalAudioCue} from "./global-audio-cues.js";
 import {
   BaseDirectory,
   exists,
   mkdir,
-  readDir,
   readFile,
   readTextFile,
   remove,
@@ -38,7 +38,6 @@ const ROOT_DIR = "custom-appearances";
 const MANIFEST_FILE = "manifest.json";
 const VIDEO_DIR = "videos";
 const BUILTIN_AUDIO_OVERRIDE_FILE = "audio-overrides.json";
-const BUILTIN_AUDIO_OVERRIDE_DIR = `${ROOT_DIR}/${BUILTIN_TERRIER_APPEARANCE_ID}/audio-overrides`;
 const APPEARANCE_LIST_CACHE_TTL_MS = 30_000;
 const appearanceListCache = createAsyncCache({ ttlMs: APPEARANCE_LIST_CACHE_TTL_MS });
 
@@ -73,16 +72,9 @@ async function ensureAppearanceDir(appearanceId) {
   return dir;
 }
 
-async function ensureBuiltinOverrideDir() {
-  await ensureRoot();
-  const has = await exists(BUILTIN_AUDIO_OVERRIDE_DIR, { baseDir: BaseDirectory.AppLocalData });
-  if (!has) await mkdir(BUILTIN_AUDIO_OVERRIDE_DIR, { baseDir: BaseDirectory.AppLocalData, recursive: true });
-  return BUILTIN_AUDIO_OVERRIDE_DIR;
-}
 
 async function absolutePathFor(relative) {
-  const root = await appLocalDataDir();
-  return join(root, relative);
+  return join(await getRoot(), relative);
 }
 
 let cachedRoot = null;
@@ -103,15 +95,6 @@ async function readBuiltinAudioOverrides() {
   }
 }
 
-async function writeBuiltinAudioOverrides(overrides) {
-  await ensureRoot();
-  const dir = `${ROOT_DIR}/${BUILTIN_TERRIER_APPEARANCE_ID}`;
-  const has = await exists(dir, { baseDir: BaseDirectory.AppLocalData });
-  if (!has) await mkdir(dir, { baseDir: BaseDirectory.AppLocalData, recursive: true });
-  await writeTextFile(`${dir}/${BUILTIN_AUDIO_OVERRIDE_FILE}`, JSON.stringify(overrides, null, 2), {
-    baseDir: BaseDirectory.AppLocalData,
-  });
-}
 
 async function readPersonaVoiceDocument(appearanceId) {
   const rel = `${ROOT_DIR}/${appearanceId}/${PERSONA_VOICE_FILE}`;
@@ -185,14 +168,14 @@ function appLocalAudioSrc(audioPath, root) {
 }
 
 async function getBuiltinTerrierAppearance() {
+  const [overrides, root, persona] = await Promise.all([
+    readBuiltinAudioOverrides(), getRoot().catch(() => ""), readPersonaVoiceDocument(BUILTIN_TERRIER_APPEARANCE_ID),
+  ]);
+  return builtinTerrierRecord(overrides, root, persona);
+}
+
+function builtinTerrierRecord(overrides, root, persona) {
   const record = createBuiltinTerrierAppearance();
-  const overrides = await readBuiltinAudioOverrides();
-  let root = "";
-  try {
-    root = await getRoot();
-  } catch {
-    root = "";
-  }
   record.families = record.families.map((familyRecord) => {
     const overridePath = overrides[familyRecord.family];
     if (!overridePath) return familyRecord;
@@ -203,7 +186,7 @@ async function getBuiltinTerrierAppearance() {
       audioDefault: false,
     };
   });
-  return attachPersonaVoice(record, await readPersonaVoiceDocument(BUILTIN_TERRIER_APPEARANCE_ID));
+  return attachPersonaVoice(record, persona);
 }
 
 function withDefaultAudioCues(record) {
@@ -377,40 +360,25 @@ export async function saveUploadedVideoAppearance(input) {
  * @returns {Promise<AppearanceRecord[]>}
  */
 async function readAppearanceRecords() {
-  const results = [];
+  let snapshot;
   try {
-    await ensureRoot();
-    const entries = await readDir(ROOT_DIR, { baseDir: BaseDirectory.AppLocalData });
-    const root = await getRoot();
-    const loaded = await Promise.all(
-      entries
-        .filter((entry) => entry.isDirectory && entry.name !== "builtin-terrier")
-        .map(async (entry) => {
-          const rel = `${ROOT_DIR}/${entry.name}/${MANIFEST_FILE}`;
-          try {
-            const [text, absDir, personaDoc] = await Promise.all([
-              readTextFile(rel, { baseDir: BaseDirectory.AppLocalData }),
-              absolutePathFor(`${ROOT_DIR}/${entry.name}`),
-              readPersonaVoiceDocument(entry.name),
-            ]);
-            const manifest = JSON.parse(text);
-            return attachPersonaVoice(toRecord(manifest, absDir, root), personaDoc);
-          } catch (err) {
-            // ignore broken manifest dirs
-            console.warn("Failed to load appearance manifest:", rel, err);
-            return null;
-          }
-        }),
-    );
-    for (const item of loaded) {
-      if (item) results.push(item);
-    }
+    snapshot = await invoke("list_appearance_sources");
+    if (!Array.isArray(snapshot?.sources)) throw new Error("形象清单无效");
   } catch (err) {
     console.warn("Failed to read app-local appearances; using built-ins only:", err);
     return [await getBuiltinTerrierAppearance()];
   }
-  results.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-  const builtin = await getBuiltinTerrierAppearance();
+  const results = [];
+  for (const { manifest, absoluteDir, persona } of snapshot.sources) {
+    try {
+      results.push(attachPersonaVoice(toRecord(manifest, absoluteDir, snapshot.root), persona));
+    } catch (err) {
+      console.warn("Failed to load appearance manifest:", absoluteDir, err);
+    }
+  }
+  results.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")) ||
+    String(a.id || "").localeCompare(String(b.id || "")));
+  const builtin = builtinTerrierRecord(snapshot.builtinAudio || {}, snapshot.root, snapshot.builtinPersona);
   if (results[0]?.communityId) return [results[0], builtin, ...results.slice(1)];
   return [builtin, ...results];
 }
@@ -444,9 +412,12 @@ export async function getAppearance(id) {
   return attachPersonaVoice(toRecord(manifest, absDir, await getRoot()), await readPersonaVoiceDocument(id));
 }
 
+
 export async function deleteAppearance(id) {
+  assertNoActiveAction(id);
   const dir = `${ROOT_DIR}/${id}`;
   await remove(dir, { baseDir: BaseDirectory.AppLocalData, recursive: true });
+  clearPersonaSetupPending(id);
   invalidateAppearanceCache();
 }
 
@@ -488,30 +459,22 @@ export async function readAppearanceSourceImage(appearanceId) {
 /**
  * Replace a single family's video (e.g. after a retry).
  */
-export async function replaceFamilyVideo({ appearanceId, family, videoBytes, taskId, videoUrl, prompt, deferPreparation = false }) {
+export async function replaceFamilyVideo({ appearanceId, family, videoBytes, taskId, videoUrl, prompt, deferPreparation = false, expectedVideoPath }) {
   const dir = `${ROOT_DIR}/${appearanceId}`;
-  const videoRel = `${dir}/${VIDEO_DIR}/${family}.mp4`;
-  await writeFile(videoRel, videoBytes, { baseDir: BaseDirectory.AppLocalData });
-
-  const manifest = JSON.parse(
-    await readTextFile(`${dir}/${MANIFEST_FILE}`, { baseDir: BaseDirectory.AppLocalData }),
-  );
-  const idx = manifest.families.findIndex((f) => f.family === family);
-  const next = {
-    family,
-    ok: true,
-    prompt: prompt || manifest.families[idx]?.prompt || "",
-    videoPath: videoRel,
-    taskId,
-    videoUrl,
-  };
-  if (manifest.families[idx]?.audioPath) next.audioPath = manifest.families[idx].audioPath;
-  if (idx >= 0) manifest.families[idx] = next;
-  else manifest.families.push(next);
-  await writeTextFile(`${dir}/${MANIFEST_FILE}`, JSON.stringify(manifest, null, 2), {
-    baseDir: BaseDirectory.AppLocalData,
-  });
-  if(!deferPreparation)await prepareP4Appearance(appearanceId);
+  const candidateId = crypto.randomUUID();
+  const staging = `${dir}/${VIDEO_DIR}/.upload-${candidateId}`;
+  const options = { baseDir: BaseDirectory.AppLocalData };
+  await invoke("reserve_appearance_upload", { appearanceId, candidateId });
+  let manifest;
+  try {
+    await writeFile(staging, videoBytes, options);
+    manifest = await invoke("replace_appearance_family", {
+      edit: { appearanceId, family, candidateId, prompt, taskId, videoUrl, deferPreparation, expectedVideoPath },
+    });
+  } catch (error) {
+    await invoke("abandon_appearance_upload", { appearanceId, candidateId }).catch(() => {});
+    throw error;
+  }
   invalidateAppearanceCache();
   return attachPersonaVoice(toRecord(manifest, await absolutePathFor(dir), await getRoot()), await readPersonaVoiceDocument(appearanceId));
 }

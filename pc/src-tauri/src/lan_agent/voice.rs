@@ -1,7 +1,7 @@
 //! Physical hold-to-dictate, using the paired control channel and the audio codec.
 use super::{exchange_response, load_peer, query_status, realtime::AudioTarget, Peer};
 use crate::{
-    active_device_voice_context, confirm_pending_device_voice_draft, fail_device_voice_context,
+    active_device_voice_context, accept_device_voice_confirmation, DeviceVoiceContext, fail_device_voice_context,
     finish_device_voice_capture, push_device_voice_pcm, start_device_voice_context,
     realtime_chat::lan_audio::{LanAudio, Record, HEADER, PCM},
     usb_serial::UsbSerialManager,
@@ -9,7 +9,7 @@ use crate::{
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    sync::{atomic::{AtomicBool, Ordering}, Arc},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -49,6 +49,13 @@ impl Route {
             && self.active_link()
     }
 
+    // A retained press may wait for ASR. Authenticate the original boot
+    // again at submission even if the 250 ms control poll still looks live.
+    pub(crate) fn confirmation_boot_is_current(&self) -> bool {
+        self.active_link() && self.target.ensure_current_pair().is_ok()
+            && self.target.verify_voice_boot() && self.active_link()
+    }
+
     fn retire(&self) {
         self.valid.store(false, Ordering::Release);
     }
@@ -85,7 +92,7 @@ fn read_record(
 
 struct Capture {
     token: u32,
-    utterance_id: String,
+    context: Weak<DeviceVoiceContext>,
     until: Instant,
 }
 
@@ -162,7 +169,7 @@ fn capture(
             }
             Some((Record::Close, _)) if route.is_current() => {
                 finish_device_voice_capture(&context, sequence > 0);
-                return Some(Capture { token, utterance_id, until: Instant::now() + Duration::from_secs(20) });
+                return Some(Capture { token, context: Arc::downgrade(&context), until: Instant::now() + Duration::from_secs(20) });
             }
             _ => break,
         }
@@ -308,11 +315,13 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
             }
             if completed.as_ref().is_some_and(|capture| capture.token == controls.confirm) {
                 let Some(capture) = completed.take() else { continue };
-                confirm_pending_device_voice_draft("input/event", &serde_json::json!({
-                    "action": "page_enter",
-                    "boardDeviceId": current.target.board_id(),
-                    "voiceUtteranceId": capture.utterance_id,
-                }));
+                let Some(context) = capture.context.upgrade() else { continue };
+                if Instant::now() < capture.until
+                    && context.wireless_route.as_ref().is_some_and(|route| Arc::ptr_eq(&route.valid, &current.valid))
+                    && context.board_device_id == current.target.board_id() && context.boot_id == current.target.boot_id()
+                    && context.final_requested.load(Ordering::Acquire) && current.is_current() {
+                    accept_device_voice_confirmation(context, true);
+                }
             }
         }
     });

@@ -675,6 +675,14 @@ test("large named histories reuse stats and promote a resumed older rollout by f
   await withFakeHome({ sessions: { date: sessions }, sessionIndex: index }, async home => {
     const adapter = makeAdapter(home);
     const original = fs.statSync;
+    const realWatch = fs.watch;
+    let notify;
+    // Keep the real directory and rollout metadata. Control when the OS
+    // notification arrives, including the case where it is dropped entirely.
+    fs.watch = (dir, options, callback) => {
+      notify = callback;
+      return realWatch(dir, options, () => {});
+    };
     let metadataReads = 0;
     fs.statSync = function(file, ...args) {
       if (path.basename(file).startsWith("rollout-")) metadataReads++;
@@ -690,17 +698,14 @@ test("large named histories reuse stats and promote a resumed older rollout by f
       const resumed = path.join(home, ".codex", "sessions", "date", Object.keys(sessions).at(-1));
       const future = new Date(Date.now() + 1000);
       fs.utimesSync(resumed, future, future);
-      const deadline = Date.now() + 3000;
-      let latest;
-      do {
-        await new Promise(resolve => setTimeout(resolve, 25));
-        latest = (await list())[0];
-      } while (latest.id !== index.at(-1).id && Date.now() < deadline);
-      assert.equal(latest.id, index.at(-1).id);
+      notify("change", path.basename(resumed));
+      assert.equal((await list())[0].id, index.at(-1).id);
       assert.ok(metadataReads < index.length, "a single resume must not restat the full history");
       // A dropped watcher event cannot leave stale rankings indefinitely.
       const other = path.join(home, ".codex", "sessions", "date", Object.keys(sessions)[1]);
       fs.utimesSync(other, future, new Date(future.getTime() + 1000));
+      assert.equal((await adapter.resolveActive()).id, index[1].id,
+        "an auto submission must resolve the latest thread even before the watcher reports the change");
       const now = Date.now;
       Date.now = () => now() + 31_000;
       try { assert.equal((await list())[0].id, index[1].id); }
@@ -719,7 +724,7 @@ test("large named histories reuse stats and promote a resumed older rollout by f
       fs.watch = () => { throw new Error("watch unavailable"); };
       try { assert.equal((await list())[0].id, index[2].id); }
       finally { fs.watch = originalWatch; }
-    } finally { fs.statSync = original; }
+    } finally { fs.watch = realWatch; fs.statSync = original; }
   });
 });
 

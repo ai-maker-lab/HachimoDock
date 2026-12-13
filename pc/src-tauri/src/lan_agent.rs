@@ -1120,11 +1120,22 @@ pub(crate) async fn lan_agent_pair_confirm(
 fn forget() -> Result<(), String> {
     let _guard = PAIRING_MUTATION.lock().map_err(|_| "配对记录繁忙")?;
     invalidate_peer_cache();
-    match std::fs::remove_file(config_path()?) {
+    let result = match std::fs::remove_file(config_path()?) {
         Ok(()) => { component_events::pairing_changed(); Ok(()) },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err("Cannot remove the local LAN pairing.".into()),
+    };
+    drop(_guard);
+    #[cfg(windows)]
+    if result.is_ok() && crate::windows_login::retire_if_unbound().is_err() {
+        eprintln!("[lan-agent] could not check the Windows login item");
     }
+    result
+}
+
+#[cfg(windows)]
+pub(crate) fn has_pairing_record() -> Result<bool, String> {
+    config_path()?.try_exists().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1202,6 +1213,7 @@ pub(crate) fn paired() -> bool {
 struct SessionSnapshot {
     value: Value,
     observed: Instant,
+    voice_observed: Instant,
     voice_target: crate::P4SessionBinding,
     boot_id: String,
 }
@@ -1266,9 +1278,12 @@ pub(crate) fn lan_agent_sessions(input: Value) -> Result<(), String> {
         return Ok(());
     }
     let value = session_payload(&input, &agent)?;
-    *SESSIONS
-        .lock()
-        .map_err(|_| "LAN session queue unavailable.")? = Some(SessionSnapshot {
+    let mut slot = SESSIONS.lock().map_err(|_| "LAN session queue unavailable.")?;
+    let now = Instant::now();
+    crate::session_lease::remember(input["boardDeviceId"].as_str().unwrap_or_default(),
+        input["bootId"].as_str().unwrap_or_default(), None, input["streamId"].as_str().unwrap_or_default(),
+        input["cursor"].as_u64().unwrap_or_default(), &value);
+    *slot = Some(SessionSnapshot {
         voice_target: crate::P4SessionBinding {
             board_device_id: input["boardDeviceId"].as_str().unwrap_or_default().into(),
             agent_id: agent,
@@ -1281,7 +1296,8 @@ pub(crate) fn lan_agent_sessions(input: Value) -> Result<(), String> {
         },
         boot_id: input["bootId"].as_str().unwrap_or_default().into(),
         value,
-        observed: Instant::now(),
+        observed: now,
+        voice_observed: now,
     });
     Ok(())
 }
@@ -1290,7 +1306,28 @@ pub(crate) fn voice_target(board: &str, boot: &str) -> Option<crate::P4SessionBi
     let guard = SESSIONS.lock().ok()?;
     let row = guard.as_ref()?;
     (row.voice_target.board_device_id == board && row.boot_id == boot &&
-        row.observed.elapsed() <= SNAPSHOT_MAX_AGE).then(|| row.voice_target.clone())
+        row.voice_observed.elapsed() <= SNAPSHOT_MAX_AGE).then(|| row.voice_target.clone())
+}
+
+// Fresh display evidence does not renew the voice route or acknowledge a
+// joystick selection. USB takeover, a new boot or a new UI snapshot wins.
+pub(super) fn refresh_display_lease(
+    usb: &crate::usb_serial::UsbSerialManager, board: &str, boot: &str, old: &Value, renewed: &Value,
+) -> Option<()> {
+    require_no_usb(usb).ok()?;
+    let peer = load_peer()?;
+    let status = query_status(&peer).ok()?;
+    if !status.wifi_connected || status.board_device_id != board || status.boot_id != boot {return None}
+    let _follow = FOLLOW.try_lock().ok()?;
+    require_no_usb(usb).ok()?;
+    if !widget_data::same_peer(&peer, &load_peer()?) {return None}
+    let mut guard = SESSIONS.lock().ok()?;
+    let snapshot = guard.as_mut()?;
+    if snapshot.voice_target.board_device_id != board || snapshot.boot_id != boot
+        || snapshot.value != *old || snapshot.observed.elapsed() < Duration::from_secs(7) {return None}
+    snapshot.value = renewed.clone();
+    snapshot.observed = Instant::now();
+    Some(())
 }
 
 fn current_sessions(agent: &str) -> Option<Value> {
@@ -1344,6 +1381,7 @@ pub(crate) async fn lan_follow_agent(
         let agent = crate::normalize_agent_id(&agent_id).ok_or("目标 Agent 无效。")?;
         crate::require_detected_follow_target(&agent)?;
         require_no_usb(&usb)?;
+        let _session = crate::p4_session_update_gate().lock().map_err(|_| "切换跟随暂不可用。")?;
         let _follow = FOLLOW.lock().map_err(|_| "切换跟随暂不可用。")?;
         let (peer, status) = read_with_recovery(query_status, "无法确认已配对的 Wi-Fi 设备。")?;
         if board_device_id.is_empty() || boot_id.is_empty() || !status.wifi_connected
@@ -1367,13 +1405,29 @@ pub(crate) async fn lan_follow_agent(
             "source": agent, "sessions": sessions, "status": initial_follow_status(&agent, Some(&sessions)),
         }))
             .map_err(|_| "无法准备 Wi-Fi 跟随指令。")?;
-        exchange(&peer, SNAPSHOT, &body).map_err(|_| "Wi-Fi 设备未确认本次切换，请检查连接。")?;
-        crate::write_agent_selection(crate::AgentSelectionInput {
-            enabled_agents: enabled_agents.unwrap_or_else(|| vec![agent.clone()]),
-            selected_agent_id: Some(agent),
-        }).map_err(|_| "设备已收到指令，桌面跟随配置保存失败。")?;
-        Ok(())
+        let mut intent = crate::follow_transaction::Intent::begin(&board_device_id, &boot_id, None,
+            &agent, enabled_agents.unwrap_or_else(|| vec![agent.clone()]))?;
+        exchange(&peer, SNAPSHOT, &body).map_err(|_| crate::follow_transaction::PENDING)?;
+        intent.finish_wifi()
     }).await.map_err(|_| "Wi-Fi 跟随任务未完成。")?
+}
+
+pub(super) fn observe_follow(usb: &crate::usb_serial::UsbSerialManager, board: &str, boot: &str) -> Result<Value, String> {
+    let pending = crate::follow_transaction::PENDING;
+    require_no_usb(usb)?;
+    let _follow = FOLLOW.lock().map_err(|_| pending)?;
+    let _pair = PAIRING_MUTATION.lock().map_err(|_| pending)?;
+    let peer = read_peer()?.ok_or(pending)?;
+    let status = query_status(&peer).map_err(|_| pending)?;
+    if !status.control_trusted || !status.panel_control || !status.wifi_connected
+        || status.board_device_id != board || status.boot_id != boot || boot.len() != 16 {
+        return Err(pending.into());
+    }
+    let mut body = boot.as_bytes().to_vec();
+    body.push(LanPanelOperation::ReadDiagnostics as u8);
+    let reply = exchange_response(&peer, PANEL_CONTROL, &body, Some(MAX_BODY-2)).map_err(|_| pending)?;
+    require_no_usb(usb)?;
+    serde_json::from_slice(&reply).map_err(|_| pending.into())
 }
 
 fn status_payload(input: &Value) -> Value {
@@ -1580,6 +1634,7 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
                 continue;
             }
             let source = crate::resolve_usb_inject_agent_id();
+            if source.is_empty() { last_sent = None; continue; }
             let sessions = current_sessions(&source);
             let now_ms = crate::current_timestamp_ms();
             let best = crate::pick_best_bridge_state(false, |candidate, payload| {

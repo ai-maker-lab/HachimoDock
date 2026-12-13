@@ -187,7 +187,9 @@ fn operation(route: &str, body: &Option<Value>) -> Result<(&'static str, reqwest
     if url.fragment().is_some() || url.host_str() != Some("127.0.0.1") { return Err("invalid bridge route".into()); }
     match url.path() {
         "/agent/status" | "/agent/sessions" | "/agent/session-events" if body.is_none() => {
-            if url.query_pairs().any(|(k,v)| !["agentId","limit","cursor","streamId"].contains(&k.as_ref()) || v.len() > 1024) {
+            if url.query_pairs().any(|(k,v)| if k == "waitMs" {
+                url.path() != "/agent/session-events" || !v.parse::<u16>().is_ok_and(|ms| ms <= 2000)
+            } else { !["agentId","limit","cursor","streamId"].contains(&k.as_ref()) || v.len() > 1024 }) {
                 return Err("invalid bridge query".into());
             }
             Ok(("read", url))
@@ -226,6 +228,9 @@ mod tests {
             assert!(operation(route, &None).is_err());
         }
         assert!(operation("/agent/sessions?agentId=codex&limit=20", &None).is_ok());
+        assert!(operation("/agent/session-events?agentId=codex&cursor=7&waitMs=2000", &None).is_ok());
+        assert!(operation("/agent/session-events?waitMs=2001", &None).is_err());
+        assert!(operation("/agent/status?waitMs=100", &None).is_err());
         assert!(operation("/mock-button-inject", &Some(serde_json::json!({"text":"test"}))).is_ok());
         assert!(operation("/agent/status", &Some(serde_json::json!({}))).is_err());
         assert!(operation("/mock-button-inject", &Some(Value::String("x".repeat(65537)))).is_err());

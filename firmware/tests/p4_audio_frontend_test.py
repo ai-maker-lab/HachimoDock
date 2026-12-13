@@ -20,7 +20,9 @@ def test_shipping_v3_boards_route_esp_sr_fft_copy_through_libc():
         assert flag in v3_flags
         assert flag not in v1_flags
     for board in ("esp32_p4_wifi6_system_settings_v3", "esp32_p4_pico_v3"):
-        assert "${" + parent + ".build_flags}" in config["env:" + board]["build_flags"].split()
+        assert "${shipping_runtime.v3}" in config["env:" + board]["build_flags"].split()
+        assert config["shipping_runtime"]["v3"].split() == v3_flags[1:]
+        assert "${shipping_runtime.v3}" not in config["env:" + board[:-1] + "1"]["build_flags"]
     assert "__wrap_memcpy_int16_riscv(const int16_t *src, int16_t *dst, int len)" in SOURCE
     assert "memmove(dst, src, (size_t)len * sizeof(int16_t))" in SOURCE
     assert "__wrap_memzero_int16_riscv(int16_t *dst, int len)" in SOURCE

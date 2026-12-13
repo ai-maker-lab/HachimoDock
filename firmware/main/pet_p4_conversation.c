@@ -1,16 +1,10 @@
 /* Bounded, RAM-only captions. Agent session state is deliberately never modified. */
+#include "pet_p4_text_copy.h"
 #include "pet_p4_conversation.h"
 #include <string.h>
 
 static void copy_utf8(char *out, size_t size, const char *text) {
-  if (!text) text = "";
-  size_t len = strlen(text);
-  if (len >= size) {
-    len = size - 1;
-    while (len && (((unsigned char) text[len] & 0xc0) == 0x80)) len--;
-  }
-  memcpy(out, text, len);
-  out[len] = '\0';
+  pet_text_copy_utf8(out, size, text);
 }
 
 bool pet_p4_conversation_active(const pet_p4_runtime_state_t *s) {
@@ -23,7 +17,7 @@ void pet_p4_conversation_clear(pet_p4_runtime_state_t *s) {
   memset(s->conversation_name, 0, sizeof(s->conversation_name));
   memset(s->conversation_text, 0, sizeof(s->conversation_text));
   s->conversation_id[0] = s->conversation_playback_id[0] = '\0';
-  s->conversation_history_count = s->conversation_cue_count = 0;
+  s->conversation_history_head = s->conversation_history_count = s->conversation_cue_count = 0;
   s->conversation_history_cursor = -1;
   s->conversation_error_until_ms = s->conversation_caption_since_ms = 0;
   s->conversation_user = false;
@@ -39,12 +33,14 @@ static void caption(pet_p4_runtime_state_t *s, const char *text, bool user, bool
   s->conversation_caption_since_ms = now_ms;
   s->conversation_history_cursor = -1;
   if (final && s->conversation_text[0]) {
+    unsigned slot = (s->conversation_history_head + s->conversation_history_count)
+                    % PET_P4_CONVERSATION_HISTORY_MAX;
     if (s->conversation_history_count == PET_P4_CONVERSATION_HISTORY_MAX) {
-      memmove(s->conversation_history, s->conversation_history + 1,
-        (PET_P4_CONVERSATION_HISTORY_MAX - 1) * sizeof(s->conversation_history[0]));
-      s->conversation_history_count--;
+      s->conversation_history_head = (slot + 1) % PET_P4_CONVERSATION_HISTORY_MAX;
+    } else {
+      ++s->conversation_history_count;
     }
-    pet_p4_conversation_caption_t *entry = &s->conversation_history[s->conversation_history_count++];
+    pet_p4_conversation_caption_t *entry = &s->conversation_history[slot];
     copy_utf8(entry->text, sizeof(entry->text), s->conversation_text);
     entry->user = user;
   }
@@ -67,8 +63,7 @@ bool pet_p4_conversation_update(pet_p4_runtime_state_t *s, const char *id,
   if (name[0]) copy_utf8(s->conversation_name, sizeof(s->conversation_name), name);
   s->conversation_error_until_ms = !strcmp(phase, "error") ? now_ms + 8000ULL : 0;
   if (!strcmp(phase, "error") || !strcmp(phase, "listening")) {
-    s->conversation_cue_count = 0;
-    memset(s->conversation_cues, 0, sizeof(s->conversation_cues));
+    pet_p4_conversation_playback_begin(s, "");
   }
   caption(s, text, user, final, now_ms);
   return true;
@@ -80,8 +75,8 @@ void pet_p4_conversation_move(pet_p4_runtime_state_t *s, int direction, unsigned
   if (cursor < 0) {
     if (direction > 0) return;
     cursor = (int) s->conversation_history_count - 1;
-    if (cursor > 0 && !strcmp(s->conversation_text, s->conversation_history[cursor].text)
-        && s->conversation_user == s->conversation_history[cursor].user) cursor--;
+    const pet_p4_conversation_caption_t *last = pet_p4_conversation_history_at(s, cursor);
+    if (cursor > 0 && !strcmp(s->conversation_text, last->text) && s->conversation_user == last->user) cursor--;
   } else {
     cursor += direction < 0 ? -1 : 1;
     if (cursor < 0) cursor = 0;
@@ -93,14 +88,14 @@ void pet_p4_conversation_move(pet_p4_runtime_state_t *s, int direction, unsigned
 }
 
 void pet_p4_conversation_playback_begin(pet_p4_runtime_state_t *s, const char *id) {
+  memset(s->conversation_cues, 0, s->conversation_cue_count * sizeof(s->conversation_cues[0]));
   s->conversation_cue_count = 0;
-  memset(s->conversation_cues, 0, sizeof(s->conversation_cues));
   copy_utf8(s->conversation_playback_id, sizeof(s->conversation_playback_id), id);
 }
 
 bool pet_p4_conversation_queue_cue(pet_p4_runtime_state_t *s, const char *id,
   unsigned int offset_bytes, const char *text) {
-  if (!pet_p4_conversation_active(s) || !id || !text || !text[0]
+  if (!pet_p4_conversation_active(s) || !id || !id[0] || !text || !text[0]
       || strcmp(s->conversation_playback_id, id) || (offset_bytes & 1)
       || s->conversation_cue_count >= PET_P4_CONVERSATION_CUES_MAX) return false;
   if (s->conversation_cue_count && offset_bytes < s->conversation_cues[s->conversation_cue_count - 1].offset_bytes) return false;
@@ -113,12 +108,16 @@ bool pet_p4_conversation_queue_cue(pet_p4_runtime_state_t *s, const char *id,
 void pet_p4_conversation_advance(pet_p4_runtime_state_t *s, unsigned int played_bytes,
   bool playing, unsigned long long now_ms) {
   if (!pet_p4_conversation_active(s) || (!playing && !played_bytes)) return;
-  while (s->conversation_cue_count && s->conversation_cues[0].offset_bytes <= played_bytes) {
+  unsigned due = 0;
+  while (due < s->conversation_cue_count && s->conversation_cues[due].offset_bytes <= played_bytes) {
     copy_utf8(s->conversation_state, sizeof(s->conversation_state), "speaking");
-    caption(s, s->conversation_cues[0].text, false, true, now_ms);
-    s->conversation_cue_count--;
-    memmove(s->conversation_cues, s->conversation_cues + 1,
-      s->conversation_cue_count * sizeof(s->conversation_cues[0]));
-    memset(&s->conversation_cues[s->conversation_cue_count], 0, sizeof(s->conversation_cues[0]));
+    caption(s, s->conversation_cues[due].text, false, true, now_ms);
+    ++due;
+  }
+  if (due) {
+    s->conversation_cue_count -= due;
+    memmove(s->conversation_cues, s->conversation_cues + due,
+            s->conversation_cue_count * sizeof(s->conversation_cues[0]));
+    memset(s->conversation_cues + s->conversation_cue_count, 0, due * sizeof(s->conversation_cues[0]));
   }
 }

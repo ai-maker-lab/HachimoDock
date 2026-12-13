@@ -1,5 +1,5 @@
 """Lossless representation of seven unchanged 16kHz/mono/s16 factory cues.
-Six modulo-65536 differences, signed zigzag, low/high byteplanes, then zlib.
+Per-cue modulo-65536 differences, signed zigzag, low/high byteplanes, then zlib.
 No resampling, gain, waveform editing, network or external codec tools.
 The packed bytes are included once by C, not also embedded by CMake.
 """
@@ -15,7 +15,10 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = ('permission_request', 'permission_approved', 'permission_denied',
          'permission_expired', 'session_terminated', 'done', 'error')
-ORDER = 6
+MAX_ORDER = 6
+# Measured on the canonical clips. The error sound retains substantially less
+# energy after two differences than after six; every sample is recovered.
+ORDERS = {'permission_expired': 4, 'error': 2}
 
 
 def fnv32(data):
@@ -25,9 +28,9 @@ def fnv32(data):
     return value
 
 
-def transform(raw):
+def transform(raw, order=MAX_ORDER):
     values = [int.from_bytes(raw[i:i+2], 'little') for i in range(0, len(raw), 2)]
-    for _ in range(ORDER):
+    for _ in range(order):
         previous, differences = 0, []
         for value in values:
             differences.append((value - previous) & 0xffff)
@@ -38,15 +41,15 @@ def transform(raw):
     return bytes(value & 255 for value in zigzag) + bytes(value >> 8 for value in zigzag)
 
 
-def restore(planes):
+def restore(planes, order):
     assert len(planes) % 2 == 0
-    count, history, raw = len(planes) // 2, [0] * ORDER, bytearray()
+    count, history, raw = len(planes) // 2, [0] * order, bytearray()
     for i in range(count):
         zigzag = planes[i] | (planes[count+i] << 8)
         value = ((zigzag >> 1) ^ -(zigzag & 1)) & 0xffff
-        for order in range(ORDER):
-            history[order] = (history[order] + value) & 0xffff
-            value = history[order]
+        for stage in range(order):
+            history[stage] = (history[stage] + value) & 0xffff
+            value = history[stage]
         raw.extend(value.to_bytes(2, 'little'))
     return bytes(raw)
 
@@ -62,11 +65,14 @@ def outputs(encode):
             pcm = source.readframes(source.getnframes())
         if not pcm or len(pcm) % 2:
             raise ValueError('Invalid PCM length: ' + name)
-        planes = transform(pcm)
+        order = ORDERS.get(name, MAX_ORDER)
+        planes = transform(pcm, order)
         encoded = encode(planes)
-        if restore(zlib.decompress(encoded)) != pcm:
+        if restore(zlib.decompress(encoded), order) != pcm:
             raise ValueError('Non-exact cue pack: ' + name)
-        rows.append(dict(name=name, wavBytes=len(wav), pcmBytes=len(pcm),
+        if len(encoded) > 65535:
+            raise ValueError("Packed cue exceeds its 16-bit length")
+        rows.append(dict(name=name, deltaOrder=order, wavBytes=len(wav), pcmBytes=len(pcm),
                          packedBytes=len(encoded), packedOffset=len(packed), pcmOffset=pcm_offset,
                          planesAdler32=zlib.adler32(planes), pcmFnv32=fnv32(pcm),
                          wavSha256=hashlib.sha256(wav).hexdigest(),
@@ -79,18 +85,18 @@ def outputs(encode):
               f'#define PET_CUE_PACKED_BYTES {len(packed)}U\n'
               f'#define PET_CUE_PCM_BYTES {pcm_offset}U\n'
               f'#define PET_CUE_TEMP_BYTES {max(row["pcmBytes"] for row in rows)}U\n'
-              f'#define PET_CUE_DELTA_ORDER {ORDER}U\n')
+              f'#define PET_CUE_MAX_DELTA_ORDER {MAX_ORDER}U\n')
     inc = '/* Generated: immutable zlib bytes, unchanged factory PCM. Included ONCE. */\n'
     inc += 'static const uint8_t packed_bytes[PET_CUE_PACKED_BYTES] = {\n'
     inc += ''.join('  ' + ','.join(f'0x{value:02x}' for value in packed[i:i+16]) + ',\n'
                    for i in range(0, len(packed), 16)) + '};\n'
     inc += 'static const cue_descriptor_t descriptors[PET_CUE_PACKED_COUNT] = {\n'
     for row in rows:
-        inc += ('  {%dU,%dU,%dU,%dU,UINT32_C(0x%08x),UINT32_C(0x%08x)}, /* %s */\n'
-                % (row['packedOffset'], row['packedBytes'], row['pcmOffset'], row['pcmBytes'],
+        inc += ('  {%dU,%dU,%dU,%dU,%dU,UINT32_C(0x%08x),UINT32_C(0x%08x)}, /* %s */\n'
+                % (row['packedOffset'], row['packedBytes'], row['deltaOrder'], row['pcmOffset'], row['pcmBytes'],
                    row['planesAdler32'], row['pcmFnv32'], row['name']))
     inc += '};\n'
-    metadata = dict(format='delta16-mod65536-order6-zigzag-low-high-zlib-v1',
+    metadata = dict(format='delta16-mod65536-per-cue-zigzag-low-high-zlib-v2',
                     rawWavBytes=sum(row['wavBytes'] for row in rows),
                     pcmBytes=pcm_offset, packedBytes=len(packed),
                     descriptorBytes32bit=24 * len(rows), cues=rows)

@@ -13,7 +13,9 @@
 #endif
 
 typedef struct {
-  uint32_t packed_offset, packed_size, pcm_offset, pcm_size, planes_adler, pcm_fnv;
+  uint32_t packed_offset;
+  uint16_t packed_size, delta_order;
+  uint32_t pcm_offset, pcm_size, planes_adler, pcm_fnv;
 } cue_descriptor_t;
 _Static_assert(sizeof(cue_descriptor_t) == 24, "fixed cue descriptor ABI");
 #include "pet_p4_cue_packed_data.inc"
@@ -24,17 +26,17 @@ static EXT_RAM_BSS_ATTR tinfl_decompressor cue_inflater;
 enum { CUE_EMPTY, CUE_INITIALIZING, CUE_READY, CUE_FAILED };
 static atomic_uint cue_state;
 
-static uint32_t restore_pcm(uint8_t *pcm, const uint8_t *planes, size_t bytes) {
-  uint16_t history[PET_CUE_DELTA_ORDER] = {0};
+static inline __attribute__((always_inline)) uint32_t restore_pcm(uint8_t *pcm, const uint8_t *planes, size_t bytes, unsigned delta_order) {
+  uint16_t history[PET_CUE_MAX_DELTA_ORDER] = {0};
   size_t samples = bytes / 2U;
   uint32_t checksum = UINT32_C(2166136261);
   for (size_t i = 0; i < samples; ++i) {
     uint16_t zigzag = (uint16_t)((uint16_t)planes[i]
       | (uint16_t)((uint16_t)planes[samples + i] << 8));
-    /* Unsigned arithmetic makes both zigzag sign restoration and all six
+    /* Unsigned arithmetic makes both zigzag sign restoration and all
      * integrators explicit modulo65536; no negative shifts or signed overflow. */
     uint16_t value = (uint16_t)((zigzag >> 1) ^ (UINT32_C(0) - (zigzag & 1U)));
-    for (unsigned order = 0; order < PET_CUE_DELTA_ORDER; ++order) {
+    for (unsigned order = 0; order < delta_order; ++order) {
       history[order] = (uint16_t)((uint32_t)history[order] + value);
       value = history[order];
     }
@@ -47,7 +49,7 @@ static uint32_t restore_pcm(uint8_t *pcm, const uint8_t *planes, size_t bytes) {
 }
 
 static bool decode_cue(const cue_descriptor_t *d) {
-  if (!d->pcm_size || (d->pcm_size & 1U) || d->pcm_size > sizeof(cue_temp)
+  if (d->delta_order > PET_CUE_MAX_DELTA_ORDER || !d->pcm_size || (d->pcm_size & 1U) || d->pcm_size > sizeof(cue_temp)
       || d->pcm_offset > sizeof(cue_pcm) || d->pcm_size > sizeof(cue_pcm) - d->pcm_offset
       || !d->packed_size || d->packed_offset > sizeof(packed_bytes)
       || d->packed_size > sizeof(packed_bytes) - d->packed_offset) return false;
@@ -60,7 +62,16 @@ static bool decode_cue(const cue_descriptor_t *d) {
       || produced != d->pcm_size || tinfl_get_adler32(&cue_inflater) != d->planes_adler)
     return false;
 
-  return restore_pcm(cue_pcm + d->pcm_offset, cue_temp, d->pcm_size) == d->pcm_fnv;
+  /* Fixed orders allow the compiler to keep the integrators in registers. */
+  uint8_t *pcm = cue_pcm + d->pcm_offset;
+  uint32_t hash;
+  switch (d->delta_order) {
+    case 2: hash = restore_pcm(pcm, cue_temp, d->pcm_size, 2); break;
+    case 4: hash = restore_pcm(pcm, cue_temp, d->pcm_size, 4); break;
+    case 6: hash = restore_pcm(pcm, cue_temp, d->pcm_size, 6); break;
+    default: return false;
+  }
+  return hash == d->pcm_fnv;
 }
 
 bool pet_p4_cue_packed_init(void) {

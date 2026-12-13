@@ -7,7 +7,7 @@ import argparse,hashlib,json,re,struct,zlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 RECORDS=21208
-STRIDE=8
+STRIDE=6
 ORIGINAL_SHA='63e69048a92d090d59cd7466ff6554e98055dba83bd9da69205099a600a9bb49'
 def original(source):
  s=Path(source).read_text()
@@ -26,18 +26,29 @@ def original(source):
  if hashlib.sha256(raw).hexdigest()!=ORIGINAL_SHA:raise ValueError('Original metrics SHA changed')
  return raw
 def columns(raw):
- if len(raw)!=RECORDS*STRIDE:raise ValueError('Canonical metric length mismatch')
- return b''.join(raw[column::STRIDE] for column in range(STRIDE))
+ if len(raw)!=RECORDS*8:raise ValueError('Canonical metric length mismatch')
+ records=bytearray()
+ expected=0
+ for word,width,height,ox,oy in struct.iter_unpack('<IBBbb',raw):
+  if word & 0xfffff != expected:raise ValueError('Non-contiguous bitmap index')
+  records.extend(struct.pack('<HBBbb',word >> 20,width,height,ox,oy))
+  expected+=(width*height+7)//8
+ return b''.join(records[col::STRIDE] for col in range(STRIDE))
 def inverse(data):
  if len(data)!=RECORDS*STRIDE:raise ValueError('Column metric length mismatch')
- out=bytearray(len(data))
- for col in range(STRIDE):out[col::STRIDE]=data[col*RECORDS:(col+1)*RECORDS]
+ records=bytearray(len(data))
+ for col in range(STRIDE):records[col::STRIDE]=data[col*RECORDS:(col+1)*RECORDS]
+ out=bytearray()
+ offset=0
+ for advance,width,height,ox,oy in struct.iter_unpack('<HBBbb',records):
+  out.extend(struct.pack('<IBBbb',offset|(advance<<20),width,height,ox,oy))
+  offset+=(width*height+7)//8
  return bytes(out)
 def header(raw,data,packed):
- return ('/* Original licensed MiSans metrics, byte-column v1; no subset/regeneration. */\n'
-  '/* Payload is exactly eight ordered columns; no implicit format autodetection. */\n'
+ return ('/* Original licensed MiSans metrics, byte-column v2; no subset/regeneration. */\n'
+  '/* Payload is six ordered columns with cumulative bitmap offsets; no implicit format autodetection. */\n'
   '#pragma once\n#include <stdint.h>\n'
-  '#define PET_FONT_METRIC_COLUMNS_FORMAT 1U\n'
+  '#define PET_FONT_METRIC_COLUMNS_FORMAT 2U\n'
   f'#define PET_FONT_METRIC_COLUMNS_RECORDS {RECORDS}U\n'
   f'#define PET_FONT_METRIC_COLUMNS_STRIDE {STRIDE}U\n'
   f'#define PET_FONT_METRIC_COLUMNS_BYTES {len(data)}U\n'

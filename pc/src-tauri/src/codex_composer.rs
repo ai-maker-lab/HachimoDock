@@ -5177,11 +5177,6 @@ impl CodexComposerBridge {
         })
     }
 
-    /// Called after a DSH draft was submitted: the composer is empty again.
-    pub fn clear_dsh_draft_cache() {
-        macos::clear_last_dsh_written();
-    }
-
     /// Bring the target agent forward before device dictation writes into it.
     pub fn wake_for_device_voice(agent_id: &str, current: impl Fn() -> bool) -> bool {
         let agent = match agent_id.trim() {

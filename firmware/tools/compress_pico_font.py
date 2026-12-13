@@ -1,4 +1,4 @@
-"""Encode the canonical A1 glyphs for Pico's original OTA partition.
+"""Encode the canonical A1 glyphs for WiFi6 and Pico boot.
 
 Optional regeneration tool (NumPy). The firmware decoder is compiled and run
 against the original glyph bytes in the host suite, independently of this encoder.
@@ -81,66 +81,172 @@ def glyph_records():
     return records
 
 
-def references(records):
-    """Choose each half's closest earlier glyph, preferring short distances."""
+def base_contexts(width, glyph, border):
+    """Pixel history and border bits are independent of the reference."""
+    context = border.copy()
+    above = two_above = 0
+    for start in range(0, len(glyph), width):
+        row = 0
+        for x in range(width):
+            neighbours = ((row & 7) | (((above >> (width - x)) & 63) << 3)
+                          | (((two_above >> (width + 1 - x)) & 7) << 9))
+            context[start + x] |= neighbours << 5
+            row = (row << 1) | int(glyph[start + x])
+        two_above, above = above, row << 3
+    return context
+
+
+def prediction_contexts(width, pixels, prediction):
+    """Build the three bits determined by the prediction and its errors."""
+    errors = pixels ^ prediction
+    fragment = prediction << 4
+    fragment[..., 1:] |= errors[..., :-1] << 1
+    fragment[..., width:] |= errors[..., :-width]
+    return fragment
+
+
+def candidate_distances(half, index, popcount):
+    """Shorter references can cost less even with more prediction errors."""
     import numpy as np
-    groups = {}
-    for idx, (width, height, _) in enumerate(records):
-        if width * height:
-            groups.setdefault((width, height), []).append(idx)
-    output = [[None, None] for _ in records]
-    popcount = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-    for (width, height), ids in groups.items():
-        data = np.array([list(records[i][2]) for i in ids], dtype=np.uint8)
-        for half in range(2):
-            xs = np.tile(np.arange(width), height)
-            mask = np.packbits((xs >= width // 2) == bool(half))
-            part = data & mask
-            for j in range(1, len(ids)):
-                # Search newest first so equal costs are reproducible.
-                distances = popcount[part[j - 1::-1] ^ part[j]].sum(axis=1, dtype=np.int32)
-                distances += 5
-                distances[127:] += 5
-                best = int(distances.argmin())
-                if distances[best] < popcount[part[j]].sum():
-                    output[ids[j]][half] = ids[j - 1 - best]
-    return output
+
+    # Search nearest first and resolve all ties in that order. Zero always
+    # offers an empty predictor, including at the start of each size group.
+    distances = [0]
+    if index:
+        diff = half[index] ^ half[index - 1::-1]
+        hamming = popcount[diff].sum(axis=1, dtype=np.uint16)
+        first = 0
+        for end in (7, 31, 127, 511, 2047, 32767):
+            order = np.argsort(hamming[first:end], kind='stable')[:48]
+            distances.extend(order + first + 1)
+            if end >= index:
+                break
+            first = end
+    return np.asarray(distances)
 
 
-def encode(records, refs):
+class ReferenceSearch:
+    """Estimate coding costs with the range model at the current glyph boundary."""
+
+    def __init__(self, encoder, count):
+        import numpy as np
+
+        # Live views follow each model update. Round costs to 1/256-bit units
+        # once so all candidate comparisons use integral scores.
+        self.total = np.frombuffer(encoder.total, dtype=np.uint8)
+        self.zeros = np.frombuffer(encoder.zeros, dtype=np.uint8)
+        counts = np.arange(1, 257, dtype=np.float64)
+        self.cost = np.rint(256 * np.log2(counts[:, None] / counts)).astype(np.int16)
+        byte_values = np.arange(256, dtype=np.uint8)[:, None]
+        self.popcount = np.unpackbits(byte_values, axis=1).sum(axis=1, dtype=np.uint8)
+        # These prefixes mirror RangeEncoder.distance for each possible distance.
+        distances = np.arange(count, dtype=np.int32)[:, None]
+        shifts = np.arange(14, -1, -1, dtype=np.int32)
+        self.distance_bits = (distances >> shifts) & 1
+        prefix = ((distances | (1 << 15)) >> (shifts + 1)) & 255
+        self.distance_context = PIXEL_CONTEXTS + 512 * shifts + prefix
+
+    def price(self, context, bit):
+        import numpy as np
+
+        n, z = self.total[context], self.zeros[context]
+        return self.cost[n - 1, np.where(bit, n - z, z) - 1]
+
+    def best_pair(self, width, index, glyph, context, second, seam, masked):
+        import numpy as np
+
+        # Score each side independently first. A seam pixel depends on both
+        # references through the preceding pixel or the previous scanline.
+        choices = []
+        for side, half in enumerate(masked):
+            if width == 1 and side == 0:
+                distances = np.array([0])
+                score = np.array([0])
+            else:
+                distances = candidate_distances(half, index, self.popcount)
+                prefix = self.distance_context[distances] + side * 256
+                score = self.price(prefix, self.distance_bits[distances]).sum(axis=1)
+            prediction = np.unpackbits(half[index - distances], axis=1, count=len(glyph))
+            prediction[0] = 0
+            fragment = prediction_contexts(width, glyph & (second == side), prediction)
+            inside = (second == side) & ~seam
+            score += self.price(context[inside] | fragment[:, inside], glyph[inside]).sum(axis=1)
+            keep = np.argsort(score, kind='stable')[:72]
+            choices.append((distances[keep], score[keep], fragment[keep][:, seam]))
+
+        left, left_cost, left_edge = choices[0]
+        right, right_cost, right_edge = choices[1]
+        # Only bits 4, 1 and 0 depend on the references. Cache the possible
+        # seam costs once per pixel, then evaluate up to 72 x 72 pairs.
+        variants = np.arange(20, dtype=np.int32)
+        lookup = self.price(context[seam, None] | variants, glyph[seam, None])
+        edge = left_edge[:, None, :] | right_edge
+        score = left_cost[:, None] + right_cost
+        score += lookup[np.arange(lookup.shape[0]), edge].sum(axis=2)
+        i, j = np.unravel_index(score.argmin(), score.shape)
+        return int(score[i, j]), int(left[i]), int(right[j])
+
+
+def encode(records):
+    from itertools import groupby
+    import numpy as np
+
     encoder = RangeEncoder()
-    for idx, ((width, height, raw), previous) in enumerate(zip(records, refs)):
-        if not raw:
+    search = ReferenceSearch(encoder, len(records))
+    for (width, height), group in groupby(records, key=lambda glyph: glyph[:2]):
+        if not width or not height:
             continue
-        predictors = []
-        for half, ref in enumerate(previous):
-            if half or width > 1:
-                encoder.distance(half, 0 if ref is None else idx - ref)
-            predictors.append(records[ref][2] if ref is not None else bytes(len(raw)))
-        above = two_above = last_error = 0
-        errors = [0] * width
-        for y in range(height):
-            row = 0
-            for x in range(width):
-                bit = y * width + x
-                shift = 7 - bit % 8
-                predicted = (predictors[x >= width // 2][bit // 8] >> shift) & 1
-                pixel = (raw[bit // 8] >> shift) & 1
-                context = ((row & 7) | (((above >> (width - x)) & 63) << 3) |
-                           (((two_above >> (width + 1 - x)) & 7) << 9))
-                context = ((context << 5) | (predicted << 4) |
-                           ((x == 0 or x + 1 == width) << 3) |
-                           ((y == 0 or y + 1 == height) << 2) |
-                           (last_error << 1) | errors[x])
-                encoder.emit(context, pixel)
-                row = (row << 1) | pixel
-                errors[x] = last_error = pixel ^ predicted
-            two_above, above = above, row << 3
+        data = np.array([list(raw) for _, _, raw in group], dtype=np.uint8)
+        pixels = np.unpackbits(data, axis=1, count=width * height)
+        y, x = np.divmod(np.arange(width * height), width)
+        border = ((x == 0) | (x == width - 1)) * 8 + ((y == 0) | (y == height - 1)) * 4
+        border = border.astype(np.int32)
+        splits = [x >= width // 2]
+        if width > 1 and height > 1:
+            splits.append(y >= height // 2)
+        parts = []
+        for second in splits:
+            seam = np.zeros_like(second)
+            seam[1:] = second[1:] != second[:-1]
+            seam[width:] |= second[width:] != second[:-width]
+            masked = [data & np.packbits(second == side) for side in range(2)]
+            parts.append((second, seam, masked))
+
+        for index, glyph in enumerate(pixels):
+            context = base_contexts(width, glyph, border)
+            choices = []
+            for horizontal, part in enumerate(parts):
+                score, left, right = search.best_pair(width, index, glyph, context, *part)
+                if len(parts) == 2:
+                    score += int(search.price(PIXEL_CONTEXTS, horizontal))
+                choices.append((score, horizontal, left, right))
+            _, horizontal, left, right = min(choices)
+            if len(parts) == 2:
+                encoder.emit(PIXEL_CONTEXTS, horizontal)
+            if width > 1:
+                encoder.distance(0, left)
+            encoder.distance(1, right)
+            prediction = np.where(splits[horizontal], pixels[index - right] if right else 0,
+                                  pixels[index - left] if left else 0)
+            context |= prediction_contexts(width, glyph, prediction)
+            for c, bit in zip(context.tolist(), glyph.tolist()):
+                encoder.emit(c, bit)
     return encoder.finish()
 
 
 if __name__ == '__main__':
-    glyphs = glyph_records()
-    packed = encode(glyphs, references(glyphs))
-    (ROOT / 'assets/fonts/pet_cn_16_predictive.bin').write_bytes(packed)
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='Verify regeneration without writing.')
+    args = parser.parse_args()
+    # Stable dimension groups shorten reference distances without storing a permutation.
+    glyphs = sorted(glyph_records(), key=lambda glyph: glyph[:2])
+    packed = encode(glyphs)
+    asset = ROOT / 'assets/fonts/pet_cn_16_predictive.bin'
+    if args.check:
+        if asset.read_bytes() != packed:
+            raise SystemExit('Stale predictive font asset. Run tools/compress_pico_font.py.')
+    else:
+        asset.write_bytes(packed)
     print(f'Encoded {len(glyphs)} glyph records in {len(packed)} bytes.')

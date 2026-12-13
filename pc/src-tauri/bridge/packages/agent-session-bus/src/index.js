@@ -14,6 +14,7 @@ const { DshAdapter } = require("./adapters/dsh");
 const { CursorAgentAdapter } = require("./adapters/cursor-agent");
 const { DesktopComposerAdapter } = require("./adapters/desktop-composer");
 const { KiroAdapter } = require("./adapters/kiro");
+const { MicoAdapter } = require("./adapters/mico");
 const { OpenCodeAdapter } = require("./adapters/opencode");
 const { HermesAdapter } = require("./adapters/hermes");
 const { defaultLog } = require("./log");
@@ -31,6 +32,7 @@ function createDefaultAdapters({ log, scopeLog } = {}) {
     new DshAdapter({ log: loggerFor("dsh") }),
     new CursorAgentAdapter({ log: loggerFor("cursor-agent") }),
     new KiroAdapter({ log: loggerFor("kiro") }),
+    new MicoAdapter({ log: loggerFor("mico") }),
     new OpenCodeAdapter({ log: loggerFor("opencode") }),
     new HermesAdapter({ log: loggerFor("hermes") }),
     ...["trae", "qoder", "doubao-work", "qianwen-work", "antigravity"].map(
@@ -90,6 +92,7 @@ module.exports = {
   CursorAgentAdapter,
   DesktopComposerAdapter,
   KiroAdapter,
+  MicoAdapter,
   OpenCodeAdapter,
   HermesAdapter,
   createDefaultAdapters,

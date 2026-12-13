@@ -799,13 +799,16 @@ static void stream_drain_step_locked(uint8_t *pcm, size_t capacity) {
   size_t write_bytes = atomic_load(&g_music) ? 1920 : PET_P4_AUDIO_STREAM_WRITE_BYTES;
   if (want > write_bytes) want = write_bytes;
   size_t tail = atomic_load_explicit(&g_stream_tail, memory_order_acquire);
-  for (size_t i = 0; i < want; i += 1) {
-    const size_t slot = (tail + i) % PET_P4_AUDIO_STREAM_RING_BYTES;
-    pcm[i] = g_stream_ring[slot];
+  const size_t until_wrap = PET_P4_AUDIO_STREAM_RING_BYTES - tail;
+  const size_t first = want < until_wrap ? want : until_wrap;
+  memcpy(pcm, g_stream_ring + tail, first);
+  if (first < want) memcpy(pcm + first, g_stream_ring, want - first);
 #if PET_P4_SYSTEM_WIFI
-    if (wifi_playback) g_stream_ring[slot] = 0;
-#endif
+  if (wifi_playback) {
+    memset(g_stream_ring + tail, 0, first);
+    if (first < want) memset(g_stream_ring, 0, want - first);
   }
+#endif
   atomic_store_explicit(&g_stream_tail, (tail + want) % PET_P4_AUDIO_STREAM_RING_BYTES, memory_order_release);
   if (atomic_load(&g_music)) {
     int target = atomic_load(&g_music_pause_requested)?0:(int)atomic_load(&g_music_volume)*256;
@@ -2287,9 +2290,10 @@ static esp_err_t audio_stream_push_locked(const uint8_t *pcm, size_t length) {
   if (length >= PET_P4_AUDIO_STREAM_RING_BYTES - 1 ||
       stream_buffered() >= PET_P4_AUDIO_STREAM_RING_BYTES - 1 - length) return ESP_ERR_NO_MEM;
   size_t head = atomic_load_explicit(&g_stream_head, memory_order_acquire);
-  for (size_t i = 0; i < length; i += 1) {
-    g_stream_ring[(head + i) % PET_P4_AUDIO_STREAM_RING_BYTES] = pcm[i];
-  }
+  const size_t until_wrap = PET_P4_AUDIO_STREAM_RING_BYTES - head;
+  const size_t first = length < until_wrap ? length : until_wrap;
+  memcpy(g_stream_ring + head, pcm, first);
+  if (first < length) memcpy(g_stream_ring, pcm + first, length - first);
   atomic_store_explicit(&g_stream_head, (head + length) % PET_P4_AUDIO_STREAM_RING_BYTES, memory_order_release);
   atomic_fetch_add(&g_stream_received_bytes, length);
   return ESP_OK;
@@ -2339,8 +2343,10 @@ static void audio_stream_flush_locked(void) {
   if (atomic_load(&g_wifi_audio_owner) && g_stream_ring) {
     const size_t tail = atomic_load(&g_stream_tail);
     const size_t buffered = stream_buffered();
-    for (size_t i = 0; i < buffered; ++i)
-      g_stream_ring[(tail + i) % PET_P4_AUDIO_STREAM_RING_BYTES] = 0;
+    const size_t until_wrap = PET_P4_AUDIO_STREAM_RING_BYTES - tail;
+    const size_t first = buffered < until_wrap ? buffered : until_wrap;
+    memset(g_stream_ring + tail, 0, first);
+    if (first < buffered) memset(g_stream_ring, 0, buffered - first);
   }
 #endif
   atomic_store_explicit(&g_stream_ended, true, memory_order_release);

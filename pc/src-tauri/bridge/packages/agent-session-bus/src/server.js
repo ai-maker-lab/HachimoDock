@@ -271,7 +271,10 @@ class AgentSessionBus {
       sendJson(req, res, 404, { ok: false, error: `unknown agentId: ${agentId}` });
       return;
     }
-    const probe = await this.registry.statusOne(agentId);
+    // DSH readiness itself queries /sessions. A single strict read is newer
+    // than the cached probe and distinguishes a real empty list from an outage.
+    const strictDsh = agentId === "deepseek-harness";
+    const probe = strictDsh ? null : await this.registry.statusOne(agentId);
     let sessions = [];
     const safeLimit = Number.isFinite(limit) && limit > 0 ? limit : 20;
     const agentPrefix = `${agentId}:`;
@@ -280,9 +283,9 @@ class AgentSessionBus {
       return id.startsWith(agentPrefix) ? id.slice(agentPrefix.length) : id;
     };
     // Codex Desktop history is available without a CLI for launching turns.
-    if (probe.ready || agentId === "claude-code" || agentId === "codex") {
+    if (strictDsh || probe.ready || agentId === "claude-code" || agentId === "codex") {
       try {
-        sessions = await adapter.listSessions({ limit: safeLimit });
+        sessions = await adapter.listSessions(strictDsh ? { limit: safeLimit, strict: true } : { limit: safeLimit });
       } catch (error) {
         this.log("warn", "listSessions failed", { agentId, error: String(error?.message || error) });
         sendJson(req, res, 503, { ok: false, code: "SESSION_SNAPSHOT_INCOMPLETE" });
@@ -327,7 +330,7 @@ class AgentSessionBus {
           }
           return session;
         });
-        if (agentId === "claude-code" || agentId === "codex" || agentId === "mimocode" || agentId === "workbuddy" || agentId === "devin" || agentId === "cursor-agent" || agentId === "kiro" || agentId === "opencode" || agentId === "trae" || agentId === "qoder" || agentId === "doubao-work" || agentId === "qianwen-work" || agentId === "antigravity" || agentId === "hermes") {
+        if (agentId === "claude-code" || agentId === "codex" || agentId === "mimocode" || agentId === "workbuddy" || agentId === "devin" || agentId === "cursor-agent" || agentId === "kiro" || agentId === "mico" || agentId === "opencode" || agentId === "trae" || agentId === "qoder" || agentId === "doubao-work" || agentId === "qianwen-work" || agentId === "antigravity" || agentId === "hermes") {
           for (const status of Array.isArray(statuses) ? statuses : []) {
             const id = normalizeStatusId(status?.id);
             if (!id || seen.has(id)) continue;
@@ -338,7 +341,7 @@ class AgentSessionBus {
               : "";
             const title = agentId === "codex"
               ? [statusTitle, displayTitle].find((value) => value && value !== "Codex 会话") || ""
-              : statusTitle || displayTitle || (agentId === "devin" ? "Devin 会话" : agentId === "workbuddy" ? "WorkBuddy 会话" : agentId === "mimocode" ? "MiMoCode 会话" : agentId === "cursor-agent" ? "Cursor 会话" : agentId === "kiro" ? "Kiro 会话" : agentId === "opencode" ? "OpenCode 会话" : agentId === "trae" ? "TRAE 会话" : agentId === "qoder" ? "Qoder 会话" : agentId === "doubao-work" ? "豆包工作会话" : agentId === "qianwen-work" ? "千问办公会话" : agentId === "antigravity" ? "Antigravity 会话" : agentId === "hermes" ? "Hermes 会话" : "Claude 会话");
+              : statusTitle || displayTitle || (agentId === "devin" ? "Devin 会话" : agentId === "workbuddy" ? "WorkBuddy 会话" : agentId === "mimocode" ? "MiMoCode 会话" : agentId === "cursor-agent" ? "Cursor 会话" : agentId === "kiro" ? "Kiro 会话" : agentId === "mico" ? "MiCO 任务" : agentId === "opencode" ? "OpenCode 会话" : agentId === "trae" ? "TRAE 会话" : agentId === "qoder" ? "Qoder 会话" : agentId === "doubao-work" ? "豆包工作会话" : agentId === "qianwen-work" ? "千问办公会话" : agentId === "antigravity" ? "Antigravity 会话" : agentId === "hermes" ? "Hermes 会话" : "Claude 会话");
             const resolvedDisplayTitle = agentId === "codex" && displayTitle === "Codex 会话"
               ? title
               : displayTitle || title;
@@ -400,7 +403,7 @@ class AgentSessionBus {
       sessions = sessions.filter((session) => session?.surface === "desktop");
     }
     sessions = sessions.slice(0, safeLimit);
-    const ready = probe.ready || sessions.length > 0;
+    const ready = strictDsh || probe.ready || sessions.length > 0;
     sendJson(req, res, 200, {
       ok: true,
       agentId,
@@ -435,11 +438,23 @@ class AgentSessionBus {
     const streamId = url.searchParams.get("streamId") || "";
     let result = { streamId: "", cursor: 0, reset: false, events: [] };
     if (this.sessionEventProvider) {
-      result = await this.sessionEventProvider(agentId, {
-        cursor,
-        streamId,
-        limit,
-      }) || result;
+      const waitMs = Number(url.searchParams.get("waitMs") || 0);
+      const options = { cursor, streamId, limit };
+      if (hasCursor && Number.isInteger(waitMs) && waitMs > 0) {
+        const ctl = new AbortController();
+        const cancel = () => ctl.abort();
+        res.once("close", cancel);
+        try {
+          result = await this.sessionEventProvider(agentId, {
+            ...options, waitMs: Math.min(waitMs, 2000), signal: ctl.signal,
+          }) || result;
+        } finally {
+          res.off("close", cancel);
+        }
+        if (res.destroyed) return;
+      } else {
+        result = await this.sessionEventProvider(agentId, options) || result;
+      }
     }
 
     const agentPrefix = `${agentId}:`;

@@ -1,15 +1,15 @@
-/* Original licensed MiSans metrics, byte-column v1; no subset/regeneration. */
-/* Payload is exactly eight ordered columns; no implicit format autodetection. */
+/* Original licensed MiSans metrics, byte-column v2; no subset/regeneration. */
+/* Payload is six ordered columns with cumulative bitmap offsets; no implicit format autodetection. */
 #pragma once
 #include <stdint.h>
-#define PET_FONT_METRIC_COLUMNS_FORMAT 1U
+#define PET_FONT_METRIC_COLUMNS_FORMAT 2U
 #define PET_FONT_METRIC_COLUMNS_RECORDS 21208U
-#define PET_FONT_METRIC_COLUMNS_STRIDE 8U
-#define PET_FONT_METRIC_COLUMNS_BYTES 169664U
-#define PET_FONT_METRIC_COLUMNS_PACKED_BYTES 23493U
-#define PET_FONT_METRIC_COLUMNS_PACKED_CRC UINT32_C(0x8843d059)
-#define PET_FONT_METRIC_COLUMNS_CRC UINT32_C(0x9b51ce9e)
-#define PET_FONT_METRIC_COLUMNS_ADLER UINT32_C(0x966ac6be)
+#define PET_FONT_METRIC_COLUMNS_STRIDE 6U
+#define PET_FONT_METRIC_COLUMNS_BYTES 127248U
+#define PET_FONT_METRIC_COLUMNS_PACKED_BYTES 11045U
+#define PET_FONT_METRIC_COLUMNS_PACKED_CRC UINT32_C(0xe8f891af)
+#define PET_FONT_METRIC_COLUMNS_CRC UINT32_C(0x524ae27b)
+#define PET_FONT_METRIC_COLUMNS_ADLER UINT32_C(0xbab68bc3)
 #define PET_FONT_METRIC_COLUMNS_ORIGINAL_CRC UINT32_C(0xa34d0430)
 #define PET_FONT_METRIC_COLUMNS_ORIGINAL_ADLER UINT32_C(0x56d1c6be)
 #define PET_FONT_METRIC_COLUMNS_ORIGINAL_SHA256 "63e69048a92d090d59cd7466ff6554e98055dba83bd9da69205099a600a9bb49"

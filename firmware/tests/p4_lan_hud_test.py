@@ -19,11 +19,17 @@ def test_production_hud_frames_nonblocking_state_lane_and_retirement(tmp_path):
 enum { LAN_RTC_BEGIN=4, LAN_RTC_END=5, LAN_RTC_FLUSH=6, LAN_RTC_TURN_BYTES=4,
        LAN_RTC_BODY_MAX=644, LAN_TAG_SIZE=16 };
 static pet_lan_hud_t rtc_hud;
+static pet_lan_hud_batch_t rtc_hud_batch;
 static pet_p4_runtime_state_t state;
 static int rtc_hud_mux;
 static uint32_t rtc_hud_generation;
 static uint64_t now;
 static unsigned played;
+#if CONFIG_PET_P4_RTC_HUD_TIMING
+#include <stdatomic.h>
+static atomic_uint rtc_hud_max_hold_us, rtc_hud_max_cues;
+static int64_t esp_timer_get_time(void) {static int64_t counter;return counter+=7;}
+#endif
 static unsigned pet_p4_audio_stream_played_bytes(void) { return played; }
 #define portENTER_CRITICAL(p) ((void)(p))
 #define portEXIT_CRITICAL(p) ((void)(p))
@@ -53,33 +59,33 @@ int main(void) {
   assert(!pet_p4_conversation_active(&state));
   payload(2,"rtc-a","");assert(rtc_hud_offer(frame));
   assert(!pet_p4_conversation_active(&state));
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);
   pet_p4_view_model_t view;pet_p4_build_view_model(&state,&view);
   assert(view.realtime_conversation&&!strcmp(view.body,"想一想"));
   assert(state.conversation_history_count==1&&!strcmp(state.conversation_history[0].text,"用户的问题"));
   payload(3,"rtc-a","");assert(rtc_hud_offer(frame));
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);
   pet_p4_build_view_model(&state,&view);assert(!strcmp(view.body,"准备回答"));
   payload(5,"rtc-a","连接失败");assert(rtc_hud_offer(frame));
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);assert(state.conversation_error_until_ms==now+8000);
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);assert(state.conversation_error_until_ms==now+8000);
   payload(0,"other","");assert(!rtc_hud_offer(frame));
   payload(4,"rtc-a","");assert(rtc_hud_offer(frame));
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);assert(!pet_p4_conversation_active(&state));
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);assert(!pet_p4_conversation_active(&state));
   payload(3,"rtc-a","late");assert(!rtc_hud_offer(frame));
   pet_lan_hud_begin(&rtc_hud);payload(0,"rtc-b","");assert(rtc_hud_offer(frame));
   payload(4,"rtc-b","");assert(rtc_hud_offer(frame)); // End before first tick never opens UI.
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);assert(!pet_p4_conversation_active(&state));
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);assert(!pet_p4_conversation_active(&state));
   pet_lan_hud_begin(&rtc_hud);payload(0,"rtc-c","");assert(rtc_hud_offer(frame));
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);
   pet_lan_hud_end(&rtc_hud);pet_lan_hud_begin(&rtc_hud); // New old-peer socket has no HUD.
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);assert(!pet_p4_conversation_active(&state));
-  payload(0,"rtc-d","");assert(rtc_hud_offer(frame));pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);assert(!pet_p4_conversation_active(&state));
+  payload(0,"rtc-d","");assert(rtc_hud_offer(frame));rtc_hud_process(&state,++now,true,rtc_hud_generation);
   assert(pet_p4_conversation_update(&state,"usb-new","preparing","USB","new",false,false,++now));
-  pet_lan_hud_apply(&rtc_hud,&state,++now,true);
+  rtc_hud_process(&state,++now,false,rtc_hud_generation);
   assert(!strcmp(state.conversation_id,"usb-new"));
   payload(3,"rtc-d","late");assert(!rtc_hud_offer(frame));
   pet_lan_hud_end(&rtc_hud);pet_lan_hud_begin(&rtc_hud);
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);assert(!strcmp(state.conversation_id,"usb-new"));
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);assert(!strcmp(state.conversation_id,"usb-new"));
   pet_p4_conversation_clear(&state);
   payload(0,"rtc-e","");memset(frame+132,'x',512);assert(!rtc_hud_offer(frame));
   payload(0,"rtc-e","");frame[2]=1;assert(!rtc_hud_offer(frame));
@@ -88,23 +94,23 @@ int main(void) {
   uint64_t before=now;
   for(unsigned i=0;i<10000;i++) {payload(1,"rtc-e","latest");assert(rtc_hud_offer(frame));}
   assert(now==before); // Stalled main never makes the audio task wait or allocate.
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);assert(!strcmp(state.conversation_state,"listening"));
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);assert(!strcmp(state.conversation_state,"listening"));
   uint64_t updated=state.last_update_ms;
-  assert(rtc_hud_offer(frame));pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  assert(rtc_hud_offer(frame));rtc_hud_process(&state,++now,true,rtc_hud_generation);
   assert(state.last_update_ms==updated); // Duplicate heartbeat does not redraw/history-append.
-  pet_lan_hud_end(&rtc_hud);pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  pet_lan_hud_end(&rtc_hud);rtc_hud_process(&state,++now,true,rtc_hud_generation);
   assert(!pet_p4_conversation_active(&state));
   pet_lan_hud_begin(&rtc_hud);payload(0,"A","");assert(rtc_hud_offer(frame));
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);
   pet_lan_hud_end(&rtc_hud);pet_lan_hud_begin(&rtc_hud);
   payload(0,"B","");assert(rtc_hud_offer(frame));payload(4,"B","");assert(rtc_hud_offer(frame));
-  pet_lan_hud_close(&rtc_hud);pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  pet_lan_hud_close(&rtc_hud);rtc_hud_process(&state,++now,true,rtc_hud_generation);
   assert(!pet_p4_conversation_active(&state)); // A -> close -> B ended before main tick.
   pet_lan_hud_begin(&rtc_hud);payload(0,"error-owner","");assert(rtc_hud_offer(frame));
   payload(5,"error-owner","设备连接失败");assert(rtc_hud_offer(frame));
-  pet_lan_hud_close(&rtc_hud);pet_lan_hud_apply(&rtc_hud,&state,++now,false);
+  pet_lan_hud_close(&rtc_hud);rtc_hud_process(&state,++now,true,rtc_hud_generation);
   assert(!strcmp(state.conversation_state,"error")&&state.conversation_error_until_ms==now+8000);
-  pet_lan_hud_apply(&rtc_hud,&state,++now,false);assert(!strcmp(state.conversation_state,"error"));
+  rtc_hud_process(&state,++now,true,rtc_hud_generation);assert(!strcmp(state.conversation_state,"error"));
   assert(pet_p4_conversation_update(&state,"usb-successor","preparing","USB","",false,false,++now));
   rtc_hud_generation=4;rtc_hud_process(&state,++now,false,4);
   assert(!strcmp(state.conversation_id,"usb-successor"));
@@ -134,20 +140,32 @@ int main(void) {
   played=1280;rtc_hud_process(&state,++now,true,5);assert(!strcmp(state.conversation_text,"second"));
   for(unsigned i=0;i<PET_P4_CONVERSATION_CUES_MAX;i++) assert(pet_lan_hud_cue(&rtc_hud,1,2000,two));
   assert(!pet_lan_hud_cue(&rtc_hud,1,2000,two));
+  played=2000;rtc_hud_process(&state,++now,true,5);
+  assert(rtc_hud.cue_count==PET_P4_CONVERSATION_CUES_MAX);
+  played++;rtc_hud_process(&state,++now,true,5);
+  assert(!rtc_hud.cue_count && state.conversation_history_count==PET_P4_CONVERSATION_HISTORY_MAX);
+  for (unsigned i=0;i<state.conversation_history_count;i++)
+    assert(!strcmp(pet_p4_conversation_history_at(&state,i)->text,"second"));
   pet_lan_hud_turn(&rtc_hud,0);pet_lan_hud_turn(&rtc_hud,2);
   assert(!pet_lan_hud_cue(&rtc_hud,1,0,one));
-  played=3000;rtc_hud_process(&state,++now,true,5);assert(state.conversation_history_count==2);
+  played=3000;rtc_hud_process(&state,++now,true,5);
+  assert(state.conversation_history_count==PET_P4_CONVERSATION_HISTORY_MAX);
+#if CONFIG_PET_P4_RTC_HUD_TIMING
+  assert(atomic_load(&rtc_hud_max_hold_us)==7);
+  assert(atomic_load(&rtc_hud_max_cues)==PET_P4_CONVERSATION_CUES_MAX);
+#endif
   puts("HUD production frame/state lifecycle passed");
 }
 '''
     c = tmp_path / "hud.c"
     c.write_text(harness)
     binary = tmp_path / "hud"
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", "-g", "-I", str(ROOT / "main"),
-                    str(c), str(ROOT / "main/pet_p4_conversation.c"),
-                    str(ROOT / "main/pet_p4_view.c"), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True, timeout=20)
+    for timing in (0, 1):
+        subprocess.run(["cc", "-std=c11", f"-DCONFIG_PET_P4_RTC_HUD_TIMING={timing}", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-g", "-I", str(ROOT / "main"),
+                        str(c), str(ROOT / "main/pet_p4_conversation.c"),
+                        str(ROOT / "main/pet_p4_view.c"), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=20)
 
 
 def test_actual_pc_rtc_pump_preparation_terminal_order_and_old_peer(tmp_path):
@@ -337,6 +355,7 @@ typedef unsigned pet_p4_audio_wifi_session_t;
 static atomic_bool usb_client_active,rtc_wire_busy,rtc_wire_last_suspended_power_save;
 static atomic_uint rtc_wire_last_exit;
 static pet_lan_hud_t rtc_hud;
+static pet_lan_hud_batch_t rtc_hud_batch;
 static int rtc_hud_mux;
 static uint32_t rtc_hud_generation;
 static struct {int fd;uint32_t generation,ptt;uint8_t handshake_key[16],media_key[16];
@@ -420,7 +439,8 @@ int main(void){
   assert(starts==(mode>0)&&stops==starts&&closed==1&&deleted==1&&!offers);
   assert(selects==(mode==2));assert(!atomic_load(&rtc_wire_busy));assert(!rtc_hud.live);
   assert(pet_p4_conversation_update(&state,"usb-new","preparing","USB","",false,false,1));
-  pet_lan_hud_apply(&rtc_hud,&state,2,true);assert(!strcmp(state.conversation_id,"usb-new"));
+  pet_lan_hud_take(&rtc_hud,&rtc_hud_batch,&state,0,true);
+  pet_lan_hud_apply(&rtc_hud_batch,&state,2);assert(!strcmp(state.conversation_id,"usb-new"));
   uint8_t late[644]={0};memcpy(late+4,"old-lan",8);assert(!pet_lan_hud_offer(&rtc_hud,late));
   pet_p4_conversation_clear(&state);
  }

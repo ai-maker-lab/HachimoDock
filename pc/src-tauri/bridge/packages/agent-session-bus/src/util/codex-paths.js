@@ -204,10 +204,11 @@ function codexModelsCachePath({ env = process.env } = {}) {
  * @param {string} [opts.cwd]   if provided, restrict to sessions whose
  *                              recorded cwd matches (path-resolved equality)
  * @param {number} [opts.limit] cap the result; default 100
+ * @param {boolean} [opts.freshStats] recheck file metadata before selecting a submission target
  * @param {NodeJS.ProcessEnv} [opts.env]
  * @returns {Array<{id: string, lastModified: number, createdAt: number, clientUpdatedAt?: number, cwd?: string, name?: string, summary?: string, model?: string, modelSupport?: "supported"|"unsupported"|"unknown", modelSupported?: boolean}>}
  */
-function listCodexSessions({ cwd, limit = 100, env = process.env } = {}) {
+function listCodexSessions({ cwd, limit = 100, env = process.env, freshStats = false } = {}) {
   const safeLimit = Number.isFinite(Number(limit))
     ? Math.max(0, Math.floor(Number(limit)))
     : 100;
@@ -233,7 +234,7 @@ function listCodexSessions({ cwd, limit = 100, env = process.env } = {}) {
       createdAt: parseRolloutTimestamp(basename), stat: undefined };
   });
   const directoryStats = new Map();
-  const useWatchCache = files.length >= 128 && index.size > 0;
+  const useWatchCache = !freshStats && files.length >= 128 && index.size > 0;
   const scanTime = Date.now();
   function loadStat(candidate) {
     if (candidate.stat === undefined) {

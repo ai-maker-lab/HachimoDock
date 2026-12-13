@@ -38,16 +38,34 @@ static bool rtc_wire_trusted(uint32_t pair_generation) {
 
 static atomic_bool rtc_wire_busy;
 static EXT_RAM_BSS_ATTR pet_lan_hud_t rtc_hud;
+static EXT_RAM_BSS_ATTR pet_lan_hud_batch_t rtc_hud_batch;
 static portMUX_TYPE rtc_hud_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t rtc_hud_generation;
+#if CONFIG_PET_P4_RTC_HUD_TIMING
+static atomic_uint rtc_hud_max_hold_us, rtc_hud_max_cues;
+#endif
 
 /* Called by LAN process while the main state lock is held, even without a
  * status snapshot. Never wait for the socket/audio worker in the UI lane. */
 static void rtc_hud_process(pet_p4_runtime_state_t *state, uint64_t now, bool allowed, uint32_t pair_generation) {
   portENTER_CRITICAL(&rtc_hud_mux);
-  pet_lan_hud_apply(&rtc_hud, state, now, !allowed || pair_generation != rtc_hud_generation);
-  if (rtc_hud.cue_count) pet_lan_hud_advance(&rtc_hud, state, pet_p4_audio_stream_played_bytes(), now);
+#if CONFIG_PET_P4_RTC_HUD_TIMING
+  int64_t started = esp_timer_get_time();
+#endif
+  bool revoke = !allowed || pair_generation != rtc_hud_generation;
+  unsigned played = !revoke && rtc_hud.cue_count ? pet_p4_audio_stream_played_bytes() : 0;
+  pet_lan_hud_take(&rtc_hud, &rtc_hud_batch, state, played, revoke);
+#if CONFIG_PET_P4_RTC_HUD_TIMING
+  unsigned hold_us = (unsigned)(esp_timer_get_time() - started);
+#endif
   portEXIT_CRITICAL(&rtc_hud_mux);
+#if CONFIG_PET_P4_RTC_HUD_TIMING
+  /* Only the main task writes these lifetime maxima. Diagnostics read atomically. */
+  if (hold_us > atomic_load(&rtc_hud_max_hold_us)) atomic_store(&rtc_hud_max_hold_us, hold_us);
+  if (rtc_hud_batch.cue_count > atomic_load(&rtc_hud_max_cues))
+    atomic_store(&rtc_hud_max_cues, rtc_hud_batch.cue_count);
+#endif
+  pet_lan_hud_apply(&rtc_hud_batch, state, now);
 }
 
 static bool rtc_hud_offer(const uint8_t *body) {

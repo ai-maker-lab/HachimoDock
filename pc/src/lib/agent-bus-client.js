@@ -46,18 +46,29 @@ export async function fetchAgentSessions(agentId, signal) {
     `${AGENT_BUS_URL}/agent/sessions?agentId=${encodeURIComponent(agentId)}&limit=20`,
     signal,
   );
-  return Array.isArray(body?.sessions) ? body.sessions : [];
+  // Older DSH bridges may still acknowledge an unavailable plugin as an
+  // empty list. Do not let that retire the user's selected session.
+  if (body?.ok === false || !Array.isArray(body?.sessions)
+      || (body.agentId && body.agentId !== agentId)
+      || (agentId === "deepseek-harness" && body.ready === false)) {
+    throw new Error("会话列表暂不可用");
+  }
+  return body.sessions;
 }
 
-export async function fetchAgentSessionEvents(agentId, cursor, streamId, signal, limit = 100) {
+export async function fetchAgentSessionEvents(agentId, cursor, streamId, signal, limit = 100, waitMs = 0) {
   if (!agentId) return { cursor: 0, streamId: "", reset: false, events: [] };
   const params = new URLSearchParams({ agentId, limit: String(limit) });
   if (Number.isFinite(cursor)) params.set("cursor", String(cursor));
   if (streamId) params.set("streamId", streamId);
+  if (Number.isFinite(cursor) && waitMs > 0) params.set("waitMs", String(waitMs));
   const body = await fetchAgentBusJson(
     `${AGENT_BUS_URL}/agent/session-events?${params.toString()}`,
     signal,
   );
+  if (body?.ok === false || !Array.isArray(body?.events) || (body.agentId && body.agentId !== agentId)) {
+    throw new Error("会话事件暂不可用");
+  }
   return {
     cursor: Number.isFinite(Number(body?.cursor)) ? Number(body.cursor) : 0,
     streamId: normalizeText(body?.streamId),

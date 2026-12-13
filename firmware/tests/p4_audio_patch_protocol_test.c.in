@@ -1,4 +1,5 @@
 
+#include "pet_p4_text_copy.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>

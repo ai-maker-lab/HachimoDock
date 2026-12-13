@@ -90,7 +90,7 @@ def test_actual_custom_video_header_proof_and_existing_cache_races(tmp_path):
     protocol = (ROOT / "main/pet_p4_protocol.c").read_text().replace('__attribute__((optimize("Os"))) ', '')
     start = protocol.index("typedef struct {char path[PET_P4_ASSET_PATH_MAX];uint32_t size;} asset_query_video_t;")
     end = protocol.index("static void send_asset_slot_query_ack(", start)
-    helpers = '#include "pet_p4_assets.h"\n#include "cJSON.h"\n#define EXT_RAM_BSS_ATTR\n'
+    helpers = '#include "pet_p4_text_copy.h"\n#include "pet_p4_assets.h"\n#include "cJSON.h"\n#define EXT_RAM_BSS_ATTR\n'
     helpers += function(protocol, "copy_text") + "\n" + protocol[start:end]
     fixture = (TESTS / "p4_raw_asset_cache_test.c").read_text()
     fixture = fixture.replace("/* RAW_PRODUCTION */", raw)

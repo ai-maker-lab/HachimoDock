@@ -113,6 +113,13 @@ pub fn request(
         if hosts.len() > 16 || hosts.iter().any(|h| !host_ok(h)) {
             return Err("网络白名单无效".into());
         }
+        let existing = grants(dir)?;
+        if let Some(known) = input.get("expectedHosts") {
+            let known: HashSet<String> = serde_json::from_value(known.clone()).map_err(|_| "白名单快照无效")?;
+            if known != existing {
+                return Err("网络白名单已变更，请刷新并核对后再保存".into());
+            }
+        }
         crate::component_app::atomic(&dir.join("fetch-hosts.json"), &hosts)?;
         stop(id);
     }
@@ -128,7 +135,7 @@ pub fn request(
     let sources = parse_declaration(&serde_json::to_vec(&wire).map_err(|_| "声明无效")?, runtime)?;
     let signature = fingerprint(d, runtime);
     let generation = input["_deviceEpoch"].as_u64();
-    let hosts = grants(dir).unwrap_or_default();
+    let hosts = grants(dir).inspect_err(|_| stop(id))?;
     let enabled = explicitly_enabled(dir);
     let granted = sources.iter().any(|s| allowed_url(&s.url, &hosts).is_ok());
     let actions: Vec<_> = d.actions.keys().cloned().collect();

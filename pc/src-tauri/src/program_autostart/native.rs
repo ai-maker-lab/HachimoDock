@@ -76,6 +76,7 @@ pub(crate) fn configure(directory:&Path,home:PathBuf,usb:UsbSerialManager)->Prog
             match event {
                 Event::NotesControl=>{},
                 Event::Connected(board,generation,hint)=>{
+                    if !crate::device_bindings::background_allowed(&board) { continue; }
                     if service.device_changed(&board).is_err(){ADMISSION.block();continue;}
                     if admission().is_none(){continue;}
                     // Same-generation native query, never a guessed status field.
@@ -101,7 +102,8 @@ pub(crate) fn connected(usb:&UsbSerialManager) {
 }
 pub(crate) fn connected_status(status:&UsbConnectionStatus,generation:u64) {
     let Some(r)=RUNTIME.get() else{return;};
-    if !status.connected||generation==0||!board_valid(&status.board_device_id){return;}
+    if !status.connected||generation==0||!board_valid(&status.board_device_id)
+        || !crate::device_bindings::background_allowed(&status.board_device_id) { return; }
     let hint=status.capabilities["debugBootId"].as_str().filter(|s|hex(s,16)).unwrap_or("").to_owned();
     let key=(status.board_device_id.clone(),generation,hint.clone());
     let Ok(mut last)=r.last.try_lock() else{ADMISSION.block();return;};
@@ -109,6 +111,16 @@ pub(crate) fn connected_status(status:&UsbConnectionStatus,generation:u64) {
     // Every identity transition is retained in the bounded mailbox. Overflow
     // disables admission rather than discarding a switch-away-and-back event.
     invalidate();*last=Some(key);enqueue(Event::Connected(status.board_device_id.clone(),generation,hint));
+}
+pub(crate) fn unbound(board: &str) {
+    if let Some(runtime) = RUNTIME.get() {
+        if let Ok(mut last) = runtime.last.lock() {
+            if last.as_ref().is_some_and(|(id, _, _)| id == board) {
+                *last = None;
+                invalidate();
+            }
+        }
+    }
 }
 #[allow(dead_code)]
 pub(crate) fn preempt(usb:&UsbSerialManager) {

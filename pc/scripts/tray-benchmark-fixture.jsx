@@ -2,6 +2,7 @@ import React from "react";
 import {createRoot} from "react-dom/client";
 import {DeviceContextProvider} from "../src/shell/DeviceContext.jsx";
 import {ToastProvider} from "../src/shell/ToastStack.jsx";
+export {agentSessionFeedFresh} from "../src/dashboard/useAgentSessionFeed.js";
 import Dashboard from "../src/DeviceDashboard.jsx";
 import SmartHome from "../src/SmartHome.jsx";
 

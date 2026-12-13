@@ -41,10 +41,17 @@ async function measure(scenario, hidden) {
       Object.defineProperties(document,{
         visibilityState:{configurable:true,get:()=>state}, hidden:{configurable:true,get:()=>state==="hidden"},
       });
+      let wakeEvent, events=[], delivered=[], lastFeedRead=Date.now(), maxFeedGap=0;
+      let feedAgent="";
       window.trayBench={
+        event(state) {
+          events.push({cursor:events.length+1,updatedAt:Date.now(),session:{id:"probe",name:"probe",state,statusUpdatedAt:Date.now()}});
+          wakeEvent?.();
+        },
+        delivery(){return {delivered, fresh:agentSessionFeedFresh(feedAgent),agentId:feedAgent};},
         visibility(value) {state=value;document.dispatchEvent(new Event("visibilitychange"));},
-        reset(){counts={};first={};started=Date.now();},
-        snapshot(){return {counts,first,subscriptions:[...subscriptions.values()].map(s=>s.event).sort()};},
+        reset(){counts={};first={};started=lastFeedRead=Date.now();maxFeedGap=0;},
+        snapshot(){return {counts,first,maxFeedGap,subscriptions:[...subscriptions.values()].map(s=>s.event).sort()};},
         breakBridge(){bridgeDown=true;},
         bridgeDown(){return bridgeDown;},
         async usbHint(){
@@ -83,13 +90,28 @@ async function measure(scenario, hidden) {
             case "ensure_bridge_runtime":bridgeDown=false;return {running:true};
             case "local_bridge_request":
               if(bridgeDown) throw Error("fixture Bridge offline");
-              return {ok:true,agents:[],sessions:[],events:[],cursor:0};
+              if(key.endsWith("/agent/session-events")) {
+                const query=new URL(args.route,"http://localhost").searchParams;
+                feedAgent=query.get("agentId");
+                const cursor=Number(query.get("cursor")||0), wait=Number(query.get("waitMs")||0);
+                if(wait && events.length===cursor) {
+                  await new Promise(resolve=>{
+                    const done=()=>{clearTimeout(timer);wakeEvent=null;resolve();};
+                    const timer=setTimeout(done,wait);wakeEvent=done;
+                  });
+                }
+                const page=events.slice(cursor);
+                for(const e of page) delivered.push({state:e.session.state,latencyMs:Date.now()-e.updatedAt});
+                maxFeedGap=Math.max(maxFeedGap,Date.now()-lastFeedRead);lastFeedRead=Date.now();
+                return {ok:true,streamId:"probe",events:page,cursor:events.length};
+              }
+              return {ok:true,agents:[],sessions:events.length?[events.at(-1).session]:[]};
             case "ensure_device_voice_runtime":return {running:false,deferred:true};
             default:return {};
           }
         },
       };
-      const {mount}=await import("/scripts/tray-benchmark-fixture.jsx");
+      const {mount,agentSessionFeedFresh}=await import("/scripts/tray-benchmark-fixture.jsx");
       mount(scenario,board);
     },{scenario});
     await page.waitForFunction(()=>window.trayBench.snapshot().subscriptions.includes("lan-realtime-press"),null,{polling:50,timeout:5000});
@@ -129,10 +151,19 @@ async function measure(scenario, hidden) {
       }));
       assert.ok(bridgeRecovery.restored && bridgeRecovery.firstEnsureVirtualMs<=10_000);
     }
+    await page.evaluate(()=>window.trayBench.event("working"));
+    await page.clock.runFor(750);
+    await page.evaluate(()=>window.trayBench.event("done"));
+    await page.clock.runFor(750);
+    const delivery=await page.evaluate(()=>window.trayBench.delivery());
+    assert.deepEqual(delivery.delivered.map(e=>e.state),["working","done"]);
+    assert.ok(delivery.fresh,JSON.stringify(delivery));
+    for(const e of delivery.delivered) assert.ok(e.latencyMs<=750);
     const counts=steady.counts;
     const sum=names=>names.reduce((n,key)=>n+(counts[key]||0),0);
     return {scenario,visibility:hidden?"hidden":"visible",virtualMs:duration,counts,
       managementCalls:sum(management),heartbeatCalls:sum(heartbeat),totalInvokes:sum(Object.keys(counts)),
+      maxIdleEventContactGapMs:steady.maxFeedGap, eventDelivery:delivery,
       registeredKeyAndTransportListeners:requiredListeners,acceptedInjectedKeyPresses:presses,
       injectedUsbAvailabilityTriggeredRead:true, hiddenBridgeRecoveryProbe:bridgeRecovery,
       restoreFirstInvokeVirtualMs:restore};
@@ -151,14 +182,16 @@ try {
       assert.equal(tray.restoreFirstInvokeVirtualMs.usb_get_status,0);
       for (const key of ["local_bridge_request /agent/session-events","local_bridge_request /agent/sessions"]) {
         assert.ok(shown.counts[key]>0);
-        assert.equal(tray.counts[key],shown.counts[key]);
+        if (key.endsWith("/session-events")) assert.ok(tray.counts[key] < shown.counts[key]/2);
+        else assert.equal(tray.counts[key],shown.counts[key]);
       }
+      assert.ok(tray.maxIdleEventContactGapMs <= 2750);
       const expectedRefresh=scenario==="usb-dashboard" ? management.slice(0,2) : [scenario==="usb-keyboard" ? "usb_bluetooth_keyboard_config" : "smart_home_request status"];
       for (const key of expectedRefresh) assert.equal(tray.restoreFirstInvokeVirtualMs[key],0);
     }
   }
   const sourceSha256={};
-  for(const name of ["DeviceDashboard.jsx","dashboard/useAgentSessionFeed.js","shell/DeviceContext.jsx","SmartHome.jsx","lib/visible-poll.js"]){
+  for(const name of ["DeviceDashboard.jsx","dashboard/useAgentSessionFeed.js","dashboard/agent-session-feed-state.js","shell/DeviceContext.jsx","SmartHome.jsx","lib/visible-poll.js"]){
     sourceSha256[name]=createHash("sha256").update(await readFile(new URL("../src/"+name,import.meta.url))).digest("hex");
   }
   await writeFile(output,JSON.stringify({browser:browser.version(),durationMs:duration,management,heartbeat,sourceSha256,samples},null,2)+"\n");

@@ -79,6 +79,8 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     enabledAgents,
     agentOptions,
     agentScan,
+    pendingFollow,
+    refreshAgents,
     currentDisplay,
     usb,
     wifi,
@@ -203,7 +205,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     if (!appearanceSettled?.seq || consumedSettledRef.current === appearanceSettled.seq) return;
     consumedSettledRef.current = appearanceSettled.seq;
     acknowledgeAppearanceSettled?.(appearanceSettled.seq);
-    if (inlineSwitchPendingRef.current) return;
+    if (inlineSwitchPendingRef.current || appearanceSettled.handledInline) return;
     if (!shouldToastSettledAppearance(appearanceSettled)) return;
     push(describeAppearanceOutcome({
       ...appearanceSettled,
@@ -290,6 +292,13 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
       </figure>
     </section>}
     <Card subtitle={subtitle} actions={actions}>
+    {pendingFollow && <div className="message-banner message-banner--warning" role="alert">
+      切换至 {pendingFollow.agent} 的结果待核对，会话转发已暂停。请连接原设备核对，或重新选择目标。
+      <button type="button" className="btn-secondary btn-sm" disabled={agentScan?.pending}
+        onClick={() => refreshAgents().catch(() => {})}>重新核对</button>
+      {canFollow && activeAgentId && <button type="button" className="btn-secondary btn-sm"
+        onClick={() => changeFollow(rememberAgent, activeAgentId)}>恢复跟随 {currentDisplay.channelLabel}</button>}
+    </div>}
     <div className="channel-matrix" role="region" aria-label="选择跟随的 Agent">
       {syncProgress && (
         <div className="channel-matrix-sync" aria-live="polite">

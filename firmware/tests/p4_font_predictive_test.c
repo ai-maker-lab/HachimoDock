@@ -8,7 +8,7 @@ typedef struct { unsigned bitmap_index, box_w, box_h; } lv_font_fmt_txt_glyph_ds
 
 enum { RECORDS = 21208, BYTES = 554086 };
 static lv_font_fmt_txt_glyph_dsc_t metrics[RECORDS];
-static uint8_t expected[BYTES], output[BYTES];
+static uint8_t expected[BYTES], output[BYTES], id_low[RECORDS], id_high[RECORDS];
 static pet_font_probability_t scratch[PET_FONT_PIXEL_CONTEXTS + PET_FONT_DISTANCE_CONTEXTS];
 
 int main(int argc, char **argv) {
@@ -36,11 +36,16 @@ int main(int argc, char **argv) {
   }
   fclose(source);
   assert(count == RECORDS && offset == BYTES);
-  assert(pet_font_decode_predictive(packed, size, metrics, count, output, BYTES, scratch));
+  /* Boot uses this buffer for the metric columns before decoding glyphs. */
+  memset(output, 0xff, sizeof(output));
+  assert(pet_font_decode_predictive(packed, size, metrics, count, output, BYTES, scratch, id_low, id_high));
   assert(memcmp(expected, output, BYTES) == 0);
-  assert(!pet_font_decode_predictive(packed, size - 1, metrics, count, output, BYTES, scratch));
-  assert(!pet_font_decode_predictive(packed, size, metrics, count, output, BYTES - 1, scratch));
+  assert(!pet_font_decode_predictive(packed, size - 1, metrics, count, output, BYTES, scratch, id_low, id_high));
+  assert(!pet_font_decode_predictive(packed, size, metrics, count, output, BYTES - 1, scratch, id_low, id_high));
+  /* The packed-row accumulator depends on the validated width bound. */
+  lv_font_fmt_txt_glyph_dsc_t oversized = {0, 25, 1};
+  assert(!pet_font_decode_predictive(packed, size, &oversized, 1, output, 4, scratch, id_low, id_high));
   packed[0] = 1;
-  assert(!pet_font_decode_predictive(packed, size, metrics, count, output, BYTES, scratch));
+  assert(!pet_font_decode_predictive(packed, size, metrics, count, output, BYTES, scratch, id_low, id_high));
   free(packed);
 }

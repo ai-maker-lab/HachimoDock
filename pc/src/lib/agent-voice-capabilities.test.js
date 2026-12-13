@@ -1,6 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { deviceVoicePlatformWarning, deviceVoiceTransportReady } from "./agent-voice-capabilities.js";
+import { deviceVoicePlatformWarning, deviceVoiceTransportReady, voiceAgentLabel } from "./agent-voice-capabilities.js";
+
+test("voice controls and transcripts use the selected Agent's display name", () => {
+  assert.equal(voiceAgentLabel("codex"), "ChatGPT（Codex）");
+  assert.equal(voiceAgentLabel("claude-code"), "Claude");
+  assert.equal(voiceAgentLabel("mimocode"), "MiMoCode");
+  assert.equal(voiceAgentLabel(""), "当前工具");
+  assert.equal(voiceAgentLabel("another-agent"), "another-agent");
+});
+
+test("state-only Hermes remains available for follow without a dictation route", () => {
+  for (const platform of ["macos", "windows", "linux"]) {
+    assert.match(deviceVoicePlatformWarning("hermes", platform), /Hermes.*状态.*暂不支持按键语音/);
+    assert.equal(deviceVoiceTransportReady("hermes", platform, true), false);
+  }
+});
 
 test("native Mac Codex draft path does not require the CLI transport", () => {
   assert.equal(deviceVoiceTransportReady("codex", "macos", false), true);
@@ -45,5 +60,12 @@ test("Qoder supports push-to-talk on macOS and Windows when its desktop adapter 
     assert.equal(deviceVoicePlatformWarning("qoder", platform), "");
     assert.equal(deviceVoiceTransportReady("qoder", platform, true), true);
     assert.equal(deviceVoiceTransportReady("qoder", platform, false), false);
+  }
+});
+
+test("MiCO never offers input even when another CLI is ready", () => {
+  for (const host of ["windows", "macos", "linux"]) {
+    assert.match(deviceVoicePlatformWarning("mico", host), /MiCO/);
+    assert.equal(deviceVoiceTransportReady("mico", host, true), false);
   }
 });

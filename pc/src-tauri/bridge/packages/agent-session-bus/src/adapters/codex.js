@@ -158,7 +158,9 @@ class CodexAdapter extends BaseAdapter {
   }
 
   async resolveActive() {
-    const sessions = await this.listSessions({ limit: 100 });
+    // The display can tolerate a delayed file event. Selecting the target for
+    // a real submission must observe a resumed thread even before that event.
+    const sessions = listCodexSessions({ limit: 100, env: this._env, freshStats: true });
     if (sessions.length === 0) return null;
 
     const skipped = [];

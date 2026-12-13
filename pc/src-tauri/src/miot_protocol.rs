@@ -56,12 +56,18 @@ pub async fn token(data: Value) -> Result<Value, String> {
 }
 
 pub async fn post(access_token: &str, path: &str, data: Value) -> Result<Value, String> {
+    post_checked(access_token, path, data, || Ok(())).await
+}
+
+pub(crate) async fn post_checked(
+    access_token: &str, path: &str, data: Value, before_send: impl FnOnce() -> Result<(), String>,
+) -> Result<Value, String> {
     let mut key = [0_u8; 16];
     OsRng.fill_bytes(&mut key);
     let secret = public_rsa::wrap_session_key(PUBLIC_KEY, &key, &mut OsRng)?;
     let encrypted = cbc::Encryptor::<aes::Aes128>::new((&key).into(), (&key).into())
         .encrypt_padded_vec_mut::<Pkcs7>(data.to_string().as_bytes());
-    let response = crate::llm_network::client(Duration::from_secs(25))?
+    let request = crate::llm_network::client(Duration::from_secs(25))?
         .post(format!("{HOST}{path}"))
         .header("Content-Type", "text/plain")
         .header("User-Agent", "mico/docker")
@@ -70,8 +76,9 @@ pub async fn post(access_token: &str, path: &str, data: Value) -> Result<Value, 
         .header("X-Client-AppId", CLIENT_ID)
         .header("X-Client-Secret", STANDARD.encode(secret))
         .header("Authorization", format!("Bearer{access_token}"))
-        .body(STANDARD.encode(encrypted))
-        .send()
+        .body(STANDARD.encode(encrypted));
+    before_send()?;
+    let response = request.send()
         .await
         .map_err(|_| "家居请求未取得结果，请检查设备状态；控制操作不会自动重试")?;
     let bytes = body(response).await?;
