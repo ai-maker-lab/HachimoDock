@@ -2,8 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { agentSessionFeedFresh } from "./useAgentSessionFeed.js";
+import { createDeviceSubscriptions } from "./device-subscriptions.js";
 import {
   deviceSessionTerminalUntilMs,
   deviceSessionTransitionRevision,
@@ -119,6 +118,7 @@ export function useP4SessionSync({
   sessions,
   routingSessions,
   sessionsLoaded,
+  sessionHealth,
   clearedAt,
   onDismissSessions,
   formatSessionOption,
@@ -132,6 +132,7 @@ export function useP4SessionSync({
     0,
   );
   const pendingNoticeRef = useRef(null);
+  const warnedScopeRef = useRef(null);
   const missingSessionNoticeRef = useRef(null);
   if (!missingSessionNoticeRef.current) {
     missingSessionNoticeRef.current = createMissingSessionNoticeGate();
@@ -225,11 +226,12 @@ export function useP4SessionSync({
     pendingNoticeRef.current = null;
   }, [agentId, boardDeviceId]);
 
+  const hasDestination = Boolean(boardDeviceId && (usbConnected ? enabled : lanTarget?.bootId));
   useEffect(() => {
-    if (!agentId) return undefined;
+    if (!agentId || !hasDestination) return undefined;
     const timer = setInterval(requestBindingSync, P4_SESSION_LEASE_REFRESH_MS);
     return () => clearInterval(timer);
-  }, [agentId]);
+  }, [agentId, hasDestination]);
 
   useEffect(() => {
     if (!sessionsLoaded || sessionId === "auto") return undefined;
@@ -259,7 +261,18 @@ export function useP4SessionSync({
   }, [boardDeviceId, lanTarget, wirelessSession, switchCandidates, onSessionChange]);
 
   useEffect(() => {
-    if (!agentId) return;
+    if (!agentId || !hasDestination || !sessionsLoaded) return;
+    if (!sessionHealth.fresh()) {
+      // Leave the selected card in the dashboard. Do not renew stale device
+      // activity, or replay a deferred desktop navigation when data returns.
+      pendingNoticeRef.current = null;
+      if (sessionHealth.confirmed && warnedScopeRef.current !== bindingScope && selectableSessions.length) {
+        warnedScopeRef.current = bindingScope;
+        push?.({ tone: "warning", title: "会话同步已暂停", message: "暂时读不到最新会话，连接恢复后会自动同步。" });
+      }
+      return;
+    }
+    warnedScopeRef.current = null;
     const pendingNotice = pendingNoticeRef.current;
     const matchedNotice = pendingNotice?.sessionId === sessionId ? pendingNotice : null;
     const notice = matchedNotice?.message || "";
@@ -273,10 +286,11 @@ export function useP4SessionSync({
     const requestedSessionId = autoFollow
       ? normalizeText(selectedRoutingSession?.id)
       : sessionId;
-    if (lanTarget && !usbConnected && sessionsLoaded && agentSessionFeedFresh(agentId)) {
+    if (lanTarget && !usbConnected) {
       invoke("lan_agent_sessions", {
         input: {
           agentId, boardDeviceId, bootId: lanTarget.bootId,
+          ...sessionHealth.checkpoint,
           sessionCwd: selectedSessionCwd, sessionTitleUnique: selectedSessionTitleUnique, autoFollow,
           selectionSequence: lanTarget.selectionAgent && lanTarget.selectionAgent !== agentId
             ? null : lanTarget.selectionSequence,
@@ -290,9 +304,11 @@ export function useP4SessionSync({
         },
       }).catch(() => {});
     }
-    if (!enabled || !usbConnected || !boardDeviceId || !sessionsLoaded) return;
+    if (!enabled || !usbConnected) return;
     if (matchedNotice) pendingNoticeRef.current = null;
-    const isCurrent = () => bindingScopeRef.current === bindingScope;
+    const generation = sessionHealth.generation;
+    const isCurrent = () => bindingScopeRef.current === bindingScope
+      && sessionHealth.generation === generation && sessionHealth.fresh();
     const bindingPromise = enqueueP4SessionBinding(bindingQueueRef.current, isCurrent,
       () => invoke("set_p4_session_binding", {
         input: {
@@ -300,6 +316,7 @@ export function useP4SessionSync({
           agentId,
           expectedConnectionId: usbConnectionId,
           expectedBootId: usbBootId,
+          ...sessionHealth.checkpoint,
           sessionId: requestedSessionId,
           autoFollow,
           sessionTitle: selectedSessionTitle,
@@ -349,6 +366,8 @@ export function useP4SessionSync({
       });
   }, [
     lanTarget, activeSessionIdsSignature,
+    hasDestination,
+    sessionHealth,
     bindingScope,
     agentId,
     bindingSyncRevision,
@@ -371,119 +390,99 @@ export function useP4SessionSync({
     usbBootId,
   ]);
 
+  // A progress update changes the candidate array. Keep one pair of
+  // subscriptions per device/Agent connection and read the latest selection.
+  const switchState = useRef(null);
+  useEffect(() => {
+    switchState.current = { sessionId, switchCandidates, sessionsLoaded, formatSessionOption, onDismissSessions, push };
+  });
+
   useEffect(() => {
     if (!enabled || !boardDeviceId || !agentId) return undefined;
-    let disposed = false;
-    let unlistenSessionSwitch = null;
-    let unlistenCurrentVoice = null;
-
-    const setup = async () => {
-      unlistenSessionSwitch = await listen("usb-message", (event) => {
-        const envelope = event?.payload && typeof event.payload === "object"
-          ? event.payload
-          : {};
-        if (envelope.topic !== "input/event") return;
-        const payload = envelope.payload && typeof envelope.payload === "object"
-          ? envelope.payload
-          : {};
-        if (normalizeText(payload.boardDeviceId) !== boardDeviceId) return;
-        if (payload.agentId && payload.agentId !== agentId) return;
-        const action = normalizeText(payload.action);
-        if (action === "session_clear") {
-          pendingNoticeRef.current = null;
-          onDismissSessions?.(Date.now());
-          onSessionChange("auto");
-          push?.({
-            tone: "success",
-            title: "主页会话已清空",
-            message: "新会话或新活动会自动重新显示。",
-          });
-          return;
-        }
-        const direction = action === "session_next"
-          ? 1
-          : action === "session_previous"
-            ? -1
-            : 0;
-        if (!direction) return;
-
-        const boardSelectedSessionId = normalizeText(payload.sessionId);
-        const boardSelectedSession = boardSelectedSessionId
-          ? switchCandidates.find(
-            (session) => normalizeText(session?.id) === boardSelectedSessionId,
-          )
-          : null;
-        const nextSessionId = boardSelectedSession
-          ? boardSelectedSessionId
-          : cycleVoiceSessionId(sessionId, switchCandidates, direction);
-        if (nextSessionId === "auto") {
-          if (!missingSessionNoticeRef.current.allow(JSON.stringify([boardDeviceId, agentId]))) return;
-          push?.({
-            tone: "warning",
-            title: "没有可切换的会话",
-            message: sessionsLoaded
-              ? "当前 Agent 暂无可切换的会话。"
-              : "请等待当前 Agent 的会话列表加载完成。",
-            ttl: 3_000,
-          });
-          return;
-        }
-        missingSessionNoticeRef.current.reset();
-        pendingNoticeRef.current = {
-          sessionId: nextSessionId,
-          message: direction > 0 ? "已切换到下一个会话" : "已切换到上一个会话",
-          title: direction > 0 ? "已切换到下一个会话" : "已切换到上一个会话",
-          sessionLabel: formatSessionOption?.(
-            boardSelectedSession || switchCandidates.find(
-              (session) => normalizeText(session?.id) === nextSessionId,
-            ),
-          ) || "",
-        };
-        onSessionChange(nextSessionId);
-        requestBindingSync();
-      });
-      unlistenCurrentVoice = await listen("voice-transcript", (event) => {
-        const payload = event?.payload && typeof event.payload === "object"
-          ? event.payload
-          : {};
-        if (normalizeText(payload.boardDeviceId) !== boardDeviceId) return;
-        if (normalizeText(payload.agentId) !== agentId) return;
-        if (normalizeText(payload.phase).toLowerCase() !== "submitted") return;
-        if (normalizeText(payload.sessionId).toLowerCase() !== "current") return;
-
-        // The foreground Agent session has just received the confirmed turn.
-        // Release a stale manual device-card lease so the refreshed newest
-        // session becomes the selected bubble instead of jumping back later.
+    const { subscribe: listen, dispose } = createDeviceSubscriptions();
+    void listen("usb-message", (event) => {
+      const { sessionId, switchCandidates, sessionsLoaded, formatSessionOption, onDismissSessions, push } = switchState.current;
+      const envelope = event?.payload && typeof event.payload === "object"
+        ? event.payload
+        : {};
+      if (envelope.topic !== "input/event") return;
+      const payload = envelope.payload && typeof envelope.payload === "object"
+        ? envelope.payload
+        : {};
+      if (normalizeText(payload.boardDeviceId) !== boardDeviceId) return;
+      if (payload.agentId && payload.agentId !== agentId) return;
+      const action = normalizeText(payload.action);
+      if (action === "session_clear") {
         pendingNoticeRef.current = null;
+        onDismissSessions?.(Date.now());
         onSessionChange("auto");
-        requestBindingSync();
-      });
-      if (disposed) {
-        unlistenSessionSwitch?.();
-        unlistenCurrentVoice?.();
+        push?.({
+          tone: "success",
+          title: "主页会话已清空",
+          message: "新会话或新活动会自动重新显示。",
+        });
+        return;
       }
-    };
+      const direction = action === "session_next"
+        ? 1
+        : action === "session_previous"
+          ? -1
+          : 0;
+      if (!direction) return;
 
-    setup().catch((error) => {
-      console.warn("[device] failed to listen for session or voice routing events", error);
+      const boardSelectedSessionId = normalizeText(payload.sessionId);
+      const boardSelectedSession = boardSelectedSessionId
+        ? switchCandidates.find(
+          (session) => normalizeText(session?.id) === boardSelectedSessionId,
+        )
+        : null;
+      const nextSessionId = boardSelectedSession
+        ? boardSelectedSessionId
+        : cycleVoiceSessionId(sessionId, switchCandidates, direction);
+      if (nextSessionId === "auto") {
+        if (!missingSessionNoticeRef.current.allow(JSON.stringify([boardDeviceId, agentId]))) return;
+        push?.({
+          tone: "warning",
+          title: "没有可切换的会话",
+          message: sessionsLoaded
+            ? "当前 Agent 暂无可切换的会话。"
+            : "请等待当前 Agent 的会话列表加载完成。",
+          ttl: 3_000,
+        });
+        return;
+      }
+      missingSessionNoticeRef.current.reset();
+      pendingNoticeRef.current = {
+        sessionId: nextSessionId,
+        message: direction > 0 ? "已切换到下一个会话" : "已切换到上一个会话",
+        title: direction > 0 ? "已切换到下一个会话" : "已切换到上一个会话",
+        sessionLabel: formatSessionOption?.(
+          boardSelectedSession || switchCandidates.find(
+            (session) => normalizeText(session?.id) === nextSessionId,
+          ),
+        ) || "",
+      };
+      onSessionChange(nextSessionId);
+      requestBindingSync();
     });
-    return () => {
-      disposed = true;
-      unlistenSessionSwitch?.();
-      unlistenCurrentVoice?.();
-    };
-  }, [
-    agentId,
-    boardDeviceId,
-    enabled,
-    formatSessionOption,
-    onDismissSessions,
-    onSessionChange,
-    push,
-    sessionId,
-    sessionsLoaded,
-    switchCandidates,
-  ]);
+    void listen("voice-transcript", (event) => {
+      const payload = event?.payload && typeof event.payload === "object"
+        ? event.payload
+        : {};
+      if (normalizeText(payload.boardDeviceId) !== boardDeviceId) return;
+      if (normalizeText(payload.agentId) !== agentId) return;
+      if (normalizeText(payload.phase).toLowerCase() !== "submitted") return;
+      if (normalizeText(payload.sessionId).toLowerCase() !== "current") return;
+
+      // The foreground Agent session has just received the confirmed turn.
+      // Release a stale manual device-card lease so the refreshed newest
+      // session becomes the selected bubble instead of jumping back later.
+      pendingNoticeRef.current = null;
+      onSessionChange("auto");
+      requestBindingSync();
+    });
+    return dispose;
+  }, [agentId, boardDeviceId, enabled, onSessionChange, bindingScope, lanTarget?.bootId]);
 
   return {
     sessionId,

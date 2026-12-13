@@ -1,11 +1,11 @@
 
 
-import { resolveThinkingModelName, runAvatarPipeline } from "./avatar-pipeline/run.js";
 import { CUSTOM_GENERATION_FAMILIES } from "./avatar-pipeline/families.js";
 import { buildImagePayload } from "./avatar-pipeline/image.js";
 import { normalizeGenerationErrorMessage } from "./generation-issue.js";
 export { normalizeGenerationErrorMessage };
 import { replaceFamilyVideo, saveAppearance, prepareSavedAppearance } from "./appearance-store.js";
+import { assertNoActiveAction } from "./appearance-jobs.js";
 import { recordDiagnostic } from "./avatar-pipeline/diagnostics.js";
 import { loadGenerationSession, saveGenerationSession, beginGenerationSession, publicGenerationConfig, resumeGenerationImageEdit, rejectedStartFrames, unknownStartFrames, generationSessionNeedsProtection, summarizeGenerationSession, canAutoResume } from "./avatar-pipeline/session.js";
 import { loadProviderConfig, loadArkImageConfig } from "./avatar-pipeline/provider-config.js";
@@ -117,6 +117,7 @@ export async function resumeGenerationTask(key = "current", { automaticResume = 
     }
     const provider = session.config.provider;
     const saved = loadProviderConfig(provider);
+    if (saved.storageError) throw new Error("请先重新读取生成配置，再继续任务。");
     const imageEdit = resumeGenerationImageEdit(session, loadArkImageConfig());
     if (unknownFrames.length && !confirmUnknownFrames?.(unknownFrames.length)) return;
     restoredInput = { imageFile: session.imageFile, repairFamilies, appearanceName: session.appearanceName,
@@ -141,7 +142,7 @@ export async function dismissGenerationSession() {
   try {
     const session = await loadGenerationSession();
     if (session) { session.dismissed = true; await saveGenerationSession(session); }
-    setState({ status: "idle", resumable: false, progress: null, error: "" });
+    setState({ status: "idle", collapsedStatus: "", resumable: false, progress: null, error: "" });
   } finally {
     sessionTransitionPending = false;
   }
@@ -195,14 +196,20 @@ export function abortGenerationTask() {
  * Clear a terminal (completed / failed) state back to idle. Safe to call from
  * a toast dismiss handler. No-op while a run is still in progress.
  */
+export function showSavedGenerationTask() {
+  if (state.status !== "idle" || !state.collapsedStatus) return;
+  setState({ status: state.collapsedStatus, collapsedStatus: "" });
+}
+
 export function acknowledgeGenerationTask(expectedCompletionEpoch = null) {
   const matchesExpectedRun =
     expectedCompletionEpoch === null || state.completionEpoch === expectedCompletionEpoch;
   if (matchesExpectedRun && ["completed", "failed", "paused"].includes(state.status)) {
     setState({
       status: "idle",
-      progress: null,
-      error: "",
+      collapsedStatus: state.resumable ? state.status : "",
+      progress: state.resumable ? state.progress : null,
+      error: state.resumable ? state.error : "",
       // Keep appearanceId for the toast's "查看" handler that fires right after
       // ack; that handler reads it before the next state mutation clobbers it.
     });
@@ -223,13 +230,15 @@ export function startGenerationTask(input) {
   if (sessionTransitionPending) {
     throw new Error("任务记录正在更新，请稍候再开始新的生成。");
   }
+  if (input.session?.appearanceId) assertNoActiveAction(input.session.appearanceId);
   activeController = new AbortController();
   clearTimeout(resumeTimer);
   setState({
     status: "running",
     recoveryReadError: "",
     appearanceName: input.appearanceName?.trim() || "未命名形象",
-    appearanceId: "",
+    appearanceId: input.session?.appearanceId || "",
+    collapsedStatus: "",
     error: "",
     resumable: false,
     recoveryLabel: "",
@@ -342,6 +351,12 @@ async function runTask(input) {
         : "选中的参考图已无法读取，请重新选择图片。此次生成尚未提交付费请求。");
     }
   }
+
+  // Keep recovery, progress and cancellation available at startup. Only load
+  // the model runner before a run, before the first checkpoint can be changed.
+  const { resolveThinkingModelName, runAvatarPipeline } = converting
+    ? {} : await import("./avatar-pipeline/run.js");
+  activeController.signal.throwIfAborted();
 
   // Incremental persistence mirrors the previous in-wizard behaviour: create
   // the appearance record on the first successful family, then append each

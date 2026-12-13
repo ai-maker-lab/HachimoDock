@@ -61,6 +61,17 @@ export function resolveUsbRuntime(status) {
   return "";
 }
 
+// The last persisted board and the connected board can diverge on hot-plug.
+// An offline binding is removable only while the direct link stays offline.
+export function bindingRemovalScope(binding, direct) {
+  const board = String(binding?.boardDeviceId || "").trim();
+  if (!board) return "";
+  if (!direct?.connected) return JSON.stringify([board, "offline"]);
+  const status = normalizeUsbStatusPayload(direct);
+  if (status.transport !== "usb" || status.boardDeviceId !== board || !status.connectionId) return "";
+  return JSON.stringify([board, status.connectionId, status.bootId]);
+}
+
 export function normalizeUsbStatusPayload(status) {
   const capabilities = status?.capabilities && typeof status.capabilities === "object"
     ? status.capabilities

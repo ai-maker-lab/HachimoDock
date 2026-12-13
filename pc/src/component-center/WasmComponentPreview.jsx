@@ -6,7 +6,7 @@ import {missingDeviceGlyphs} from "./device-text.js";
 import fonts from "virtual:p4-wasm-font";
 import {deviceFaces} from "./wasm-preview/device-faces.mjs";
 import { createWasmFrameRenderer } from "./wasm-preview/frame.mjs";
-import { AUDIO_PROFILE, MAX_WASM_BYTES } from "./wasm-preview/runtime.mjs";
+import { MAX_WASM_BYTES } from "./wasm-preview/runtime.mjs";
 import { loadAudioBank, SAMPLE_RATE } from "./wasm-preview/audio-bank.mjs";
 import { resolveWasmControls } from "./wasm-preview/input.mjs";
 
@@ -109,6 +109,9 @@ export default function WasmComponentPreview({ component, bindings, active, rese
   const [clockUnsynced, setClockUnsynced] = useState(false);
   const { id, versionHash, wasmPreview: preview } = component;
   const running = active && visible;
+  const playback = useRef(null);
+  const [started, setStarted] = useState(running);
+  const [restart, setRestart] = useState(0);
   const controls = resolveWasmControls(bindings, reservedEvents);
 
   useEffect(() => {
@@ -118,20 +121,18 @@ export default function WasmComponentPreview({ component, bindings, active, rese
   }, []);
 
   useEffect(() => {
-    if (!running) return undefined;
+    if (!started) return undefined;
     const abort = new AbortController();
     const events = [];
-    let session, timeout, animation, bank;
-    let stopped = false, busy = false, ready = false;
+    let session, animation, bank;
+    let stopped = false, paused = !running, busy = false, ready = false, touchSent = false;
     let lastFrame = 0;
 
-    const stop = () => {
-      stopped = true;
-      abort.abort();
-      if (session) invoke("close_wasm_preview", { id: session }).catch(() => {});
-      clearTimeout(timeout);
+    const pause = () => {
+      paused = true;
       cancelAnimationFrame(animation);
-      enqueue.current = null;
+      events.length = 0;
+      if (touchSent) events.push([TOUCH_CANCEL, 0, 0]);
       pointer.current = null;
       keys.current.clear();
       for (const voice of voices.current) voice.stop();
@@ -139,10 +140,20 @@ export default function WasmComponentPreview({ component, bindings, active, rese
       playCue(audio.current, null, -1, speech);
       playCue(audio.current, null, -1, music);
     };
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      pause();
+      playback.current = null;
+      enqueue.current = null;
+      abort.abort();
+      if (session) invoke("close_wasm_preview", { id: session }).catch(() => {});
+    };
     const fail = (reason) => {
       stop();
-      setError(String(reason?.message || reason));
-      setPhase("error");
+      const message = String(reason?.message || reason);
+      setError(message);
+      setPhase(message.includes("试玩已结束") ? "expired" : "error");
     };
     const seenTexts = new Set();
     const missing = new Set();
@@ -152,10 +163,14 @@ export default function WasmComponentPreview({ component, bindings, active, rese
     setMissingGlyphs("");
     const send = async (message) => {
       busy = true;
+      for (const [type] of message.events) {
+        if (type === TOUCH_DOWN) touchSent = true;
+        if (type === TOUCH_CANCEL || type === TOUCH_UP) touchSent = false;
+      }
       try {
         const results = await invoke("tick_wasm_preview", { id: session, dt: message.dt,
           events: message.events, epoch: clockUnsynced ? 0 : Date.now(), offset: -new Date().getTimezoneOffset() });
-        if (stopped) return;
+        if (stopped || paused) return;
         let effect, background;
         for (const result of results) {
           if (result.cue !== undefined && result.cue !== -2) effect = result.cue;
@@ -186,7 +201,7 @@ export default function WasmComponentPreview({ component, bindings, active, rese
       finally { busy = false; }
     };
     const tick = (now) => {
-      if (stopped) return;
+      if (stopped || paused) return;
       animation = requestAnimationFrame(tick);
       if (!ready || busy) return;
       if (lastFrame && now - lastFrame < 1000 / 30) return;
@@ -194,8 +209,14 @@ export default function WasmComponentPreview({ component, bindings, active, rese
       lastFrame = now;
       send({ type: "tick", events: events.splice(0, 12), dt });
     };
+    playback.current = { pause, resume() {
+      if (stopped || !paused) return;
+      paused = false;
+      lastFrame = 0;
+      if (ready) animation = requestAnimationFrame(tick);
+    }};
     enqueue.current = (...args) => {
-      if (!ready || stopped) return false;
+      if (!ready || stopped || paused) return false;
       const type = args[0];
       if (type === TOUCH_MOVE && events.at(-1)?.[0] === TOUCH_MOVE) events.pop();
       const reserve = type === TOUCH_MOVE ? 4 : type === TOUCH_UP || type === TOUCH_CANCEL ? 0 : 1;
@@ -229,17 +250,21 @@ export default function WasmComponentPreview({ component, bindings, active, rese
           epoch: clockUnsynced ? 0 : Date.now(), offset: -new Date().getTimezoneOffset() });
         if (stopped) { invoke("close_wasm_preview", { id: session }).catch(() => {}); return; }
         ready = true;
-        animation = requestAnimationFrame(tick);
+        if (!paused) animation = requestAnimationFrame(tick);
       } catch (err) {
         if (!stopped) fail(err);
       }
     };
     start();
     return stop;
-  }, [id, versionHash, preview, running, clockUnsynced]);
+  }, [id, versionHash, preview.sha256, preview.audioSha256, started, restart, clockUnsynced]);
 
   useEffect(() => {
-    if (!running) {
+    if (running) {
+      setStarted(true);
+      playback.current?.resume();
+    } else {
+      playback.current?.pause();
       audio.current?.suspend().catch(() => {});
       setSound(false);
     }
@@ -307,6 +332,9 @@ export default function WasmComponentPreview({ component, bindings, active, rese
       </div>
       {fallbackGlyphs && <details><summary>文字清晰度</summary>这些字符使用 16 像素备用字形：{fallbackGlyphs}</details>}
       {missingGlyphs && <p role="status">设备字库缺少字符：{missingGlyphs}</p>}
+      {running && phase === "expired" && <p role="status">长时间暂停，试玩已结束。
+        <button type="button" className="btn-secondary" onClick={() => setRestart(n => n + 1)}>重新试玩</button>
+      </p>}
       {running && phase === "error" && <p role="alert">试玩失败：{error}</p>}
       {running && phase === "loading" && <p role="status">正在启动组件…</p>}
       <div className="wasm-component-preview__controls" role="group" aria-label="试玩按键">

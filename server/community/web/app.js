@@ -32,6 +32,18 @@ window.addEventListener('message',event=>{
   }
   if(event.origin!==hostOrigin||data.channel!==channel)return;
   if(data.type==='pet-community-target-changed'){refreshFeatureTarget?.();return;}
+  if(data.type==='pet-community-refresh'){
+    if(dirty||location.hash.startsWith('#work=')){refreshFeatureTarget?.();return;}
+    const scroll=window.scrollY,turn=epoch+1;
+    const query=root.querySelector('[aria-label="搜索社区组件"]')?.value;
+    const loading=renderList();
+    // Restore the draft as soon as the new input mounts. A delayed result
+    // must not replace anything typed while the list was loading.
+    const input=root.querySelector('[aria-label="搜索社区组件"]');
+    if(input&&query!==undefined)input.value=query;
+    loading.then(()=>{if(turn===epoch)window.scrollTo(0,scroll);});
+    return;
+  }
   if(data.type==='pet-community-response'){
     const call=pending.get(data.requestId);if(!call)return;pending.delete(data.requestId);clearTimeout(call.timer);
     data.error?call.reject(Error(data.error)):call.resolve(data.result);

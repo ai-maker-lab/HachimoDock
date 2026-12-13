@@ -1,6 +1,7 @@
 import { secretInputProps } from "./lib/secret-input.js";
 
 
+import { rebaseSettingsDraft } from "./lib/avatar-pipeline/provider-draft.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -45,7 +46,7 @@ import {
   selectLlmProvider,
   searchGuideProviders,
   changeLlmEndpoint,
-  emitApiConfigurationUpdated,
+  emitApiConfigurationUpdated, API_CONFIGURATION_UPDATED_EVENT,
   providerCredentialsConfigured,
 } from "./lib/api-configuration.js";
 
@@ -127,6 +128,26 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
   const [videoConfigs, setVideoConfigs] = useState(() => Object.fromEntries(Object.entries(savedVideoConfigs)
     .map(([id, config]) => [id, { ...config, apiKey: "" }])));
   const videoEdits = useRef({});
+  useEffect(() => {
+    if (!active || configReadError) return;
+    const refresh = (event) => {
+      if (event && event.detail?.source !== "avatar") return;
+      const latest = loadVideoConfigs();
+      const changed = Object.keys(latest).filter(id =>
+        JSON.stringify(latest[id]) !== JSON.stringify(savedVideoConfigs[id]));
+      if (!changed.length) return;
+      setVideoConfigs(current => {
+        const next = { ...current };
+        for (const id of changed) next[id] = rebaseSettingsDraft(savedVideoConfigs[id], current[id], latest[id]);
+        return next;
+      });
+      setSavedVideoConfigs(latest);
+      setProviderResults(current => Object.fromEntries(Object.entries(current).filter(([id]) => !changed.includes(id))));
+    };
+    refresh();
+    window.addEventListener(API_CONFIGURATION_UPDATED_EVENT, refresh);
+    return () => window.removeEventListener(API_CONFIGURATION_UPDATED_EVENT, refresh);
+  }, [active, configReadError, savedVideoConfigs]);
   const [savedStages, setSavedStages] = useState({ asr: null, tts: null });
   const [customState, setCustomState] = useState({ dirty: false, busy: false });
   const [presetRevision, setPresetRevision] = useState(0);
@@ -435,7 +456,7 @@ export default function ApiSettings({ onBack, configReadError = "", active = tru
     } finally {
       setProviderPending(current => ({ ...current, [providerId]: false }));
     }
-    const savedConfig = { ...config, needsKlingApiKey: false };
+    const savedConfig = loadProviderConfig(providerId);
     setVideoConfigs(current => {
       const latest = current[providerId];
       if (latest.apiKey !== draft.apiKey || cleanEndpoint(latest.baseUrl) !== cleanEndpoint(draft.baseUrl)) return current;

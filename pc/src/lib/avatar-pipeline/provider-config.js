@@ -2,6 +2,7 @@
 
 import { KLING_BASE_URL, KLING_MODELS, klingModel, klingVideoParameters } from "./kling-models.js";
 import { DEFAULT_THINKING_MODEL } from "./thinking-model.js";
+import { withDesktopReadTimeout } from "../desktop-startup.js";
 import { invoke } from "@tauri-apps/api/core";
 import {
   DEFAULT_VOLCANO_BASE_URL,
@@ -15,6 +16,7 @@ export const VOLCENGINE_THINKING_MODEL = DEFAULT_THINKING_MODEL;
 export const VOLCENGINE_IMAGE_MODEL = DEFAULT_VOLCANO_IMAGE_MODEL;
 let nativeConfigs = {};
 let initialization = null;
+const savingProviders = new Set();
 let nativeReadError = "";
 const nativeRuntime = () => typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 
@@ -27,7 +29,9 @@ export function initializeProviderConfigs(storage = defaultStorage(), call = inv
   return initialization;
 }
 async function migrateProviderConfigs(storage, call) {
-  const saved = await call("load_generation_provider_configs");
+  const saved = await withDesktopReadTimeout(
+    () => call("load_generation_provider_configs"), 4500, "形象生成配置",
+  );
   if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw Error("安全配置读取失败");
   for (const provider of VIDEO_PROVIDERS) {
     let legacy;
@@ -143,7 +147,7 @@ export function loadProviderConfig(providerId = DEFAULT_PROVIDER_ID, storage = d
 
   return {
     providerId: provider.id,
-    storageError: nativeRuntime() ? nativeReadError : "",
+    storageError: nativeRuntime() ? nativeReadError || (initialization ? "正在读取生成配置" : "") : "",
     provider,
     apiKey,
     needsKlingApiKey: isKling && !apiKey && Boolean(saved.accessKey || saved.secretKey),
@@ -193,10 +197,13 @@ export function saveProviderConfig(providerId, config, storage = defaultStorage(
   }
   if (providerId === "volcengine" && config.thinkingModel) config = { ...config, thinkingModelSelected: true };
   if (nativeRuntime()) {
+    if (initialization) return Promise.reject(new Error("正在读取原配置，请稍后再保存。"));
     if (nativeReadError) return Promise.reject(new Error(`原配置尚未读取，不会覆盖：${nativeReadError}`));
-    return invoke("save_generation_provider_config", { providerId, config }).then(() => {
+    if (savingProviders.has(providerId)) return Promise.reject(new Error("此服务的配置正在保存，请稍后再试。"));
+    savingProviders.add(providerId);
+    return Promise.resolve().then(() => invoke("save_generation_provider_config", { providerId, config })).then(() => {
       nativeConfigs = { ...nativeConfigs, [providerId]: structuredClone(config) };
-    });
+    }).finally(() => savingProviders.delete(providerId));
   }
   if (!storage) throw new Error("本地存储不可用，配置未保存");
   try {

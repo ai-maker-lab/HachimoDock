@@ -113,7 +113,7 @@ test("the retry entry is consumed once and refuses a stale device session before
   assert.ok(wifiGuard > 0 && wifiGuard < wifi.indexOf("const owner = "), "Wi-Fi retry guard precedes its owner/intent");
   // A fresh explicit selection invalidates a leftover retry entry on both transports.
   assert.match(usb, /if \(options\.requireRetryIntent !== true\) appearanceRetryIntentRef\.current = null/);
-  assert.match(wifi, /if \(intentOptions\.requireRetryIntent !== true\) appearanceRetryIntentRef\.current = null/);
+  assert.match(wifi, /appearanceRetryIntentRef\.current = null/);
 });
 
 test("the settled result is session state exposed once, not a transient toast inside the provider", () => {

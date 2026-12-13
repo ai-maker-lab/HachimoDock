@@ -1,6 +1,6 @@
 
 
-import React, { useLayoutEffect, useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import React, { useLayoutEffect, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { RefreshCw } from "lucide-react";
@@ -29,7 +29,7 @@ import {voiceRuntimeTarget,createVoiceRuntimePoller} from "./dashboard/voice-run
 import RealtimeChatPanel, { realtimeStateLabel } from "./dashboard/RealtimeChatPanel.jsx";
 import { isRecoveringAsr, realtimeErrorMessage } from "./lib/realtime-feedback.js";
 import { pollWhileVisible } from "./lib/visible-poll.js";
-import { agentSessionFeedFresh, P4_SESSION_EVENT_POLL_MS, useAgentSessionFeed } from "./dashboard/useAgentSessionFeed.js";
+import { agentSessionFeedFresh, P4_FEED_HEALTH_WINDOW_MS, useAgentSessionFeed } from "./dashboard/useAgentSessionFeed.js";
 import { useDeviceVoiceRouter } from "./dashboard/useDeviceVoiceRouter.js";
 import { subscribeAsrCredentialUpdates } from "./dashboard/voice-credential-events.js";
 import { useP4SessionSync } from "./dashboard/useP4SessionSync.js";
@@ -687,10 +687,6 @@ export async function dispatchBoardButtonConfig({ boardDeviceId, buttonActions, 
 
 // ---------- Voice-bus helpers ----------
 
-function normalizeText(value) {
-  return typeof value === "string" ? value.trim() : "";
-}
-
 async function postMockButtonInject(payload) {
   await ensureBridgeRuntime().catch(() => {});
 
@@ -802,7 +798,7 @@ function useVoiceBusStatus(active, selectedAgentId, voiceDispatch) {
     // A live session feed already proves Bridge reachability. If the feed stalls
     // or no Agent is followed, keep the recovery path available in the tray.
     const check = () => {
-      if ((!active || document.hidden) && agentSessionFeedFresh(selectedAgentId, 2 * P4_SESSION_EVENT_POLL_MS)) return;
+      if ((!active || document.hidden) && agentSessionFeedFresh(selectedAgentId, P4_FEED_HEALTH_WINDOW_MS)) return;
       void run();
     };
     const resume = () => { if (active && !document.hidden) void run(); };
@@ -820,7 +816,7 @@ function useVoiceBusStatus(active, selectedAgentId, voiceDispatch) {
 
 // ---------- Component ----------
 
-export default function DeviceDashboard({ active = true, keyboardActive = false, binding, onUnbind, onOpenApiSettings, onOpenGallery, onOpenDeviceSettings }) {
+export default function DeviceDashboard({ active = true, keyboardActive = false, binding, onUnbind, onRetainBoard, onOpenApiSettings, onOpenGallery, onOpenDeviceSettings }) {
   const [editingPersona, setEditingPersona] = useState(null);
   // Native signaling now runs off the UI thread. Keep start/stop ordering
   // across auto-rearm, button configuration and manual toggles.
@@ -885,6 +881,15 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const realtimeChatKeyBound = Object.values(voiceConfig?.buttonActions || {}).includes("realtime_chat");
   voiceConfigRef.current = voiceConfig;
   const [voiceConfigDirty, setVoiceConfigDirty] = useState(false);
+  const [localButtonsUnsaved, setLocalButtonsUnsaved] = useState(false);
+  useExitProtection(localButtonsUnsaved ? "按键配置尚未保存到电脑" : "");
+  const storeButtonDraft = useCallback((next) => {
+    const stored = saveVoiceConfigToStorage(next);
+    voiceConfigRef.current = next;
+    setVoiceConfig(next);
+    setLocalButtonsUnsaved(!stored);
+    return stored;
+  }, []);
   const isP4Runtime = String(usb.runtime || "").toLowerCase() === P4_RUNTIME_ID;
   const buttonPanelRuntime = !usb.connected && wifi ? P4_RUNTIME_ID : usb.runtime;
   const hasKnownRuntime = buttonControlRowsForRuntime(buttonPanelRuntime).length > 0;
@@ -898,6 +903,11 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
   const [firmwareWifiBootId, setFirmwareWifiBootId] = useState("");
   const [firmwareTargetBoardDeviceId, setFirmwareTargetBoardDeviceId] = useState("");
+  useLayoutEffect(() => {
+    onRetainBoard?.(firmwareModalOpen
+      ? { boardDeviceId: firmwareTargetBoardDeviceId, updating: true }
+      : localButtonsUnsaved ? { boardDeviceId: binding.boardDeviceId } : null);
+  }, [binding.boardDeviceId, firmwareModalOpen, firmwareTargetBoardDeviceId, localButtonsUnsaved, onRetainBoard]);
   const [diagnosticsTargetBoardDeviceId, setDiagnosticsTargetBoardDeviceId] = useState("");
   const [diagnosticsWifiTarget, setDiagnosticsWifiTarget] = useState(null);
   const dismissScope = JSON.stringify([onlineBoardDeviceId, selectedAgentId]);
@@ -991,7 +1001,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   // it so this panel reflects the applied preset instead of going stale.
   useEffect(() => {
     const onStorage = (event) => {
-      if (!event.key || event.key === VOICE_CONFIG_STORAGE_KEY) {
+      if (!localButtonsUnsaved && (!event.key || event.key === VOICE_CONFIG_STORAGE_KEY)) {
         buttonConfigRevisionRef.current += 1;
         setVoiceConfig(loadVoiceConfigFromStorage());
         setVoiceConfigDirty(false);
@@ -999,7 +1009,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, []);
+  }, [localButtonsUnsaved]);
 
   const refreshButtonConfigFromBoard = useCallback(async () => {
     if (!usb.connected || !hasKnownRuntime || !buttonConfigTargetBoardDeviceId) return null;
@@ -1119,6 +1129,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     sessions: sessionFeed.sessions,
     routingSessions: sessionFeed.routingSessions,
     sessionsLoaded: sessionFeed.loaded,
+    sessionHealth: sessionFeed.health,
     clearedAt: clearedP4SessionsAt,
     onDismissSessions: mergeDismissedP4Sessions,
     formatSessionOption: formatVoiceSessionOption,
@@ -1157,28 +1168,27 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   // ---------- Button config update + OTA dispatch ----------
   const updateVoiceConfig = useCallback((patch) => {
     buttonConfigRevisionRef.current += 1;
-    setVoiceConfig((prev) => {
-      let next = normalizeVoiceConfig({ ...prev, ...patch });
-      if (buttonPanelRuntime === P4_RUNTIME_ID) {
-        const nextVoiceRow = preferredVoiceRow(
-          P4_BUTTON_CONTROL_ROWS,
-          next.buttonActions,
-          next.trigger,
-        );
-        next = {
-          ...next,
-          enabled: next.enabled && Boolean(nextVoiceRow),
-          trigger: nextVoiceRow?.voiceTriggerId || P4_DEFAULT_VOICE_TRIGGER,
-        };
-      }
-      saveVoiceConfigToStorage(next);
-      setVoiceConfigDirty(true);
-      setVoiceConfigOtaState({ pending: false, tone: "warning", message: buttonPanelOnWifi && !wifiControlReady
+    let next = normalizeVoiceConfig({ ...voiceConfigRef.current, ...patch });
+    if (buttonPanelRuntime === P4_RUNTIME_ID) {
+      const nextVoiceRow = preferredVoiceRow(
+        P4_BUTTON_CONTROL_ROWS,
+        next.buttonActions,
+        next.trigger,
+      );
+      next = {
+        ...next,
+        enabled: next.enabled && Boolean(nextVoiceRow),
+        trigger: nextVoiceRow?.voiceTriggerId || P4_DEFAULT_VOICE_TRIGGER,
+      };
+    }
+    const stored = storeButtonDraft(next);
+    setVoiceConfigDirty(true);
+    setVoiceConfigOtaState({ pending: false, tone: "warning", message: !stored
+      ? "按键修改尚未同步到设备。"
+      : buttonPanelOnWifi && !wifiControlReady
         ? "修改已保存在电脑上。普通按键配置需要通过 USB 同步。"
         : "修改已保存在电脑上，点击「同步到设备」后生效。" });
-      return next;
-    });
-  }, [buttonPanelOnWifi, buttonPanelRuntime, wifiControlReady]);
+  }, [buttonPanelOnWifi, buttonPanelRuntime, storeButtonDraft, wifiControlReady]);
 
   useEffect(() => {
     if (!keyboardActive || !wifiInputScope) return;
@@ -1221,6 +1231,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
       }
       if (!saveVoiceConfigToStorage(next)) throw new Error("电脑上的按键配置未能保存。");
       setVoiceConfig(next);
+      setLocalButtonsUnsaved(false);
       setVoiceConfigDirty(false);
       if (!wireless) setButtonConfigHydratedFor(board);
       setVoiceConfigOtaState({ pending: false, tone: "success", message: "已在电脑上采用当前设备的按键配置。" });
@@ -1369,8 +1380,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
         }
       }
       if (!isCurrent()) return;
-      saveVoiceConfigToStorage(requestedConfig);
-      setVoiceConfig(requestedConfig);
+      storeButtonDraft(requestedConfig);
       setButtonConfigHydratedFor(targetBoardDeviceId);
       const bindingCount = Number(ack?.bindingCount ?? ack?.ack?.bindingCount ?? 0);
       setVoiceConfigDirty(false);
@@ -1385,41 +1395,39 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
       if (!isCurrent()) return;
       setVoiceConfigOtaState({ pending: false, tone: "error", message: `按钮配置下发失败: ${err}` });
     }
-  }, [voiceTarget.key, binding.boardDeviceId, isP4Runtime, onlineBoardDeviceId, sendAudioBridgeSignal, usb.boardDeviceId, usb.capabilities, usb.connected, usb.connectionId, usb.runtime, usbIsBle, voiceConfig, voiceState.audioBridgeEnabled]);
+  }, [voiceTarget.key, binding.boardDeviceId, isP4Runtime, onlineBoardDeviceId, sendAudioBridgeSignal, usb.boardDeviceId, usb.capabilities, usb.connected, usb.connectionId, usb.runtime, usbIsBle, voiceConfig, voiceState.audioBridgeEnabled, storeButtonDraft]);
 
   const updateVoiceTrigger = useCallback(async (trigger) => {
     buttonConfigRevisionRef.current += 1;
     const next = applyVoiceTriggerForRuntime(voiceConfig, trigger, buttonPanelRuntime);
-    saveVoiceConfigToStorage(next);
-    setVoiceConfig(next);
+    const stored = storeButtonDraft(next);
     setVoiceConfigDirty(true);
     setVoiceConfigOtaState({
       pending: false,
       tone: voiceOnWifi || usb.connected ? "" : "warning",
       message: voiceOnWifi || usb.connected
         ? "正在切换语音输入的长按按钮并同步到设备..."
-        : "语音输入按键已保存到客户端，连接支持语音输入的设备后可同步。",
+        : stored ? "语音输入按键已保存到客户端，连接支持语音输入的设备后可同步。" : "语音输入按键尚未同步到设备。",
     });
     if (voiceOnWifi) await applyButtonConfigOverWifi(next);
     else if (usb.connected) await applyVoiceConfigOverUsb(next);
-  }, [applyButtonConfigOverWifi, applyVoiceConfigOverUsb, buttonPanelRuntime, usb.connected, voiceConfig, voiceOnWifi]);
+  }, [applyButtonConfigOverWifi, applyVoiceConfigOverUsb, buttonPanelRuntime, usb.connected, voiceConfig, voiceOnWifi, storeButtonDraft]);
 
   const updateVoiceEnabled = useCallback(async (enabled) => {
     buttonConfigRevisionRef.current += 1;
     const next = applyVoiceEnabledForRuntime(voiceConfig, enabled, buttonPanelRuntime);
-    saveVoiceConfigToStorage(next);
-    setVoiceConfig(next);
+    const stored = storeButtonDraft(next);
     setVoiceConfigDirty(true);
     setVoiceConfigOtaState({
       pending: false,
       tone: voiceOnWifi || usb.connected ? "" : "warning",
       message: voiceOnWifi || usb.connected
         ? "正在同步按键语音设置…"
-        : "按键语音设置已保存到客户端，连接支持语音输入的设备后可同步。",
+        : stored ? "按键语音设置已保存到客户端，连接支持语音输入的设备后可同步。" : "按键语音设置尚未同步到设备。",
     });
     if (voiceOnWifi) await applyButtonConfigOverWifi(next);
     else if (usb.connected) await applyVoiceConfigOverUsb(next);
-  }, [applyButtonConfigOverWifi, applyVoiceConfigOverUsb, buttonPanelRuntime, usb.connected, voiceConfig, voiceOnWifi]);
+  }, [applyButtonConfigOverWifi, applyVoiceConfigOverUsb, buttonPanelRuntime, usb.connected, voiceConfig, voiceOnWifi, storeButtonDraft]);
 
   useEffect(() => {
     if (
@@ -1644,20 +1652,19 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     }
   }, [push]);
 
-  const onCopyDesktopId = useCallback(() => {
+  const onCopyDesktopId = useCallback(async () => {
     try {
-      navigator.clipboard?.writeText(binding.desktopDeviceId || "");
+      await navigator.clipboard.writeText(binding.desktopDeviceId);
       push({ tone: "success", title: "已复制桌面设备 ID" });
     } catch {
       push({ tone: "error", title: "复制失败" });
     }
   }, [binding.desktopDeviceId, push]);
 
-  const onUnbindClick = useCallback(() => {
-    invoke("remove_device_binding", { boardDeviceId: binding.boardDeviceId })
-      .then(() => onUnbind?.())
-      .catch((err) => push({ tone: "error", title: "解绑失败", message: String(err) }));
-  }, [binding.boardDeviceId, onUnbind, push]);
+  const onUnbindClick = useCallback(async () => {
+    try { await onUnbind(); }
+    catch (err) { push({ tone: "error", title: "解绑失败", message: String(err) }); }
+  }, [onUnbind, push]);
 
   /* 应急：负一屏物理按键失灵切不回主屏时，远程把设备 .screen-page 写成 main */
   const onDeviceReturnHome = useCallback(async () => {
@@ -1696,11 +1703,10 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
       : usbScope !== voiceTargetKeyRef.current)) return;
     if (wirelessReadback || usb.runtime === P4_RUNTIME_ID) requireButtonReadback(readback, diagnosticsTargetBoardDeviceId);
     const next = mergeBoardButtonConfig(voiceConfigRef.current, readback, wirelessReadback ? P4_RUNTIME_ID : usb.runtime);
-    saveVoiceConfigToStorage(next);
-    setVoiceConfig(next);
+    storeButtonDraft(next);
     setVoiceConfigDirty(false);
     setVoiceConfigOtaState({ pending: false, tone: "success", message: "已读取设备恢复后的按键配置。" });
-  }, [diagnosticsTargetBoardDeviceId, usb.runtime, voiceTarget.key, wifiInputScope]);
+  }, [diagnosticsTargetBoardDeviceId, usb.runtime, voiceTarget.key, wifiInputScope, storeButtonDraft]);
 
   // Session, voice, and device synchronization must keep running across tabs,
   // but the dashboard's large control tree and media previews do not.
@@ -1708,6 +1714,13 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     <>
     {keyboardActive && <KeyboardConfiguration usb={usb} wifi={wifi} boardDeviceId={onlineBoardDeviceId || binding?.boardDeviceId}>
       <Card>
+        {localButtonsUnsaved && <div role="alert" className="board-button-panel__hint board-button-panel__hint--warning">
+          按键配置未能保存到电脑，退出后可能丢失。
+          <Button size="small" variant="secondary" onClick={() => {
+            const stored = storeButtonDraft(voiceConfigRef.current);
+            push({ tone: stored ? "success" : "error", title: stored ? "按键配置已保存到电脑" : "仍无法保存到电脑，请检查可用空间和写入权限" });
+          }}>重试本地保存</Button>
+        </div>}
         <BoardButtonPanel
           selectedAgentId={selectedAgentId}
           voiceConfig={runtimeVoiceConfig}
@@ -1716,6 +1729,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
           buttonLabels={voiceConfig.buttonLabels}
           runtime={buttonPanelRuntime}
           voiceConfigDirty={voiceConfigDirty}
+          localButtonsUnsaved={localButtonsUnsaved}
           voiceConfigOtaState={voiceConfigOtaState}
           usbConnected={Boolean(usb.connected)}
           wifiConnected={buttonPanelOnWifi}

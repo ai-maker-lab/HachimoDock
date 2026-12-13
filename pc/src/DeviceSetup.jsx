@@ -24,8 +24,10 @@ function stableBindings(bindings) {
 }
 
 function normalizedUsbStatus(status) {
+  const transport = String(status?.transport || "usb").trim().toLowerCase();
   return {
-    connected: Boolean(status?.connected),
+    transport,
+    connected: Boolean(status?.connected) && transport === "usb" && String(status?.portName || "").trim().toLowerCase() !== "ble",
     portName: String(status?.portName || "").trim(),
     boardDeviceId: String(status?.boardDeviceId || "").trim(),
     runtime: String(status?.runtime || "").trim(),
@@ -40,6 +42,7 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
   const failedPortCooldownRef = useRef(new Map());
   const completedRef = useRef(false);
   const mountedRef = useRef(true);
+  const excludedBoard = useRef("");
 
   const finish = useCallback(async () => {
     if (completedRef.current) return;
@@ -47,21 +50,31 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
     completedRef.current = true;
   }, [onComplete]);
 
-  const persistConnectedDevice = useCallback(async (rawStatus) => {
+  const persistConnectedDevice = useCallback(async (rawStatus, automatic) => {
     const status = normalizedUsbStatus(rawStatus);
     if (!status.connected || !status.boardDeviceId) {
       throw new Error("USB 已连接，但设备没有返回有效身份");
     }
 
     const desktopDeviceId = await invoke("get_or_create_desktop_device_id");
-    await invoke("save_device_binding", {
-      binding: {
-        boardDeviceId: status.boardDeviceId,
-        desktopDeviceId,
-        wifiSsid: `USB(${status.portName || "direct"})`,
-        boundAt: Date.now(),
-      },
-    });
+    try {
+      await invoke("save_device_binding", {
+        automatic,
+        binding: {
+          boardDeviceId: status.boardDeviceId,
+          desktopDeviceId,
+          wifiSsid: `USB(${status.portName || "direct"})`,
+          boundAt: Date.now(),
+        },
+      });
+    } catch (error) {
+      if (automatic && String(error).includes("device_binding_manual_required")) {
+        excludedBoard.current = status.boardDeviceId;
+        if (mountedRef.current) setPhase("unbound");
+        return;
+      }
+      throw error;
+    }
     ensureBridgeRuntime().catch(() => {});
 
     if (!mountedRef.current) return;
@@ -71,7 +84,7 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
     await finish();
   }, [finish]);
 
-  const scan = useCallback(async ({ quiet = false } = {}) => {
+  const scan = useCallback(async ({ quiet = false, automatic = false } = {}) => {
     if (completedRef.current) return;
     if (quiet && typeof document !== "undefined" && document.hidden) return;
     if (scanInFlightRef.current) return scanInFlightRef.current;
@@ -114,7 +127,11 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
         }
 
         if (status.connected && status.boardDeviceId) {
-          await persistConnectedDevice(status);
+          if (!automatic || excludedBoard.current !== status.boardDeviceId) {
+            await persistConnectedDevice(status, automatic);
+          } else if (mountedRef.current) {
+            setPhase("unbound");
+          }
           return;
         }
 
@@ -144,9 +161,9 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
 
   useEffect(() => {
     mountedRef.current = true;
-    scan();
+    scan({ automatic: true });
     const intervalId = window.setInterval(
-      () => scan({ quiet: true }),
+      () => scan({ quiet: true, automatic: true }),
       AUTO_SCAN_INTERVAL_MS,
     );
     return () => {
@@ -184,9 +201,10 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
         </div>
 
         <div className="usb-setup-card__copy">
-          <span className="usb-setup-card__eyebrow">USB 自动连接</span>
+          <span className="usb-setup-card__eyebrow">{phase === "unbound" ? "USB 连接" : "USB 自动连接"}</span>
           <h2>{phase === "connected" ? "已发现桌宠" : "连接你的桌宠"}</h2>
-          <p>{phase === "error" ? "请检查数据线连接，然后重新扫描。" : message}</p>
+          <p>{phase === "error" ? "请检查数据线连接，然后重新扫描。"
+            : phase === "unbound" ? "设备已解绑。需要再次连接时，请点击重新扫描。" : message}</p>
         </div>
 
         {device ? (
@@ -203,7 +221,7 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
         ) : (
           <div className="usb-setup-checklist">
             <span><Cable size={18} /> 使用可传输数据的 USB 线连接设备</span>
-            <span><CheckCircle2 size={18} /> 保持设备开机，Pet Manager 会自动识别</span>
+            <span><CheckCircle2 size={18} /> {phase === "unbound" ? "保持设备开机，然后重新扫描" : "保持设备开机，Pet Manager 会自动识别"}</span>
           </div>
         )}
 

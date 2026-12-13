@@ -703,8 +703,16 @@ fn publish_source_with_stager(
     home: &Path, source: &Path,
     stage: impl FnOnce(&Path, &Path) -> Result<(), String>,
 ) -> Result<ComponentLibraryEntry, String> {
+    publish_with_receipt(home, source, stage, None)
+}
+
+fn publish_with_receipt(
+    home: &Path, source: &Path,
+    stage: impl FnOnce(&Path, &Path) -> Result<(), String>,
+    receipt: Option<crate::petui_authoring::CheckedWasm>,
+) -> Result<ComponentLibraryEntry, String> {
     let _guard=LIBRARY_MUTATION.lock().map_err(|_|"组件库繁忙")?;
-    let entry=publish_source_locked_with_stager(home, source, stage)?;
+    let entry=publish_source_locked_with_stager(home, source, stage, receipt)?;
     let acceptance=components_root(home).join("acceptance");
     fs::create_dir_all(&acceptance).map_err(|e|e.to_string())?;
     atomic_write_json(&acceptance.join(format!("{}.json",entry.version_hash)),&serde_json::json!({
@@ -718,11 +726,17 @@ fn publish_source_with_stager(
     Ok(entry)
 }
 pub(crate) fn import_hachiapp(home: &Path, source: &Path) -> Result<ComponentLibraryEntry, String> {
+    import_built_package(home, source, None)
+}
+
+pub(crate) fn import_built_package(
+    home: &Path, source: &Path, receipt: Option<crate::petui_authoring::CheckedWasm>,
+) -> Result<ComponentLibraryEntry, String> {
     let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("");
     if !source.is_file() || !(extension.eq_ignore_ascii_case("hachiapp") || extension.eq_ignore_ascii_case("clawpkg")) {
         return Err("请选择 .hachiapp 或旧 .clawpkg 文件".into());
     }
-    publish_source_with_stager(home, source, |input, destination| {
+    publish_with_receipt(home, source, |input, destination| {
         stage_source_package(input, destination)?;
         let path = destination.join("hachiapp.json");
         if !path.exists() {
@@ -734,7 +748,7 @@ pub(crate) fn import_hachiapp(home: &Path, source: &Path) -> Result<ComponentLib
             atomic_write_json(&path, &serde_json::json!({"format":"hachiapp/1","id":info["id"]}))?;
         }
         Ok(())
-    })
+    }, receipt)
 }
 
 fn stage_source_package(source: &Path, destination: &Path) -> Result<(), String> {
@@ -747,13 +761,14 @@ fn stage_source_package(source: &Path, destination: &Path) -> Result<(), String>
     }
 }
 fn publish_source_locked(home: &Path, source: &Path) -> Result<ComponentLibraryEntry, String> {
-    publish_source_locked_with_stager(home, source, stage_source_package)
+    publish_source_locked_with_stager(home, source, stage_source_package, None)
 }
 // A per-call staging seam allows deterministic source-replacement tests. No
 // global hook exists; production always uses the real copy/extract stager.
 fn publish_source_locked_with_stager(
     home: &Path, source: &Path,
     stage: impl FnOnce(&Path, &Path) -> Result<(), String>,
+    receipt: Option<crate::petui_authoring::CheckedWasm>,
 ) -> Result<ComponentLibraryEntry, String> {
     ensure_layout(home)?;
     let validation = crate::clawpkg::validate_clawpkg_at_path(source)?;
@@ -787,7 +802,9 @@ fn publish_source_locked_with_stager(
         let wasm = staged_package.join("runtime/app.wasm");
         if wasm.is_file() {
             let bytes = crate::clawpkg::read_clawpkg_source_file(&wasm, crate::clawpkg::HACHI_MAX_MODULE_BYTES as u64)?;
-            crate::petui_authoring::validate_wasm(&bytes)?;
+            if !receipt.is_some_and(|proof| proof.accepts(&bytes)) {
+                crate::petui_authoring::validate_wasm(&bytes)?;
+            }
         }
         let version_hash = package_content_hash(&staged_package)?;
         let component_root = library_root(home).join(&manifest.id);
@@ -1011,6 +1028,52 @@ fn compare_component_versions(left: &ComponentLibraryEntry, right: &ComponentLib
 fn scan_latest_versions(home: &Path) -> Result<Vec<ComponentLibraryEntry>, String> {
     scan_versions(home, &mut Vec::new())
 }
+struct SelectedPackage {
+    path: PathBuf,
+    hash: String,
+    imported_at: u64,
+}
+
+fn is_package_address(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The UI and the host must follow the same import, even after a downgrade.
+/// A missing revision can fall back to version ordering. An installed but
+/// unreadable selection must never silently authorize a different package.
+fn selected_package(home: &Path, id: &str) -> Result<Option<SelectedPackage>, String> {
+    if !crate::component_extension::valid_id(id) { return Ok(None); }
+    let Some(selection) = read_json_from_dir(&components_root(home).join("selected"), &format!("{id}.json"))
+        else { return Ok(None); };
+    let Some(hash) = selection["hash"].as_str().filter(|h| is_package_address(h))
+        else { return Ok(None); };
+    let selected = |path| SelectedPackage {
+        path, hash: hash.to_owned(), imported_at: selection["importedAt"].as_u64().unwrap_or_default(),
+    };
+    let root = library_root(home).join(id);
+    let path = root.join(hash);
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_dir() => return Ok(Some(selected(path))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("选中的组件目录不可用，请重新导入".into()),
+    }
+    // Older libraries used version names. Only pay for a content scan when
+    // the explicit selection did not resolve to a hash-named directory.
+    for (index, item) in fs::read_dir(root).map_err(|_| "无法读取组件库")?.enumerate() {
+        if index == 128 { return Err("组件版本过多，无法确定当前版本".into()); }
+        let item = item.map_err(|_| "无法读取组件库")?;
+        if item.file_name().to_str().is_some_and(is_package_address)
+            || !item.file_type().map_err(|_| "组件目录不可读")?.is_dir() { continue; }
+        let path = item.path();
+        if !path.join("component.json").is_file() { continue; }
+        let files = crate::clawpkg::collect_clawpkg_directory_files(&path)?;
+        if host_package_identity(&files).0 == hash {
+            return Ok(Some(selected(path)));
+        }
+    }
+    Ok(None)
+}
+
 fn scan_versions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<ComponentLibraryEntry>, String> {
     let root = library_root(home);
     let mut components = Vec::new();
@@ -1019,8 +1082,25 @@ fn scan_versions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<Componen
         .flatten()
     {
         let component_path = component_dir.path();
-        if !component_path.is_dir() {
-            continue;
+        if !component_dir.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+        let Some(id) = component_path.file_name().and_then(|s| s.to_str()) else { continue; };
+        match selected_package(home, id) {
+            Ok(Some(selected)) => {
+                match preview_entry(&selected.path) {
+                    Ok(mut entry) if entry.id == id && entry.version_hash == selected.hash => {
+                        entry.created_at_ms = entry.created_at_ms.max(selected.imported_at);
+                        components.push(entry);
+                    }
+                    Ok(_) => warnings.push(format!("{id} 组件清单与安装位置不符，请重新导入")),
+                    Err(error) => warnings.push(format!("当前组件版本不可用，请重新导入：{error}")),
+                }
+                continue;
+            }
+            Err(error) => {
+                warnings.push(format!("{id}：{error}"));
+                continue;
+            }
+            Ok(None) => {}
         }
         let mut versions: Vec<ComponentLibraryEntry> = fs::read_dir(&component_path)
             .into_iter()
@@ -1046,16 +1126,6 @@ fn scan_versions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<Componen
             })
             .collect();
         versions.sort_by(compare_component_versions);
-        if let Some(id)=component_path.file_name().and_then(|v|v.to_str()) {
-            let selected=read_json_from_dir(&components_root(home).join("selected"), &format!("{id}.json"));
-            if let Some(value)=selected {
-                if let Some(index)=versions.iter().position(|v|Some(v.version_hash.as_str())==value["hash"].as_str()) {
-                    let mut entry=versions.remove(index);
-                    entry.created_at_ms=entry.created_at_ms.max(value["importedAt"].as_u64().unwrap_or(0));
-                    versions.insert(0,entry);
-                }
-            }
-        }
         if let Some(latest) = versions.into_iter().next() {
             components.push(latest);
         }
@@ -1112,6 +1182,8 @@ struct HostVersion {
     address: Option<String>,
 }
 
+/// Prefer the last explicit import over the highest semantic version. All
+/// callers, including Python, refresh events and host actions, use this path.
 fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
     if !crate::component_extension::valid_id(id){return Err("组件 ID 无效".into());}
     if let Some((configured_home,root))=BUNDLED_HOST_ROOT.get(){
@@ -1119,6 +1191,12 @@ fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
     }
     let root=library_root(home).join(id);
     if !fs::symlink_metadata(&root).is_ok_and(|m|m.is_dir()&&!m.file_type().is_symlink()){return Ok(None);}
+    if let Some(SelectedPackage { path, hash, .. }) = selected_package(home, id)? {
+        let bytes = crate::clawpkg::read_clawpkg_source_file(&path.join("component.json"), crate::clawpkg::CLAWPKG_MAX_ENTRY_BYTES)?;
+        let meta: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_|"组件清单无效")?;
+        if meta["id"] != id { return Err("组件清单 ID 与安装位置不符".into()); }
+        return Ok(Some(HostVersion { path, address: Some(hash), version:meta["version"].as_str().unwrap_or_default().into() }));
+    }
     let mut candidates = Vec::new();
     for (index, item) in fs::read_dir(root).map_err(|_|"无法读取组件库")?.enumerate() {
         if index == 128 { return Err("组件版本过多，无法确定当前版本".into()); }
@@ -1126,7 +1204,7 @@ fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
         if !item.file_type().map_err(|_|"组件目录不可读")?.is_dir() { continue; }
         let path = item.path();
         let name = item.file_name();
-        let address = name.to_str().filter(|s| s.len()==16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let address = name.to_str().filter(|s| is_package_address(s));
         if address.is_none() && !path.join("component.json").exists() { continue; }
         let bytes = crate::clawpkg::read_clawpkg_source_file(&path.join("component.json"), crate::clawpkg::CLAWPKG_MAX_ENTRY_BYTES)?;
         let meta: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_|"组件清单无效")?;
@@ -1161,15 +1239,9 @@ pub(crate) fn latest(home:&Path,id:&str)->Result<Option<ComponentLibraryEntry>,S
 
 pub(crate) type HostApplication = (String, std::sync::Arc<crate::app_services::Declaration>, serde_json::Value);
 
-pub(crate) fn latest_application(home: &Path, id: &str) -> Result<HostApplication, String> {
-    let version = latest_host_version(home, id)?.ok_or("电脑未安装此组件，请在组件中心恢复或导入同一组件")?;
-    let changed = "组件内容已变化，请重新导入";
-    // Empty assets/ is valid, and its presence is part of directory validation
-    // even though empty directories are absent from the publication digest.
-    for path in [version.path.parent().unwrap().to_owned(), version.path.clone(), version.path.join("assets")] {
-        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) { return Err(changed.into()); }
-    }
-    let files = crate::clawpkg::collect_clawpkg_directory_files(&version.path)?;
+// Compute the legacy package address and a boundary-aware cache key from
+// exactly the same bounded file set for both resolution and execution.
+fn host_package_identity(files: &HashMap<String, Vec<u8>>) -> (String, [u8; 32]) {
     let mut entries: Vec<_> = files.iter().collect();
     entries.sort_unstable_by_key(|(name, _)| *name);
     let mut content = Sha256::new();
@@ -1185,12 +1257,25 @@ pub(crate) fn latest_application(home: &Path, id: &str) -> Result<HostApplicatio
     }
     let digest = content.finalize();
     let hash = format!("{digest:x}")[..16].to_owned();
+    shape.update(digest);
+    let key: [u8; 32] = shape.finalize().into();
+    (hash, key)
+}
+
+pub(crate) fn latest_application(home: &Path, id: &str) -> Result<HostApplication, String> {
+    let version = latest_host_version(home, id)?.ok_or("电脑未安装此组件，请在组件中心恢复或导入同一组件")?;
+    let changed = "组件内容已变化，请重新导入";
+    // Empty assets/ is valid, and its presence is part of directory validation
+    // even though empty directories are absent from the publication digest.
+    for path in [version.path.parent().unwrap().to_owned(), version.path.clone(), version.path.join("assets")] {
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) { return Err(changed.into()); }
+    }
+    let files = crate::clawpkg::collect_clawpkg_directory_files(&version.path)?;
+    let (hash, key) = host_package_identity(&files);
     if version.address.is_some_and(|address| address != hash) { return Err(changed.into()); }
     let manifest: serde_json::Value = serde_json::from_slice(files.get("component.json").ok_or(changed)?)
         .map_err(|_| changed)?;
     if manifest["id"] != id || manifest["version"] != version.version { return Err(changed.into()); }
-    shape.update(digest);
-    let key: [u8; 32] = shape.finalize().into();
     type Cache = Vec<([u8; 32], HostApplication)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -1432,6 +1517,14 @@ mod tests {
         fs::write(meta, serde_json::to_vec(&manifest).unwrap()).unwrap();
         let newer = publish_source(home.path(), revised.path()).unwrap();
         assert_eq!(resolve().unwrap().0, newer.version_hash);
+        // Explicitly reimporting the previous package must select that same
+        // revision for library, host status, and desktop actions.
+        publish_source(home.path(), &source).unwrap();
+        assert_eq!(list(home.path()).unwrap().components[0].version_hash, published.version_hash);
+        assert_eq!(latest(home.path(), id).unwrap().unwrap().version_hash, published.version_hash);
+        assert_eq!(resolve().unwrap().0, published.version_hash);
+        publish_source(home.path(), revised.path()).unwrap();
+        assert_eq!(resolve().unwrap().0, newer.version_hash);
         // No fallback to the old declaration when the newest package fails verification.
         fs::write(Path::new(&newer.path).join("extra.txt"), "changed").unwrap();
         assert!(resolve().is_err());
@@ -1440,6 +1533,51 @@ mod tests {
         assert!(resolve().is_err());
         restore(home.path(), &deleted.recovery_id).unwrap();
         assert_eq!(resolve().unwrap().0, newer.version_hash);
+    }
+
+    #[test]
+    fn selected_downgrade_supports_legacy_folders_and_stale_records() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let id = "hachimi-weather";
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../optional-clawpkgs").join(id);
+        let draft = tempfile::tempdir().unwrap();
+        copy_dir_recursive_safe(&source, draft.path()).unwrap();
+        let mut manifest = read_json_from_dir(draft.path(), "component.json").unwrap();
+        manifest["version"] = "99.0.0".into();
+        fs::write(draft.path().join("component.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let high = publish_source(home, draft.path()).unwrap();
+        let low = publish_source(home, &source).unwrap();
+        let check = |expected: &str| {
+            let listed = scan_latest_versions(home).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].valid);
+            assert_eq!(listed[0].version_hash, expected);
+            let entry = latest(home, id).unwrap().unwrap();
+            assert!(entry.valid);
+            assert_eq!(entry.version_hash, expected);
+            assert_eq!(latest_application(home, id).unwrap().0, expected);
+        };
+        check(&low.version_hash);
+
+        // An installed but corrupted selection never runs the other installed version.
+        let damaged = Path::new(&low.path).join("extra.txt");
+        fs::write(&damaged, "changed").unwrap();
+        assert!(latest_application(home, id).is_err());
+        assert!(!latest(home, id).unwrap().unwrap().valid);
+        assert!(!scan_latest_versions(home).unwrap()[0].valid);
+        fs::remove_file(damaged).unwrap();
+        check(&low.version_hash);
+
+        // A legacy directory can only be selected by matching the actual package bytes.
+        let legacy = library_root(home).join(id).join("legacy-install");
+        fs::rename(&low.path, &legacy).unwrap();
+        check(&low.version_hash);
+        let selection = components_root(home).join("selected").join(format!("{id}.json"));
+        atomic_write_json(&selection, &serde_json::json!({"hash":"0123456789abcdef","importedAt":1})).unwrap();
+        check(&high.version_hash);
+        fs::remove_file(selection).unwrap();
+        check(&high.version_hash);
     }
 
     #[test]

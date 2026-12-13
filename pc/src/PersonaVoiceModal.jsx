@@ -213,7 +213,12 @@ function PersonaVoiceEditor({ appearance, required = false, onClose, onSkip, onS
     }
     try {
       if (volumeReady && form.voice.volume !== savedForm.voice.volume) {
-        await invoke("save_realtime_voice_volume", { volume: form.voice.volume });
+        const volume = await invoke("save_realtime_voice_volume", { volume: form.voice.volume });
+        // Volume commits independently of the appearance document. Remember
+        // that write even if saving the persona below fails and is retried.
+        setSavedForm(previous => ({
+          ...previous, voice: { ...previous.voice, volume: Number.isFinite(volume) ? volume : form.voice.volume },
+        }));
         volumeSaved = true;
       }
       const saved = await savePersonaVoice(appearance.id, form);

@@ -38,15 +38,71 @@ test("optional declarations do not block the actual install handler",async()=>{
 function syncFixture(overrides={}) {
  const events=[],syncInFlight={current:false};let installs=0;
  const ctx={
-  syncInFlight, wifi:null, transferInFlight:{current:false}, usb:{connected:true,capabilities:{touchInput:{ready:false}}},
+  syncInFlight, setReviewingInstall:()=>{},inventoryTargetKey:()=> "test", wifi:null, transferInFlight:{current:false}, usb:{connected:true,capabilities:{touchInput:{ready:false}}},
   bindingConflictForComponent:()=>"",localInstallBlockedReason:actual("localInstallBlockedReason",{legacyAudioInstallBlockedReason}),componentInstallBlockedReason,
   liveInventoryTarget:{transport:"usb",boardDeviceId:"synthetic-board"},
   push:e=>events.push(e),devicePackageState:()=>({key:"current"}),setDowngradeComponent:()=>events.push({downgrade:true}),
   deviceInventory:{freshness:"live",supportsMultiple:true,maxInstalled:33,items:[]},installedIds:new Set(),
   installSelectedComponent:async()=>{installs++;},invoke:()=>{throw Error("unexpected touch query");},...overrides,
  };
+ ctx.deviceInventory.scope ??= "test";
  return {events,syncInFlight,run:actual("syncSelectedComponent",ctx),installs:()=>installs};
 }
+test("a downgrade confirmation is tied to target, session, package and freshly read version",async()=>{
+ const component={id:"synthetic-component",version:"1.0.0"};
+ const target={transport:"usb",boardDeviceId:"A",connectionId:1};
+ const key=actual("inventoryTargetKey",{activeComponentTargetKey:t=>t.boardDeviceId});
+ const inventory={scope:key(target),freshness:"live",items:[{id:component.id,version:"2.0.0"}]};
+ const targetRef={current:target};
+ let approval,readback=inventory;
+ const f=syncFixture({liveInventoryTarget:target,inventoryTargetKey:key,targetRef,
+   deviceInventory:inventory,devicePackageState:()=>({key:"newer"}),
+   setDowngradeComponent:value=>approval=value,SESSION_DEVICE_INVENTORY_REQUESTS:new Map(),
+   refreshDeviceInventory:async()=>readback});
+ await f.run(component);assert.equal(f.installs(),0);assert.equal(approval.version,"2.0.0");
+ targetRef.current={...target,boardDeviceId:"B"};
+ await f.run(component,approval);assert.equal(f.installs(),0);
+ targetRef.current={...target,connectionId:2};
+ await f.run(component,approval);assert.equal(f.installs(),0);
+ targetRef.current=target;
+ readback={...inventory,items:[{id:component.id,version:"3.0.0"}]};
+ await f.run(component,approval);assert.equal(f.installs(),0);
+ readback=inventory;
+ await f.run({...component},approval);assert.equal(f.installs(),0);
+ await f.run(component,approval);assert.equal(f.installs(),1);
+});
+test("a delayed retry re-reads the original device before audio preflight or writes",async()=>{
+ const phases=[],errors=[],commands=[];
+ const target={transport:"usb",boardDeviceId:"A"};
+ const run=actual("performOtaInstall",{
+   transferInFlight:{current:false},installEpoch:{current:1},setOtaProgress:()=>{},setOtaPhase:p=>phases.push(p),
+   readConfiguredComponentSshHost:()=>"",targetRef:{current:target},inventoryTargetKey:t=>t.boardDeviceId,
+   SESSION_DEVICE_INVENTORY_REQUESTS:new Map(),refreshDeviceInventory:async()=>({scope:"A",freshness:"live",items:[{id:"x",version:"3"}]}),
+   invoke:async command=>commands.push(command),componentTransferError:String,componentCommitOutcomeUnknown:()=>false,
+   USB_HANDSHAKE_PENDING_ERROR:"no-id",setOtaError:e=>errors.push(e),push:()=>{}
+ });
+ await run("x","/fixture",{epoch:1,retry:true,target,component:{id:"x"},reviewed:{scope:"A",freshness:"live",version:"2"}});
+ assert.deepEqual(commands,[]);assert.deepEqual(phases,["installing","error"]);assert.match(errors[0],/版本已变化/);
+});
+test("malformed inventory and USB timeout cannot impersonate a legacy device",()=>{
+ const normalize=actual("normalizeDeviceInventory");
+ assert.throws(()=>normalize({freshness:"live"}),/有效/);
+ assert.throws(()=>normalize({freshness:"live",items:[{id:"a"},{id:"a"}]}),/重复/);
+ assert.equal(normalize({}).freshness,"error");
+ const failure=actual("inventoryFailure",{EMPTY_DEVICE_INVENTORY:{}});
+ assert.equal(failure("widgetInventory timed out",{transport:"usb"}).freshness,"error");
+ assert.equal(failure("未声明组件清单能力",{transport:"usb"}).freshness,"unsupported");
+});
+test("failed or stale inventory never writes; unknown versions and legacy boards require explicit review",async()=>{
+ const component={id:"test"};
+ for(const freshness of ["error","stale","unsupported","live"]){
+   const f=syncFixture({deviceInventory:{freshness,items:[{id:"test",version:""}]},devicePackageState:()=>({key:"unknown"})});
+   await f.run(component);assert.equal(f.installs(),0);
+   assert.equal(Boolean(f.events[0].downgrade),["unsupported","live"].includes(freshness));
+ }
+ const declared=syncFixture({usb:{connected:true,capabilities:{widgetInventory:true}},deviceInventory:{freshness:"unsupported",items:[]}});
+ await declared.run(component);assert.equal(declared.installs(),0);assert.equal(declared.events[0].tone,"warning");
+});
 test("actual install entry reaches one native install despite absent readiness, with no touch query",async()=>{
  const f=syncFixture();await f.run({id:"synthetic-component",scene:{engine:"p4-touch-slice-v1"}});assert.equal(f.installs(),1);assert.equal(f.events.length,0);assert.equal(f.syncInFlight.current,false);
 });

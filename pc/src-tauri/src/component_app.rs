@@ -684,7 +684,11 @@ fn request_validated_for_board(id:&str,dir:&Path,d:&Declaration,runtime:&Value,i
     // Shuffle bags stay private; never ship the thousand-card corpus on each poll.
     let mut public_state=serde_json::to_value(&state).map_err(|_|"组件状态无法序列化")?;
     if library{public_state["knowledge"].as_object_mut().unwrap().remove("bags");}
-    Ok(json!({"enabled":true,"values":values,"ui":controls(id,dir,d,&state,&knowledge)?,"permissions":app_services::permissions(d),"service":d.service,"state":public_state,"content":if library||d.service=="calendar"{&[][..]}else{d.content.as_slice()},"knowledge":knowledge,"locationProfile":if d.service=="weather"{serde_json::to_value(d.location.as_ref().unwrap_or(crate::location_profile::legacy())).unwrap_or(Value::Null)}else{Value::Null},"captureDiagnostics":if d.service=="notes"{crate::component_notes::diagnostics(id)}else{Value::Null},"hotkeys":if d.service=="hotkeys"{crate::hotkeys::status(&dir)}else{Value::Null},"notes":if d.service=="notes"&&input["includeNotes"]==true{crate::component_notes::list(&dir)?}else{json!([])}}))
+    let (notes,notes_revision)=if d.service=="notes"&&input["includeNotes"]==true{
+        let known=if operation=="status" {input["knownNotesRevision"].as_str()} else {None};
+        crate::component_notes::list_update(dir,known)?
+    }else{(json!([]),Value::Null)};
+    Ok(json!({"enabled":true,"values":values,"ui":controls(id,dir,d,&state,&knowledge)?,"permissions":app_services::permissions(d),"service":d.service,"state":public_state,"content":if library||d.service=="calendar"{&[][..]}else{d.content.as_slice()},"knowledge":knowledge,"locationProfile":if d.service=="weather"{serde_json::to_value(d.location.as_ref().unwrap_or(crate::location_profile::legacy())).unwrap_or(Value::Null)}else{Value::Null},"captureDiagnostics":if d.service=="notes"{crate::component_notes::diagnostics(id)}else{Value::Null},"hotkeys":if d.service=="hotkeys"{crate::hotkeys::status(&dir)}else{Value::Null},"notes":notes,"notesRevision":notes_revision}))
 }
 /// Exercise production host logic with isolated user storage; never launch a desktop app.
 #[cfg(test)]

@@ -1,7 +1,9 @@
 
 
+import { refreshGenerationFields, generationEndpointIssue } from "./lib/avatar-pipeline/provider-draft.js";
 import { formatModelIssue } from "./lib/model-issue.js";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useExitProtection } from "./lib/exit-protection.js";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ImageUp, AlertCircle, CheckCircle2, KeyRound } from "lucide-react";
 import {
   isGenerationRunning,
@@ -23,7 +25,7 @@ import {
   saveProviderConfig,
 } from "./lib/avatar-pipeline/provider-config.js";
 import {
-  API_CONFIGURATION_UPDATED_EVENT,
+  API_CONFIGURATION_UPDATED_EVENT, emitApiConfigurationUpdated,
   providerCredentialsConfigured,
 } from "./lib/api-configuration.js";
 import HelpTooltip from "./HelpTooltip.jsx";
@@ -48,16 +50,15 @@ const HELP_TEXT = {
     "根据当前 API Key 获取视频模型列表；实际调用权限以平台响应为准，也可手动填写模型或接入点 ID。",
 };
 
-export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
+export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiSettings, active = true, hasDraft = false, onDraftChange }) {
+  useExitProtection(hasDraft ? "形象草稿仅在本次运行中保留" : "");
   const [step, setStep] = useState(0);
   const [file, setFile] = useState(null);
-  const [previewUrl, setPreviewUrl] = useState("");
   const [appearanceName, setAppearanceName] = useState("");
   const [personality, setPersonality] = useState("");
   const [styleDescription, setStyleDescription] = useState('');
   const [referencePreview, setReferencePreview] = useState({busy:false,result:null,error:''});
   const previewController = useRef(null);
-  const previewImageModel = useRef("");
   if(!previewController.current)previewController.current=createReferencePreviewController(setReferencePreview);
 
   const [providerId, setProviderId] = useState(defaultGenerationProvider);
@@ -76,23 +77,24 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
   const [openaiCompat, setOpenaiCompat] = useState(true);
   const [advanced, setAdvanced] = useState({ ...DEFAULT_ADVANCED });
   const [removeBg, setRemoveBg] = useState(true);
-  const processBackground = removeBg && (providerId !== "kling" || Boolean(loadArkImageConfig().apiKey));
+  const [arkImage, setArkImage] = useState(loadArkImageConfig);
+  const processBackground = removeBg && (providerId !== "kling" || Boolean(arkImage.apiKey));
   const [manualReview, setManualReview] = useState(false);
   const [fastGeneration, setFastGeneration] = useState(true);
   const [videoParameters, setVideoParameters] = useState({});
   const [modelDiscovery, setModelDiscovery] = useState({ loading: false, error: "" });
   const [modelRetry, setModelRetry] = useState(0);
-  useEffect(()=>{previewController.current.invalidate();return ()=>previewController.current.invalidate();},[file,styleDescription,processBackground,apiKey,providerId,fastGeneration,imageModel]);
+  useEffect(()=>{previewController.current.invalidate();return ()=>previewController.current.invalidate();},[file,styleDescription,processBackground,apiKey,providerId,fastGeneration,imageModel,arkImage]);
   const validPreview=referencePreview.result?.source===file && referencePreview.result?.style===normalizeStyleDescription(styleDescription)
     ? referencePreview.result : null;
   const handleStylePreview=()=>previewController.current.run({imageFile:file,styleDescription,
     cloudBackground:resolveArkBackgroundConfig({provider:providerId,apiKey,baseUrl,
-      imageEdit:{...loadArkImageConfig(),...(isVolcengine?{model:imageModel.trim()}:{})}}),
+      imageEdit:{...arkImage,...(isVolcengine?{model:imageModel.trim()}:{})}}),
     maxDimension:fastGeneration?FAST_VIDEO_GENERATION_PROFILE.imageMaxDimension:undefined});
 
   // The default page must prepare its own model; the advanced selector is not mounted there.
   useEffect(() => {
-    if (step !== 0 || !isVolcengine || !apiKey.trim() || model.trim()) return;
+    if (!active || step !== 0 || !isVolcengine || !apiKey.trim() || model.trim()) return;
     const controller = new AbortController();
     setModelDiscovery({ loading: true, error: "" });
     discoverDefaultVideoModel({ apiKey, baseUrl, signal: controller.signal })
@@ -105,13 +107,20 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
         if (!controller.signal.aborted) setModelDiscovery({ loading: false, error: formatModelIssue("catalog", "火山方舟", error) });
       });
     return () => controller.abort();
-  }, [step, isVolcengine, apiKey, baseUrl, model, modelRetry]);
+  }, [active, step, isVolcengine, apiKey, baseUrl, model, modelRetry]);
 
   const [submitError, setSubmitError] = useState("");
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
-  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
+  const submissionEpoch = useRef(0);
+  useLayoutEffect(() => {
+    mountedRef.current = active;
+    return () => {
+      mountedRef.current = false;
+      submissionEpoch.current++;
+    };
+  }, [active]);
   const [taskRunning, setTaskRunning] = useState(() => isGenerationRunning());
 
   useEffect(
@@ -122,21 +131,21 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
     [],
   );
 
-  const refreshProviderConfig = useCallback(() => {
-    const saved = loadProviderConfig(providerId);
-    const currentImageModel = loadArkImageConfig().model;
-    if (previewImageModel.current !== currentImageModel) {
-      previewImageModel.current = currentImageModel;
-      previewController.current.invalidate();
+  const previousProvider = useRef(null);
+  const refreshProviderConfig = useCallback((event) => {
+    const changed = event?.detail?.providerId;
+    if (!changed || changed === "volcengine") {
+      const next = loadArkImageConfig();
+      setArkImage(prev => prev.apiKey === next.apiKey && prev.model === next.model ? prev : next);
     }
-    setApiKey(saved.apiKey);
-    setBaseUrl(saved.baseUrl);
-    setModel(saved.model);
-    setThinkingModel(saved.thinkingModel);
-    setImageModel(saved.imageModel);
-    setFastGeneration(saved.fastGeneration);
-    setVideoParameters(saved.videoParameters);
-    setAdvanced(saved.advanced);
+    if (changed && changed !== providerId) return;
+    const saved = loadProviderConfig(providerId);
+    refreshGenerationFields(previousProvider.current, saved, {
+      apiKey: setApiKey, baseUrl: setBaseUrl, model: setModel, thinkingModel: setThinkingModel,
+      imageModel: setImageModel, fastGeneration: setFastGeneration,
+      videoParameters: setVideoParameters, advanced: setAdvanced,
+    });
+    previousProvider.current = saved;
   }, [providerId]);
 
   useEffect(() => {
@@ -150,48 +159,14 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
     };
   }, [refreshProviderConfig]);
 
-  useEffect(() => {
-    if (!file) {
-      setPreviewUrl("");
-      return undefined;
-    }
-    const reader = new FileReader();
-    let cancelled = false;
-    reader.onload = () => {
-      if (!cancelled) setPreviewUrl(typeof reader.result === "string" ? reader.result : "");
-    };
-    reader.onerror = () => {
-      if (!cancelled) setPreviewUrl("");
-    };
-    reader.readAsDataURL(file);
-    return () => {
-      cancelled = true;
-      if (reader.readyState === FileReader.LOADING) {
-        try {
-          reader.abort();
-        } catch {
-          /* noop */
-        }
-      }
-    };
-  }, [file]);
-
   const handleFile = useCallback((selected) => {
     if (!selected) return;
     setFile(selected);
-  }, []);
+    onDraftChange?.(true);
+  }, [onDraftChange]);
 
   const inputRef = useRef(null);
   const onPickClick = useCallback(() => inputRef.current?.click(), []);
-
-  const onDrop = useCallback(
-    (event) => {
-      event.preventDefault();
-      const picked = event.dataTransfer.files?.[0];
-      if (picked) handleFile(picked);
-    },
-    [handleFile],
-  );
 
   const canAdvanceFromStep1 = Boolean(file);
   const generationReadyIssue = useMemo(() => {
@@ -211,13 +186,16 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
     }
     if (!apiKey.trim()) return "请先在模型配置中保存当前服务的 API Key。";
     if (!baseUrl.trim() || !model.trim()) return "请先填写接口地址和视频生成模型。";
-    return "";
+    return generationEndpointIssue(providerId, baseUrl, loadProviderConfig(providerId));
   }, [providerId, apiKey, baseUrl, model, isVolcengine, manualReview, modelDiscovery]);
 
   const canStartGenerate = !generationReadyIssue;
 
-  const persistConfig = useCallback(() => {
-    return saveProviderConfig(providerId, {
+  const persistConfig = useCallback(async () => {
+    const saved = loadProviderConfig(providerId);
+    const issue = generationEndpointIssue(providerId, baseUrl, saved);
+    if (issue || saved.apiKey !== apiKey) throw new Error(issue || "凭据已更改，请重新确认生成设置。");
+    await saveProviderConfig(providerId, {
       apiKey,
       baseUrl,
       model,
@@ -227,6 +205,7 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
       videoParameters,
       advanced,
     });
+    emitApiConfigurationUpdated({ providerId, source: "avatar" });
   }, [providerId, apiKey, baseUrl, model, thinkingModel, imageModel, fastGeneration, videoParameters, advanced]);
 
   const handleStartGenerate = useCallback(async () => {
@@ -236,6 +215,7 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
       setSubmitError("已有一个生成任务正在进行中，请等待当前任务完成后再开始。");
       return;
     }
+    const epoch = submissionEpoch.current;
     startingRef.current = true;
     setStarting(true);
     try { await persistConfig(); } catch (error) {
@@ -245,7 +225,12 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
       return;
     }
     // Leaving the wizard while the vault is opening must not start a paid task later.
-    if (!mountedRef.current) { startingRef.current = false; return; }
+    if (!mountedRef.current || epoch !== submissionEpoch.current) {
+      startingRef.current = false;
+      setStarting(false);
+      setSubmitError("已离开生成页，本次未提交任务。请确认后再开始。");
+      return;
+    }
     setSubmitError("");
 
     const trimmedModel = model.trim();
@@ -314,13 +299,22 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
     onExit,
   ]);
 
+  // Keep the draft in memory without hidden paste/drop handlers or model pickers.
+  if (!active) return null;
+  const discardDraft = () => {
+    if (!hasDraft || window.confirm("放弃这份形象草稿？已选择的参考图和填写的内容将从草稿移除。")) onExit?.();
+  };
   return (
-    <div className="page page-appearance-wizard">
+    <div className="page page-appearance-wizard" onChangeCapture={() => onDraftChange?.(true)}>
       <div className="page-toolbar" style={{ marginBottom: 4 }}>
-        <button className="btn-ghost" onClick={onExit}>
+        <button className="btn-ghost" onClick={onBack}>
           <ArrowLeft size={16} />
           返回形象画廊
         </button>
+        {hasDraft && <>
+          <span className="muted small">草稿仅保留到退出客户端</span>
+          <button type="button" className="btn-ghost" onClick={discardDraft}>放弃草稿</button>
+        </>}
       </div>
 
       <div className="ca-wizard">
@@ -346,16 +340,15 @@ export default function CustomAvatarWizard({ onExit, onOpenApiSettings }) {
         {step === 0 && (
           <AvatarWizardStep1
             file={file}
-            previewUrl={previewUrl}
             appearanceName={appearanceName}
             personality={personality}
             onAppearanceName={setAppearanceName}
             onPersonality={setPersonality}
             onPickClick={onPickClick}
-            onDrop={onDrop}
             inputRef={inputRef}
             onFileChange={handleFile}
-            onCancel={onExit}
+            onCancel={onBack}
+            cancelLabel={hasDraft ? "保留草稿并返回" : "取消"}
             canAdvance={canAdvanceFromStep1 && canStartGenerate && !taskRunning && !starting && !referencePreview.busy}
             title="选一张完整人物或角色图，自动生成整套动画"
             nextLabel={starting ? "正在准备…" : providerId === "kling" ? "确认参考图并生成试片" : "一键生成整套 · 11 段"}
@@ -443,13 +436,11 @@ export function ReferenceStyleEditor({value,onChange,preview,onPreview,onCancel,
 
 export function AvatarWizardStep1({
   file,
-  previewUrl,
   appearanceName,
   personality,
   onAppearanceName,
   onPersonality,
   onPickClick,
-  onDrop,
   inputRef,
   onFileChange,
   onCancel,
@@ -462,6 +453,16 @@ export function AvatarWizardStep1({
   children,
 }) {
   const imageImport = useReferenceImageImport(onFileChange);
+  const [previewUrl, setPreviewUrl] = useState("");
+  useEffect(() => {
+    if (!file) {
+      setPreviewUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
   const pickFile = () => imageImport.native ? imageImport.action("file") : onPickClick();
   return (
     <div className="ca-card region-card">

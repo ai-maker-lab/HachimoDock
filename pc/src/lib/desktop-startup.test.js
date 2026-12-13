@@ -16,3 +16,12 @@ test('both services start independently, even when initialization throws synchro
   const result=await loadDesktopStartup(()=>{throw Error('sync failure');},()=>{called=true;return [];});
   assert(called);assert.equal(result.configError,'sync failure');
 });
+
+test("a stuck optional read does not hold the shell, and can be retried", async () => {
+  const stuck = () => new Promise(() => {});
+  const first = await loadDesktopStartup(stuck, () => ["board"], { configs: 5 });
+  assert.match(first.configError, /配置读取超时/);
+  assert.deepEqual(first.bindings, ["board"]);
+  assert.deepEqual(await loadDesktopStartup(() => {}, () => ["board"]), { bindings: ["board"], configError: "" });
+  await assert.rejects(loadDesktopStartup(() => {}, stuck, { bindings: 5 }), /绑定读取超时/);
+});

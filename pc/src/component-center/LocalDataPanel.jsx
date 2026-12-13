@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { deadlineIso, localDateTime, todoMutation, todoDateLabel } from "./local-widget-model.js";
 import "./local-data.css";
 
-export default function LocalDataPanel({ source, deviceChecklist = false }) {
+export default function LocalDataPanel({ source, active = true, onSnapshot, deviceChecklist = false }) {
   const isLocation = source === "location.current";
   const isUsage = source === "agent.usage";
   const isTodos = source === "todos.upcoming";
@@ -24,6 +24,13 @@ export default function LocalDataPanel({ source, deviceChecklist = false }) {
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!isTodos) onSnapshot?.({ source, value: pollError ? { ...snapshot, status: "error", message: "数据暂不可用" } : snapshot });
+  }, [source, isTodos, snapshot, pollError, onSnapshot]);
+  useEffect(() => {
+    if (!active) return;
     let stopped = false;
     let timer;
     async function poll() {
@@ -43,8 +50,8 @@ export default function LocalDataPanel({ source, deviceChecklist = false }) {
       if (!stopped) timer = setTimeout(poll, 2000);
     }
     poll();
-    return () => { stopped = true; mounted.current = false; clearTimeout(timer); };
-  }, [source, isTodos]);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [source, isTodos, active]);
   async function mutate(input, reset = false) {
     if (writing.current) return;
     writing.current = true; ++epoch.current; setBusy(true); setError("");

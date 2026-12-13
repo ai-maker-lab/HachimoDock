@@ -8,19 +8,24 @@ import {hasCodexAccounts,canDisplayEmail,displayChange,moveAccount,loginPhase,ac
 import './stock-watchlist.css';
 import './codex-accounts.css';
 
-export default function CodexAccounts({component,request=invoke,confirm=message=>window.confirm(message)}) {
+export default function CodexAccounts({component,active=true,request=invoke,confirm=message=>window.confirm(message)}) {
   const [data,setData]=useState(null),[error,setError]=useState(''),[pollError,setPollError]=useState(''),[busy,setBusy]=useState(false);
   const mounted=useRef(false),acting=useRef(false),epoch=useRef(0);
   useEffect(()=>{
-    mounted.current=true;let stopped=false,timer;
+    mounted.current=true;
+    return()=>{mounted.current=false;++epoch.current;};
+  },[component.id,component.versionHash,request]);
+  useEffect(()=>{
+    if(!active)return;
+    let stopped=false,timer;
     async function poll(){const version=epoch.current;
       try{if(!acting.current){const reply=await request('codex_accounts_request',{input:{operation:'status'}});
         if(!stopped&&version===epoch.current){setData(reply);setPollError('');}}}
       catch(e){if(!stopped&&version===epoch.current)setPollError(String(e));}
       if(!stopped)timer=setTimeout(poll,2000);
     }
-    poll();return()=>{stopped=true;mounted.current=false;++epoch.current;clearTimeout(timer);};
-  },[component.id,component.versionHash,request]);
+    poll();return()=>{stopped=true;clearTimeout(timer);};
+  },[active,component.id,component.versionHash,request]);
   async function command(input) {
     if(acting.current)return;acting.current=true;const version=++epoch.current;setBusy(true);setError('');
     try{const reply=await request('codex_accounts_request',{input});

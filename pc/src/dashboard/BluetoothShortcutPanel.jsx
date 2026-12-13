@@ -46,6 +46,21 @@ function connectionLabel(config) {
     : "配对等待已结束，设备按键配置仍可使用。";
 }
 
+function OpenBluetoothSettings({ pending }) {
+  const [failed, setFailed] = useState(false);
+  if (/linux/i.test(globalThis.navigator?.platform || "")) {
+    return <span>请在系统设置中打开蓝牙。</span>;
+  }
+  return <>
+    <Button type="button" disabled={pending} onClick={async () => {
+      setFailed(false);
+      try { await invoke("open_system_bluetooth_settings"); }
+      catch { setFailed(true); }
+    }}>打开系统蓝牙设置</Button>
+    {failed && <span role="status">无法自动打开，请在系统设置中手动打开蓝牙。</span>}
+  </>;
+}
+
 export default function BluetoothShortcutPanel({ usb, wifi, board, active = true }) {
   const wired = usb?.connected === true;
   const connection = wired ? usb.connectionId : wifi?.bootId;
@@ -191,7 +206,7 @@ export default function BluetoothShortcutPanel({ usb, wifi, board, active = true
       {canEdit && <>
         <p role="status">{pending ? "正在等待设备确认…" : connectionLabel(config)}</p>
         {config.hostPairingRemoved && !config.connected && <div role="group" aria-label="清理电脑旧蓝牙配对" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <Button type="button" disabled={pending} onClick={() => void invoke("open_system_bluetooth_settings").catch(() => {})}>打开系统蓝牙设置</Button>
+          <OpenBluetoothSettings pending={pending} />
           <Button type="button" disabled={pending} onClick={() => void save(config.pcPairing ? { pairAction: "open" } : { enabled: true })}>重新连接</Button>
         </div>}
         {config.pairAttempt > 0 && <div role="group" aria-label="确认蓝牙连接">
@@ -202,14 +217,14 @@ export default function BluetoothShortcutPanel({ usb, wifi, board, active = true
           <div role="group" aria-label="重新配对" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <p style={{ width: "100%", margin: 0 }}>清除设备保存的蓝牙配对后，请在电脑蓝牙设置中忽略旧的 HachimiDock，再重新配对。</p>
             <Button type="button" disabled={pending} onClick={() => { setResetFor(null); void save({pairAction:"forget"}); }}>清除旧配对</Button>
-            <Button type="button" disabled={pending} onClick={() => void invoke("open_system_bluetooth_settings").catch(() => {})}>打开系统蓝牙设置</Button>
+            <OpenBluetoothSettings pending={pending} />
             <Button type="button" onClick={() => setResetFor(null)}>取消</Button>
           </div> :
           <Button type="button" disabled={pending} onClick={() => setResetFor(connection)}>连接不上？重新配对</Button>)}
         {!config.pcPairing && config.passkey > 0 && <p>配对码 <strong>{String(config.passkey).padStart(6, "0")}</strong></p>}
         {config.pcPairing && !config.pairing && !config.paired && !config.hostPairingRemoved && <Button type="button" disabled={pending} onClick={() => void save({pairAction:"open"})}>连接电脑蓝牙</Button>}
         {config.pairing && !config.connected && !config.hostPairingRemoved && <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <Button type="button" disabled={pending} onClick={() => void invoke("open_system_bluetooth_settings").catch(() => {})}>打开系统蓝牙设置</Button>
+          <OpenBluetoothSettings pending={pending} />
         </div>}
         {!config.pcPairing && config.enabled && !config.connected && !config.paired && !config.pairing && !config.hostPairingRemoved && config.radioState >= 0 &&
           <Button disabled={pending} onClick={() => void save({ enabled: true })}>重新进入配对</Button>}

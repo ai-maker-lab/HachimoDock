@@ -56,7 +56,9 @@ function PublishClipVideo({ src }) {
 }
 
 export function PublishAppearance({ row, settings, onClose, onSubmitted }) {
-  const [author,setAuthor] = useState(() => localStorage.getItem("appearance-community-author") || "");
+  const [author,setAuthor] = useState(() => {
+    try { return localStorage.getItem("appearance-community-author") || ""; } catch { return ""; }
+  });
   const [cover,setCover] = useState(null);
   const [busy,setBusy] = useState("");
   const [error,setError] = useState("");
@@ -85,7 +87,8 @@ export function PublishAppearance({ row, settings, onClose, onSubmitted }) {
     setBusy("正在准备素材"); setError("");
     try {
       const submission = await publishAppearance(row,author.trim(),preparedCover.bytes,settings,setBusy);
-      localStorage.setItem("appearance-community-author",author.trim());
+      try { localStorage.setItem("appearance-community-author",author.trim()); }
+      catch { /* Remembering the author is optional. The submission already succeeded. */ }
       onSubmitted(submission);
     } catch (e) { setError(message(e)); } finally { setBusy(""); }
   }

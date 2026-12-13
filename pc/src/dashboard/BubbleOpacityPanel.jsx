@@ -1,6 +1,6 @@
 
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Layers } from "lucide-react";
 import Button from "../shell/Button";
@@ -15,6 +15,18 @@ import { wifiDeviceControl, wifiDeviceControlReady } from "../lib/wifi-device-co
 import "./device-volume.css";
 
 export default function BubbleOpacityPanel({ usb, wifi }) {
+  const link = usb?.connected ? usb : wifi;
+  const scope = JSON.stringify([usb?.connected ? usb.transport || "usb" : "wifi",
+    link?.boardDeviceId, link?.connectionId, link?.bootId]);
+  return <ScopedBubbleOpacity key={scope} usb={usb} wifi={wifi} />;
+}
+
+function ScopedBubbleOpacity({ usb, wifi }) {
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const wifiControlReady = wifiDeviceControlReady(wifi);
   const connected = Boolean(usb?.connected || wifiControlReady);
   const supported = deviceSupportsBubbleOpacity(usb, wifi, wifiControlReady);
@@ -45,6 +57,7 @@ export default function BubbleOpacityPanel({ usb, wifi }) {
           expectedBoardDeviceId: usb?.boardDeviceId || undefined,
         });
       }
+      if (!mounted.current) return;
       const saved = saveBubbleOpacity(nextOpacity);
       setOpacity(saved);
       setNotice(
@@ -62,6 +75,8 @@ export default function BubbleOpacityPanel({ usb, wifi }) {
   const statusText = error
     || (busy
       ? "正在应用，请等待设备确认…"
+      : usb?.connected && usb.transport === "ble"
+        ? "蓝牙暂不支持调整气泡透明度，请连接 USB 或已配对的 Wi-Fi。"
       : !connected
         ? "请先通过 USB 或已配对 Wi-Fi 连接设备。"
         : !supported

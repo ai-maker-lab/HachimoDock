@@ -5,6 +5,10 @@ param([string]$Source = (Join-Path $PSScriptRoot '../src/codex_composer.rs'))
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 namespace System.Windows.Automation {
+  public class TreeWalker {
+    public static readonly TreeWalker RawViewWalker=new TreeWalker();
+    public FakeElement GetParent(FakeElement node) { return node.Parent; }
+  }
   public class ControlType {
     public int Id;
     public ControlType(int id) { Id=id; }
@@ -50,6 +54,7 @@ public class FakeText {
 public class FakeElement {
   public FakeCurrent Current=new FakeCurrent();
   public int Id=1;
+  public FakeElement Parent;
   public string Role="";
   public FakeValue Value=null, Legacy=null;
   public FakeText Text=null;
@@ -67,6 +72,18 @@ $start = $sourceText.IndexOf('function Normalize-ComposerText(')
 $end = $sourceText.IndexOf('function Test-AllowedComposerValue(', $start)
 if ($start -lt 0 -or $end -lt $start) { throw 'Production reader anchors changed' }
 . ([scriptblock]::Create($sourceText.Substring($start, $end-$start)))
+# The text reader checks ownership with helpers declared later in the script.
+# Import their real bodies without running any desktop code.
+$scriptText=[regex]::Match($sourceText,'(?s)const SCRIPT: &str = r#"(.*?)"#;').Groups[1].Value
+$tokens=$null
+$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseInput($scriptText,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'Production script parse failure'}
+foreach($name in 'Get-ElementRuntimeId','Test-ComposerSameOrDescendant','Test-ComposerElementOwner') {
+  $helper=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+  if($null -eq $helper){throw "Missing production reader helper $name"}
+  . ([scriptblock]::Create($helper.Extent.Text))
+}
 $script:passed=0
 function Check-Value($element, [string]$expected) {
   $result = @(Get-ComposerText $element)
@@ -110,6 +127,8 @@ $e=Editor-Text 'hint';$e.Text.DocumentRange.ReadOnly=$true;Check-Rejected $e
 $e=Editor-Text 'hidden';$e.Text.DocumentRange.Hidden=$true;Check-Rejected $e
 $e=Editor-Text 'unknown';$e.Text.DocumentRange.Hidden=$null;Check-Rejected $e
 $e=Editor-Text 'draft';$e.Text.DocumentRange.Enclosing=[FakeElement]::new();$e.Text.DocumentRange.Enclosing.Id=9;Check-Rejected $e
+$e.Text.DocumentRange.Enclosing.Parent=$e
+Check-Value $e 'draft'
 $e=Editor-Text 'whole conversation';$e.Current.ControlType=[System.Windows.Automation.ControlType]::Document;Check-Rejected $e
 $e=Editor-Text 'draft';$e.Current.ControlType=[System.Windows.Automation.ControlType]::Document;$e.Role='textbox';Check-Value $e 'draft'
 $e=Editor-Text "hint`ndraft";$child=[FakeElement]::new();$child.Range=[FakeRange]::new();$child.Range.ReadOnly=$true

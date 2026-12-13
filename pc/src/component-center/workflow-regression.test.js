@@ -10,7 +10,7 @@ test('UI confirmations stay inside app and publication sources retain custom var
   const community=source('CommunityCenter.jsx'),center=source('../ComponentCenter.jsx');
   for(const ui of [community,center])assert.doesNotMatch(ui,/\bwindow\s*\.\s*(?:confirm|prompt|alert)\s*\(/);
   assert.match(community,/WorkflowConfirm title="放弃未提交修改/);
-  assert.match(center,/WorkflowConfirm title="设备版本更高/);
+  assert.match(center,/WorkflowConfirm title=\{downgradeComponent\.uncertain \? "无法比较设备版本" : "设备版本更高"/);
   assert.match(community,/localItems=\{publicationItems\}/);
   assert.match(community,/setSelectedCovers\(null\);\s*setReadingCovers\(false\);\s*pending\.current=null;\s*dirty\.current=false/);
   const publish=community.slice(community.indexOf('function Publish('),community.indexOf('export default function CommunityCenter('));
@@ -63,6 +63,15 @@ test('publication accepts empty or omitted license without fabricating human ack
   assert.deepEqual(blocked.calls,[]);assert.deepEqual(blocked.published,[]);
 });
 
+test('storage failure before publish prevents a send, but cannot undo a confirmed publication',async()=>{
+ const before=publicationHarness();
+ before.env.localStorage.setItem=()=>{throw Error('quota')};
+ await before.submit();assert.equal(before.calls.length,0);assert.match(before.errors.at(-1),/尚未发布/);
+ const after=publicationHarness();
+ after.env.localStorage.removeItem=()=>{throw Error('unavailable')};
+ await after.submit();assert.equal(after.calls.length,1);assert.equal(after.published.length,1);
+ assert.deepEqual(after.errors,['']);
+});
 test('optional publication license retains screenshot, scan, integrity and moderation gates',()=>{
   const community=source('CommunityCenter.jsx'),native=source('../../src-tauri/src/community.rs');
   const publish=native.slice(native.indexOf('        "publish" => {'),native.indexOf('        "download" => {'));
@@ -93,13 +102,14 @@ test('publication starts with the component cover and preserves the package-chec
   const community=source('CommunityCenter.jsx');
   const start=community.indexOf('  const currentPackage =');
   const end=community.indexOf('  useExitProtection(',start);
-  const select=new Function('prepared','sourceKey','selected','selectedCovers','checking','prepareError','readingCovers',
+  const select=new Function('prepared','sourceKey','selected','selectedCovers','checking','prepareError','readingCovers','stale',
     community.slice(start,end)+'return {covers,publishBlocker};');
   const path='/fixture/component';
   const cover='data:image/png;base64,Y292ZXI=';
   const prepared={sourceKey:path,canPublish:true,coverDataUrl:cover};
   const check=(value,key,extra,checking=false,error='',reading=false)=>
     select(value,key,Boolean(key),extra,checking,error,reading);
+  assert.ok(select(prepared,path,true,null,false,'',false,true).publishBlocker);
   const defaults=check(prepared,path,null);
   assert.deepEqual(defaults,{covers:[cover],publishBlocker:''});
   assert.deepEqual(check(prepared,path,['other']).covers,[cover,'other']);

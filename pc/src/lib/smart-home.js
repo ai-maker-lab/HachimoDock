@@ -7,9 +7,15 @@ export function visibleDevices(devices, home, room, query) {
 }
 export function stepLabel(step, devices = [], scenes = []) {
   const device = devices.find(d => d.did === step.did);
-  const name = device ? `${device.name}${device.room ? `（${device.home || "我的家"} · ${device.room}）` : ""}` : step.did || "设备";
+  const location = device ? [device.home, device.room].filter(Boolean).join(" · ") : "";
+  const name = device ? `${device.name}${location ? `（${location}）` : ""}` : step.did || "设备";
   if (step.kind === "wait") return `等待 ${step.seconds} 秒`;
-  if (step.kind === "scene") return `运行场景「${scenes.find(s => s.id === step.sceneId)?.name || step.sceneId}」`;
+  if (step.kind === "scene") {
+    const scene = scenes.find(s => s.id === step.sceneId);
+    if (!scene) return `场景 ${step.sceneId}（已不在当前列表）`;
+    const ambiguous = scenes.some(s => s.id !== scene.id && s.name === scene.name && s.home === scene.home);
+    return `运行场景「${scene.name}」（${scene.home || "我的家"}${ambiguous ? ` · ${scene.id}` : ""}）`;
+  }
   const capability = step.label || `${step.siid}.${step.piid ?? step.aiid}`;
   if (step.kind === "check") return `检查 ${name} · ${capability} ${({ eq: "等于", ne: "不等于", gt: "大于", ge: "大于等于", lt: "小于", le: "小于等于" })[step.comparison] || step.comparison} ${JSON.stringify(step.value)}，不满足则停止`;
   return step.kind === "set" ? `${name} · ${capability} → ${JSON.stringify(step.value)}` : `${name} · ${capability}（${(step.args || []).map(v => JSON.stringify(v)).join("，")}）`;
@@ -28,7 +34,7 @@ export function parsePropertyValue(property, value) {
 // Reconstruct unsent steps after an interruption. Legacy records only have results/inFlight.
 export function executionRows(record) {
   const rows = [...(record.results || [])];
-  if (record.inFlight) rows.push({ step: record.inFlight, result: { status: "unconfirmed" } });
+  if (record.inFlight) rows.push({ step: record.inFlight, result: { status: record.status === "running" ? "running" : "unconfirmed" } });
   for (const step of (record.steps || []).slice(rows.length)) {
     rows.push({ step, result: { status: record.status === "running" ? "queued" : "not_sent" } });
   }

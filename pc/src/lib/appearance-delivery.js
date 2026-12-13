@@ -11,21 +11,12 @@ export function appearanceTarget(usb, wifi, boundBoard) {
   return { transport: "wifi", boardDeviceId: wifi.boardDeviceId, bootId: wifi.bootId };
 }
 
-export async function deliverAppearance(invoke, target, appearanceId, requestId) {
-  const { boardDeviceId, bootId } = target;
-  if (target.transport === "usb") {
-    const result = await invoke("usb_sync_appearance", {
-      appearanceId, boardDeviceId, requestId, expectedConnectionId: target.connectionId, expectedBootId: bootId,
-    });
-    if (result?.ok !== true) throw new Error(result?.error || "设备未确认形象同步");
-    return result.reusedSlot ? "设备已确认现有形象素材。" : `${result.fileCount} 个素材，${result.byteCount} bytes`;
-  }
-  if (target.transport !== "wifi") throw new Error("形象传输目标无效。");
-  const outcome = await invoke("lan_sync_appearance", { appearanceId, boardDeviceId, bootId, requestId });
-  if (outcome === "uploaded") return "已通过 Wi-Fi 上传并核对设备上的形象。";
-  if (outcome === "activated") return "设备已切换到现有素材，并已确认当前形象。";
-  if (outcome === "alreadyActive") return "设备已核对，目标形象已在使用。";
-  throw new Error("设备尚未确认形象同步结果。");
+// Detail and recovery actions participate in the provider's one operation.
+// The view can disappear while the provider still owns the verified result.
+export async function deliverAppearance(apply, target, appearance, requestId, inline) {
+  if (!target || !appearance?.id || !requestId) throw new Error("形象传输目标无效。");
+  const { notice } = await apply(appearance, { expectedTarget: target, requestId, inline });
+  return notice;
 }
 
 export function wifiAppearanceProgress(event, owner) {

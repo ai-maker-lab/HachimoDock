@@ -67,10 +67,10 @@ test("API configured badges count persisted values, not unsaved input", () => {
 
 test("async credential persistence cannot admit duplicate single-state generations", () => {
   const source=read("./AppearanceDetail.jsx");
-  assert.match(source,/singleSubmitting\.current \|\| singleStateJobRef\.current \|\| singleStateStatus/);
-  assert.ok(source.indexOf("singleSubmitting.current = true") < source.indexOf("await persistSingleStateProviderConfig()"));
-  assert.match(source,/const finishJob = \(\) => \{\s*singleSubmitting\.current = false;/);
-  assert.match(source,/finally \{\s*finishJob\(\);\s*setExitReason\(exitId,""\)/);
+  const claim = source.indexOf("if (!claimAction(job)) return");
+  assert.ok(claim > 0 && claim < source.indexOf("await persistSingleStateProviderConfig()"));
+  assert.match(source,/finally \{\s*publishAction\(job, outcome [^\n]+\n\s*setExitReason\(exitId, ""\)/);
   const wizard=read("./CustomAvatarWizard.jsx");
-  assert.ok(wizard.indexOf("if (!mountedRef.current)") < wizard.indexOf("startGenerationTask({"));
+  const guard=wizard.indexOf("if (!mountedRef.current || epoch !== submissionEpoch.current)");
+  assert.ok(guard > wizard.indexOf("await persistConfig()") && guard < wizard.indexOf("startGenerationTask({"));
 });

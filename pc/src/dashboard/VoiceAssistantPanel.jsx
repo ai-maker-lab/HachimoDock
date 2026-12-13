@@ -1,7 +1,8 @@
 
 
 import { formatModelIssue } from "../lib/model-issue.js";
-import React, { useEffect, useRef, useState } from "react";
+import { retryDshConnection } from "./useDshFollowConnection.js";
+import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
@@ -24,7 +25,7 @@ import { composerFailureEvidence, withoutComposerEvidence } from "./composer-fai
 import UsageHelp from "../UsageHelp.jsx";
 import { useUsageHelp } from "../shell/DeviceContext.jsx";
 import { friendlyControlLabel } from "../lib/usage-help.js";
-import { deviceVoicePlatformWarning, deviceVoiceTransportReady } from "../lib/agent-voice-capabilities.js";
+import { deviceVoicePlatformWarning, deviceVoiceTransportReady, voiceAgentLabel } from "../lib/agent-voice-capabilities.js";
 import { voiceFlowMessage, voiceFlowTone } from "./useDeviceVoiceRouter.js";
 
 export function buildVoiceSummary(voiceConfig, selectedTrigger) {
@@ -97,6 +98,23 @@ export function needsVisibleComposerGuidance(state) {
 }
 
 export const needsMacosAccessibilityGuidance = needsVisibleComposerGuidance;
+
+function DshSetupRetry() {
+  const [state, setState] = useState("idle");
+  async function retry() {
+    setState("pending");
+    setState(await retryDshConnection() ? "configured" : "failed");
+  }
+  return <div>
+    <button type="button" className="btn-secondary btn-sm" onClick={retry} disabled={state === "pending"}>
+      {state === "pending" ? "正在检查本地插件…" : "重新配置 DeepSeek 跟随插件"}
+    </button>
+    <div role="status" className="muted small">
+      {state === "configured" && "本地插件已配置。请打开 DeepSeek Harness，等待会话状态更新。"}
+      {state === "failed" && "未能确认插件配置。请检查 DeepSeek Harness 是否已安装并可正常启动，再重试。"}
+    </div>
+  </div>;
+}
 
 export function formatVoiceSessionOption(session) {
   if (!session || typeof session !== "object") return "未知会话";
@@ -229,7 +247,7 @@ export default function VoiceAssistantPanel({
   const selectedAgent = agents.find((agent) => agent.agentId === state.selectedAgentId) || null;
   const desktopPlatform = detectDesktopPlatform();
   const platformWarning = deviceVoicePlatformWarning(state.selectedAgentId, desktopPlatform);
-  const ready = deviceVoiceTransportReady(state.selectedAgentId, desktopPlatform, selectedAgent?.ready) && !platformWarning;
+  const ready = deviceVoiceTransportReady(state.selectedAgentId, desktopPlatform, selectedAgent?.ready);
   const runtimeCurrent = state.voiceRuntimeTargetReady === true
     && state.voiceRuntime?.targetKey === state.voiceRuntimeTargetKey;
   const listening = runtimeCurrent && state.audioBridgeEnabled;
@@ -264,22 +282,7 @@ export default function VoiceAssistantPanel({
   const isMimocodeVoice = state.selectedAgentId === "mimocode"
     || state.deviceVoiceFlow?.agentId === "mimocode";
   const visibleVoiceAgentId = state.deviceVoiceFlow?.agentId || state.selectedAgentId;
-  const visibleVoiceAgentLabel = visibleVoiceAgentId === "deepseek-harness" ? "DeepSeek Harness"
-    : visibleVoiceAgentId === "workbuddy" ? "WorkBuddy"
-    : visibleVoiceAgentId === "devin" ? "Devin"
-    : visibleVoiceAgentId === "trae" ? "TRAE"
-    : visibleVoiceAgentId === "qoder" ? "Qoder"
-    : visibleVoiceAgentId === "doubao-work" ? "豆包工作"
-    : visibleVoiceAgentId === "qianwen-work" ? "千问办公"
-    : visibleVoiceAgentId === "antigravity" ? "Antigravity"
-    : visibleVoiceAgentId === "cursor-agent" ? "Cursor"
-    : visibleVoiceAgentId === "openclaw" ? "OpenClaw"
-    : visibleVoiceAgentId === "kiro" ? "Kiro"
-    : visibleVoiceAgentId === "opencode" ? "OpenCode"
-    : visibleVoiceAgentId === "hermes" ? "Hermes"
-    : visibleVoiceAgentId === "mimocode" ? "MiMoCode"
-    : visibleVoiceAgentId === "claude-code" ? "Claude"
-    : "ChatGPT（Codex）";
+  const visibleVoiceAgentLabel = voiceAgentLabel(visibleVoiceAgentId);
   const hasLiveActivity = voicePhase !== "idle"
     || Boolean(state.deviceVoiceFlow?.text)
     || Boolean(state.deviceVoiceFlow?.reply)
@@ -419,7 +422,7 @@ export default function VoiceAssistantPanel({
             </span>
             {state.selectedAgentId && (
               <span className="voice-panel__status-chip">
-                目标：{visibleVoiceAgentLabel}
+                目标：{voiceAgentLabel(state.selectedAgentId)}
               </span>
             )}
           </div>
@@ -527,6 +530,7 @@ export default function VoiceAssistantPanel({
             />
           </summary>
           <div className="voice-panel__advanced-body voice-panel__diagnostics-body">
+          {dshTarget && selectedAgent?.ready === false && <DshSetupRetry />}
           {desktopPlatform === "macos" && ["codex", "claude-code", "workbuddy", "deepseek-harness"].includes(state.selectedAgentId) &&
             <VoiceComposerCheck agentId={state.selectedAgentId}
               disabled={state.mockInjectPending || ["listening", "partial", "finalizing", "draft_ready"].includes(voicePhase)} />}
@@ -645,7 +649,17 @@ export default function VoiceAssistantPanel({
             </p>
           )}
 
-          {showAccessibilityGuidance && (
+          {showAccessibilityGuidance && desktopPlatform === "linux" && (
+            <aside className="voice-panel__accessibility-guide" role="status">
+              <ShieldAlert size={18} aria-hidden="true" />
+              <div className="voice-panel__accessibility-guide-copy">
+                <strong>请检查 Linux 前台输入条件</strong>
+                <p>让 {visibleVoiceAgentLabel} 的目标对话保持在前台，确认输入框可编辑，再重试。</p>
+                <p>若仍无法定位，请确认桌面已启用辅助功能服务，系统 Python 3 能加载 GI 和 AT-SPI 2。</p>
+              </div>
+            </aside>
+          )}
+          {showAccessibilityGuidance && (desktopPlatform === "macos" || desktopPlatform === "windows") && (
             <aside
               className={`voice-panel__accessibility-guide${
                 accessibilityPermission.trusted === true ? " is-trusted" : ""
@@ -780,7 +794,7 @@ export default function VoiceAssistantPanel({
                 <span>{state.deviceVoiceFlow.isFinal ? "最终识别文本" : "实时识别文本"}</span>
                 {state.deviceVoiceFlow.composerMode === "visible" && (
                   <span className="voice-panel__composer-mode is-visible">
-                    {visibleVoiceAgentLabel} 可见同步
+                    {visibleVoiceAgentLabel} 输入框
                   </span>
                 )}
                 {state.deviceVoiceFlow.composerMode === "focused-input" && (

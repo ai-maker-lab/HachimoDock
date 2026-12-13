@@ -65,3 +65,9 @@ test("capability detection stays hidden for legacy firmware and detects USB and 
   assert.equal(deviceSupportsBubbleOpacity({ connected: false }, wifi, true), true);
   assert.equal(deviceReportedBubbleOpacity({ connected: false }, wifi, true), 55);
 });
+
+test("BLE hello capabilities cannot grant an unsupported transmission", () => {
+  const usb = { connected: true, capabilities: { bubbleOpacity: BUBBLE_OPACITY_CAPABILITY } };
+  assert.equal(deviceSupportsBubbleOpacity(usb), true);
+  assert.equal(deviceSupportsBubbleOpacity({ ...usb, transport: "ble" }), false);
+});

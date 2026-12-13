@@ -28,3 +28,9 @@ test('post-reboot failure messages distinguish rollback from incomplete or misma
  assert.match(format('ota_image_state_invalid'),/未通过设备启动验证/);
  assert.match(format('ota_image_state_missing'),/启动状态不完整/);
 });
+
+test('unknown commit and legacy Wi-Fi capacity do not suggest replay', () => {
+  assert.match(format('firmware_commit_unconfirmed'), /尚未确认.*不要重复/);
+  assert.match(format('wireless_ota_capacity_unknown', {wireless:true}), /USB.*尚未写入/);
+  assert.match(format('设备当前 OTA 分区余量不足', {wireless:true}), /分区空间不足/);
+});

@@ -13,8 +13,10 @@ export function createDshConnectionController(invoke) {
       if (owner !== revision || selected !== deepSeekId) return;
       const receipt = await invoke("connect_dsh_desktop");
       if (receipt?.ok !== true) throw new Error("unconfirmed");
+      return owner === revision && selected === deepSeekId;
     }).catch(() => {
       console.warn("[DeepSeek] Desktop follow plugin setup did not complete.");
+      return false;
     }).finally(() => {
       inFlight = null;
       if (owner !== revision && selected === deepSeekId) void configure();
@@ -23,6 +25,9 @@ export function createDshConnectionController(invoke) {
   }
 
   return {
+    retry() {
+      return selected === deepSeekId ? configure() : Promise.resolve(false);
+    },
     select(agentId) {
       if (agentId === selected) return inFlight || Promise.resolve();
       selected = agentId;

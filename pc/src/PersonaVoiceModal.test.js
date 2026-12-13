@@ -10,6 +10,33 @@ const srcDir = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(srcDir, "PersonaVoiceModal.jsx"), "utf8");
 const css = readFileSync(join(srcDir, "styles.css"), "utf8");
 
+test("a committed global volume can be reverted after the separate persona write fails", async () => {
+  const body = source.split("const handleSave = useCallback(async () => {")[1].split("\n  }, [appearance?.id,")[0];
+  const save = new Function("ctx", "with(ctx){return (async()=>{" + body + "})()}");
+  const writes = [];
+  const ctx = {
+    saving: false, volumeReady: true, appearance: {id:"test"}, form: {voice:{volume:0.8}},
+    savedForm:{voice:{volume:0.5}}, setSavedForm(fn){ ctx.savedForm = fn(ctx.savedForm); },
+    validatePersonaVoice: () => ({}), setSaving(){}, cancelPreview(){}, setPreviewing(){},
+    setSaveError(message){ ctx.error = message; }, setSavedOnce(){}, onSaved(){}, console: {error(){}},
+    async invoke(command, {volume}) {
+      assert.equal(command, "save_realtime_voice_volume");
+      writes.push(volume);
+      return volume;
+    },
+    async savePersonaVoice(){ throw Error("fixture"); },
+  };
+  await save(ctx);
+  assert.match(ctx.error, /全局音量已保存/);
+  assert.equal(ctx.savedForm.voice.volume, 0.8);
+  ctx.form = {voice:{volume:0.5}};
+  ctx.savePersonaVoice = async () => ({});
+  await save(ctx);
+  assert.equal(ctx.error, "");
+  assert.deepEqual(writes, [0.8, 0.5]);
+  assert.equal(ctx.savedForm.voice.volume, 0.5);
+});
+
 test("modal edits persona fields and applies templates", () => {
   for (const key of ["display_name", "intro", "style", "address", "language", "forbidden", "greeting"]) {
     assert.match(source, new RegExp(`updatePersona\\("${key}"`), `expected persona field ${key}`);

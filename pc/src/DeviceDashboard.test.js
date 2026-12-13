@@ -12,6 +12,10 @@ function readSource(fileName) {
   return readFileSync(join(srcDir, fileName), "utf8");
 }
 
+function readSessionFeedSource() {
+  return readSource("dashboard/useAgentSessionFeed.js") + "\n" + readSource("dashboard/agent-session-feed-state.js");
+}
+
 function readRepoFile(...parts) {
   return readFileSync(join(srcDir, "..", ...parts), "utf8");
 }
@@ -68,7 +72,7 @@ test("Agent and appearance card summarizes detected Agents and device bubble beh
 test("current-Agent P4 session visibility is always on and follows adjacent snapshots", () => {
   const source = readSource("DeviceDashboard.jsx");
   const matrix = readSource("dashboard/ChannelMatrixCard.jsx");
-  const sessionFeed = readSource("dashboard/useAgentSessionFeed.js");
+  const sessionFeed = readSessionFeedSource();
   const sessionSync = readSource("dashboard/useP4SessionSync.js");
   const sessionDisplay = readSource("lib/session-display.js");
   const sessionService = readSource("lib/p4-session-service.js");
@@ -125,7 +129,7 @@ test("current-Agent P4 session visibility is always on and follows adjacent snap
 });
 
 test("P4 sessions consume ordered lifecycle events without accelerating metadata scans", () => {
-  const source = readSource("dashboard/useAgentSessionFeed.js");
+  const source = readSessionFeedSource();
   const sessionSync = readSource("dashboard/useP4SessionSync.js");
 
   assert.match(source, /fetchAgentSessionEvents\(/);
@@ -148,7 +152,7 @@ test("P4 sessions consume ordered lifecycle events without accelerating metadata
 });
 test("follow changes clear the prior Agent sessions before loading the new snapshot", () => {
   const source = readSource("DeviceDashboard.jsx");
-  const sessionFeed = readSource("dashboard/useAgentSessionFeed.js");
+  const sessionFeed = readSessionFeedSource();
   const rust = readRepoFile("src-tauri", "src", "lib.rs");
 
   assert.match(sessionFeed, /agentId:\s*""/);
@@ -380,7 +384,7 @@ test("SW2 toggles top-level pages while previous and next stay inside the curren
 });
 
 test("voice session state is render-safe before the first bus response", () => {
-  const sessionFeed = readSource("dashboard/useAgentSessionFeed.js");
+  const sessionFeed = readSessionFeedSource();
   assert.match(sessionFeed, /sessions:\s*EMPTY_SESSIONS/);
   assert.match(sessionFeed, /routingSessions:\s*EMPTY_SESSIONS/);
   assert.doesNotMatch(sessionFeed, /sessions:\s*null/);
@@ -518,14 +522,15 @@ test("board voice action injection status is surfaced in the voice panel", () =>
 
 test("voice session events start before adapter discovery finishes", () => {
   const source = readSource("DeviceDashboard.jsx");
-  const sessionFeed = readSource("dashboard/useAgentSessionFeed.js");
+  const sessionFeed = readSessionFeedSource();
 
   assert.doesNotMatch(source, /selectedBusAgentReady/);
   assert.match(sessionFeed, /fetchAgentSessionEvents\(/);
   assert.match(sessionFeed, /fetchAgentSessions\(agentId, ctl\.signal\)/);
   assert.match(sessionFeed, /scheduleEventPoll/);
   assert.match(sessionFeed, /scheduleSnapshotRefresh/);
-  assert.match(sessionFeed, /\[agentId, clearedAt, displayEnabled\]/);
+  assert.match(sessionFeed, /\[agentId, clearedAt, displayEnabled, health\]/);
+  assert.match(readSource("DeviceDashboard.jsx"), /sessionHealth: sessionFeed\.health/);
 });
 
 test("P4 reconnect automatically rearms device microphone relay without PC capture", () => {
@@ -546,7 +551,7 @@ test("P4 reconnect automatically rearms device microphone relay without PC captu
 
 test("Button-selected conversations are temporary and bound to status and input routing", () => {
   const source = readSource("DeviceDashboard.jsx");
-  const sessionFeed = readSource("dashboard/useAgentSessionFeed.js");
+  const sessionFeed = readSessionFeedSource();
   const sessionSync = readSource("dashboard/useP4SessionSync.js");
   const sessionService = readSource("lib/p4-session-service.js");
   const panelSource = readSource("dashboard/BoardButtonPanel.jsx");
@@ -967,10 +972,11 @@ test("managed Node runtimes clear inspector options and bind the expected lifecy
 
 test("background Bridge recovery uses a fresh feed while session routing keeps polling", () => {
   const source = readSource("DeviceDashboard.jsx");
-  const sessionFeed = readSource("dashboard/useAgentSessionFeed.js");
-  assert.ok(source.includes("(!active || document.hidden) && agentSessionFeedFresh(selectedAgentId, 2 * P4_SESSION_EVENT_POLL_MS)"));
+  const sessionFeed = readSessionFeedSource();
+  assert.ok(source.includes("(!active || document.hidden) && agentSessionFeedFresh(selectedAgentId, P4_FEED_HEALTH_WINDOW_MS)"));
   assert.match(source, /const id = setInterval\(check, 5000\)/);
-  assert.doesNotMatch(sessionFeed, /document\.(?:hidden|visibilityState)/);
+  assert.match(sessionFeed, /document.visibilityState === "hidden" && !activeSessionRef.current/);
+  assert.match(sessionFeed, /document.addEventListener\("visibilitychange", resume\)/);
   assert.match(source, /fingerprint === state\.busStatusFingerprint/);
   assert.match(sessionFeed, /fingerprint === state\.fingerprint/);
 });

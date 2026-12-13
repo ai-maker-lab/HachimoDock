@@ -141,6 +141,7 @@ test("Tauri release resources are target-specific and package only audited LGPL 
   const packageLock = JSON.parse(readSource("package-lock.json"));
   const viteConfig = readSource("vite.config.js");
   const cargoManifest = readSource("src-tauri/Cargo.toml");
+  const firmwareBatch = readSource("scripts/desktop-firmware-batch.mjs");
   const prepareScript = readSource("scripts/prepare-desktop-resources.mjs");
   const p4ReadyScript = readSource("scripts/prepare-p4-ready-assets.mjs");
   const localMacSigner = readSource("scripts/sign-macos-local-app.mjs");
@@ -197,7 +198,7 @@ test("Tauri release resources are target-specific and package only audited LGPL 
   assertResource(macosConfig.bundle.resources, "generated-runtime/ffmpeg-8.1.3.tar.xz", "tools/source/ffmpeg-8.1.3.tar.xz");
   assert.equal(macosConfig.bundle.macOS.signingIdentity, "-");
   assert.match(packageJson.scripts["build:mac:local"], /sign:mac:local/);
-  assert.match(packageJson.scripts["build:mac:local"], /tauri build --bundles app,dmg --ci/);
+  assert.match(packageJson.scripts["build:mac:local"], /desktop-bundle\.mjs --bundles app,dmg --ci/);
   assert.match(packageJson.scripts["build:mac:local"], /bundle:mac:local/);
   assert.match(packageJson.scripts["build:mac:local"], /verify:mac:local/);
   assert.match(packageJson.scripts["sign:mac:local"], /sign-macos-local-app\.mjs/);
@@ -304,9 +305,9 @@ test("Tauri release resources are target-specific and package only audited LGPL 
   assert.match(prepareScript, /x86_64-w64-mingw32-objdump/);
   assert.doesNotMatch(prepareScript, /ffmpegStaticRelease|eugeneware|martin-riedl/);
   assert.match(prepareScript, /Git LFS 指针/);
-  assert.match(prepareScript, /readFirmwareBuildId/);
-  assert.match(prepareScript, /必须来自干净的 12 位 Git 提交/);
-  assert.match(prepareScript, /\[0-9a-f\]\{12\}/);
+  assert.match(firmwareBatch, /readFirmwareBuildId/);
+  assert.match(firmwareBatch, /必须来自干净的 12 位 Git 提交/);
+  assert.match(firmwareBatch, /\[0-9a-f\]\{12\}/);
   assert.match(prepareScript, /assertRuntimeMatchesTarget/);
   assert.match(prepareScript, /\/usr\/bin\/otool/);
   assert.match(prepareScript, /依赖未随应用打包的动态库/);
@@ -384,7 +385,7 @@ test("Tauri release resources are target-specific and package only audited LGPL 
   assert.doesNotMatch(tauri, /dev_bundled/);
 });
 
-test("Windows installers stop only Pet Manager owned runtimes before replacing files", () => {
+test("Windows installers respect managed exit and check only exact install paths", () => {
   const windowsConfig = JSON.parse(readSource("src-tauri/tauri.windows.conf.json"));
   const hooks = readSource("src-tauri/installer/windows/hooks.nsh");
   const stopScript = readSource("src-tauri/installer/windows/stop-owned-runtimes.ps1");
@@ -402,8 +403,8 @@ test("Windows installers stop only Pet Manager owned runtimes before replacing f
   assert.match(stopScript, /bridge\\runtime\\node\.exe/);
   assert.match(stopScript, /pet-manager-tauri\.exe/);
   assert.match(stopScript, /Pet Manager\.exe/);
-  assert.match(stopScript, /StringComparison\]::OrdinalIgnoreCase/);
-  assert.doesNotMatch(stopScript, /taskkill\.exe[^\n]*\/IM[^\n]*node\.exe/i);
+  assert.match(stopScript, /StringComparer\]::OrdinalIgnoreCase/);
+  assert.doesNotMatch(stopScript, /taskkill|Stop-Process/i);
   assert.match(crossInstaller, /stop-owned-runtimes\.ps1/);
   assert.match(crossInstaller, /StopPetManagerOwnedRuntimes/);
 });

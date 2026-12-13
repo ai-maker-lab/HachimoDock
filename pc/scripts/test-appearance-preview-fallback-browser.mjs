@@ -45,7 +45,34 @@ try {
   await page.evaluate(() => window.useGoodImage());
   await page.waitForFunction(() => document.querySelector('img[alt="替换图"]')?.naturalWidth === 8);
   assert.equal(await page.evaluate(() => window.fileReads), 2);
-  console.log("PASS corrupt MP4 restores the source image; corrupt local image uses its asset URL; one file read per preview.");
+  await page.evaluate(async () => {
+    const React = (await import("/node_modules/.vite/deps/react.js")).default;
+    const client = await import("/node_modules/.vite/deps/react-dom_client.js");
+    const { AvatarWizardStep1 } = await import("/src/CustomAvatarWizard.jsx");
+    const node = document.body.appendChild(document.createElement("div"));
+    const root = (client.createRoot || client.default.createRoot)(node);
+    delete window.__TAURI_INTERNALS__;
+    window.revoked = [];
+    const revoke = URL.revokeObjectURL.bind(URL);
+    URL.revokeObjectURL = url => { window.revoked.push(url); revoke(url); };
+    window.reference = name => root.render(React.createElement(AvatarWizardStep1, {
+      file: new File(['<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>'], name, { type: "image/svg+xml" }),
+      identityFields: false, inputRef: { current: null }, onFileChange: () => {},
+    }));
+    window.closeReference = () => root.unmount();
+    window.reference("one.svg");
+  });
+  const preview = page.getByRole("img", { name: "预览", exact: true });
+  await preview.waitFor();
+  const firstUrl = await preview.getAttribute("src");
+  assert.match(firstUrl, /^blob:/);
+  await page.evaluate(() => window.reference("two.svg"));
+  await page.waitForFunction(old => document.querySelector(".dropzone__preview")?.src !== old &&
+    window.revoked.includes(old), firstUrl);
+  const secondUrl = await preview.getAttribute("src");
+  await page.evaluate(() => window.closeReference());
+  assert.equal(await page.evaluate(url => window.revoked.includes(url), secondUrl), true);
+  console.log("PASS corrupt MP4 restores the source image; corrupt local image uses its asset URL; one file read per preview; shared reference step revokes object URLs on file replacement and unmount.");
 } finally {
   await browser.close();
 }

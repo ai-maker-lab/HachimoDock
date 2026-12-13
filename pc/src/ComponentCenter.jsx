@@ -125,28 +125,6 @@ function loadComponentButtonOverrides() {
   }
 }
 
-function normalizeDashboardProgress(progress) {
-  if (!progress) return null;
-  if (typeof progress === "object") {
-    const value = Number(progress.value);
-    if (!Number.isFinite(value)) return null;
-    return {
-      value: Math.max(0, Math.min(100, value)),
-      label: typeof progress.label === "string" ? progress.label : "",
-    };
-  }
-  if (typeof progress === "string") {
-    const [rawValue, ...labelParts] = progress.split(":");
-    const value = Number(rawValue);
-    if (!Number.isFinite(value)) return null;
-    return {
-      value: Math.max(0, Math.min(100, value)),
-      label: labelParts.join(":"),
-    };
-  }
-  return null;
-}
-
 function buildLibraryGoal(component) {
   const description = typeof component.description === "string" ? component.description.trim() : "";
   return description || "自定义组件 · 可预览后添加到负一屏。";
@@ -211,6 +189,8 @@ function inventoryWarningMessage(value) {
 }
 
 function normalizeDeviceInventory(payload) {
+  if (payload?.freshness === "live" && !Array.isArray(payload.items))
+    throw Error("设备未返回有效的组件清单。");
   const items = Array.isArray(payload?.items)
     ? payload.items
       .filter((item) => item && typeof item.id === "string" && item.id)
@@ -227,10 +207,13 @@ function normalizeDeviceInventory(payload) {
         slot: index + 1,
       }))
     : [];
+  if (payload?.freshness === "live" && (items.length !== payload.items.length ||
+      new Set(items.map(item => item.id)).size !== items.length))
+    throw Error("设备组件清单不完整，或包含重复组件。");
   return {
-    freshness: ["live", "stale"].includes(payload?.freshness)
+    freshness: ["live", "stale", "unsupported"].includes(payload?.freshness)
       ? payload.freshness
-      : "unsupported",
+      : "error",
     runtime: typeof payload?.runtime === "string" ? payload.runtime : "",
     transport: typeof payload?.transport === "string" ? payload.transport : "",
     activeWidgetId: typeof payload?.activeWidgetId === "string"
@@ -248,7 +231,7 @@ function normalizeDeviceInventory(payload) {
 function inventoryFailure(error, target) {
   const detail = typeof error === "string" ? error : String(error || "");
   const unsupported = target?.transport === "usb" && (
-    /unsupported|unknown topic|固件|widgetInventory|capabilit/i.test(detail)
+    /未声明组件清单能力|unknown topic.*widget\/list|widgetInventory.*unsupported|unsupported.*widgetInventory/i.test(detail)
   );
   const unsupportedReason = detail
     ? `${detail} App 因此不会用本机记录代替板端真实清单。`
@@ -271,6 +254,8 @@ const USB_HANDSHAKE_PENDING_ERROR = "USB 设备尚未完成身份握手，无法
 
 function inventoryTargetKey(target) {
   const identity = activeComponentTargetKey(target);
+  if (target?.transport === "usb" && identity && target.connectionId)
+    return `${identity}:${target.connectionId}`;
   return target?.transport === "wifi" && identity ? `wifi:${identity}:${target.bootId}${target.association ? ":" + target.association : ""}` : identity;
 }
 
@@ -283,6 +268,9 @@ function readSessionDeviceInventory(target) {
 function writeSessionDeviceInventory(target, inventory) {
   const targetKey = inventoryTargetKey(target);
   if (targetKey && inventory) {
+    for (const [key, entry] of SESSION_DEVICE_INVENTORY_CACHE) {
+      if (Date.now() - entry.checkedAt >= 15000) SESSION_DEVICE_INVENTORY_CACHE.delete(key);
+    }
     SESSION_DEVICE_INVENTORY_CACHE.set(targetKey, {...inventory,checkedAt:Date.now()});
   }
   return inventory;
@@ -312,7 +300,7 @@ function requestSessionDeviceInventory(target) {
     return SESSION_DEVICE_INVENTORY_REQUESTS.get(targetKey)===request?writeSessionDeviceInventory(target,inventory):inventory;
   }).catch((error) => {
     console.warn("[ComponentCenter] list_device_widgets failed", error);
-    const inventory=inventoryFailure(error,target);
+    const inventory={...inventoryFailure(error,target),scope:targetKey};
     return SESSION_DEVICE_INVENTORY_REQUESTS.get(targetKey)===request?writeSessionDeviceInventory(target,inventory):inventory;
   }).finally(() => {
     if (SESSION_DEVICE_INVENTORY_REQUESTS.get(targetKey) === request) {
@@ -390,7 +378,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
   const liveInventoryTarget = useMemo(() => {
     const boardDeviceId = String(usb.boardDeviceId || "").trim();
     if (usb.connected && boardDeviceId) {
-      return { transport: "usb", boardDeviceId };
+      return { transport: "usb", boardDeviceId, connectionId: usb.connectionId };
     }
     if (!usb.connected && wirelessInventoryReady && wifiBoardDeviceId && wifiBootId) {
       return { transport: "wifi", boardDeviceId: wifiBoardDeviceId, bootId: wifiBootId, association,
@@ -399,7 +387,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     return configuredSshHost
       ? { transport: "ssh", sshHost: configuredSshHost }
       : null;
-  }, [configuredSshHost, usb.boardDeviceId, usb.connected, wirelessInventoryReady, wifiBoardDeviceId, wifiBootId, association]);
+  }, [configuredSshHost, usb.boardDeviceId, usb.connectionId, usb.connected, wirelessInventoryReady, wifiBoardDeviceId, wifiBootId, association]);
   const deviceConnected = Boolean(liveInventoryTarget);
   const readsGlobalButtons = liveInventoryTarget?.transport === "wifi"
     || (liveInventoryTarget?.transport === "usb" && usb.runtime === "esp-p4");
@@ -417,6 +405,13 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
   useEffect(()=>()=>{installEpoch.current++;},[]);
   const targetRef = useRef(liveInventoryTarget);
   targetRef.current = liveInventoryTarget;
+  const [reviewingInstall, setReviewingInstall] = useState(false);
+  useEffect(() => {
+    if (downgradeComponent && downgradeComponent.scope !== inventoryTargetKey(liveInventoryTarget)) {
+      setDowngradeComponent(null);
+      push({tone:"warning",title:"目标设备或连接已变化，请重新确认同步。"});
+    }
+  }, [downgradeComponent, liveInventoryTarget, push]);
   const [authoring, setAuthoring] = useState({ phase: "preparing" });
   const [projectBuilding, setProjectBuilding] = useState(false);
   useEffect(() => {
@@ -879,7 +874,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     );
   }
 
-  async function handleCommunityImport(entry, installTargetKey) {
+  async function handleCommunityImport(entry, installTargetKey, {preserveView=false}={}) {
     if (!entry?.id) {
       await refreshComponentLibrary();
       return;
@@ -889,12 +884,16 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     const recent = {...entry, createdAtMs: Date.now()};
     setLocalComponents(items => [recent, ...items.filter(item => item.id !== entry.id)]);
     const refresh = refreshComponentLibrary();
-    setLibraryKind("all");
-    setLibraryStatus("all");
-    setLibraryQuery("");
-    focusComponentLibrary();
+    if (!preserveView) {
+      setLibraryKind("all");
+      setLibraryStatus("all");
+      setLibraryQuery("");
+      focusComponentLibrary();
+    }
     if (!installTargetKey) {
       push({tone:"success",title:`已下载「${component.name}」`,message:"已加入我的组件。"});
+    } else if (!active || previewComponent || projectBuilding || transferInFlight.current || syncInFlight.current) {
+      push({tone:"warning",title:`已下载「${component.name}」`,message:"当前正在处理其他操作，请从我的组件确认安装。"});
     } else if (installTargetKey !== inventoryTargetKey(targetRef.current)) {
       push({tone:"warning",title:`已下载「${component.name}」`,message:"设备连接已变化，请从我的组件确认安装目标。"});
     } else {
@@ -923,7 +922,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     }
   }
 
-  async function syncSelectedComponent(component, allowDowngrade=false, {freshImport=false}={}) {
+  async function syncSelectedComponent(component, approval=null, {freshImport=false}={}) {
     if (!component?.id || component.isDeviceOnly || syncInFlight.current || transferInFlight.current) return;
     const conflict=bindingConflictForComponent(component);
     if(conflict){push({tone:'warning',title:'请先调整按钮设置',message:conflict});return;}
@@ -953,7 +952,29 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
       });
       return;
     }
-    if(!allowDowngrade&&devicePackageState(component,deviceInventory).key==='newer'){setDowngradeComponent(component);return;}
+    const scope = inventoryTargetKey(liveInventoryTarget);
+    const legacy = deviceInventory.freshness === "unsupported" && liveInventoryTarget.transport === "usb"
+      && usb.capabilities?.widgetInventory !== true && usb.capabilities?.features?.widgetInventory !== true;
+    if (scope !== deviceInventory.scope || (!legacy && deviceInventory.freshness !== "live")) {
+      push({tone:"warning", title:"设备组件版本待核对", message:"请刷新设备组件清单后再同步。"});
+      return;
+    }
+    const installed = deviceInventory.items.find(item => item.id === component.id);
+    if (liveInventoryTarget.transport === "wifi" && installed && !installed.version) {
+      push({tone:"warning",title:"无线同步需要已安装版本",message:"请刷新清单，或改用 USB 核对后同步。"});
+      return;
+    }
+    const state = devicePackageState(component,deviceInventory);
+    const uncertain = legacy || (installed && state.key === "unknown");
+    if (!approval && (uncertain || state.key === "newer")) {
+      setDowngradeComponent({component,scope,version:installed?.version,legacy,uncertain,target:liveInventoryTarget});
+      return;
+    }
+    if (approval && (approval.scope !== scope || approval.component !== component ||
+        approval.version !== installed?.version || approval.legacy !== legacy)) {
+      push({tone:"warning",title:"设备或组件版本已变化，请重新确认同步。"});
+      return;
+    }
     const maxInstalled = Number(deviceInventory.maxInstalled);
     if (
       deviceInventory.freshness === "live"
@@ -971,7 +992,19 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
       return;
     }
     syncInFlight.current=true;
-    try {await installSelectedComponent(component, {freshImport});} catch(error){push({tone:'error',title:'同步未开始',message:String(error)});} finally {syncInFlight.current=false;}
+    try {
+      if (approval) {
+        setReviewingInstall(true);
+        SESSION_DEVICE_INVENTORY_REQUESTS.delete(scope);
+        const current = await refreshDeviceInventory({silent:true});
+        if (!current || current.scope !== scope || scope !== inventoryTargetKey(targetRef.current)
+          || current.freshness !== deviceInventory.freshness
+          || current.items.find(item => item.id === component.id)?.version !== approval.version) {
+          throw Error("设备或组件版本已变化，请重新确认同步。");
+        }
+      }
+      await installSelectedComponent(component, {freshImport});
+    } catch(error){push({tone:'error',title:'同步未开始',message:String(error)});} finally {syncInFlight.current=false;setReviewingInstall(false);}
   }
 
   async function installSelectedComponent(component = previewComponent, {freshImport=false}={}) {
@@ -990,7 +1023,12 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
        resolve through the Tauri backend so packaged apps use bundled resources
        instead of assuming ~/.openclaw exists on every user's machine. */
     const localPath = component.libraryPath || component.draftPath;
-    const options={component,bindingSnapshot:{...bindingOverrides},bindingMap:buildBindingOverridesForInstall(component),target:liveInventoryTarget};
+    const options={
+      component,bindingSnapshot:{...bindingOverrides},bindingMap:buildBindingOverridesForInstall(component),
+      target:liveInventoryTarget,
+      reviewed:{scope:deviceInventory.scope,freshness:deviceInventory.freshness,
+        version:deviceInventory.items.find(item => item.id === component.id)?.version},
+    };
     if (localPath) {
       return installClawpkgFromPath(localPath, {
         targetName: component.name,
@@ -1385,6 +1423,19 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
       // targetRef; USB targets are then checked against the live board below.
       const reconcileUsbTarget = options.reconcileUsbTarget && options.target?.transport === "usb";
       if(options.target&&!reconcileUsbTarget&&inventoryTargetKey(options.target)!==inventoryTargetKey(targetRef.current))throw new Error('目标设备已变化，请关闭后重新确认同步目标。');
+      if (options.retry && options.reviewed) {
+        // A retry or a delayed audio preflight may outlive the approved install.
+        // Re-read the device without reusing an older background poll.
+        const reviewed=options.reviewed;
+        SESSION_DEVICE_INVENTORY_REQUESTS.delete(reviewed.scope);
+        const current=await refreshDeviceInventory({silent:true});
+        if (options.epoch !== installEpoch.current) return false;
+        if (!current || current.scope !== reviewed.scope || current.freshness !== reviewed.freshness
+          || inventoryTargetKey(targetRef.current) !== reviewed.scope
+          || current.items.find(item => item.id === component?.id)?.version !== reviewed.version) {
+          throw Error("设备或已安装版本已变化，请关闭后重新核对再同步。");
+        }
+      }
       let result;
       let installTarget;
       let liveStatus = null;
@@ -1410,6 +1461,8 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
         const inspected = await invoke("inspect_clawpkg", { path: clawpkgPath }).catch(() => null);
         const centerTitle = centerTitleForSync(inspected?.deviceCenterTitle);
         if (options.epoch !== undefined && options.epoch !== installEpoch.current) return false;
+        if (inventoryTargetKey(targetRef.current) !== inventoryTargetKey(installTarget))
+          throw Error("无线目标已变化，请重新确认同步。");
         wifiCheck = { scope: inventoryTargetKey(installTarget), id: preview.id, version: preview.version, previousVersion: installed?.version };
         result = await invoke("lan_component_install", {
           path: clawpkgPath, id: preview.id, digest: preview.digest,
@@ -1439,7 +1492,9 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
         if (!liveStatus?.connected || !boardDeviceId) {
           throw new Error(USB_HANDSHAKE_PENDING_ERROR);
         }
-        installTarget = { transport: "usb", boardDeviceId };
+        if (options.target?.connectionId && options.target.connectionId !== liveStatus.connectionId)
+          throw new Error("USB 连接已更换，请关闭后重新确认同步目标。");
+        installTarget = { transport: "usb", boardDeviceId, connectionId:liveStatus.connectionId };
         if(options.target&&activeComponentTargetKey(options.target)!==activeComponentTargetKey(installTarget))throw new Error('目标设备已变化，请重新确认同步目标。');
         const audio=await syncAudioPreflight(invoke,boardDeviceId);
         if(options.epoch!==undefined&&options.epoch!==installEpoch.current)return false;
@@ -1461,6 +1516,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
           input: {
             clawpkgPath,
             expectedBoardDeviceId: boardDeviceId,
+            expectedConnectionId: liveStatus.connectionId || undefined,
             expectedVersionHash: component?.versionHash || undefined,
             footerOverride,
             centerTitle,
@@ -1489,7 +1545,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
       return true;
     } catch (err) {
       const msg = componentTransferError(err);
-      const commitUnconfirmed = !componentPackageInstalled && !attemptedSsh && (!useWifi || wifiCheck) && componentCommitOutcomeUnknown(err);
+      const commitUnconfirmed = !componentPackageInstalled && (!useWifi || wifiCheck) && componentCommitOutcomeUnknown(err);
       if (commitUnconfirmed && wifiCheck) setOtaPendingOptions(current => ({ ...current, wifiCheck }));
       if (
         !componentPackageInstalled
@@ -1543,11 +1599,11 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
             (component) => matchesLibraryPath(component, otaPendingPath),
           )?.id;
           const builtinId = BUILTIN_COMPONENT_CENTER.components.find(
-            (c) => otaPendingPath && otaPendingPath.includes(c.id),
+            (c) => pathContainsComponentId(otaPendingPath,c.id),
           )?.id;
           const pendingOptions = otaPendingOptionsRef.current;
           const retryOptions = pendingOptions.target?.transport === "usb"
-            ? { ...pendingOptions, reconcileUsbTarget: true }
+            ? { ...pendingOptions, reconcileUsbTarget: true, retry: true }
             : pendingOptions;
           await performOtaInstallRef.current(localId || builtinId || "", otaPendingPath, retryOptions);
           if (cancelled) return;
@@ -1575,6 +1631,9 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
         return refreshDeviceInventory();
       });
       if (epoch !== installEpoch.current) return;
+      // The inventory confirms a changed version, not a read-back of its bindings.
+      // Keep the choices locally so the next edit can verify or re-apply them.
+      if (otaPendingOptions.bindingSnapshot) setSavedBindingOverrides(otaPendingOptions.bindingSnapshot);
       setOtaResult({ verifiedVersion: wifiCheck.version });
       setOtaPhase("success");
     } catch (error) {
@@ -1617,7 +1676,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     try {
       const localMatch = localComponents.find((component) =>
         normalizeLocalPath(component.path) === normalizeLocalPath(clawpkgPath));
-      const builtinMatch = BUILTIN_COMPONENT_CENTER.components.find((c) => clawpkgPath.includes(c.id));
+      const builtinMatch = BUILTIN_COMPONENT_CENTER.components.find((c) => pathContainsComponentId(clawpkgPath,c.id));
       const guessedId = options.component?.id || localMatch?.id || builtinMatch?.id || currentFullComponent?.id || "";
       const resolvedOptions = localMatch
         ? {
@@ -1855,7 +1914,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
             isCurrent={previewIsCurrent}
             singleSlotReplacement={previewReplacesSingleSlot}
             deviceConnected={deviceConnected}
-            installing={otaPhase === "installing" || repairingThumb}
+            installing={otaPhase === "installing" || repairingThumb || reviewingInstall}
             onRepairThumbnail={canRepairThumbnail(previewComponent,deviceInventory,inventoryTargetKey(liveInventoryTarget),liveInventoryTarget,usb,wifi)
               ? () => repairThumbnail(previewComponent) : undefined}
             bindings={resolveComponentBindings(previewComponent)}
@@ -1940,7 +1999,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
                 <p>只有设备确认提交成功后才会显示安装完成。</p>
               </>
             )}
-            {otaPhase === "success" && otaResult?.verifiedVersion && <p>已从原设备的最新清单确认安装版本 {otaResult.verifiedVersion}。</p>}
+            {otaPhase === "success" && otaResult?.verifiedVersion && <p>已从原设备的最新清单确认安装版本 {otaResult.verifiedVersion}。按键选择已留在本机，请在设备上核对按键效果。</p>}
             {otaPhase === "success" && otaResult && !otaResult.verifiedVersion && (
               <p>
                 {otaResult.transferredBytes != null ? (
@@ -1979,9 +2038,9 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
                       (component) => matchesLibraryPath(component, otaPendingPath),
                     )?.id;
                     const builtinId = BUILTIN_COMPONENT_CENTER.components.find(
-                      (c) => otaPendingPath.includes(c.id),
+                      (c) => pathContainsComponentId(otaPendingPath,c.id),
                     )?.id;
-                    const retry={...otaPendingOptions,epoch:++installEpoch.current};setOtaPendingOptions(retry);
+                    const retry={...otaPendingOptions,retry:true,epoch:++installEpoch.current};setOtaPendingOptions(retry);
                     performOtaInstall(localId || builtinId || "", otaPendingPath, retry);
                   }}
                 >
@@ -2026,7 +2085,14 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
         </InstallDialog>
       )}
 
-      {downgradeComponent&&<WorkflowConfirm title="设备版本更高" description={`继续会使用当前选择的 ${downgradeComponent.version} 覆盖设备上的「${downgradeComponent.name}」资源。请确认是否需要降级。`} confirmLabel="确认降级并同步" onCancel={()=>setDowngradeComponent(null)} onConfirm={()=>{const component=downgradeComponent;setDowngradeComponent(null);syncSelectedComponent(component,true);}}/>}
+      {downgradeComponent && <WorkflowConfirm title={downgradeComponent.uncertain ? "无法比较设备版本" : "设备版本更高"}
+        description={`${componentTargetLabel(downgradeComponent.target)} · ${downgradeComponent.uncertain ? "当前版本未知，继续可能覆盖更新的资源" : "设备版本 " + downgradeComponent.version}。即将同步「${downgradeComponent.component.name}」${downgradeComponent.component.version || ""}，请核对目标。`}
+        confirmLabel={downgradeComponent.uncertain ? "仍然同步" : "确认降级并同步"}
+        onCancel={()=>setDowngradeComponent(null)}
+        onConfirm={()=>{
+          setDowngradeComponent(null);
+          syncSelectedComponent(downgradeComponent.component,downgradeComponent);
+        }}/>}
       {audioSyncPending && (
         <AudioSyncPendingModal
           pending={audioSyncPending}
@@ -2037,7 +2103,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
           onRetry={() => {
             const pending = audioSyncPending;
             setAudioSyncPending(null);
-            startOtaInstall(pending.componentId, pending.clawpkgPath, pending.options);
+            startOtaInstall(pending.componentId, pending.clawpkgPath, {...pending.options,retry:true});
           }}
         />
       )}

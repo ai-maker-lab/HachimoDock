@@ -53,6 +53,15 @@ test("WorkBuddy describes final-only append without promising streaming editor w
   assert.match(transcriptMessage({ agentId: "codex" }, "partial", "visible"), /实时识别并同步/);
 });
 
+test("voice instructions follow the native editor's insertion mode while it is still being prepared", () => {
+  for (const agentId of ["doubao-work", "trae", "antigravity"]) {
+    const payload = { agentId, finalAppend: true };
+    assert.match(transcriptMessage(payload, "listening", "unavailable"), /松开后.*一次追加/);
+    assert.match(transcriptMessage(payload, "partial", "visible"), /松开后一次写入/);
+  }
+  assert.match(transcriptMessage({ agentId: "codex", finalAppend: false }, "partial", "visible"), /实时识别并同步/);
+});
+
 function transcript(state, value) {
   return deviceVoiceRouterReducer(state, {
     type: "transcript",

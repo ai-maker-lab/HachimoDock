@@ -313,7 +313,18 @@ fn route_capture(c:&Arc<Capture>,topic:&str,payload:&Value)->bool{
 }
 #[derive(Clone,Serialize,Deserialize)]struct Note{id:String,text:String,created:String,todo:Option<String>}
 #[derive(Default,Serialize,Deserialize)]struct Notes{items:Vec<Note>,selected:usize}
-fn read(dir:&Path)->Result<Notes,String>{match std::fs::read(dir.join("notes.json")){Ok(b)if b.len()<=1048576=>{let mut n:Notes=serde_json::from_slice(&b).map_err(|_|"笔记文件损坏，未覆盖")?;let mut ids=std::collections::HashSet::new();if n.items.len()>300||n.items.iter().any(|n|n.id.is_empty()||n.id.len()>64||!ids.insert(&n.id)||n.text.len()>1800||n.text.trim().is_empty()||chrono::DateTime::parse_from_rfc3339(&n.created).is_err()){return Err("笔记文件超出限制或存在无效记录，未覆盖".into());}n.selected%=n.items.len().max(1);Ok(n)},Ok(_)=>Err("笔记文件超出限制".into()),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(Notes::default()),Err(_)=>Err("无法读取笔记".into())}}
+fn decode(bytes:&[u8])->Result<Notes,String>{
+    let mut n:Notes=serde_json::from_slice(bytes).map_err(|_|"笔记文件损坏，未覆盖")?;let mut ids=std::collections::HashSet::new();if n.items.len()>300||n.items.iter().any(|n|n.id.is_empty()||n.id.len()>64||!ids.insert(&n.id)||n.text.len()>1800||n.text.trim().is_empty()||chrono::DateTime::parse_from_rfc3339(&n.created).is_err()){return Err("笔记文件超出限制或存在无效记录，未覆盖".into());}n.selected%=n.items.len().max(1);Ok(n)
+}
+fn read(dir:&Path)->Result<Notes,String>{match note_bytes(dir)? {Some(bytes)=>decode(&bytes),None=>Ok(Notes::default())}}
+fn note_bytes(dir:&Path)->Result<Option<Vec<u8>>,String>{
+    match std::fs::read(dir.join("notes.json")){
+        Ok(bytes) if bytes.len()<=1048576=>Ok(Some(bytes)),
+        Ok(_)=>Err("笔记文件超出限制".into()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+        Err(_)=>Err("无法读取笔记".into())
+    }
+}
 fn save(dir:&Path,notes:&Notes)->Result<(),String>{save_before_commit(dir,notes,||{})}
 fn save_before_commit(dir:&Path,notes:&Notes,before_commit:impl FnOnce())->Result<(),String>{let permit=crate::component_runtime_lifecycle::storage_commit_permit()?;std::fs::create_dir_all(dir).map_err(|_|"无法创建笔记目录")?;let mut f=tempfile::NamedTempFile::new_in(dir).map_err(|_|"无法准备笔记存储")?;f.write_all(&serde_json::to_vec(notes).map_err(|_|"笔记编码失败")?).and_then(|_|f.as_file().sync_all()).map_err(|_|"笔记写入失败")?;before_commit();permit.ensure_current()?;f.persist(dir.join("notes.json")).map_err(|_|"笔记保存失败")?;Ok(())}
 fn todo_title(text:&str)->String{
@@ -387,7 +398,37 @@ pub fn execute(id:&str,op:&str,input:&Value,dir:&Path,usb:&UsbSerialManager)->Re
     else if let Some(note)=n.items.get(n.selected%n.items.len().max(1)){result["headline"]="我的灵感胶囊".into();result["note"]=note.text.clone().into();result["eyebrow"]=format!("{}/{} · {}",n.selected+1,n.items.len(),if note.todo.is_some(){"已转待办"}else{"已保存"}).into();}
     Ok(result)
 }
-pub fn list(dir:&Path)->Result<Value,String>{Ok(json!(read(dir)?.items))}
+// Only the desktop list poll opts into revision-based replies. The first
+// request and every mutation still return the complete validated snapshot.
+pub fn list_update(dir:&Path, known:Option<&str>)->Result<(Value,Value),String>{
+    use sha2::{Digest,Sha256};
+    let bytes=note_bytes(dir)?;
+    let revision=match &bytes {
+        Some(bytes)=>format!("{:x}",Sha256::digest(bytes)),
+        None=>"empty".to_string(),
+    };
+    let list=if known==Some(revision.as_str()) { Value::Null }
+        else if let Some(bytes)=bytes { json!(decode(&bytes)?.items) }
+        else { json!([]) };
+    Ok((list,Value::String(revision)))
+}
+
+#[test]
+fn history_replies_are_conditional_and_detect_replacement() {
+    let temp=tempfile::tempdir().unwrap();
+    let dir=temp.path();
+    let (initial,rev)=list_update(dir,None).unwrap();
+    assert_eq!(initial,json!([]));
+    assert!(list_update(dir,rev.as_str()).unwrap().0.is_null());
+    let file=dir.join("notes.json");
+    std::fs::write(&file,br#"{"items":[],"selected":0}"#).unwrap();
+    let (list,next)=list_update(dir,rev.as_str()).unwrap();
+    assert_ne!(next,rev);
+    assert_eq!(list,json!([]));
+    assert!(list_update(dir,next.as_str()).unwrap().0.is_null());
+    std::fs::write(file,b"{").unwrap();
+    assert!(list_update(dir,next.as_str()).is_err());
+}
 pub fn stop_recording(id:&str){if let Some(c)=current(id){request_stop(&c,false);}}
 pub fn stop_recording_all(){let c=active().lock().ok().and_then(|v|v.clone());if let Some(c)=c{request_stop(&c,false);}}
 

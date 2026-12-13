@@ -6,12 +6,14 @@ import {updateCollectionReply} from './host-collection.js';
 import {updateOwnedHostReply} from './variable-owners.js';
 import {bridgeReply,validImageRef} from "./service-bridge.js";
 import ServiceBridgeControls from './ServiceBridgeControls.jsx';
+import WorkflowConfirm from "./WorkflowConfirm.jsx";
+import {useExitProtection} from "../lib/exit-protection.js";
 import "./component-app.css";
 
 const EMPTY_CITY={city:"",lat:0,lon:0};
 const LABELS={voice:"语音补充",details:"详情 / 隐藏",previous:"上一项",next:"下一项",random:"换一条 / 确认分类",category:"分类 / 返回",depart:"开始旅行",collection:"明信片",refresh:"更新预报",todo:"转为待办",tasks:"想法 / 待办",open:"查看 / 返回",filter:"未完成 / 已完成",row_a:"第一项",row_b:"第二项",row_c:"第三项",record:"开始 / 结束录音",save:"确认保存",delete:"删除笔记",speak:"朗读 / 停止",favorite:"收藏 / 取消",toggle:"播放 / 停止",timer:"切换定时",up:"音量 +",down:"音量 −"};
-export function permissionText(p={},notice=""){
-  const result=["组件服务默认启用，更新后无需再次授权。记录只保存在这台电脑，不随资源包或社区发布；系统权限仍由操作系统管理。"];
+export function permissionText(p={},notice="",service=""){
+  const result=[service==="fetch" ? "网络来源需手动启用并设置允许访问的主机。白名单只保存在本机。":"组件服务默认启用，更新后无需再次授权。记录只保存在这台电脑，不随资源包或社区发布；系统权限仍由操作系统管理。"];
   if(p.networkHosts?.length)result.push(`联网访问 ${p.networkHosts.join("、")}。${notice}`);
   if(p.newsGeneration)result.push("使用 Pet Manager 已配置的对话模型及联网检索，可能产生调用费用；仅发送公开主题和新闻摘录，不发送聊天、个人资料或桌面任务。进入设备组件自动整理，PC 预览不自动请求；结果附原文链接与发布时间。");
   if(p.microphone)result.push("仅在按下录制后使用设备麦克风，最多 28 秒；音频发给你配置的云端 ASR，转写须手动确认保存。不会写入桌面 Agent 输入框。");
@@ -22,9 +24,14 @@ export function permissionText(p={},notice=""){
   if(p.desktopInput)result.push("可向这台电脑当前前台应用发送资源包声明的白名单组合键（无文本输入、无宏）。默认关闭：需要在下方开启后才真正按键；macOS 需在系统设置授予辅助功能权限；实时对话期间不发送。");
   return result;
 }
-export default function ComponentAppPanel({component,active=false,request=invoke}){
+export default function ComponentAppPanel({component,active=true,request=invoke,onDraftChange}){
   const [data,setData]=useState(null),[error,setError]=useState(""),[pollError,setPollError]=useState(""),[busy,setBusy]=useState(false),[city,setCity]=useState(EMPTY_CITY),[editing,setEditing]=useState(null);
-  const [fetchHosts,setFetchHosts]=useState('');
+  const [fetchDraft,setFetchDraft]=useState(null);
+  const [confirmation,setConfirmation]=useState(null);
+  const notesRevision=useRef(null);
+  const dirty=Boolean(fetchDraft || (editing && editing.text!==editing.original));
+  useEffect(()=>{onDraftChange?.(dirty);return()=>onDraftChange?.(false);},[dirty,onDraftChange]);
+  useExitProtection(dirty?"组件笔记或白名单尚未保存":"");
   const [serviceImages,setServiceImages]=useState({});
   const mounted=useRef(false),acting=useRef(false),epoch=useRef(0),cityDirty=useRef(false);
   const [hostExpired,setHostExpired]=useState(true);
@@ -32,13 +39,41 @@ export default function ComponentAppPanel({component,active=false,request=invoke
   const id=component.id,service=component.pcApplication.service;
   const viewId=useMemo(()=>crypto.randomUUID(),[id,component.versionHash]);
   const updateReply=(old,v,merge=false)=>component.pcApplication.engine==="pc-service-bridge-v1"?bridgeReply(merge?{...old,...v}:v):component.appRuntime.ownership?updateOwnedHostReply(component.appRuntime,old,v,merge):component.appRuntime?.surface?.collection_view?updateCollectionReply(old,v,merge):merge?{...old,...v}:v;
-  useEffect(()=>{mounted.current=true;epoch.current++;acting.current=false;cityDirty.current=false;let timer,stopped=false;setData(null);setError("");setPollError("");setEditing(null);setBusy(false);setCity(EMPTY_CITY);
-    async function poll(){const version=epoch.current;try{if(!acting.current){const v=await request("component_app_request",{componentId:id,input:{operation:"status",includeNotes:true,viewId,versionHash:component.versionHash}});if(!stopped&&version===epoch.current){setData(old=>updateReply(old,v));setPollError("");if(!cityDirty.current&&v.state?.city?.city)setCity(v.state.city);}}}catch(e){if(!stopped&&version===epoch.current)setPollError(String(e));}if(!stopped)timer=setTimeout(poll,2000);}
-    poll();return()=>{mounted.current=false;stopped=true;epoch.current++;clearTimeout(timer);if(service==="bridge")request("component_app_request",{componentId:id,input:{operation:"detach",viewId}}).catch(()=>{});};
-  },[id,component.versionHash,request]);
+  useEffect(()=>{
+    mounted.current=true;epoch.current++;acting.current=false;cityDirty.current=false;
+    notesRevision.current=null;setFetchDraft(null);setConfirmation(null);
+    setData(null);setError("");setPollError("");setEditing(null);setBusy(false);setCity(EMPTY_CITY);
+    return()=>{
+      mounted.current=false;epoch.current++;
+      if(service==="bridge")request("component_app_request",{componentId:id,input:{operation:"detach",viewId}}).catch(()=>{});
+    };
+  },[id,component.versionHash,request,service,viewId]);
+  useEffect(()=>{
+    if(!active)return;
+    let timer,stopped=false;
+    async function poll(){
+      const version=epoch.current;
+      try{
+        if(!acting.current){
+          const v=await request("component_app_request",{componentId:id,input:{
+            operation:"status",includeNotes:true,viewId,versionHash:component.versionHash,
+            ...(notesRevision.current?{knownNotesRevision:notesRevision.current}:{})
+          }});
+          if(!stopped&&version===epoch.current){
+            notesRevision.current=v.notesRevision??null;
+            setData(old=>updateReply(old,v.notes===null&&v.notesRevision&&v.notesRevision===old?.notesRevision?{...v,notes:old.notes}:v));
+            setPollError("");
+            if(!cityDirty.current&&v.state?.city?.city)setCity(v.state.city);
+          }
+        }
+      }catch(e){if(!stopped&&version===epoch.current)setPollError(String(e));}
+      if(!stopped)timer=setTimeout(poll,2000);
+    }
+    poll();return()=>{stopped=true;clearTimeout(timer);};
+  },[active,id,component.versionHash,request,service,viewId]);
   async function command(operation,extra={}){if(acting.current)return;acting.current=true;const version=++epoch.current;setBusy(true);setError("");
     const mutation=operation==="action"&&["pc-app-composition-v2","pc-app-composition-v3","pc-service-bridge-v1"].includes(component.pcApplication.engine)?{eventId:crypto.randomUUID(),context:data?.ui?.context}:{};
-    try{const v=await request("component_app_request",{componentId:id,input:{operation,includeNotes:true,viewId,versionHash:component.versionHash,...mutation,...extra}});if(mounted.current&&version===epoch.current){setData(old=>updateReply(old,v,true));if(operation==="edit")setEditing(null);if(["configure","locate"].includes(operation)){cityDirty.current=false;if(v.state?.city?.city)setCity(v.state.city);}}}
+    try{const v=await request("component_app_request",{componentId:id,input:{operation,includeNotes:true,viewId,versionHash:component.versionHash,...mutation,...extra}});if(mounted.current&&version===epoch.current){notesRevision.current=v.notesRevision??null;setData(old=>updateReply(old,v,true));if(operation==="configure"&&service==="fetch")setFetchDraft(null);if(operation==="edit")setEditing(null);if(["configure","locate"].includes(operation)){cityDirty.current=false;if(v.state?.city?.city)setCity(v.state.city);}}}
     catch(e){if(mounted.current&&version===epoch.current)setError(String(e));}finally{if(version===epoch.current){acting.current=false;if(mounted.current)setBusy(false);}}}
   const imageIdentity=JSON.stringify(data?.presentation?.images||{});
   useEffect(()=>{let stopped=false;setServiceImages({});
@@ -53,10 +88,24 @@ export default function ComponentAppPanel({component,active=false,request=invoke
   const profile=component.pcApplication.location||data?.locationProfile,cities=profile?.cities||[],t=key=>profile?.text?.[key]||"";
   const mixed=!!component.appRuntime.ownership||service==="fetch",hostSnapshot={fresh:enabled&&!busy&&!hostExpired,variables:data?.variables,values:data?.values,ui:busy?{mode:6,actions:[]}:data?.ui,collectionView:data?.collectionView,data:data?.data,_hostEpoch:data?._hostEpoch};
   const cityMode=data?.state?.auto_city&&data?.state?.geo?.error&&data.state.geo.error!==t("locatingNote")?data.state.geo.error:data?.state?.geo?.source==="manual"?"跟随共享位置 · 手动城市":data?.state?.city_from_ip?t("autoMode"):data?.state?.auto_city?t("autoPending"):t("manualMode");
+  const canConfigure=enabled&&!busy&&Array.isArray(data?.allowedHosts);
+  const allowedHosts=[...(data?.allowedHosts??[])].sort();
+  const fetchHosts=fetchDraft?.text??allowedHosts.join(", ");
+  const hostsChanged=fetchDraft&&canConfigure&&JSON.stringify(fetchDraft.base)!==JSON.stringify(allowedHosts);
+  function saveHosts(){
+    if(!canConfigure||hostsChanged)return;
+    const hosts=[...new Set(fetchHosts.split(/[\s,，]+/).filter(Boolean))];
+    const save=()=>command("configure",{hosts,expectedHosts:allowedHosts});
+    if(!hosts.length&&allowedHosts.length){
+      setConfirmation({title:"清空网络白名单？",description:"此组件将停止从所有已授权主机获取数据。",confirmLabel:"清空并保存",apply:save});
+    }else save();
+  }
+  const taskMode=Boolean(data?.state?.organizer_tasks);
+  const noteBytes=editing?new TextEncoder().encode(editing.text.trim()).length:0;
   return <section className="component-app" aria-label={`${component.name}应用服务`}>
-    <div className="component-app__heading"><div><h3>{component.name}</h3><p>标准 PetUI 资源包 · 设备界面 + 受控 PC 服务</p></div><span>{pollError?"状态暂不可用":!data?"检查中":enabled?"已启用":"已手动停用"}</span></div>
-    <details className="component-app__permissions"><summary>服务与数据使用说明</summary>{permissionText(data?.permissions,t("dataNotice")).map(t=><p key={t}>{t}</p>)}</details>
-    {data?.enabled===false&&<div className="component-app__permissions"><p>此组件服务已手动停用，本机记录仍保留。</p><button disabled={busy} onClick={()=>command("enable")}>重新开启服务</button></div>}
+    <div className="component-app__heading"><div><h3>{component.name}</h3><p>标准 PetUI 资源包 · 设备界面 + 受控 PC 服务</p></div><span>{pollError?"状态暂不可用":!data?"检查中":enabled?"已启用":service==="fetch"?"未启用":"已手动停用"}</span></div>
+    <details className="component-app__permissions"><summary>服务与数据使用说明</summary>{permissionText(data?.permissions,t("dataNotice"),service).map(t=><p key={t}>{t}</p>)}</details>
+    {data?.enabled===false&&<div className="component-app__permissions"><p>{service==="fetch"?"启用后可核对网络白名单，已授权的主机将恢复更新。":"此组件服务已手动停用，本机记录仍保留。"}</p><button disabled={busy} onClick={()=>command("enable")}>{service==="fetch"?"启用网络服务":"重新开启服务"}</button></div>}
     <div className="component-app__layout">{mixed?<ComponentAppPreview component={component} active={active} interactive={true} hostSnapshot={hostSnapshot} onHostAction={enabled&&!busy?(a,confirmation)=>command("action",{action:a,...confirmation}):undefined}/>:<AppSurface active={active} componentId={component.id} runtime={component.appRuntime} snapshot={snapshot} images={component.sceneSprites} bindings={component.defaultBindings} onAction={enabled&&!busy&&service!=="journey"?(a,confirmation)=>command("action",{action:a,...confirmation}):undefined}/>}<div className="component-app__controls">
       <p>{service==="journey"?"目的地直接在设备上选择：点击上一站/下一站或拨动摇杆，确认后出发。旅途中可以预选下一站，不会重置当前旅程；此处只展示状态。":"设备上操作与下方按钮使用同一条服务链路。播放和录音前，请在设备打开此组件。"}</p>
       {service==="notes"&&component.pcApplication.actions["host.tasks"]&&<p>想法与待办在同一组件中切换。录音结束后保存或转为待办；待办详情可确认完成、撤销完成。摇杆中按切换，上下选条，左右翻页。</p>}
@@ -70,9 +119,13 @@ export default function ComponentAppPanel({component,active=false,request=invoke
       {service==="bridge"&&<ServiceBridgeControls key={`${id}:${component.versionHash}`} component={component} data={data} enabled={enabled&&!hostExpired} busy={busy} onCommand={command} onError={setError}/>}
       {service==="composition"&&data?.sources&&<div aria-label="组合数据源诊断"><p role="status">{Object.entries(data.sources).map(([name,phase])=>`${name}：${({ready:"可用",preparing:"更新中",error:"暂不可用，已有记录保留",busy:"队列繁忙"})[phase]||"不可用"}`).join("；")}</p>{data.bindingErrors?.length>0&&<p role="alert">部分字段暂不可用，已显示资源包声明的备用值：{data.bindingErrors.join("、")}</p>}</div>}
       {!["journey","todos","bridge"].includes(service)&&!(service==="notes"&&component.pcApplication.actions["host.tasks"])&&<div className="component-app__actions">{Object.entries(component.pcApplication.actions).filter(([,op])=>op!=="delete"&&!(service!=="news"&&component.pcApplication.autoRead&&["previous","next"].includes(op))).map(([action,op])=><button key={action} disabled={!enabled||busy||(Array.isArray(data?.ui?.actions)&&!data.ui.actions.includes(action))} onClick={()=>{const prompt=component.appRuntime.input?.confirm?.[action];if(prompt){const context=data?.ui?.context;if(window.confirm(prompt))command("action",{action,confirm:true,context});}else command("action",{action});}}>{component.defaultBindings?.find(b=>b.action===action)?.label||(service==="notes"&&op==="todo"?"转为待办":LABELS[op]||op)}</button>)}</div>}
-      {service==="fetch"&&<form aria-label="网络来源白名单" onSubmit={e=>{e.preventDefault();command("configure",{hosts:fetchHosts.split(/[\s,，]+/).filter(Boolean)});}}>
-        <p>显式启用服务并允许精确 HTTPS 主机后，PC 在组件隐藏时继续周期更新；停用服务或退出 PC 客户端后停止。空白名单不联网。</p>
-        <label>允许的主机<input aria-label="允许的主机" value={fetchHosts} placeholder="example.org" onChange={e=>setFetchHosts(e.target.value)} disabled={busy}/></label><button disabled={busy}>保存网络白名单</button>
+      {service==="fetch"&&<form aria-label="网络来源白名单" onSubmit={e=>{e.preventDefault();saveHosts();}}>
+        <p>显式启用服务并允许精确 HTTPS 主机后，PC 在组件隐藏时继续周期更新。停用服务或退出 PC 客户端后停止。空白名单不联网。</p>
+        <label>允许的主机<input aria-label="允许的主机" value={fetchHosts} placeholder="example.org"
+          onChange={e=>setFetchDraft({text:e.target.value,base:fetchDraft?.base??allowedHosts})} disabled={!canConfigure}/></label>
+        {hostsChanged&&<p role="alert">已授权主机发生变化，请先核对当前名单（{allowedHosts.join("、")||"空"}）。</p>}
+        <button disabled={!canConfigure||hostsChanged}>保存网络白名单</button>
+        {fetchDraft&&<button type="button" disabled={busy} onClick={()=>setFetchDraft(null)}>恢复当前名单</button>}
       </form>}
       {service==="weather"&&profile&&<form onSubmit={e=>{e.preventDefault();command("configure",{city});}}>
         <p role="status">{data?.state?.city?.city||t("unspecified")} · {cityMode}。{t("syncHint")}</p>
@@ -106,6 +159,28 @@ export default function ComponentAppPanel({component,active=false,request=invoke
       {current.license&&<p>内容用于一般知识学习，不代替医疗、心理诊断或投资建议；有争议和时效性的信息请核对原文来源。</p>}
     </div>}
     {enabled&&service==="journey"&&<div className="component-app__collection"><h4>目的地明信片 · 已带回 {data.state?.favorites?.length||0}/{content.length}</h4><p>四张默认明信片可以先欣赏；完成旅行后标记为已带回，不计入虚构的旅行次数。</p>{content.map(c=><div key={c.id}><b>{c.title}</b><small>{data.state?.favorites?.includes(c.id)?" · 旅行带回":" · 默认预览"}</small><p>{c.text}</p></div>)}</div>}
-    {enabled&&service==="notes"&&<div className="component-app__notes"><h4>本机笔记 · {data.notes?.length||0}</h4><p>转写草稿不自动保存。编辑或删除笔记不会修改关联待办。</p>{(data.notes||[]).map(n=><div key={n.id}>{editing?.id===n.id?<form onSubmit={e=>{e.preventDefault();command("edit",{noteId:n.id,text:editing.text});}}><textarea aria-label="编辑笔记" value={editing.text} maxLength={1800} disabled={busy} onChange={e=>setEditing({...editing,text:e.target.value})}/><button disabled={busy||!editing.text.trim()}>保存修改</button><button type="button" disabled={busy} onClick={()=>setEditing(null)}>取消编辑</button></form>:<><p>{n.text}</p><button disabled={busy} onClick={()=>setEditing({id:n.id,text:n.text})}>编辑</button></>}<small>{new Date(n.created).toLocaleString()} {n.todo?"· 已转待办":""}</small><button disabled={busy} onClick={()=>{if(window.confirm("删除这条本机笔记？关联待办会保留，此操作无法撤销。"))command("delete",{noteId:n.id,confirm:true});}}>删除</button></div>)}</div>}
+    {service==="notes"&&(enabled||editing)&&<div className="component-app__notes">
+      <h4>本机笔记 · {data?.notes?.length||0}</h4><p>转写草稿不自动保存。编辑或删除笔记不会修改关联待办。</p>
+      {taskMode&&<p>当前在待办页，请先切回想法再操作笔记。
+        <button disabled={!enabled||busy} onClick={()=>command("action",{action:"host.tasks"})}>切回想法</button></p>}
+      {editing&&<form onSubmit={e=>{
+        e.preventDefault();
+        if(!busy&&enabled&&!taskMode&&noteBytes>0&&noteBytes<=1800)command("edit",{noteId:editing.id,text:editing.text});
+      }}>
+        <textarea aria-label="编辑笔记" value={editing.text} maxLength={1800} disabled={busy} onChange={e=>setEditing({...editing,text:e.target.value})}/>
+        <small role="status">{noteBytes} / 1800 字节{noteBytes>1800?"，请缩短笔记":""}</small>
+        <button disabled={busy||!enabled||taskMode||!noteBytes||noteBytes>1800}>保存修改</button>
+        <button type="button" disabled={busy} onClick={()=>setEditing(null)}>取消编辑</button>
+      </form>}
+      {(data?.notes||[]).map(n=><div key={n.id}>
+        <p>{n.text}</p>
+        <button disabled={busy||!enabled||taskMode||!!editing} onClick={()=>setEditing({id:n.id,text:n.text,original:n.text})}>编辑</button>
+        <small>{new Date(n.created).toLocaleString()} {n.todo?"· 已转待办":""}</small>
+        <button disabled={busy||!enabled||taskMode||!!editing}
+          onClick={()=>setConfirmation({title:"删除这条本机笔记？",description:"关联待办会保留，此操作无法撤销。",confirmLabel:"删除",apply:()=>command("delete",{noteId:n.id,confirm:true})})}>删除</button>
+      </div>)}
+    </div>}
+    {confirmation&&<WorkflowConfirm {...confirmation} onCancel={()=>setConfirmation(null)}
+      onConfirm={()=>{setConfirmation(null);confirmation.apply();}}/>}
   </section>;
 }

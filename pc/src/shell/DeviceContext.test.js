@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import {
+  bindingRemovalScope,
   deriveCurrentDisplay,
   deriveDeviceReachability,
   normalizeUsbStatusPayload,
@@ -396,7 +397,7 @@ test("provider owns appearance USB sync progress so dashboard tab switches keep 
 
 test("provider exposes a persistent appearance USB cancellation action", () => {
   assert.match(source, /const\s+cancelAppearanceSync\s*=\s*useCallback/);
-  assert.match(source, /invoke\("usb_cancel_appearance_sync"\)/);
+  assert.match(source, /invoke\("usb_cancel_appearance_sync", \{ requestId: owner\.requestId \}\)/);
   assert.match(source, /cancelling:\s*true/);
   assert.match(source, /正在中断 USB 形象传输/);
 });
@@ -682,4 +683,18 @@ test("Wi-Fi polling refreshes on a slower background cadence when hidden and avo
   assert.equal(wifiStatus, null);
 
   dispose();
+});
+
+test("binding removal is restricted to the exact USB session or a board that stays offline", () => {
+  const binding = { boardDeviceId: "B" };
+  const usb = { connected: true, transport: "usb", boardDeviceId: "B", connectionId: "7", bootId: "a".repeat(16) };
+  const original = bindingRemovalScope(binding, usb);
+  assert.ok(original);
+  assert.equal(bindingRemovalScope({ boardDeviceId: "A" }, usb), "");
+  assert.equal(bindingRemovalScope(binding, { ...usb, transport: "ble" }), "");
+  assert.equal(bindingRemovalScope(binding, { ...usb, connectionId: "" }), "");
+  for (const change of [{ connectionId: "8" }, { bootId: "b".repeat(16) }, { boardDeviceId: "C" }, { connected: false }]) {
+    assert.notEqual(bindingRemovalScope(binding, { ...usb, ...change }), original);
+  }
+  assert.ok(bindingRemovalScope(binding, { connected: false }));
 });

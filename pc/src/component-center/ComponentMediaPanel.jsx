@@ -5,7 +5,7 @@ import {MediaSurface} from "./MediaSurface.jsx";
 import {EMPTY_MEDIA, mediaReadiness} from "./media-surface-model.js";
 import "./component-media.css";
 
-export default function ComponentMediaPanel({component, request=invoke}) {
+export default function ComponentMediaPanel({component, active=true, request=invoke}) {
   const componentId=component.id, config=component.pcExtension.panel;
   const permissions=component.pcExtension.permissions, sections=new Set(config.sections);
   const [enabled,setEnabled]=useState(false),[checking,setChecking]=useState(true);
@@ -15,8 +15,13 @@ export default function ComponentMediaPanel({component, request=invoke}) {
   const [pollError,setPollError]=useState('');
   const epoch=useRef(0),lifetime=useRef(0),actingRef=useRef(false);
   useEffect(()=>{
-    let stopped=false,timer;lifetime.current++;epoch.current++;actingRef.current=false;
+    lifetime.current++;epoch.current++;actingRef.current=false;
     setChecking(true);setEnabled(false);setS(EMPTY_MEDIA);setResults([]);setSearched(false);setError("");setBusy(false);setActing(false);
+    return()=>{lifetime.current++;};
+  },[componentId,component.versionHash,request]);
+  useEffect(()=>{
+    if(!active)return;
+    let stopped=false,timer;
     async function poll(){
       const version=epoch.current;
       try {
@@ -27,8 +32,8 @@ export default function ComponentMediaPanel({component, request=invoke}) {
       } catch(e){if(!stopped&&version===epoch.current){setPollError(String(e));setChecking(false);}}
       if(!stopped)timer=setTimeout(poll,1000);
     }
-    poll();return()=>{stopped=true;lifetime.current++;clearTimeout(timer);};
-  },[componentId,component.versionHash,request]);
+    poll();return()=>{stopped=true;clearTimeout(timer);};
+  },[active,componentId,component.versionHash,request]);
   async function command(input){
     if(actingRef.current)return;
     actingRef.current=true;epoch.current++;const active=lifetime.current;

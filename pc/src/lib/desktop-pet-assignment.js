@@ -114,6 +114,7 @@ export async function applyDesktopPetAssignment({
   boardDeviceId,
   currentAppearanceId = "",
   followIntentId = createDesktopPetIntentId(),
+  expectedTarget,
   onProgress,
   isCurrent = () => true,
 }) {
@@ -147,7 +148,10 @@ export async function applyDesktopPetAssignment({
     throw new Error(CHANNEL_SWITCH_DEVICE_REQUIRED_MESSAGE);
   }
   requireCurrent();
-  if (!targetBoardDeviceId || (usbStatus?.boardDeviceId && usbStatus.boardDeviceId !== targetBoardDeviceId)) {
+  const bootId = (status) => status?.bootId || status?.capabilities?.debugBootId || "";
+  if (!targetBoardDeviceId || usbStatus.boardDeviceId !== targetBoardDeviceId || !usbStatus.connectionId
+      || (expectedTarget && (expectedTarget.connectionId !== usbStatus.connectionId
+        || (expectedTarget.bootId || "") !== bootId(usbStatus)))) {
     throw appearanceConfirmationRequired();
   }
 
@@ -159,10 +163,9 @@ export async function applyDesktopPetAssignment({
     onProgress, isCurrent: () => isCurrent(followIntentId) });
   requireCurrent();
   const confirmedUsb = await invoke("usb_get_status");
-  const bootId = (status) => status?.bootId || status?.capabilities?.debugBootId || "";
   if (confirmedUsb?.connected !== true || confirmedUsb.boardDeviceId !== targetBoardDeviceId
     || (usbStatus.connectionId && confirmedUsb.connectionId !== usbStatus.connectionId)
-    || (bootId(usbStatus) && bootId(confirmedUsb) !== bootId(usbStatus))) {
+    || bootId(confirmedUsb) !== bootId(usbStatus)) {
     throw appearanceConfirmationRequired();
   }
   requireCurrent();
@@ -208,6 +211,9 @@ export async function applyDesktopPetAssignment({
       const result = await invoke("usb_sync_appearance", {
         appearanceId: appearance.id,
         boardDeviceId: targetBoardDeviceId,
+        requestId: followIntentId,
+        expectedConnectionId: confirmedUsb.connectionId,
+        expectedBootId: bootId(confirmedUsb),
       });
       if (result?.ok !== true) {
         throw new Error(result?.error || "同步失败");

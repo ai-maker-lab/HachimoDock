@@ -190,8 +190,8 @@ test("single-state generation can keep running after the modal is closed", () =>
   assert.doesNotMatch(source, /aria-label="关闭单状态重生成"[\s\S]{0,160}disabled=\{singleStateBusy\}/);
   assert.match(source, /正在生成 \$\{activeRecord\.family\} 状态素材/);
   assert.match(source, /setSingleStateStatus\("success"\);/);
-  assert.match(source, /const successMessage = `已替换 \$\{activeRecord\.family\} 状态素材。需要在设备生效时，点击“替换到板端”。`;/);
-  assert.match(source, /setSingleStateMessage\(successMessage\);/);
+  assert.match(source, /appearanceStateLabel\(job\.family\).*替换到板端/);
+  assert.match(source, /setSingleStateMessage\(message\);/);
 });
 
 test("single-state replacement keeps the board-sync action available after updating the prompt", () => {
@@ -232,9 +232,12 @@ test("background single-state regeneration is scoped to its appearance and actio
 
   assert.match(source, /const \[singleStateJob, setSingleStateJob\] = useState\(null\);/);
   assert.match(generate, /const job = \{ appearanceId: record\.id, family: activeRecord\.family, message: "", progress: null \};/);
-  assert.match(generate, /singleSubmitting\.current \|\| singleStateJobRef\.current \|\|/);
-  assert.match(generate, /if \(singleStateViewRef\.current\.appearanceId === job\.appearanceId\) \{\s*setRecord\(nextRecord\);/);
-  assert.match(generate, /if \(singleStateJobIsCurrent\(job\)\) \{\s*setSingleStateStatus\("success"\);/);
+  assert.match(generate, /if \(!claimAction\(job\)\) return;/);
+  assert.match(generate, /expectedVideoPath: activeRecord\.videoPath/);
+  assert.match(generate, /finally \{\s*publishAction\(job,/);
+  assert.match(source, /return observeActions\(receive\)/);
+  assert.match(source, /if \(job.appearanceId !== appearanceId\) return;/);
+  assert.match(source, /if \(!singleStateJobIsCurrent\(job\)\) return;/);
   assert.match(source, /const jobHere = Boolean\(job\) && job\.appearanceId === record\?\.id && job\.family === activeRecord\?\.family;/);
   assert.match(source, /setSingleStateStatus\(jobHere \? "generating" : "idle"\);/);
   assert.match(source, /const canRegenerateState = Boolean\(activeRecord\) && !isBuiltin && !singleStateBusy && !singleStateJob;/);

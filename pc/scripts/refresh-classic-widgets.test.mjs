@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import {initialApp,appAction,appAdvance,appDashboard,appHit,appPage} from "../src/component-center/app-runtime.js";
-const root=process.env.PET_APP_PACKAGE_DIR;
+import {fileURLToPath} from "node:url";
+const root=process.env.PET_APP_PACKAGE_DIR||fileURLToPath(new URL("../builtin-clawpkgs",import.meta.url));
 const load=id=>JSON.parse(fs.readFileSync(path.join(root,id,"runtime/widget.json"),"utf8"));
-test("hydration records only acknowledgements; page cycling and pause remain real",{skip:!root},()=>{
+test("hydration records only acknowledgements; page cycling and pause remain real",()=>{
   const r=load("drink-reminder");
   let s=initialApp(r);
   s=appAction(r,s,"reminder.pause_resume");s=appAdvance(r,s,60000);
@@ -21,8 +22,9 @@ test("hydration records only acknowledgements; page cycling and pause remain rea
   assert.equal(appDashboard(r,s).metricValue,"1");
   s=appAction(r,s,"reminder.switch_view");assert.equal(s.page,"countdown");
 });
-test("pomodoro skip isn't completion; pause and real completion behave correctly",{skip:!root},()=>{
+test("pomodoro skip isn't completion; pause and real completion behave correctly",()=>{
   const r=load("tomato-clock");let s=initialApp(r);
+  assert.equal(s.state,"ready");s=appAction(r,s,"tomato.start_pause");
   s=appAction(r,s,"tomato.skip_phase");assert.equal(s.vars.completed_sessions,0);
   s=appAction(r,s,"tomato.skip_phase");assert.equal(s.state,"focus");
   s=appAction(r,s,"tomato.start_pause");s=appAdvance(r,s,1000);assert.equal(s.vars.remaining_s,1500);
@@ -31,7 +33,7 @@ test("pomodoro skip isn't completion; pause and real completion behave correctly
   assert.equal(s.state,"rest");assert.equal(s.vars.completed_sessions,1);
   assert.ok(s.vars.remaining_s>=299&&s.vars.remaining_s<=300);
 });
-test("token pages preserve bridge variables and honest empty state",{skip:!root},()=>{
+test("token pages preserve bridge variables and honest empty state",()=>{
   const r=load("token-usage");let s=initialApp(r);
   assert.equal(appDashboard(r,s).metricValue,"—");
   assert.equal(appDashboard(r,s).headline,"等待用量统计");

@@ -21,7 +21,7 @@ export function deviceDeletePolicy({clearSave=false,transport,capabilities={}}) 
   return {preserveSave:!clearSave,clearDeviceSaveConfirmed:clearSave};
 }
 export function componentCommitOutcomeUnknown(error) {
-  return /无线安装提交结果未确认|安装结果未确认。请查看设备组件列表|无线安装任务未完成，请查看设备组件列表|acknowledg.*timed out|commit.*(?:timeout|timed out)|回执.*超时|组件提交(?:结果尚未确认|回执格式未确认)|未收到板端组件 OTA 确认:.*phase=commit\b|component catalog outcome unknown|durable catalog media publication failed/i.test(String(error));
+  return /SSH 安装结果未确认|无线安装提交结果未确认|安装结果未确认。请查看设备组件列表|无线安装任务未完成，请查看设备组件列表|acknowledg.*timed out|commit.*(?:timeout|timed out)|回执.*超时|组件提交(?:结果尚未确认|回执格式未确认)|未收到板端组件 OTA 确认:.*phase=commit\b|component catalog outcome unknown|durable catalog media publication failed/i.test(String(error));
 }
 
 export function componentTransferError(error) {

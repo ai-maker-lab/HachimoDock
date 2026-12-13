@@ -152,27 +152,37 @@ export async function loadGenerationSession(key = "current") {
   } finally { db.close(); }
 }
 
+function historyRow(s, key) {
+  return { appearanceId: s.appearanceId, key, id: s.id, appearanceName: s.appearanceName,
+    createdAt: s.createdAt, finished: !!s.finished, dismissed: !!s.dismissed,
+    ...summarizeGenerationSession(s) };
+}
+
+// The optional archive index is committed alongside the paid checkpoint. Keep
+// the v1 store and key format readable by existing installations. Older records
+// need no eager migration and quota pressure must never evict recoverable work.
 export async function listGenerationHistory() {
   const db = await database();
   try {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction("jobs", "readonly");
       const store = tx.objectStore("jobs");
-      let currentId;
+      const keys = store.getAllKeys();
       const rows = [];
-      const cursor = store.openCursor();
-      cursor.onsuccess = () => {
-        const entry = cursor.result;
-        if (!entry) return;
-        if (entry.key === "current" || String(entry.key).startsWith("archive:")) {
-          const s = entry.value;
-          const summary = summarizeGenerationSession(s);
-          if (entry.key === "current") currentId = s.id;
-          if (entry.key !== "current" || summary.manualNotice) rows.push({ appearanceId: s.appearanceId, key: entry.key, id: s.id, appearanceName: s.appearanceName,
-            createdAt: s.createdAt, finished: !!s.finished, dismissed: !!s.dismissed,
-            ...summary });
+      let currentId;
+      keys.onsuccess = () => {
+        const present = new Set(keys.result);
+        for (const key of present) {
+          if (key !== "current" && !String(key).startsWith("archive:")) continue;
+          const index = "summary:" + key;
+          const indexed = key !== "current" && present.has(index);
+          const request = store.get(indexed ? index : key);
+          request.onsuccess = () => {
+            const row = indexed ? request.result : historyRow(request.result, key);
+            if (key === "current") currentId = row.id;
+            if (key !== "current" || row.manualNotice) rows.push(row);
+          };
         }
-        entry.continue();
       };
       tx.oncomplete = () => resolve(rows.filter(s => s.key === "current" || s.id !== currentId)
         .sort((a,b) => (b.createdAt || 0) - (a.createdAt || 0)));
@@ -251,7 +261,8 @@ async function writeJournal(update, message) {
     } catch (error) {
       if (error?.name !== "QuotaExceededError") throw error;
       await writeTransaction(db, compactOldArchives);
-      await writeTransaction(db, update);
+      // Spend the remaining quota on the checkpoint, never an optional index.
+      await writeTransaction(db, (store, abort) => update(store, abort, false));
     }
   } catch (error) {
     const reasons = {
@@ -276,7 +287,7 @@ export async function beginGenerationSession(session) {
   const [previous, entry] = await Promise.all([loadGenerationSession(), journalEntry(session)]);
   const archive = previous && previous.id !== session.id ? await journalEntry(previous) : null;
   entry.journalRevision = crypto.randomUUID();
-  return writeJournal((store, abort) => {
+  return writeJournal((store, abort, withIndex = true) => {
     const request = store.get("current");
     request.onsuccess = () => {
       const current = request.result || null;
@@ -288,7 +299,12 @@ export async function beginGenerationSession(session) {
         return;
       }
       try {
-        if (archive) store.put(archive, `archive:${archive.id || crypto.randomUUID()}`);
+        if (archive) {
+          const key = "archive:" + (archive.id || crypto.randomUUID());
+          store.put(archive, key);
+          if (withIndex) store.put(historyRow(archive, key), "summary:" + key);
+          else store.delete("summary:" + key);
+        }
         store.put(entry, "current");
       } catch (error) { abort(error); }
     };

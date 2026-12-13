@@ -10,10 +10,18 @@ import WorkflowConfirm from './WorkflowConfirm.jsx';
 const request=(action,fields={})=>invoke('community_request',{input:{action,...fields}});
 // Development uses a same-origin reverse proxy, never an arbitrary URL parameter.
 const origin=import.meta.env.DEV?location.origin:COMMUNITY_ORIGIN;
-export default function CommunityWeb({view='discover',capabilityTarget,localItems,inventory,deviceInstallTargetKey,onImported,onOpenLocal}){
+export default function CommunityWeb({view='discover',capabilityTarget,localItems,inventory,deviceInstallTargetKey,onDownload,onOpenLocal,onActivity,refreshKey}){
   const signalTargetChange=useRef(null),frame=useRef(null),current=useRef(null),confirmation=useRef(null),[confirm,setConfirm]=useState(null);
   const [ready,setReady]=useState(false),[failed,setFailed]=useState(false),[revision,setRevision]=useState(0),[dirty,setDirty]=useState(false),[busy,setBusy]=useState(false);
-  current.current={capabilityTarget,localItems,inventory,deviceInstallTargetKey,onImported,onOpenLocal};
+  current.current={capabilityTarget,localItems,inventory,deviceInstallTargetKey,onDownload,onOpenLocal};
+  const refreshFrame=useRef(null),lastRefresh=useRef(refreshKey);
+  useEffect(()=>{
+    if (refreshKey !== lastRefresh.current) {
+      lastRefresh.current=refreshKey;
+      refreshFrame.current?.();
+    }
+  },[refreshKey]);
+  useEffect(()=>{onActivity?.({dirty,busy});},[dirty,busy,onActivity]);
   const targetFingerprint=JSON.stringify(capabilityTarget);
   useEffect(()=>{signalTargetChange.current?.();},[targetFingerprint]);
   useExitProtection(busy?'社区下载或提交尚未完成':dirty?'社区评论或昵称尚未保存':'');
@@ -23,20 +31,22 @@ export default function CommunityWeb({view='discover',capabilityTarget,localItem
     const timer=setTimeout(()=>{if(alive&&!initialized)setFailed(true);},15000);
     const post=data=>frame.current?.contentWindow?.postMessage({...data,v:1,channel},origin);
     signalTargetChange.current=()=>{if(initialized)post({type:'pet-community-target-changed'});};
+    refreshFrame.current=()=>{if(initialized)post({type:'pet-community-refresh'});};
     function local(work){const item=current.current.localItems.find(x=>x.id===work.id&&!x.isDeviceOnly),state=versionState(work,item,current.current.inventory);return {item,state};}
-    async function status(id){const work=await request('detail',{id}),{item,state}=local(work);return {contentHash:work.contentHash,featureRows:featureView(work.requirements?.featureManifest,current.current.capabilityTarget).rows,hasLocal:!!item,localLabel:state.localLabel,deviceLabel:state.deviceLabel,blocked:!!(state.localNewer||state.contentConflict||state.versionUnknown||(item&&!state.updateAvailable)),downloadLabel:state.contentConflict?'同版本内容冲突':state.versionUnknown?'版本待核对':state.localNewer?'本机版本更高':item?(state.updateAvailable?'下载新版本':'已加入本机'):'下载到我的组件'};}
+    function status(work){const {item,state}=local(work);return {contentHash:work.contentHash,featureRows:featureView(work.requirements?.featureManifest,current.current.capabilityTarget).rows,hasLocal:!!item,localLabel:state.localLabel,deviceLabel:state.deviceLabel,blocked:!!(state.localNewer||state.contentConflict||state.versionUnknown||(item&&!state.updateAvailable)),downloadLabel:state.contentConflict?'同版本内容冲突':state.versionUnknown?'版本待核对':state.localNewer?'本机版本更高':item?(state.updateAvailable?'下载新版本':'已加入本机'):'下载到我的组件'};}
     async function execute(action,fields){
       if(action==='profile'){saveCommentName(commentStorage(),fields.name);return readCommentIdentity(commentStorage());}
       if(action==='favorite'){const work=await request('detail',{id:fields.id});const values=updateFavorites(readFavorites(localStorage),work);localStorage.setItem(FAVORITES_KEY,JSON.stringify(values));return values.map(x=>({id:x.id,name:x.name}));}
-      if(action==='status')return status(fields.id);
+      if(action==='status')return status(await request('detail',{id:fields.id}));
       if(action==='configure'){const item=current.current.localItems.find(x=>x.id===fields.id&&!x.isDeviceOnly);if(!item)throw Error('请先下载组件');current.current.onOpenLocal(item);return {ok:true};}
       if(action==='download'){
-        const work=await request('detail',fields),state=await status(fields.id);if(state.blocked)throw Error(state.downloadLabel);
+        const work=await request('detail',fields),state=status(work);
+        if(!alive)throw Error('已离开社区，未开始下载');
+        if(state.blocked)throw Error(state.downloadLabel);
         const targetKey=current.current.deviceInstallTargetKey;
         const choice=await new Promise(resolve=>{confirmation.current=resolve;setConfirm({work,targetKey});});confirmation.current=null;setConfirm(null);
         if(!choice||!alive)throw Error('已取消下载，未修改本机或设备');
-        const result=await request('download',{...fields,expectedContentHash:work.contentHash});
-        if(alive)await current.current.onImported(result.entry,choice==='install'?targetKey:null);
+        await current.current.onDownload({...fields,expectedContentHash:work.contentHash},choice==='install'?targetKey:null);
         return {ok:true};
       }
       if(action==='comment')return request('comment',{...fields,name:readCommentIdentity(commentStorage()).displayName});
@@ -59,7 +69,7 @@ export default function CommunityWeb({view='discover',capabilityTarget,localItem
       catch(error){if(alive)post({type:'pet-community-response',requestId,error:typeof error==='string'?error:error.message||'操作未完成，请重试'});}
       finally{inflight.delete(requestId);done.add(requestId);if(done.size>1000)done.delete(done.values().next().value);if(write){activeWrites--;if(alive)setBusy(false);}}
     }
-    window.addEventListener('message',receive);return()=>{alive=false;signalTargetChange.current=null;clearTimeout(timer);window.removeEventListener('message',receive);confirmation.current?.(false);confirmation.current=null;};
+    window.addEventListener('message',receive);return()=>{alive=false;signalTargetChange.current=null;refreshFrame.current=null;clearTimeout(timer);window.removeEventListener('message',receive);confirmation.current?.(false);confirmation.current=null;};
   },[view,revision]);
   return <section className="community-web" aria-label={view==='favorites'?'我的收藏':'社区广场'}>
     {!ready&&<div className="community-web-loading" role="status">{failed?'社区页面暂时未能加载；本机组件不受影响。':'正在加载社区网页…'}{failed&&<button onClick={()=>setRevision(x=>x+1)}>重新连接</button>}</div>}

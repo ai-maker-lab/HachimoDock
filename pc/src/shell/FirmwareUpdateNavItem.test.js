@@ -62,11 +62,13 @@ test("firmware sidebar item prevents narrow-sidebar overflow and styles font-che
   assert.match(theme, /\.sidebar-firmware-update \.sidebar-nav-label\s*\{\s*flex:\s*1 0 auto;\s*min-width:\s*0;\s*\}/);
 });
 
-test("mobile sidebar column stacking overrides tablet row wrap without !important sidebar padding", () => {
+test("compact sidebar folds navigation without hiding active firmware progress", () => {
   const tabletRowWrap = styles.lastIndexOf("@media (max-width: 1080px) {\n  .sidebar-nav { display: flex; flex-flow: row wrap;");
-  const mobileColumn = styles.lastIndexOf("@media (max-width: 560px) {\n  .sidebar-nav { flex-direction: column;");
+  const compact = styles.lastIndexOf("@media (max-width: 700px), (max-width: 850px) and (max-height: 540px)");
   assert.ok(tabletRowWrap >= 0, "expected tablet row-wrap media query in styles.css");
-  assert.ok(mobileColumn > tabletRowWrap, "expected <=560px column stacking after <=1080px row wrap");
+  assert.ok(compact > tabletRowWrap);
+  assert.match(styles.slice(compact), /\.sidebar-nav:not\(:has\(\.sidebar-firmware-update \.spin\)\)/);
+  assert.match(styles.slice(compact), /\.compact-nav-toggle\s*\{[^}]*display: inline-flex/);
   assert.doesNotMatch(theme, /\.app-sidebar\s*\{[^}]*padding:[^;]*!important/);
   assert.match(theme, /@media \(min-width: 1081px\)\s*\{\s*\.app-sidebar\s*\{\s*padding:\s*23px 13px 14px;/);
 });

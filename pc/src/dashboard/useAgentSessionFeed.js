@@ -1,22 +1,25 @@
 
 
 import { useEffect, useMemo, useReducer, useRef } from "react";
-import { isActiveDeviceSession, isImplicitTerminalDeviceSession, isTerminalDeviceSession } from "../lib/session-display.js";
+import { isActiveDeviceSession, isTerminalDeviceSession } from "../lib/session-display.js";
 import {
   fetchAgentSessionEvents,
   fetchAgentSessions,
 } from "../lib/agent-bus-client.js";
 import {
-  buildP4ConversationQueue,
-  filterDismissedP4Sessions,
-  mergeP4SessionEvent,
-  mergeP4SessionSnapshot,
-} from "../lib/p4-session-service.js";
+  AGENT_SESSION_FEED_INITIAL_STATE,
+  EMPTY_SESSIONS,
+  P4_PENDING_EVENT_LIMIT,
+  agentSessionFeedReducer,
+  dispatchSessionTurn,
+  queueSessionEvents,
+} from "./agent-session-feed-state.js";
 
 export const P4_SESSION_EVENT_POLL_MS = 750;
+const TRAY_EVENT_WAIT_MS = 2000;
+export const P4_FEED_HEALTH_WINDOW_MS = TRAY_EVENT_WAIT_MS + 2 * P4_SESSION_EVENT_POLL_MS;
 export const P4_SESSION_SNAPSHOT_POLL_MS = 5000;
 export const P4_SESSION_EVENT_DISPATCH_GAP_MS = 25;
-export const P4_PENDING_EVENT_LIMIT = 100;
 
 let lastFeedContact = { agentId: "", at: -Infinity };
 
@@ -24,144 +27,44 @@ export function agentSessionFeedFresh(agentId, maxAgeMs = 9000) {
   return lastFeedContact.agentId === agentId && performance.now() - lastFeedContact.at < maxAgeMs;
 }
 
-const EMPTY_SESSIONS = Object.freeze([]);
-
-export const AGENT_SESSION_FEED_INITIAL_STATE = Object.freeze({
-  sessions: EMPTY_SESSIONS,
-  routingSessions: EMPTY_SESSIONS,
-  fingerprint: "",
-  loaded: false,
-  agentId: "",
-});
-
-function normalizeText(value) {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function needsPromptDispatch(session) {
-  return session.sessionClosed === true || isTerminalDeviceSession(session) || isImplicitTerminalDeviceSession(session)
-    || session.state === "waiting_user";
-}
-
-export function queueSessionEvents(pendingEvents, events, apply) {
-  for (const event of events) {
-    const session = event?.session;
-    const id = normalizeText(session?.id);
-    if (!id) continue;
-    let priorIndex = pendingEvents.length - 1;
-    while (priorIndex >= 0 && pendingEvents[priorIndex].session.id !== id) priorIndex--;
-    const prior = pendingEvents[priorIndex]?.session;
-    // Fold repeated progress reports only. Preserve state changes, chronology,
-    // and sparse metadata (for example, a title present in just one event).
-    if (!needsPromptDispatch(session) && isActiveDeviceSession(session)
-      && prior?.state === session.state && prior.epoch === session.epoch
-      && session.statusUpdatedAt >= prior.statusUpdatedAt) {
-      pendingEvents[priorIndex] = { ...event, session: { ...prior, ...session } };
-    } else {
-      // The bridge respects the requested capacity for cursor pages. Its
-      // cold/reset bootstrap returns all active rows even above the limit.
-      if (pendingEvents.length >= P4_PENDING_EVENT_LIMIT) apply(pendingEvents.shift());
-      pendingEvents.push(event);
-    }
+// Bridge liveness above includes empty long-poll replies. Device leases need
+// data from the current owner, including after an Agent change or a wake.
+// Allow a snapshot interval plus the 3s IPC timeout and one second of jitter.
+export function createSessionHealth(agentId, clock = Date.now) {
+  let confirmedAt = null;
+  let generation = 0;
+  let streamId = "", cursor = 0, waitingForSnapshot = false;
+  function fresh() {
+    if (confirmedAt === null || waitingForSnapshot) return false;
+    const age = clock() - confirmedAt;
+    return age >= 0 && age < 9000;
   }
-}
-
-export function dispatchSessionTurn(pendingEvents, apply) {
-  const selected = new Set();
-  const batchSize = 8;
-  for (const { session } of pendingEvents) {
-    if (needsPromptDispatch(session)) selected.add(session.id);
-    if (selected.size === batchSize) break;
-  }
-  const urgent = selected.size > 0;
-  if (!urgent) {
-    for (const { session } of pendingEvents) {
-      selected.add(session.id);
-      if (selected.size === batchSize) break;
-    }
-  }
-  for (let i = 0; i < pendingEvents.length && selected.size;) {
-    const event = pendingEvents[i];
-    if (!selected.has(event.session.id)) {
-      i++;
-      continue;
-    }
-    pendingEvents.splice(i, 1);
-    apply(event);
-    // Advance through ordinary prerequisites up to the first urgent transition.
-    // A subsequent turn for the same card gets its own render.
-    if (!urgent || needsPromptDispatch(event.session)) selected.delete(event.session.id);
-  }
-}
-
-function nextSessionFeedState(state, action, routingSessions, authoritativeSnapshot) {
-  const agentId = action.agentId || "";
-  const sameAgent = state.loaded && state.agentId === agentId;
-  const displayEnabled = action.displayEnabled !== false;
-  const clearedAt = action.clearedAt || 0;
-  const previousQueue = displayEnabled && sameAgent
-    ? filterDismissedP4Sessions(state.sessions, clearedAt)
-    : [];
-  const visibleRoutingSessions = filterDismissedP4Sessions(
-    routingSessions,
-    clearedAt,
-  );
-  const sessions = displayEnabled
-    ? buildP4ConversationQueue(
-      visibleRoutingSessions,
-      previousQueue,
-      action.nowMs,
-      { authoritativeSnapshot, restoreRecentTerminal: true },
-    )
-    : [];
-  const fingerprint = JSON.stringify([sessions, routingSessions]);
-  if (sameAgent && fingerprint === state.fingerprint) return state;
   return {
-    sessions,
-    routingSessions,
-    fingerprint,
-    loaded: true,
-    agentId,
+    fresh,
+    get confirmed() { return confirmedAt !== null; },
+    get generation() { return generation; },
+    get checkpoint() { return fresh() && streamId ? { streamId, cursor } : null; },
+    acceptStream(result) {
+      if (!result.streamId || !Number.isSafeInteger(result.cursor) || result.cursor < 0) return false;
+      if (result.reset || (streamId && result.streamId !== streamId)) {
+        waitingForSnapshot = true;
+        generation++;
+      } else if (result.cursor < cursor) return false;
+      streamId = result.streamId;
+      cursor = result.cursor;
+      return true;
+    },
+    snapshot() {
+      if (!fresh()) generation++;
+      confirmedAt = clock();
+      waitingForSnapshot = false;
+    },
+    activity() {
+      // A delta can start following before a slow first scan, but cannot
+      // revalidate other old cards after an outage. DSH owns a strict snapshot.
+      if (agentId !== "deepseek-harness" && (confirmedAt === null || fresh())) confirmedAt = clock();
+    },
   };
-}
-
-export function agentSessionFeedReducer(state, action) {
-  switch (action.type) {
-    case "replace_snapshot": {
-      const agentId = action.agentId || "";
-      const sameAgent = state.loaded && state.agentId === agentId;
-      const previous = sameAgent ? state.routingSessions : [];
-      const routingSessions = mergeP4SessionSnapshot(previous, action.value, action.concurrentIds);
-      return nextSessionFeedState(state, action, routingSessions, true);
-    }
-    case "apply_event": {
-      const agentId = action.agentId || "";
-      const sameAgent = state.loaded && state.agentId === agentId;
-      const routingSessions = mergeP4SessionEvent(
-        sameAgent ? state.routingSessions : [],
-        action.value,
-      );
-      return nextSessionFeedState(state, action, routingSessions, false);
-    }
-    case "tick_terminal": {
-      const agentId = action.agentId || "";
-      if (!state.loaded || state.agentId !== agentId) return state;
-      const sessions = action.displayEnabled === false
-        ? []
-        : buildP4ConversationQueue(
-          filterDismissedP4Sessions(state.routingSessions, action.clearedAt),
-          filterDismissedP4Sessions(state.sessions, action.clearedAt),
-          action.nowMs,
-        );
-      const fingerprint = JSON.stringify([sessions, state.routingSessions]);
-      if (fingerprint === state.fingerprint) return state;
-      return { ...state, sessions, fingerprint };
-    }
-    case "reset":
-      return AGENT_SESSION_FEED_INITIAL_STATE;
-    default:
-      return state;
-  }
 }
 
 export function useAgentSessionFeed({ agentId, displayEnabled, clearedAt }) {
@@ -170,13 +73,16 @@ export function useAgentSessionFeed({ agentId, displayEnabled, clearedAt }) {
     AGENT_SESSION_FEED_INITIAL_STATE,
   );
   const previousAgentIdRef = useRef("");
+  const health = useMemo(() => createSessionHealth(agentId), [agentId]);
   const terminalQueuePendingRef = useRef(false);
+  const activeSessionRef = useRef(false);
   const matchesAgent = state.agentId === agentId;
   const sessions = matchesAgent ? state.sessions : EMPTY_SESSIONS;
   const mergedSessions = matchesAgent ? state.routingSessions : EMPTY_SESSIONS;
   const routingSessions = useMemo(() => mergedSessions.filter(session => !session.sessionClosed), [mergedSessions]);
   const loaded = matchesAgent && state.loaded;
 
+  activeSessionRef.current = routingSessions.some(isActiveDeviceSession);
   terminalQueuePendingRef.current = sessions.some(isTerminalDeviceSession);
 
   useEffect(() => {
@@ -243,21 +149,25 @@ export function useAgentSessionFeed({ agentId, displayEnabled, clearedAt }) {
           eventStreamId,
           ctl.signal,
           available,
+          document.visibilityState === "hidden" && !activeSessionRef.current && !pendingEvents.length
+            && !terminalQueuePendingRef.current ? TRAY_EVENT_WAIT_MS : 0,
         );
         if (cancelled) return;
         lastFeedContact = { agentId, at: performance.now() };
         const streamChanged = Boolean(
           eventStreamId && result.streamId && eventStreamId !== result.streamId,
         );
+        if (result.streamId && !health.acceptStream(result)) return;
         if (result.reset || streamChanged) {
           pendingEvents.length = 0;
-          if (eventStreamId) snapshotEvents = null;
+          snapshotEvents = null;
           // The replacement stream bootstraps active Sessions immediately.
           // Keep the last rendered queue until those events arrive so a
           // bridge restart cannot flash every device card off and back on.
         }
         eventCursor = result.cursor;
         eventStreamId = result.streamId;
+        if (result.events.some(event => event?.session?.id)) health.activity();
         enqueueEvents(result.events);
       } catch {
         // Keep the cursor and retry. A successful response resumes or resets it.
@@ -284,6 +194,7 @@ export function useAgentSessionFeed({ agentId, displayEnabled, clearedAt }) {
         const nextSessions = await fetchAgentSessions(agentId, ctl.signal);
         if (!cancelled && snapshotEvents === concurrentIds) {
           lastFeedContact = { agentId, at: performance.now() };
+          health.snapshot();
           dispatch({
             type: "replace_snapshot",
             agentId,
@@ -324,15 +235,25 @@ export function useAgentSessionFeed({ agentId, displayEnabled, clearedAt }) {
       if (!cancelled) scheduleEventPoll();
     });
 
+    const resume = () => {
+      if (document.visibilityState !== "visible") return;
+      // A live long poll already wakes on the next matching event. If between
+      // requests, catch up immediately without starting a second timer chain.
+      void pollEvents();
+      void refreshSnapshot();
+    };
+    document.addEventListener("visibilitychange", resume);
+
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", resume);
       ctl.abort();
       pendingEvents.length = 0;
       if (eventTimer) clearTimeout(eventTimer);
       if (snapshotTimer) clearTimeout(snapshotTimer);
       if (drainTimer) clearTimeout(drainTimer);
     };
-  }, [agentId, clearedAt, displayEnabled]);
+  }, [agentId, clearedAt, displayEnabled, health]);
 
-  return { sessions, routingSessions, loaded };
+  return { sessions, routingSessions, loaded, health };
 }

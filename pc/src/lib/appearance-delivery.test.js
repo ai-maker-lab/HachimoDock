@@ -17,22 +17,17 @@ test("appearance delivery pins one live board and boot; a present USB never spil
   assert.deepEqual(appearanceTarget(null, wifi, board), { transport: "wifi", boardDeviceId: board, bootId: boot });
 });
 
-test("appearance requests use the exact selected target and never resend an unknown result", async () => {
-  for (const reply of ["alreadyActive", "uploaded", "activated", "unknown", new Error("lost ack")]) {
+test("detail and recovery use the shared owner once, preserving target and unknown errors", async () => {
+  const record = { id: "pet", name: "test" };
+  for (const target of [appearanceTarget(usb, wifi, board), appearanceTarget(null, wifi, board)]) {
     const calls = [];
-    const send = deliverAppearance(async (...args) => {
+    const inline = () => true;
+    await assert.rejects(deliverAppearance(async (...args) => {
       calls.push(args);
-      if (reply instanceof Error) throw reply;
-      return reply;
-    }, appearanceTarget(null, wifi, board), "pet", "request-1");
-    if (reply === "unknown" || reply instanceof Error) await assert.rejects(send);
-    else assert.ok((await send).length);
-    assert.deepEqual(calls, [["lan_sync_appearance", { appearanceId: "pet", requestId: "request-1", boardDeviceId: board, bootId: boot }]]);
+      throw new Error("lost ack");
+    }, target, record, "request-1", inline), /lost ack/);
+    assert.deepEqual(calls, [[record, {expectedTarget: target, requestId: "request-1", inline}]]);
   }
-  const calls = [];
-  await assert.rejects(deliverAppearance(async (...args) => { calls.push(args); return { ok: false }; },
-    appearanceTarget(usb, wifi, board), "pet", "request-1"));
-  assert.deepEqual(calls, [["usb_sync_appearance", { appearanceId: "pet", requestId: "request-1", boardDeviceId: board, expectedConnectionId: "42", expectedBootId: boot }]]);
 });
 
 test("Wi-Fi slot checks, local preparation and cached activation never report transferred bytes", () => {

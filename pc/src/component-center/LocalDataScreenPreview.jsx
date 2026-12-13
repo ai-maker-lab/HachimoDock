@@ -3,10 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import "./local-data-preview.css";
 import { todoHeaderDate } from "./local-widget-model.js";
 
-export default function LocalDataScreenPreview({ source, active, name }) {
-  const [snapshot, setSnapshot] = useState(null);
+export default function LocalDataScreenPreview({ source, active, name, shared }) {
+  const [ownSnapshot, setSnapshot] = useState(null);
+  const snapshot = shared === undefined ? ownSnapshot : shared;
   useEffect(() => {
-    if (!active || !window.__TAURI_INTERNALS__) return undefined;
+    if (shared !== undefined || !active || !window.__TAURI_INTERNALS__) return undefined;
     let stopped = false;
     let timer;
     async function poll() {
@@ -18,7 +19,7 @@ export default function LocalDataScreenPreview({ source, active, name }) {
     }
     poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [source, active]);
+  }, [source, active, shared]);
   const rows = snapshot?.rows?.slice(0, 5) || [];
   const todos = source === "todos.upcoming";
   return <div className="local-data-screen" data-source={source}>

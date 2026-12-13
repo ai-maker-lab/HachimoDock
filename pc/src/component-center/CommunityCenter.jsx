@@ -3,40 +3,21 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useExitProtection } from "../lib/exit-protection.js";
 import {
-  ArrowDownToLine,
   ArrowUpRight,
-  Bookmark,
   Check,
-  ChevronRight,
-  Heart,
-  MessageCircle,
-  Package,
-  Pencil,
-  Radio,
-  Search,
   ShieldCheck,
   Sparkles,
   Upload,
-  UserRound,
   X,
 } from "lucide-react";
 import Button from "../shell/Button.jsx";
-import DeviceScreenPreview from "./DeviceScreenPreview.jsx";
-import ComponentCover from "./ComponentCover.jsx";
-import {componentDisplayAuthor} from "./component-authors.js";
 import {refreshGate} from "./community-refresh.js";
-import {readCenterPreference,saveCenterPreference} from './catalog-state.js';
-import {commentStorage,readCommentIdentity,saveCommentName} from './comment-identity.js';
 import {
   COMMUNITY_TABS,
   COMMUNITY_CATEGORIES,
   publicationFormFields,
-  FAVORITES_KEY,
   NAME_KEY,
   CONTACT_URL,
-  readFavorites,
-  updateFavorites,
-  versionState,
   canUnlistPublication,
   isAuthorUnlistedPublication,
   isAdminUnlistedPublication,
@@ -58,7 +39,6 @@ const request = (action, fields = {}) =>
   invoke("community_request", { input: { action, ...fields } });
 const errorText = (error) =>
   typeof error === "string" ? error : error?.message || "操作未完成，请重试";
-const date = (seconds) => new Date(seconds * 1000).toLocaleDateString("zh-CN");
 function displayName() {
   try {
     return localStorage.getItem(NAME_KEY) || "";
@@ -218,7 +198,16 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
   const pending = useRef(null),
     coverSeq = useRef(0),
     prepareSeq = useRef(0);
-  const selected = localItems.find(item => item.libraryPath === path);
+  const previousSource = useRef(null);
+  const freshSource = localItems.find(item => item.libraryPath === path);
+  const previous = previousSource.current;
+  // Keep the edited revision in view when another Agent publishes a newer one.
+  const stale = dirty.current && previous?.libraryPath === path &&
+    (!freshSource || freshSource.versionHash !== previous.versionHash);
+  const selected = stale ? previous : freshSource;
+  useEffect(() => { if (selected) previousSource.current = selected; }, [selected]);
+  const replacement = stale && localItems.find(item => item.id === selected.id);
+  const preserveForm = useRef(false);
   const sourceKey = selected && JSON.stringify([path, selected.id, selected.version, selected.versionHash]);
   const currentPackage = sourceKey && prepared?.sourceKey === sourceKey ? prepared : null;
   const covers = currentPackage ? [currentPackage.coverDataUrl, ...(selectedCovers || [])].filter(Boolean) : [];
@@ -227,15 +216,19 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
   else if (checking) publishBlocker = "正在等待社区预检…";
   else if (!publishBlocker && !currentPackage) publishBlocker = "请先完成社区预检。";
   else if (!publishBlocker && readingCovers) publishBlocker = "正在读取截图…";
+  if (stale) publishBlocker = "本机作品已更新或移除，已保留填写内容。请核对新版后重新检查。";
   useExitProtection(busy ? "社区发布尚未完成，请勿重复提交" : dirty.current ? "组件发布内容尚未提交" : "");
   useEffect(() => {
     const seq = ++prepareSeq.current;
     setPrepared(null);
     setPrepareError("");
     setError("");
-    setSelectedCovers(null);
-    setReadingCovers(false);
-    pending.current=null;dirty.current=false;
+    const keepDraft = preserveForm.current;
+    if (!keepDraft) {
+      setSelectedCovers(null);
+      setReadingCovers(false);
+      pending.current=null;dirty.current=false;
+    }
     if (!selected) {
       setChecking(false);
       return;
@@ -251,6 +244,10 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
             return;
           }
           setPrepared({ ...value, sourceKey });
+          if (keepDraft) {
+            preserveForm.current = false;
+            return;
+          }
           const old = owned[value.id];
           setForm((f) => ({
             ...f,
@@ -337,7 +334,8 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
           old?.fingerprint === fingerprint
             ? old
             : { fingerprint, requestId: crypto.randomUUID() };
-      localStorage.setItem(key, JSON.stringify(pending.current));
+      try { localStorage.setItem(key, JSON.stringify(pending.current)); }
+      catch { throw Error("本机无法保存提交凭据，尚未发布。请检查可用空间后重试，填写内容已保留。"); }
       const result = await request("publish", {
         path,
         metadata: { ...form, summary: form.summary?.trim() || Array.from(form.description.trim()).slice(0, 160).join("") },
@@ -345,8 +343,11 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
         expectedContentHash: currentPackage.contentHash,
         requestId: pending.current.requestId,
       });
-      localStorage.setItem(NAME_KEY, form.author.trim());
-      localStorage.removeItem(key);
+      // The server receipt is final even if local preferences are now full.
+      try {
+        localStorage.setItem(NAME_KEY, form.author.trim());
+        localStorage.removeItem(key);
+      } catch { /* Preserve the idempotency key for a late receipt. */ }
       onPublished(result);
     } catch (error) {
       setError(errorText(error));
@@ -399,6 +400,7 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
             required
           >
             <option value="">{localItems.length ? "选择要发布的本地组件" : "暂无可发布的本地组件"}</option>
+            {stale && !freshSource && <option value={path}>{selected.name} · 原版本已更换</option>}
             {localItems.map((item) => (
                 <option key={item.libraryPath} value={item.libraryPath}>
                   {item.name} · {item.version || "待检查版本"}
@@ -406,6 +408,13 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
               ))}
           </select>
         </label>
+        {replacement && <Button type="button" variant="secondary" disabled={readingCovers || busy}
+          onClick={()=>{
+            preserveForm.current=true;
+            previousSource.current=replacement;
+            setPath(replacement.libraryPath);
+            setPrepareAttempt(n=>n+1);
+          }}>保留填写内容并重新检查 {replacement.version}</Button>}
         {!provenance.data && (provenance.error
           ? <div role="alert">{provenance.error} <Button type="button" onClick={provenance.reload}>重新读取作品来源</Button></div>
           : <p role="status">正在读取本地作品来源…</p>)}
@@ -502,7 +511,7 @@ function Publish({ localItems, owned, provenance, onClose, onPublished, selected
         </footer>
         </fieldset>
       </form>
-      {discard&&<WorkflowConfirm title="放弃未提交修改？" description="这会清除本次填写的内容和截图。已发布的作品不受影响。" confirmLabel={discard.close?'放弃并关闭':'放弃并切换'} onCancel={()=>setDiscard(null)} onConfirm={()=>{const action=discard;setDiscard(null);dirty.current=false;if(action.close)onClose();else setPath(action.path);}}/>}
+      {discard&&<WorkflowConfirm title="放弃未提交修改？" description="这会清除本次填写的内容和截图。已发布的作品不受影响。" confirmLabel={discard.close?'放弃并关闭':'放弃并切换'} onCancel={()=>setDiscard(null)} onConfirm={()=>{const action=discard;setDiscard(null);dirty.current=false;preserveForm.current=false;if(action.close)onClose();else setPath(action.path);}}/>}
     </Dialog>
   );
 }
@@ -524,14 +533,55 @@ export default function CommunityCenter({
   children,
 }) {
   const [localTab,setLocalTab]=useState('local');
-  const tab=controlledTab??localTab,setTab=onTabChange||setLocalTab;
+  const tab=controlledTab??localTab,selectTab=onTabChange||setLocalTab;
   const [revision, setRevision] = useState(0),
-    [detail, setDetail] = useState(""),
     [publish, setPublish] = useState(null),
     [notice, setNotice] = useState(""),
     [unlistTarget, setUnlistTarget] = useState(null),
     [unlistingId, setUnlistingId] = useState(""),
     [unlistError, setUnlistError] = useState("");
+  const [leaveTab,setLeaveTab] = useState(null);
+  const [downloading,setDownloading] = useState(false);
+  const activity = useRef({dirty:false,busy:false});
+  const onActivity = useCallback(value=>{activity.current=value;},[]);
+  const current = useRef(null),download = useRef(null);
+  current.current={tab,onImported,active,publish};
+  useExitProtection(downloading ? "正在下载社区组件" : "");
+  function openTab(next) {
+    activity.current={dirty:false,busy:false};
+    setLeaveTab(null);
+    selectTab(next);
+  }
+  function setTab(next) {
+    if(next===tab)return;
+    if(activity.current.busy && (!download.current || download.current.tab !== tab)){
+      setNotice("正在处理社区操作，请完成后再切换栏目。");
+      return;
+    }
+    if(activity.current.dirty){setLeaveTab(next);return;}
+    openTab(next);
+  }
+  // A confirmed transfer belongs to the workspace. Replacing the frame must
+  // neither lose its receipt nor auto-navigate over another editing session.
+  async function onDownload(fields, targetKey) {
+    if (download.current) throw Error("上一次下载尚未完成");
+    download.current={tab};
+    setDownloading(true);
+    try {
+      const result=await request("download",fields);
+      const latest=current.current;
+      await latest.onImported(result.entry,targetKey,{
+        preserveView:latest.tab!==tab || activity.current.dirty || !latest.active || Boolean(latest.publish),
+      });
+      changed();
+    } catch (error) {
+      setNotice("下载未完成，"+errorText(error));
+      throw error;
+    } finally {
+      download.current=null;
+      setDownloading(false);
+    }
+  }
   const unlistingRef = useRef(false);
   useExitProtection(unlistingId ? "正在下架社区作品，请勿离开" : "");
   const provenance = useResource(() => request("local"), [revision], []);
@@ -607,6 +657,10 @@ export default function CommunityCenter({
           发布作品
         </Button>
       </div>
+      {downloading && <p role="status">正在下载并校验组件，可切换栏目…</p>}
+      {leaveTab && <WorkflowConfirm title="放弃未保存的社区内容？"
+        description="未发送的评论和未保存的昵称将会丢失。" confirmLabel="放弃并切换"
+        onCancel={()=>setLeaveTab(null)} onConfirm={()=>openTab(leaveTab)}/>}
       {notice && (
         <div className="community-notice" role="status">
           <Check size={17} />
@@ -621,7 +675,7 @@ export default function CommunityCenter({
           </Button>
         </div>
       )}
-      {["discover","favorites"].includes(tab) && <div className="region-card"><CommunityWeb capabilityTarget={capabilityTarget} key={tab} view={tab} localItems={localItems} inventory={inventory} deviceInstallTargetKey={deviceInstallTargetKey} onImported={onImported} onOpenLocal={onOpenLocal}/></div>}
+      {["discover","favorites"].includes(tab) && <div className="region-card"><CommunityWeb capabilityTarget={capabilityTarget} key={tab} view={tab} localItems={localItems} inventory={inventory} deviceInstallTargetKey={deviceInstallTargetKey} onDownload={onDownload} onActivity={onActivity} refreshKey={refreshKey} onOpenLocal={onOpenLocal}/></div>}
       {tab === "local" && (
         <section role="tabpanel" aria-label="我的组件">
           <div className="community-section-title">

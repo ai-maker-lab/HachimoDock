@@ -57,7 +57,7 @@ export function saveBubbleOpacity(value, storage = globalThis.localStorage) {
 }
 
 export function deviceSupportsBubbleOpacity(usb, wifi, wifiControlReady = false) {
-  if (usb?.connected && usb.capabilities?.bubbleOpacity === BUBBLE_OPACITY_CAPABILITY) {
+  if (usb?.connected && usb.transport !== "ble" && usb.capabilities?.bubbleOpacity === BUBBLE_OPACITY_CAPABILITY) {
     return true;
   }
   if (!usb?.connected && wifiControlReady

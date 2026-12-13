@@ -35,3 +35,13 @@ test("partial execution keeps confirmed, uncertain and unsent steps distinct aft
   assert.equal(results.length, 1);
   assert.deepEqual(executionRows({status:"completed", results}), results);
 });
+
+test("same-name scenes retain home context and live steps differ from interrupted work", async () => {
+  const { executionRows } = await import("./smart-home.js");
+  const scenes = [{ id: "a", name: "晚安", home: "甲" }, { id: "b", name: "晚安", home: "乙" }];
+  const steps = scenes.map(({ id }) => ({ kind: "scene", sceneId: id }));
+  assert.match(stepLabel(steps[0], [], scenes), /晚安.*甲/);
+  assert.match(stepLabel(steps[1], [], scenes), /晚安.*乙/);
+  assert.deepEqual(executionRows({ status: "running", inFlight: steps[0], steps }).map(row => row.result.status), ["running", "queued"]);
+  assert.deepEqual(executionRows({ status: "unconfirmed", inFlight: steps[0], steps }).map(row => row.result.status), ["unconfirmed", "not_sent"]);
+});

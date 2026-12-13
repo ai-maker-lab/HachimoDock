@@ -8,8 +8,42 @@ import {
   P4_PENDING_EVENT_LIMIT,
   dispatchSessionTurn,
   queueSessionEvents,
-} from "./useAgentSessionFeed.js";
+} from "./agent-session-feed-state.js";
 import { deviceSessionTerminalUntilMs } from "../lib/session-display.js";
+import { createSessionHealth } from "./useAgentSessionFeed.js";
+
+test("stale device data waits for a complete scan, isolated from bridge liveness and Agent changes", () => {
+  let now = 0;
+  const health = createSessionHealth("codex", () => now);
+  assert.equal(health.fresh(), false);
+  health.activity();
+  assert.equal(health.fresh(), true);
+  const generation = health.generation;
+  now = 8999;
+  assert.equal(health.fresh(), true);
+  now++;
+  assert.equal(health.fresh(), false);
+  health.activity();
+  assert.equal(health.fresh(), false);
+  health.snapshot();
+  assert.equal(health.fresh(), true);
+  assert.notEqual(health.generation, generation);
+  assert.equal(createSessionHealth("codex", () => now).fresh(), false);
+  now = 0;
+  assert.equal(health.fresh(), false);
+});
+
+test("DSH cards require a successful DSH scan even while the event stream remains healthy", () => {
+  let now = 0;
+  const health = createSessionHealth("deepseek-harness", () => now);
+  health.activity();
+  assert.equal(health.fresh(), false);
+  health.snapshot();
+  for (now = 1000; now <= 10000; now += 1000) health.activity();
+  assert.equal(health.fresh(), false);
+  health.snapshot();
+  assert.equal(health.fresh(), true);
+});
 
 function reduce(state, action) {
   return agentSessionFeedReducer(state, {
@@ -284,4 +318,23 @@ test("switching back to Codex restores unexpired completed bubbles without exten
     nowMs: completedAt + 60_000,
   });
   assert.deepEqual(afterExpiry.sessions, []);
+});
+
+test("native display checkpoint excludes stale streams, regressions and renderer wake gaps", () => {
+  let now = 5000;
+  const health = createSessionHealth("codex", () => now);
+  health.snapshot();
+  assert.equal(health.acceptStream({ streamId: "first", cursor: 7 }), true);
+  assert.deepEqual(health.checkpoint, { streamId: "first", cursor: 7 });
+  assert.equal(health.acceptStream({ streamId: "first", cursor: 6 }), false);
+  assert.equal(health.checkpoint.cursor, 7);
+  assert.equal(health.acceptStream({ streamId: "restart", cursor: 0, reset: true }), true);
+  health.activity();
+  assert.equal(health.checkpoint, null);
+  health.snapshot();
+  assert.deepEqual(health.checkpoint, { streamId: "restart", cursor: 0 });
+  now += 45_000;
+  assert.equal(health.checkpoint, null);
+  health.snapshot();
+  assert.equal(health.checkpoint.streamId, "restart");
 });

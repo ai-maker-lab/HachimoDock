@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
+import { createDeviceSubscriptions } from "./device-subscriptions.js";
 import {
   P4_SESSION_LEASE_REFRESH_MS,
   cycleVoiceSessionId,
@@ -13,6 +14,43 @@ import {
   isDeviceSessionTargetUnique,
   useP4SessionSync,
 } from "./useP4SessionSync.js";
+
+test("late session and voice registrations are inert and independently released after cleanup", async () => {
+  let handled = 0, cleaned = 0;
+  const pending = new Map();
+  const owner = createDeviceSubscriptions((name, callback) =>
+    new Promise((resolve, reject) => pending.set(name, { resolve, reject, callback })));
+  const usb = owner.subscribe("usb-message", () => handled++);
+  const voice = owner.subscribe("voice-transcript", () => handled++);
+  assert.equal(pending.size, 2);
+  owner.dispose();
+  pending.get("usb-message").callback();
+  pending.get("usb-message").resolve(() => cleaned++);
+  pending.get("voice-transcript").reject(Error("retired"));
+  await Promise.all([usb, voice]);
+  assert.equal(handled, 0);
+  assert.equal(cleaned, 1);
+});
+
+test("a failed listener retries without interrupting the working listener", async () => {
+  let attempts = 0, cleaned = 0, handled = 0;
+  let recovered;
+  const ready = new Promise(resolve => { recovered = resolve; });
+  const owner = createDeviceSubscriptions(async (name, callback) => {
+    if (name === "voice" && ++attempts === 1) throw Error("transient");
+    callback();
+    if (name === "voice") recovered();
+    return () => cleaned++;
+  });
+  await owner.subscribe("voice", () => handled++, 1);
+  await owner.subscribe("usb", () => handled++);
+  await ready;
+  owner.dispose();
+  await Promise.resolve();
+  assert.equal(attempts, 2);
+  assert.equal(handled, 2);
+  assert.equal(cleaned, 2);
+});
 
 function renderSelection(options) {
   let selection;

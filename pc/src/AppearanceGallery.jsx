@@ -33,6 +33,7 @@ import "./appearance-community.css";
 import AppearanceCommunity, { PublishAppearance } from "./AppearanceCommunity.jsx";
 import AppearancePreview from "./AppearancePreview.jsx";
 import GenerationDiagnostics from "./GenerationDiagnostics.jsx";
+import { assertNoActiveAction } from "./lib/appearance-jobs.js";
 import { listGenerationHistory } from "./lib/avatar-pipeline/session.js";
 import { resolveGalleryPreviewMedia } from "./lib/appearance-preview.js";
 import { FAMILIES } from "./lib/avatar-pipeline/families.js";
@@ -51,6 +52,7 @@ import {
 } from "./lib/codex-pets-client.js";
 import {
   acknowledgeGenerationTask,
+  showSavedGenerationTask,
   abortGenerationTask,
   subscribeGenerationTask,
   initializeGenerationRecovery,
@@ -100,7 +102,7 @@ async function readFileAsBytes(file) {
 
 const GALLERY_TABS = [["local", "我的形象"], ["browse", "社区广场"], ["favorites", "我的收藏"], ["mine", "我的创作"]];
 
-export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail, onOpenApiSettings }) {
+export default function AppearanceGallery({ hasWizardDraft = false, binding, onEnterWizard, onOpenDetail, onOpenApiSettings }) {
   const {
     currentDisplay,
     deviceConnected,
@@ -202,10 +204,8 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     if (!items || personaTarget) return;
     const pending = listPersonaSetupPending();
     if (pending.length === 0) return;
-    const ids = new Set(items.map((item) => item.id));
-    for (const id of pending) {
-      if (!ids.has(id)) clearPersonaSetupPending(id);
-    }
+    // A missing or unreadable manifest may return on the next scan.
+    // Only an explicit deletion, save or skip can clear the setup marker.
     const row = items.find((item) => pending.includes(item.id) && item.personaVoice && !item.personaVoice.configured);
     if (row) openPersonaEditor(row, { required: true });
   }, [items, personaTarget, openPersonaEditor]);
@@ -228,14 +228,19 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     });
   }, [reload]);
   const taskVisible = task?.status && task.status !== "idle";
-  const [generationHistory, setGenerationHistory] = useState([]);
+  const [generationHistory, setGenerationHistory] = useState(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyAttempt, setHistoryAttempt] = useState(0);
   const [historyError, setHistoryError] = useState("");
   useEffect(() => {
+    if (!historyOpen) return;
     let alive = true;
+    setHistoryError("");
+    setGenerationHistory(null);
     void listGenerationHistory().then(rows => { if (alive) setGenerationHistory(rows); })
       .catch(error => { if (alive) setHistoryError(error.message); });
     return () => { alive = false; };
-  }, [task?.status, task?.completionEpoch]);
+  }, [historyOpen, historyAttempt, task?.status, task?.completionEpoch]);
 
   const openCodexImport = useCallback(async () => {
     setCodexError("");
@@ -357,6 +362,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
     setDeletePending(true);
     setDeleteError("");
     try {
+      if (deleteFromPc) assertNoActiveAction(deleteTarget.id);
       if (isActiveOnDevice) {
         const builtinAppearance = listBuiltinAppearances()[0];
         await applyDesktopPet(builtinAppearance, {
@@ -424,6 +430,9 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
 
   const addAppearanceActions = (
     <div key="add-actions" className="appearance-gallery-actions" aria-label="添加形象">
+      {hasWizardDraft && (
+        <button type="button" className="btn-secondary btn-sm" onClick={onEnterWizard}>继续编辑草稿</button>
+      )}
       <button type="button" className="btn-primary btn-sm" onClick={() => setCreationModalOpen(true)}>
         <Sparkles size={14} /> 新建自定义形象
       </button>
@@ -495,6 +504,12 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
           </button>
         </div>
       )}
+      {!taskVisible && task?.collapsedStatus && (
+        <div className="message-banner">
+          <span>「{task.appearanceName || "未命名形象"}」还有未完成的动作，已有成果已保留。</span>
+          <button type="button" className="btn-secondary btn-sm" onClick={showSavedGenerationTask}>查看未完成任务</button>
+        </div>
+      )}
       {taskVisible && (
         <Card>
           <RunningTaskCard
@@ -506,12 +521,14 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
         </Card>
       )}
 
-      {(generationHistory.length > 0 || historyError) && <Card>
-        <details>
-          <summary>生成历史（{generationHistory.length}）</summary>
+      <Card>
+        <details onToggle={event => setHistoryOpen(event.currentTarget.open)}>
+          <summary>生成历史{generationHistory && historyOpen ? "（" + generationHistory.length + "）" : ""}</summary>
           <p className="muted small">旧任务已保留，不影响新建。恢复复用已有图片和视频；未完成的检查及未提交的动作可能产生费用，结果未知的视频提交不会重发。</p>
-          {historyError && <p role="alert">{historyError}</p>}
-          {generationHistory.map(row => <div key={row.key} className="inline-row">
+          {historyError && <p role="alert">{historyError} <button type="button" onClick={() => setHistoryAttempt(n => n+1)}>重新读取</button></p>}
+          {!historyError && !generationHistory && <p role="status">正在读取生成历史…</p>}
+          {generationHistory?.length === 0 && <p>暂时没有历史任务。</p>}
+          {historyOpen && generationHistory?.map(row => <div key={row.key} className="inline-row">
             <span>{row.appearanceName || "未命名形象"} · {row.createdAt ? new Date(row.createdAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" }) : "时间未知"} · {row.label} · 已保存 {row.completed}/{row.total} 段 · {String(row.id || row.key).slice(0, 8)}</span>
             {row.manualNotice && <span className="muted small">{row.manualNotice}</span>}
             {!row.dismissed && !row.finished && <RedrawFramesButton job={row} recordKey={row.key} disabled={task?.status === "running"} onError={setHistoryError}/>}
@@ -520,7 +537,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
               onClick={() => { setHistoryError(""); void resumeGenerationTask(row.key, { expectedId: row.id, confirmUnknownFrames }).catch(error => setHistoryError(error.message)); }}>恢复此任务</button>}
           </div>)}
         </details>
-      </Card>}
+      </Card>
 
       {items === null ? (
         <div className="empty-state">
@@ -583,6 +600,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
 
       {creationModalOpen && (
         <CreationSourceModal
+          hasWizardDraft={hasWizardDraft}
           onClose={() => setCreationModalOpen(false)}
           onAiGenerate={handleAiGenerateSource}
           onVideoUpload={handleVideoUploadSource}
@@ -629,6 +647,7 @@ export default function AppearanceGallery({ binding, onEnterWizard, onOpenDetail
 }
 
 function CreationSourceModal({
+  hasWizardDraft,
   onClose,
   onAiGenerate,
   onVideoUpload,
@@ -639,8 +658,8 @@ function CreationSourceModal({
     {
       key: "ai",
       icon: <Sparkles size={18} />,
-      title: "图片AI生成",
-      desc: "上传参考图，用现有生成向导生成完整状态视频。",
+      title: hasWizardDraft ? "图片AI生成 · 继续草稿" : "图片AI生成",
+      desc: hasWizardDraft ? "可以继续编辑当前草稿，或进入后放弃草稿并重新开始。" : "上传参考图，用现有生成向导生成完整状态视频。",
       action: onAiGenerate,
     },
     {

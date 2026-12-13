@@ -75,14 +75,25 @@ test('StrictMode setup-cleanup-setup admits only the current queued installer', 
   assert.equal(calls, 1);
 });
 
-test('App is the single persistent follow-install owner, including no-dashboard LAN feed', () => {
+test('diagnostic retry is explicit, follows only the selected DSH agent and shares one installation', async () => {
+  let attempts = 0;
+  const c = createDshConnectionController(async () => ({ ok: ++attempts > 1 }));
+  assert.equal(await c.retry(), false);
+  assert.equal(await c.select('deepseek-harness'), false);
+  assert.deepEqual(await Promise.all([c.retry(), c.retry()]), [true, true]);
+  c.retire();
+  assert.equal(await c.retry(), false);
+  assert.equal(attempts, 2);
+});
+
+test('App is the single persistent follow-install owner, including without a dashboard', () => {
   const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
   const app = read('../App.jsx');
   assert.match(app, /useDshFollowConnection\(hasTauriRuntime\(\) \? selectedAgentId : ""\)/);
-  assert.ok(app.indexOf('useDshFollowConnection(hasTauriRuntime()') < app.indexOf('<LanAgentSessionFeed'));
-  assert.match(app, /!dashboardBinding && hasTauriRuntime\(\)/);
+  assert.doesNotMatch(app, /LanAgentSessionFeed/);
+  assert.match(app, /dashboardBinding && \(\s*<DeviceDashboard/);
   assert.doesNotMatch(app, /DshConnectionPanel|dshFollowConnection\.message/);
-  for (const f of ['../DeviceDashboard.jsx', '../dashboard/VoiceAssistantPanel.jsx', '../dashboard/LanAgentSessionFeed.jsx']) {
+  for (const f of ['../DeviceDashboard.jsx', '../dashboard/VoiceAssistantPanel.jsx']) {
     assert.doesNotMatch(read(f), /ensureOptionalDshDesktop|useDshFollowConnection\(/);
   }
   const hook = read('../dashboard/useDshFollowConnection.js');

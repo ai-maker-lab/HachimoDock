@@ -8325,6 +8325,11 @@ select.field__input {
 
 .detail-audio-config__input {
   position: absolute;
+  inset-inline-start: 0;
+  max-width: 1px;
+  min-width: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
   width: 1px;
   height: 1px;
   opacity: 0;
@@ -15060,10 +15065,37 @@ select.field__input {
   .sidebar-nav-label { flex: 0 1 auto; }
   .sidebar-nav > button[aria-current="page"] { box-shadow: inset 0 -2px var(--accent-action); }
 }
-@media (max-width: 560px) {
-  .sidebar-nav { flex-direction: column; flex-wrap: nowrap; }
-  .sidebar-nav__item { width: 100%; justify-content: flex-start; }
-  .sidebar-nav-label { flex: 1 1 auto; }
+.app-sidebar .compact-nav-toggle { display: none; }
+@media (min-width: 851px) and (max-width: 1080px) and (max-height: 540px) {
+  .app-layout .app-sidebar {
+    grid-template-areas: "nav bind";
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 8px 12px;
+  }
+  .app-sidebar .sidebar-head { display: none; }
+  .app-sidebar .sidebar-nav > .sidebar-nav__item { margin: 0; padding: 8px 7px; }
+  .app-sidebar .sidebar-bind { margin: 0; align-self: center; }
+}
+@media (max-width: 700px), (max-width: 850px) and (max-height: 540px) {
+  .app-layout .app-sidebar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "toggle bind" "nav nav";
+    gap: 4px 8px;
+    padding: 8px 12px 4px;
+  }
+  .app-sidebar .sidebar-head { display: none; }
+  .app-sidebar .compact-nav-toggle {
+    display: inline-flex;
+    justify-self: start;
+    grid-area: toggle;
+    gap: 12px;
+  }
+  .compact-nav-toggle span { font-size: 12px; }
+  .app-sidebar[data-expanded="false"] .sidebar-nav:not(:has(.sidebar-firmware-update .spin)),
+  .app-sidebar[data-expanded="false"] .sidebar-nav > button { display: none; }
+  .app-sidebar .sidebar-nav > button[title] { margin: 0; width: auto; }
+  .app-sidebar .sidebar-bind { align-self: center; margin: 0; }
 }
 
 /* Functional regions stay on the original white page. */

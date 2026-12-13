@@ -216,7 +216,7 @@ test("completed voice ownership yields without clearing or submitting its draft"
   const source = rust("lib.rs");
   const release = source.split("fn release_completed_voice_for_desktop_task(")[1].split("fn submit_device_voice_via_agent_bus")[0];
   assert.match(release, /completed_voice_can_yield_to_task/);
-  assert.match(release, /draft_submit_requested.compare_exchange\(false, true/);
+  assert.match(release, /draft_confirmation.claim_for_desktop_task\(\)/);
   assert.match(release, /supersede_device_voice_context\(&context\)/);
   assert.doesNotMatch(release, /\.cancel\(|\.submit\(|dispatch_task\(|update_confirmed\(/);
   const dispatch = rust("desktop_agent.rs");

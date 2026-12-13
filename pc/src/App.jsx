@@ -17,7 +17,7 @@ import {
 import DeviceSetup from "./DeviceSetup";
 import DeviceDashboard from "./DeviceDashboard";
 import KeyboardConfiguration from "./dashboard/KeyboardConfiguration.jsx";
-import LanAgentSessionFeed from "./dashboard/LanAgentSessionFeed.jsx";
+import { bindingRemovalScope } from "./shell/DeviceContext.pure.js";
 import { useDshFollowConnection } from "./dashboard/useDshFollowConnection.js";
 const AppearanceGallery = lazy(() => import("./AppearanceGallery"));
 const CustomAvatarWizard = lazy(() => import("./CustomAvatarWizard"));
@@ -36,7 +36,9 @@ import {
 } from "./lib/generation-task.js";
 import { version as clientVersion } from "../package.json";
 import { initializeProviderConfigs } from "./lib/avatar-pipeline/provider-config.js";
-import { loadDesktopStartup } from "./lib/desktop-startup.js";
+import { observeActions } from "./lib/appearance-jobs.js";
+import { emitApiConfigurationUpdated } from "./lib/api-configuration.js";
+import { loadDesktopStartup, readDesktopConfigs } from "./lib/desktop-startup.js";
 import { installBrowserExitProtection, setExitReason } from "./lib/exit-protection.js";
 
 const DEV_DIRECT_DASHBOARD_BINDING = {
@@ -61,6 +63,20 @@ export default function App() {
   const [apiReturnView, setApiReturnView] = useState("");
   const [startupError, setStartupError] = useState("");
   const [configReadError, setConfigReadError] = useState("");
+  const [configRetrying, setConfigRetrying] = useState(false);
+  const retryConfigs = async () => {
+    if (configRetrying) return;
+    setConfigRetrying(true);
+    try {
+      await readDesktopConfigs(initializeProviderConfigs);
+      setConfigReadError("");
+      emitApiConfigurationUpdated({});
+    } catch (error) {
+      setConfigReadError(error?.message || String(error));
+    } finally {
+      setConfigRetrying(false);
+    }
+  };
   const [startupAttempt, setStartupAttempt] = useState(0);
 
   const isPreviewBinding = useCallback((item) => {
@@ -113,15 +129,25 @@ export default function App() {
     enterBestAvailableDeviceSurface(bindings);
   }, [enterBestAvailableDeviceSurface, isPreviewBinding]);
 
-  const handleUnbind = useCallback(async () => {
+  const handleUnbind = useCallback(async (direct) => {
     const boardId = String(binding?.boardDeviceId || "").trim();
-    const prompt = "解绑后将返回设备连接页，本地形象与组件库不会删除。确定解绑当前设备吗？";
+    const scope = bindingRemovalScope(binding, direct);
+    if (!scope) throw new Error("当前连接与绑定不一致，请重新确认设备。");
+    const prompt = `确定解绑${direct.connected ? "当前设备" : "离线设备"} ${boardId} 吗？解绑后将返回设备连接页，本地形象与组件库不会删除。`;
     const confirmed = hasTauriRuntime()
-      ? await ask(prompt, { title: "确认解绑设备", kind: "warning" }).catch(() => false)
+      ? await ask(prompt, { title: "确认解绑设备", kind: "warning" })
       : (typeof window === "undefined" || window.confirm(prompt));
     if (!confirmed) return;
     if (boardId && hasTauriRuntime()) {
-      await invoke("remove_device_binding", { boardDeviceId: boardId }).catch(() => {});
+      const latest = await invoke("usb_get_status");
+      if (typeof latest?.connected !== "boolean" || scope !== bindingRemovalScope(binding, latest)) {
+        throw new Error("确认期间设备连接已改变，未解绑。请核对设备后重试。");
+      }
+      await invoke("remove_device_binding", {
+        boardDeviceId: boardId,
+        expectedConnectionId: direct.connected ? direct.connectionId : "",
+        expectedBootId: direct.connected ? direct.bootId : "",
+      });
     }
     setBinding(null);
     setView("setup");
@@ -195,9 +221,10 @@ export default function App() {
     <ToastProvider>
       <DeviceContextProvider
         binding={binding}
-        onBindingChange={(next) => setBinding(next)}
+        onBindingChange={setBinding}
       >
         <AppInner
+          retryConfigs={retryConfigs} configRetrying={configRetrying}
           configReadError={configReadError}
           view={view}
           binding={binding}
@@ -223,6 +250,7 @@ export default function App() {
 }
 
 function AppInner({
+  retryConfigs, configRetrying,
   configReadError,
   view,
   binding,
@@ -242,21 +270,34 @@ function AppInner({
   handleDetailBack,
 }) {
   const { push, dismiss } = useToast();
+  const [wizardDraft, setWizardDraft] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
+  const navToggle = useRef(null);
   const contentRef = useRef(null);
   useLayoutEffect(() => {
+    setNavOpen(false);
+    if (document.activeElement?.closest(".app-sidebar")) contentRef.current?.focus({ preventScroll: true });
     if (contentRef.current) contentRef.current.scrollTop = 0;
     if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
   }, [view]);
   const { refresh, usb, wifi, selectedAgentId, activeBoardDeviceId } = useDeviceContext();
   // One persistent owner for both USB dashboard and LAN-only follow paths.
   useDshFollowConnection(hasTauriRuntime() ? selectedAgentId : "");
-  const dashboardBinding = binding || (wifi ? { boardDeviceId: wifi.boardDeviceId } : null);
-  const isDashboard = Boolean(dashboardBinding) && (view === "dashboard" || (view === "setup" && !binding));
-  const isSetup = (view === "setup" && (Boolean(binding) || !wifi)) || (view === "dashboard" && !dashboardBinding);
+  // Keep the owner of pending work mounted across Wi-Fi reboot gaps. The live
+  // context still controls every operation, never this retained board ID.
+  const [retainedBoard, setRetainedBoard] = useState(null);
+  const dashboardBinding = binding || (wifi ? { boardDeviceId: wifi.boardDeviceId } : retainedBoard);
+  // A local button draft can keep its editor alive, but must not hide manual
+  // setup or present an offline device as connected after explicit unbinding.
+  const dashboardAvailable = Boolean(binding || wifi || retainedBoard?.updating);
+  const isDashboard = dashboardAvailable && (view === "dashboard" || (view === "setup" && !binding));
+  const isSetup = (view === "setup" && (Boolean(binding) || !dashboardAvailable)) || (view === "dashboard" && !dashboardAvailable);
   const lastEpochRef = useRef(0);
   const generationToastRef = useRef(null);
   const [componentsVisited, setComponentsVisited] = useState(view === "components");
   useEffect(() => { if (view === "components") setComponentsVisited(true); }, [view]);
+  const [homeVisited, setHomeVisited] = useState(view === "home");
+  useEffect(() => { if (view === "home") setHomeVisited(true); }, [view]);
   const [settingsVisited, setSettingsVisited] = useState(view === "settings");
   useEffect(() => { if (view === "settings") setSettingsVisited(true); }, [view]);
   const [apiVisited, setApiVisited] = useState(view === "api");
@@ -271,6 +312,16 @@ function AppInner({
     setView("settings");
   }, [setView]);
   useEffect(() => { if (view === "api") setApiVisited(true); }, [view]);
+
+  useEffect(() => observeActions((job, result) => {
+    if (!result) return;
+    if (result.record) void refresh().catch(() => {});
+    if (view === "detail" && detailAppearanceId === job.appearanceId && !result.error) return;
+    push({ tone: result.error ? "error" : "success",
+      title: result.error ? "单个动作生成未完成" : "形象动作已更新",
+      message: result.error || result.record.name,
+      action: { label: "查看", onClick: () => handleOpenDetail(job.appearanceId) } });
+  }), [refresh, push, view, detailAppearanceId, handleOpenDetail]);
 
   const handleSetupCompleteWithRefresh = useCallback(async () => {
     await refresh();
@@ -320,7 +371,12 @@ function AppInner({
   return (
     <div className="app-shell">
       <div className="app-layout">
-        <aside className="app-sidebar">
+        <aside className="app-sidebar" data-expanded={navOpen} onKeyDown={event => {
+          if (event.key === "Escape" && navOpen) {
+            setNavOpen(false);
+            navToggle.current?.focus();
+          }
+        }}>
           <div className="sidebar-head">
             <div className="sidebar-brand">
               <span className="sidebar-brand__copy">
@@ -329,11 +385,25 @@ function AppInner({
               </span>
             </div>
           </div>
-          <nav className="sidebar-nav" aria-label="主导航">
+          <button type="button" className="btn-secondary compact-nav-toggle" ref={navToggle}
+            aria-controls="main-navigation" aria-expanded={navOpen} onClick={event => {
+              event.currentTarget.focus({ preventScroll: true });
+              setNavOpen(value => !value);
+            }}>
+            {{ device: "桌宠伙伴", gallery: "形象画廊", components: "组件中心", home: "智能家居",
+              keyboard: "键盘配置", api: "模型配置", settings: "其它设置" }[activeTab]}
+            <span>{navOpen ? "收起导航" : "展开导航"}</span>
+          </button>
+          <nav className="sidebar-nav" id="main-navigation" aria-label="主导航" onClick={event => {
+            if (navOpen && event.target.closest("button[aria-current]")) {
+              setNavOpen(false);
+              navToggle.current?.focus();
+            }
+          }}>
             <button
               type="button"
               className={`sidebar-nav__item ${activeTab === "device" ? "is-active" : ""}`} aria-current={activeTab === "device" ? "page" : undefined}
-              onClick={() => setView(dashboardBinding ? "dashboard" : "setup")}
+              onClick={() => setView(dashboardAvailable ? "dashboard" : "setup")}
               title="桌宠伙伴"
             >
               <MonitorSmartphone size={16} />
@@ -384,19 +454,19 @@ function AppInner({
           )}
         </aside>
         <section className="app-main">
-          <main className="app-content" ref={contentRef}>
+          <main className="app-content" ref={contentRef} tabIndex={-1}>
             {configReadError && <div className="message-banner message-banner--warning" role="alert">
               <strong>已有 API 配置暂时无法读取，原文件已保留。</strong>
               <p>设备管理和本地组件仍可使用；依赖这些凭据的服务暂不可用。不会自动清空或覆盖原配置。</p>
               <p>{configReadError}</p>
+              <button type="button" className="btn-secondary btn-sm" disabled={configRetrying} onClick={retryConfigs}>
+                {configRetrying ? "读取中…" : "重新读取配置"}
+              </button>
             </div>}
             <Suspense fallback={<p role="status">正在载入页面…</p>}>
             {isSetup && <>
               <DeviceSetup onComplete={handleSetupCompleteWithRefresh} onOpenPairing={openWifiPairing} />
             </>}
-            {!dashboardBinding && hasTauriRuntime() && (
-              <LanAgentSessionFeed agentId={selectedAgentId} usbConnected={usb.connected} />
-            )}
             {!dashboardBinding && view === "keyboard" && <KeyboardConfiguration usb={usb} />}
             {dashboardBinding && (
               <DeviceDashboard
@@ -405,7 +475,8 @@ function AppInner({
                 keyboardActive={view === "keyboard"}
                 binding={dashboardBinding}
                 onSwitchToSetup={() => setView("setup")}
-                onUnbind={binding && !wifi ? handleUnbind : undefined}
+                onRetainBoard={setRetainedBoard}
+                onUnbind={!wifi && bindingRemovalScope(binding, usb) ? () => handleUnbind(usb) : undefined}
                 onOpenGallery={handleOpenGallery}
                 onOpenDetail={handleOpenDetail}
                 onOpenApiSettings={handleOpenApiSettings}
@@ -415,16 +486,21 @@ function AppInner({
               <div hidden={view !== "gallery"}>
               <AppearanceGallery
                 binding={binding}
+                hasWizardDraft={wizardDraft}
                 onEnterWizard={handleEnterWizard}
                 onOpenDetail={handleOpenDetail}
                 onOpenApiSettings={handleOpenApiSettings}
               />
               </div>
             )}
-            {(view === "wizard" || (view === "api" && apiReturnView === "wizard")) && (
+            {(wizardDraft || view === "wizard" || (view === "api" && apiReturnView === "wizard")) && (
               <div hidden={view !== "wizard"}>
                 <CustomAvatarWizard
-                  onExit={handleWizardExit}
+                  active={view === "wizard"}
+                  hasDraft={wizardDraft}
+                  onDraftChange={setWizardDraft}
+                  onBack={handleWizardExit}
+                  onExit={() => { setWizardDraft(false); handleWizardExit(); }}
                   onOpenApiSettings={handleOpenApiSettings}
                 />
               </div>
@@ -452,7 +528,7 @@ function AppInner({
                 <ApiSettings active={view === "api"} onBack={handleApiSettingsBack} configReadError={configReadError} />
               </div>
             )}
-            {view === "home" && <SmartHome />}
+            {(homeVisited || view === "home") && <SmartHome active={view === "home"} />}
             {(settingsVisited || view === "settings") && <div hidden={view !== "settings"}><DeviceSettings usb={usb} wifi={wifi} active={view === "settings"}
               wirelessMaintenanceRequest={wirelessMaintenanceRequest} pairingScrollRequest={pairingScrollRequest} /></div>}
             </Suspense>

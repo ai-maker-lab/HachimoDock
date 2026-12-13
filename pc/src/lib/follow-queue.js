@@ -73,3 +73,37 @@ export async function ensureFollowQueueRuntime(operation, probe, ensure) {
   const runtime = await ensure(operation !== "select");
   if (!runtime?.running) throw new Error("跟随配置已保存，本地桥接服务尚未就绪。");
 }
+
+// One connected switch owns both device IO and durable selection. Keep the
+// profile queue held during reconciliation so another operation cannot start
+// from the previous selection after a lost reply.
+export async function dispatchFollowSwitch({
+  invoke, readBridgeSelection, usb, wifi, current, next, initialSessions,
+}) {
+  const agentId = next.activeAgentId;
+  const enabledAgents = [...next.enabledAgents];
+  const committed = profile => !profile?.pendingFollow && profile?.selectedAgentId === agentId
+    && Array.isArray(profile.enabledAgents) && profile.enabledAgents.length === enabledAgents.length
+    && enabledAgents.every((id, index) => profile.enabledAgents[index] === id);
+  try {
+    if (usb.connected) {
+      const targetDeviceId = await invoke("get_or_create_desktop_device_id");
+      const profile = await invoke("load_bridge_profile");
+      if (current.pendingFollow && committed(profile)) return;
+      const result = await invoke("dispatch_remote_cli_binding", { input: {
+        boardDeviceId: usb.boardDeviceId, expectedConnectionId: usb.connectionId,
+        expectedBootId: usb.bootId, targetDeviceId, targetSource: agentId, enabledAgents,
+        initialSessions, previousSource: current.activeAgentId, mqttNamespace: profile?.mqttNamespace,
+      } });
+      if (!result?.usbSent || !result.ok || !result.profileSaved || result.targetSource !== agentId) {
+        throw new Error(result?.error || "跟随切换结果待核对。");
+      }
+    } else {
+      await invoke("lan_follow_agent", { boardDeviceId: wifi.boardDeviceId,
+        bootId: wifi.bootId, agentId, initialSessions, enabledAgents });
+    }
+  } catch (error) {
+    const recovered = await readBridgeSelection().catch(() => null);
+    if (!committed(recovered)) throw error;
+  }
+}

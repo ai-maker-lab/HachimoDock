@@ -100,8 +100,8 @@ test("no pending observation precedes exactly one USB appearance sync", async t 
     "usb_sync_appearance",
   ]);
   const sync = f.calls.find(x => x.command === "usb_sync_appearance");
-  assert.deepEqual(sync.args, { appearanceId: "new-avatar", boardDeviceId: BOARD });
-  assert.deepEqual(Object.keys(sync.args).sort(), ["appearanceId", "boardDeviceId"]);
+  assert.deepEqual(sync.args, { appearanceId: "new-avatar", boardDeviceId: BOARD, expectedConnectionId: USB.connectionId, expectedBootId: USB.bootId, requestId: FOLLOW });
+  assert.deepEqual(Object.keys(sync.args).sort(), ["appearanceId", "boardDeviceId", "expectedBootId", "expectedConnectionId", "requestId"]);
   assert.deepEqual(Object.keys(result), ["notice"]);
   assert.equal(result.notice, "已确认「新形象」素材，USB 同步 4 个素材 (4.0 KB)");
   noLocalCommit(f);
@@ -114,7 +114,7 @@ test("exact quiescent proof permits only this new intent's single ordinary sync"
   assert.equal(f.count("usb_sync_appearance"), 1);
   assert.ok(f.commands().indexOf("usb_reconcile_appearance_unknown") < f.commands().indexOf("usb_sync_appearance"));
   assert.deepEqual(Object.keys(f.calls.find(x => x.command === "usb_sync_appearance").args).sort(),
-    ["appearanceId", "boardDeviceId"]);
+    ["appearanceId", "boardDeviceId", "expectedBootId", "expectedConnectionId", "requestId"]);
   assert.equal(result.notice, "已确认「新形象」素材，USB 同步 4 个素材 (4.0 KB)");
   noLocalCommit(f);
 });
@@ -195,7 +195,7 @@ test("the USB board id is used when no explicit board id is supplied", async t =
   const f = fixture(t);
   const result = await f.run({ boardDeviceId: "" });
   assert.deepEqual(f.calls.find(x => x.command === "usb_sync_appearance").args,
-    { appearanceId: "new-avatar", boardDeviceId: BOARD });
+    { appearanceId: "new-avatar", boardDeviceId: BOARD, expectedConnectionId: USB.connectionId, expectedBootId: USB.bootId, requestId: FOLLOW });
   assert.equal(result.notice, "已确认「新形象」素材，USB 同步 4 个素材 (4.0 KB)");
   noLocalCommit(f);
 });

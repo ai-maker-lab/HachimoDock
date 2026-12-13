@@ -105,6 +105,7 @@ export default function BoardButtonPanel({
   buttonLabels = {},
   runtime = "",
   voiceConfigDirty,
+  localButtonsUnsaved = false,
   voiceConfigOtaState,
   usbConnected,
   wifiConnected = false,
@@ -130,7 +131,7 @@ export default function BoardButtonPanel({
   const syncPending = syncAvailable && voiceConfigOtaState?.pending;
   const confirmed = syncAvailable && !syncPending && voiceConfigOtaState?.tone === "success";
   const syncHint = wifiConnected && !wifiSyncAvailable
-    ? (voiceConfigDirty ? "修改已保存在电脑上。" : "当前显示电脑保存的按键配置。") + "普通按键配置需要通过 USB 同步。"
+    ? (localButtonsUnsaved ? "" : voiceConfigDirty ? "修改已保存在电脑上。" : "当前显示电脑保存的按键配置。") + "普通按键配置需要通过 USB 同步。"
     : voiceConfigOtaState?.message;
   const syncTone = wifiConnected && !wifiSyncAvailable ? "warning" : voiceConfigOtaState?.tone || "info";
 

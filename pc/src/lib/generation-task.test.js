@@ -115,7 +115,7 @@ test("restart restores saved trial progress without fabricating failure or paid 
   const stored={appearanceName:'2',appearanceId:'saved',skipProcessing:true,createdAt:123,
     actions:{welcome:{videoBytes:new Uint8Array([1,2])}}};
   const context=vm.createContext({recordDiagnostic,summarizeGenerationSession,canAutoResume,clearTimeout,setTimeout,loadGenerationSession:async()=>stored});
-  loadGenerationTaskFixture(context, '\nglobalThis.api={initializeGenerationRecovery,getGenerationTask,acknowledgeGenerationTask};');
+  loadGenerationTaskFixture(context, '\nglobalThis.api={initializeGenerationRecovery,getGenerationTask,acknowledgeGenerationTask,showSavedGenerationTask};');
   await context.api.initializeGenerationRecovery();
   const state=context.api.getGenerationTask();
   assert.equal(state.status,'paused');assert.equal(state.appearanceId,'saved');
@@ -123,6 +123,11 @@ test("restart restores saved trial progress without fabricating failure or paid 
   assert.match(state.progress.message,/等待确认/);assert.match(state.progress.message,/恢复不会重新去背景/);
   assert.equal(state.completionEpoch,0);
   context.api.acknowledgeGenerationTask();assert.equal(context.api.getGenerationTask().status,'idle');
+  await context.api.initializeGenerationRecovery();
+  assert.equal(context.api.getGenerationTask().collapsedStatus,"paused");
+  context.api.showSavedGenerationTask();
+  assert.equal(context.api.getGenerationTask().status,"paused");
+  assert.equal(context.api.getGenerationTask().progress.completed,1);
 });
 
 test("terminal acknowledgement ignores older toasts and running tasks", () => {

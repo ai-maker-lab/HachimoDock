@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowUp, Plus, RefreshCw, Trash2 } from "lucide-react";
 import "./stock-watchlist.css";
 
-export default function StockWatchlist({ usb }) {
+export default function StockWatchlist({ usb, active = true, onSnapshot }) {
   const [status, setStatus] = useState(null);
   const [market, setMarket] = useState("sh");
   const [code, setCode] = useState("");
@@ -22,6 +22,10 @@ export default function StockWatchlist({ usb }) {
   const editing = useRef(false);
   const requestEpoch = useRef(0);
   useEffect(() => {
+    onSnapshot?.(pollError ? { ...status, error: "行情暂不可用" } : status);
+  }, [status, pollError, onSnapshot]);
+  useEffect(() => {
+    if (!active) return;
     let stopped = false;
     let timer;
     async function poll() {
@@ -39,13 +43,13 @@ export default function StockWatchlist({ usb }) {
     }
     poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, []);
+  }, [active]);
   const symbols = status?.settings?.symbols || [];
   useEffect(() => {
     const epoch = ++searchEpoch.current;
     const query = code.trim();
     setResults([]); setSearchError(""); setSearched(false); setSearching(false);
-    if (!query || composing) return;
+    if (!active || !query || composing) return;
     setSearching(true);
     const timer = setTimeout(async () => {
       try {
@@ -55,7 +59,7 @@ export default function StockWatchlist({ usb }) {
       finally { if (epoch === searchEpoch.current) setSearching(false); }
     }, 350);
     return () => { clearTimeout(timer); ++searchEpoch.current; };
-  }, [code, composing]);
+  }, [code, composing, active]);
   async function action(work) {
     if (editing.current) return;
     editing.current = true; requestEpoch.current++; setBusy(true); setError("");

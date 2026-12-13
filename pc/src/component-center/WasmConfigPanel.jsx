@@ -12,7 +12,7 @@ function initialValues(fields, slotMap) {
   for (const field of fields) {
     const raw = slotMap?.[String(field.slot)];
     if (field.type === "multi_select") {
-      if (typeof raw === "string" && raw.length > 0) {
+      if (typeof raw === "string") {
         out[field.id] = raw.split(",").filter(Boolean);
       } else if (Array.isArray(field.default)) {
         out[field.id] = field.default.map(String);
@@ -22,7 +22,7 @@ function initialValues(fields, slotMap) {
     } else if (field.type === "toggle") {
       if (raw === "1" || raw === "true") out[field.id] = true;
       else if (raw === "0" || raw === "false") out[field.id] = false;
-      else out[field.id] = Boolean(field.default);
+      else out[field.id] = raw === "" ? null : Boolean(field.default);
     } else if (typeof raw === "string") {
       out[field.id] = raw;
     } else {
@@ -40,10 +40,16 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
   );
   const slotNumbers = useMemo(() => fields.map((f) => Number(f.slot)), [fields]);
 
+  const layout = useMemo(() => JSON.stringify(fields.map(({ id, type, slot, options }) =>
+    [slot, id, type, Array.isArray(options) ? options.map(option => option?.value).sort() : null]
+  ).sort(([a], [b]) => a - b)), [fields]);
+
   const [values, setValues] = useState(() => initialValues(fields, {}));
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [deviceSupported, setDeviceSupported] = useState(false);
+  const [localDraft, setLocalDraft] = useState(null);
+  const [deviceSynced, setDeviceSynced] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [transport, setTransport] = useState("offline");
   const [status, setStatus] = useState("");
   const [isError, setIsError] = useState(false);
@@ -51,26 +57,33 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
   const loadFromHost = useCallback(async () => {
     if (!component?.id || !slotNumbers.length) return;
     setLoading(true);
+    setLoaded(false);
+    setStatus("");
     try {
       const res = await invoke("wasm_component_config_read", {
-        widgetId: component.id,
+        widgetId: component.id, layout,
         slots: slotNumbers,
         expectedBoardDeviceId: boardDeviceId || null,
       });
-      setValues(initialValues(fields, res?.slots || {}));
-      setDeviceSupported(Boolean(res?.deviceSupported));
+      const slots = res?.slots || {};
+      setValues(initialValues(fields, slots));
+      const local = res?.localSlots;
+      const hasDraft = res?.deviceSynced && local && fields.some(field =>
+        Object.hasOwn(local, field.slot) && local[field.slot] !== (slots[field.slot] ?? ""));
+      setLocalDraft(hasDraft ? { ...slots, ...local } : null);
+      setLoaded(true);
+      setDeviceSynced(Boolean(res?.deviceSynced));
       setTransport(res?.transport || "offline");
-      if (res?.deviceSynced) {
-        setStatus("已从设备读取当前配置");
-        setIsError(false);
-      }
+      setStatus(res?.deviceSynced ? "已从设备读取当前配置" : boardDeviceId
+        ? "当前显示本机配置。重新读取设备成功后即可同步。" : "当前显示本机配置");
+      setIsError(false);
     } catch (err) {
       setStatus(String(err || "读取组件配置失败"));
       setIsError(true);
     } finally {
       setLoading(false);
     }
-  }, [boardDeviceId, component?.id, fields, slotNumbers]);
+  }, [boardDeviceId, component?.id, fields, slotNumbers, layout]);
 
   useEffect(() => {
     loadFromHost();
@@ -85,7 +98,7 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
       if (exists) {
         return { ...prev, [field.id]: current.filter((v) => v !== optValue) };
       }
-      const maxSelect = field.maxSelect || field.options?.length || 64;
+      const maxSelect = field.maxSelect ?? field.options?.length ?? 64;
       if (current.length >= maxSelect) {
         setStatus(`「${field.label}」最多选择 ${maxSelect} 项，请先取消一项再选`);
         setIsError(true);
@@ -113,7 +126,7 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
       } else if (field.type === "multi_select") {
         const arr = Array.isArray(v) ? v : [];
         const minS = field.minSelect || 0;
-        const maxS = field.maxSelect || field.options?.length || 64;
+        const maxS = field.maxSelect ?? field.options?.length ?? 64;
         if (arr.length > 0 && (arr.length < minS || arr.length > maxS)) {
           setStatus(
             minS === maxS
@@ -123,9 +136,14 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
           setIsError(true);
           return;
         }
+        if (utf8Bytes(arr.join(",")) > 512) {
+          setStatus(`「${field.label}」选项合计超过 512 字节，请减少选择`);
+          setIsError(true);
+          return;
+        }
         slotPayload[String(field.slot)] = arr.join(",");
       } else if (field.type === "toggle") {
-        slotPayload[String(field.slot)] = v ? "1" : "0";
+        slotPayload[String(field.slot)] = v === null ? "" : v ? "1" : "0";
       } else {
         slotPayload[String(field.slot)] = typeof v === "string" ? v : "";
       }
@@ -135,10 +153,12 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
     setIsError(false);
     try {
       const res = await invoke("wasm_component_config_save", {
-        widgetId: component.id,
+        widgetId: component.id, layout,
         slots: slotPayload,
-        expectedBoardDeviceId: boardDeviceId || null,
+        expectedBoardDeviceId: deviceSynced ? boardDeviceId : null,
       });
+      setLocalDraft(null);
+      setDeviceSynced(Boolean(res?.deviceSynced));
       setStatus(res?.message || "已保存组件配置");
       setIsError(false);
     } catch (err) {
@@ -154,13 +174,15 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
     for (const field of fields) emptySlots[String(field.slot)] = "";
     setSaving(true);
     try {
-      await invoke("wasm_component_config_save", {
-        widgetId: component.id,
+      const res = await invoke("wasm_component_config_save", {
+        widgetId: component.id, layout,
         slots: emptySlots,
-        expectedBoardDeviceId: boardDeviceId || null,
+        expectedBoardDeviceId: deviceSynced ? boardDeviceId : null,
       });
-      setValues(initialValues(fields, {}));
-      setStatus("已清除 PC 覆盖项，恢复使用设备端默认设置");
+      setValues(initialValues(fields, emptySlots));
+      setLocalDraft(null);
+      setDeviceSynced(Boolean(res?.deviceSynced));
+      setStatus(res?.deviceSynced ? "设备已恢复默认设置" : "已清除本机覆盖项，设备端默认设置尚未确认");
       setIsError(false);
     } catch (err) {
       setStatus(String(err || "恢复默认失败"));
@@ -170,7 +192,8 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
     }
   };
 
-  const liveBadge = deviceSupported
+  const fieldsDisabled = saving || loading || !loaded;
+  const liveBadge = deviceSynced
     ? `已连接（${transport === "wifi" ? "Wi-Fi" : "USB"}）· 保存实时同步`
     : "可选增强 · 设备端可独立运行";
 
@@ -184,10 +207,15 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
               "设备端无需电脑即可独立使用；在这里填写或勾选后可实时同步到设备。"}
           </p>
         </div>
-        <span className={`wasm-config-panel__badge${deviceSupported ? " is-live" : ""}`}>
+        <span className={`wasm-config-panel__badge${deviceSynced ? " is-live" : ""}`}>
           {liveBadge}
         </span>
       </div>
+
+      {localDraft && <Button variant="ghost" size="small" disabled={fieldsDisabled} onClick={() => {
+        setValues(initialValues(fields, localDraft));
+        setStatus(`已载入本机配置，请核对内容。保存后将同步到设备 ${boardDeviceId}`);
+      }}>载入本机配置</Button>}
 
       <div className="wasm-config-panel__fields">
         {fields.map((field) => {
@@ -208,7 +236,7 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
                   type="text"
                   value={val}
                   placeholder={field.placeholder || ""}
-                  disabled={saving}
+                  disabled={fieldsDisabled}
                   onChange={(e) => {
                     setValues((prev) => ({ ...prev, [field.id]: e.target.value }));
                   }}
@@ -226,7 +254,7 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
                   id={`wasm-cfg-${field.id}`}
                   className="wasm-config-panel__select"
                   value={values[field.id] || ""}
-                  disabled={saving}
+                  disabled={fieldsDisabled}
                   onChange={(e) =>
                     setValues((prev) => ({ ...prev, [field.id]: e.target.value }))
                   }
@@ -260,8 +288,9 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
                       <button
                         type="button"
                         key={opt.value}
+                        aria-pressed={active}
                         className={`wasm-config-panel__chip${active ? " is-active" : ""}`}
-                        disabled={saving}
+                        disabled={fieldsDisabled}
                         onClick={() => toggleMulti(field, opt.value)}
                       >
                         {opt.label}
@@ -278,8 +307,8 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
                 <label className="wasm-config-panel__toggle">
                   <input
                     type="checkbox"
-                    checked={Boolean(values[field.id])}
-                    disabled={saving}
+                    checked={Boolean(values[field.id] ?? field.default)}
+                    disabled={fieldsDisabled}
                     onChange={(e) =>
                       setValues((prev) => ({ ...prev, [field.id]: e.target.checked }))
                     }
@@ -294,13 +323,13 @@ export default function WasmConfigPanel({ component, boardDeviceId = "" }) {
       </div>
 
       <div className="wasm-config-panel__actions">
-        <Button variant="primary" size="small" onClick={handleSave} disabled={saving || loading}>
-          {saving ? "保存中..." : deviceSupported ? "保存并同步到设备" : "保存到本机"}
+        <Button variant="primary" size="small" onClick={handleSave} disabled={fieldsDisabled}>
+          {saving ? "保存中..." : deviceSynced ? "保存并同步到设备" : "保存到本机"}
         </Button>
         <Button variant="ghost" size="small" onClick={loadFromHost} disabled={saving || loading}>
           重新读取
         </Button>
-        <Button variant="ghost" size="small" onClick={handleReset} disabled={saving || loading}>
+        <Button variant="ghost" size="small" onClick={handleReset} disabled={fieldsDisabled}>
           恢复设备默认
         </Button>
       </div>

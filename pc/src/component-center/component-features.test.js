@@ -16,6 +16,8 @@ for (const sample of cases) test('builtin/desktop/public feature contract: '+sam
 test('different-board and stale-boot network status do not follow USB selection',()=>{
   const usb={connected:true,boardDeviceId:'a',bootId:'one',capabilities:{}};
   const wifi={controlTrusted:true,wifiConnected:true,boardDeviceId:'b',bootId:'one'};
+  assert.equal(featureTarget(usb,wifi).boardDeviceId, "a");
+  assert.equal(featureTarget({connected:false, boardDeviceId:"a"},wifi).boardDeviceId, "b");
   assert.equal(featureTarget(usb,wifi).wifiConnected,undefined);
   assert.equal(featureTarget(usb,{...wifi,boardDeviceId:'a',bootId:'two'}).wifiConnected,undefined);
   assert.equal(featureTarget(usb,{...wifi,boardDeviceId:'a'}).wifiConnected,true);

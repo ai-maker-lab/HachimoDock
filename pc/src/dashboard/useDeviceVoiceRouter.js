@@ -1,8 +1,9 @@
 
 
+import { voiceAgentLabel } from "../lib/agent-voice-capabilities.js";
 import { speechModelMessage } from "../lib/realtime-feedback.js";
 import { useEffect, useReducer, useRef } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { createDeviceSubscriptions } from "./device-subscriptions.js";
 
 const MAX_RETIRED_UTTERANCES = 8;
 const TERMINAL_PHASES = new Set(["done", "error", "submit_unknown", "cancelled"]);
@@ -199,8 +200,7 @@ export function deviceVoiceRouterReducer(state, action) {
       const baseState = selected.state;
       const flow = baseState.flow;
       if (TERMINAL_PHASES.has(flow.phase)) return state;
-      if ((flow.isFinal || TERMINAL_PHASES.has(flow.phase))
-          && phaseRank(action.phase || "listening") < phaseRank(flow.phase)) return state;
+      if (flow.isFinal && phaseRank(action.phase || "listening") < phaseRank(flow.phase)) return state;
       const revision = Number(action.revision ?? flow.revision ?? 0);
       if (revision < Number(flow.revision || 0)) return state;
       const route = routeForFlow(flow, action);
@@ -298,24 +298,12 @@ export function deviceVoiceRouterReducer(state, action) {
 
 export function transcriptMessage(payload, phase, composerMode) {
   const agentId = normalizeText(payload?.agentId).toLowerCase();
-  const visibleAgentLabel = agentId === "deepseek-harness" ? "DeepSeek Harness"
-    : agentId === "workbuddy" ? "WorkBuddy"
-      : agentId === "devin" ? "Devin"
-        : agentId === "trae" ? "TRAE"
-          : agentId === "qoder" ? "Qoder"
-            : agentId === "doubao-work" ? "豆包工作"
-              : agentId === "qianwen-work" ? "千问办公"
-                : agentId === "antigravity" ? "Antigravity"
-                  : agentId === "cursor-agent" ? "Cursor"
-                    : agentId === "openclaw" ? "OpenClaw"
-                      : agentId === "kiro" ? "Kiro"
-                        : agentId === "opencode" ? "OpenCode"
-                          : agentId === "hermes" ? "Hermes"
-                            : agentId === "mimocode" ? "MiMoCode"
-                              : agentId === "claude-code" ? "Claude"
-                                : "ChatGPT（Codex）";
+  const visibleAgentLabel = voiceAgentLabel(agentId);
+  // Older native events only report whether a visible editor was acquired.
+  const finalAppend = payload?.finalAppend ?? (composerMode === "visible"
+    && Boolean(agentId) && !["codex", "claude-code"].includes(agentId));
   if (phase === "listening") {
-    if (["WorkBuddy", "DeepSeek Harness", "Devin", "千问办公", "Qoder"].includes(visibleAgentLabel)) {
+    if (finalAppend) {
       return `正在聆听；松开后将完整识别结果一次追加到 ${visibleAgentLabel} 输入框，不自动发送。`;
     }
     if (composerMode === "visible") {
@@ -327,7 +315,7 @@ export function transcriptMessage(payload, phase, composerMode) {
     return "正在聆听并实时识别。";
   }
   if (phase === "partial") {
-    if (["WorkBuddy", "DeepSeek Harness", "Devin", "千问办公", "Qoder"].includes(visibleAgentLabel)) {
+    if (finalAppend) {
       return `正在实时识别；松开后一次写入 ${visibleAgentLabel}，写入确认前请保持目标对话在前台。`;
     }
     if (composerMode === "visible") {
@@ -450,24 +438,7 @@ export function useDeviceVoiceRouter({ onAudioActivity } = {}) {
   if (!audioActivityGateRef.current) audioActivityGateRef.current = createDeviceAudioActivityGate();
 
   useEffect(() => {
-    let disposed = false;
-    const subscriptions = new Set();
-    const retries = new Set();
-    const subscribe = async (name, handler, delay = 500) => {
-      try {
-        const stop = await listen(name, event => { if (!disposed) handler(event); });
-        if (disposed) stop();
-        else subscriptions.add(stop);
-      } catch (error) {
-        if (disposed) return;
-        console.warn("[voice] event subscription failed", name, error);
-        const timer = setTimeout(() => {
-          retries.delete(timer);
-          if (!disposed) void subscribe(name, handler, Math.min(delay * 2, 10000));
-        }, delay);
-        retries.add(timer);
-      }
-    };
+    const { subscribe, dispose } = createDeviceSubscriptions();
 
     void subscribe("usb-message", (event) => {
       const envelope = event?.payload && typeof event.payload === "object" ? event.payload : {};
@@ -569,11 +540,7 @@ export function useDeviceVoiceRouter({ onAudioActivity } = {}) {
       });
     });
 
-    return () => {
-      disposed = true;
-      for (const timer of retries) clearTimeout(timer);
-      for (const stop of subscriptions) stop();
-    };
+    return dispose;
   }, [onAudioActivity]);
 
   return {

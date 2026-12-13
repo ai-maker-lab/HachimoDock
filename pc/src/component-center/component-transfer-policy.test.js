@@ -56,6 +56,7 @@ test('busy commit messages distinguish exclusive audio, storage, and ambiguous o
 test('unknown commits require a fresh device inventory instead of an immediate retry',()=>{
  for (const error of [
    'widget commit acknowledgement timed out',
+   'SSH 安装结果未确认，请刷新设备组件清单：SSH 组件操作超时',
    '未收到板端组件 OTA 确认: transferId=widget-install-1 phase=commit',
    '组件提交结果尚未确认，请刷新设备组件清单核对。',
    '组件提交回执格式未确认，结果未知；不会自动重发或取消传输。',

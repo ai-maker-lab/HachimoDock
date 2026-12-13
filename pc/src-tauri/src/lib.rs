@@ -10816,8 +10816,8 @@ async fn build_petui_project(
     tauri::async_runtime::spawn_blocking(move || {
         let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
         let archive = directory.path().join("component.hachiapp");
-        petui_authoring::build_project(&resources, &skill, Path::new(&project), &archive)?;
-        let entry = component_library::import_hachiapp(&home, &archive)?;
+        let receipt = petui_authoring::build_project(&resources, &skill, Path::new(&project), &archive)?;
+        let entry = component_library::import_built_package(&home, &archive, receipt)?;
         let package = Path::new(&entry.path);
         let preflight = match manager.check_petui_delivery(&entry.id, package) {
             Ok(None) if !manager.status().connected => lan_agent::component::check_petui_delivery(package),

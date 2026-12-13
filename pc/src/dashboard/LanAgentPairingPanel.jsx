@@ -212,8 +212,8 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
     setError("");
     setOtaMessage("");
     try {
-      const { version } = await invoke("lan_update_bundled_firmware", {expectedBoardDeviceId, expectedBootId});
-      if (owner === feedbackGeneration.current) setOtaMessage(`已通过 Wi-Fi 升级至 ${version}。`);
+      const { version, fontSyncPending } = await invoke("lan_update_bundled_firmware", {expectedBoardDeviceId, expectedBootId, updateId: crypto.randomUUID()});
+      if (owner === feedbackGeneration.current) setOtaMessage(`已通过 Wi-Fi 升级至 ${version}。${fontSyncPending ? "气泡字库仍待同步。" : ""}`);
     } catch (e) {
       if (owner !== feedbackGeneration.current) return;
       if (firmwareAlreadyLatest(e)) setOtaMessage("设备固件已是最新版本。");

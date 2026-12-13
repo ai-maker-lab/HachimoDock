@@ -38,8 +38,8 @@ export function MusicScreenPreview({ active = false }) {
   const [snapshot] = useMusic(active);
   return <MusicScreen snapshot={snapshot} compact />;
 }
-export default function MusicPlayer() {
-  const [snapshot, setSnapshot] = useMusic();
+export default function MusicPlayer({active=true}) {
+  const [snapshot, setSnapshot] = useMusic(active);
   const [query, setQuery] = useState(""), [results, setResults] = useState([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [searched, setSearched] = useState(false);
   const [sourceLinkError, setSourceLinkError] = useState("");

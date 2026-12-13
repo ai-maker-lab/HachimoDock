@@ -13,6 +13,19 @@ test("VoiceAssistantPanel exports a default React component", () => {
   assert.match(source, /export default function VoiceAssistantPanel\s*\(/);
 });
 
+test("Linux composer recovery never renders Mac settings or permission controls", () => {
+  const code = source.slice(source.indexOf("export function detectDesktopPlatform("),
+    source.indexOf("export const needsMacosAccessibilityGuidance")).replaceAll("export function", "function");
+  const { detectDesktopPlatform, needsVisibleComposerGuidance } = new Function(code +
+    "; return {detectDesktopPlatform, needsVisibleComposerGuidance}")();
+  assert.equal(detectDesktopPlatform({platform: "Linux x86_64"}), "linux");
+  assert.equal(needsVisibleComposerGuidance({selectedAgentId: "codex", deviceVoiceFlow: {
+    phase: "error", message: "ChatGPT（Codex） 前台会话未定位，语音草稿未写入"
+  }}), true);
+  assert.match(source, /showAccessibilityGuidance && desktopPlatform === "linux"[\s\S]*?AT-SPI 2/);
+  assert.match(source, /showAccessibilityGuidance && \(desktopPlatform === "macos" \|\| desktopPlatform === "windows"\)/);
+});
+
 test("Button config is no longer embedded (moved to BoardButtonPanel)", () => {
   assert.doesNotMatch(source, /BoardButtonConfigPanel/);
   assert.doesNotMatch(source, /BoardButtonPanel/);
@@ -81,8 +94,8 @@ test("Shows live P4 device microphone relay and recognition status", () => {
   assert.doesNotMatch(dashboard, /PC 默认麦克风/);
   assert.match(source, /启动语音监听/);
   assert.match(source, /实时识别文本/);
-  assert.match(source, /\{visibleVoiceAgentLabel\} 可见同步/);
-  assert.match(source, /visibleVoiceAgentId === "claude-code"[\s\S]*?"Claude"[\s\S]*?"ChatGPT（Codex）"/);
+  assert.match(source, /\{visibleVoiceAgentLabel\} 输入框/);
+  assert.match(source, /目标：\{voiceAgentLabel\(state.selectedAgentId\)\}/);
   assert.match(source, /MiMoCode 光标草稿/);
   assert.doesNotMatch(source, /后台回退|会话桥接/);
   assert.match(source, /composerMode === "visible"/);

@@ -17,7 +17,7 @@ function harness(detail){
   const root=new Element('main'),writes=[],parent={postMessage(){}};
   const sandbox=vm.createContext({featureView,Node:Element,URLSearchParams,AbortSignal,crypto:globalThis.crypto,
     document:{querySelector:()=>root,createElement:tag=>new Element(tag),createTextNode:text=>text},
-    window:{parent,addEventListener(){}},parent,location:{hash:'',origin:'https://community.invalid'},
+    window:{parent,addEventListener(type,fn){this[type]=fn;}},parent,location:{hash:'',origin:'https://community.invalid'},
     localStorage:{getItem:key=>key==='community-browser-token'?JSON.stringify('a'.repeat(64)):null,setItem:(...args)=>writes.push(args)},
     setTimeout:()=>0,clearTimeout(){},__detail:detail});
   vm.runInContext(source,sandbox);
@@ -27,6 +27,21 @@ function harness(detail){
 const plain=value=>JSON.parse(JSON.stringify(value));
 function text(node){return typeof node==='string'?node:[node.textContent||'',...node.children.map(text)].join(' ');}
 function all(node,predicate){return typeof node==='string'?[]:[...(predicate(node)?[node]:[]),...node.children.flatMap(child=>all(child,predicate))];}
+
+test('manual refresh preserves list context, ignores foreign channels and keeps comment drafts', async()=>{
+  const h=harness(()=>({items:[],total:0}));
+  h.run(`channel='fixture';hostOrigin='tauri://localhost';window.scrollY=225;
+    window.scrollTo=(_,y)=>window.restored=y;root.querySelector=()=>null;
+    state.query='wood';state.category='tool';state.order='latest';
+    function refresh(channel='fixture'){window.message({source:parent,origin:hostOrigin,data:{channel,v:1,type:'pet-community-refresh'}})}
+    refresh('other')`);
+  assert.equal(h.run('epoch'),0);
+  h.run('refresh()');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(plain(h.run('[epoch,state.query,state.category,state.order,window.restored]')),[1,'wood','tool','latest',225]);
+  h.run('dirty=true; refreshFeatureTarget=()=>window.refreshed=true;refresh()');
+  assert.deepEqual(plain(h.run('[epoch,dirty,window.refreshed]')),[1,true,true]);
+});
 
 test('404 and legacy native unlist errors hide entries without changing favorites',async()=>{
   const h=harness(id=>{if(id==='withdrawn-http')throw Object.assign(Error('gone'),{status:404});if(id==='withdrawn-native')throw Error('组件不存在或已下架');return {id,name:'可用组件',available:true};});

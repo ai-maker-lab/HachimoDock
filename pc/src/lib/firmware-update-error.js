@@ -15,6 +15,10 @@ export function firmwareUpdateFailureMessage(error, { wireless = false } = {}) {
   return '设备回到了升级前的固件。此设备已停用这份更新，请等待新版固件。';
  if(text==='firmware_rollback_record_unavailable')
   return '无法读取固件回退记录，尚未写入固件。';
+ if(text==='firmware_commit_unconfirmed') return '升级提交结果尚未确认。请保持连接并核对设备当前版本，不要重复提交。';
+ if(text==='wireless_ota_capacity_unknown') return '无法确认无线设备的升级分区容量。请通过 USB 连接同一设备后再检查，尚未写入固件。';
+ if(/insufficient OTA headroom|OTA 分区余量不足/i.test(text)) return '设备的 OTA 分区空间不足，当前无法通过普通升级安装此固件。';
+ if(/固件板型标记缺失|镜像摘要缺失/.test(text)) return '固件校验失败。请核对文件与设备板型，尚未写入固件。';
  if(wireless) {
   if(text==='无线固件升级正在进行。' || text==='another firmware transfer is active') return '已有固件升级正在进行，请等待设备重启并校验。';
   if(/授权无线控制|尚未授权/.test(text)) return '请将同一台设备通过 USB 连接一次，授权无线控制后可直接更新。';

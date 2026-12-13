@@ -903,7 +903,7 @@ function PixelToolPreview({ component, dashboard, progress }) {
   );
 }
 
-export default function DeviceScreenPreview({ component, className = "", interactive = false, cover = false, active = true }) {
+export default function DeviceScreenPreview({ component, className = "", interactive = false, cover = false, active = true, sharedStock, sharedLocal }) {
   const previewRef = useRef(null);
   const animationActive = usePreviewAnimationAllowed(previewRef, Boolean(component) && !cover && active);
   if (!component) return null;
@@ -932,7 +932,7 @@ export default function DeviceScreenPreview({ component, className = "", interac
       data-layout={layout}
       aria-label={`${component.name || ""} 设备屏预览`}
     >
-      {component.mediaSurface?.engine === "p4-app-surface-v1" ? <ComponentAppPreview component={component} active={animationActive} interactive={interactive}/> : component.mediaSurface ? <ComponentMediaPreview component={component} active={animationActive}/> : component.scene?.engine === "p4-touch-slice-v1" ? <FruitSlicePreview scene={component.scene} sprites={component.sceneSprites} active={animationActive} interactive={interactive}/> : component.instrumentSource === "percussion.wooden-fish" ? <WoodenFishPreview active={animationActive} cover={cover} title={component.name} /> : component.mediaSource === "audio.player" || component.id === "music-player" ? <MusicScreenPreview active={animationActive} /> : LOCAL_SOURCES.has(component.dataSource) ? <LocalDataScreenPreview source={component.dataSource} name={component.name} active={animationActive} /> : isStocks ? <StockScreenPreview active={animationActive} /> : usesCanvasShell ? (
+      {component.mediaSurface?.engine === "p4-app-surface-v1" ? <ComponentAppPreview component={component} active={animationActive} interactive={interactive}/> : component.mediaSurface ? <ComponentMediaPreview component={component} active={animationActive}/> : component.scene?.engine === "p4-touch-slice-v1" ? <FruitSlicePreview scene={component.scene} sprites={component.sceneSprites} active={animationActive} interactive={interactive}/> : component.instrumentSource === "percussion.wooden-fish" ? <WoodenFishPreview active={animationActive} cover={cover} title={component.name} /> : component.mediaSource === "audio.player" || component.id === "music-player" ? <MusicScreenPreview active={animationActive} /> : LOCAL_SOURCES.has(component.dataSource) ? <LocalDataScreenPreview source={component.dataSource} name={component.name} active={animationActive} shared={sharedLocal} /> : isStocks ? <StockScreenPreview active={animationActive} shared={sharedStock} /> : usesCanvasShell ? (
         isPixelTool ? (
           <PixelToolPreview component={component} dashboard={dashboard} progress={progress} />
         ) : (

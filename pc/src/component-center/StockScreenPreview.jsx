@@ -4,10 +4,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { stockPreviewRows } from "./stock-preview.js";
 import "./stock-screen-preview.css";
 
-export default function StockScreenPreview({ active }) {
-  const [status, setStatus] = useState(null);
+export default function StockScreenPreview({ active, shared }) {
+  const [ownStatus, setStatus] = useState(null);
+  const status = shared === undefined ? ownStatus : shared;
   useEffect(() => {
-    if (!active || !window.__TAURI_INTERNALS__) return undefined;
+    if (shared !== undefined || !active || !window.__TAURI_INTERNALS__) return undefined;
     let stopped = false;
     let timer;
     async function poll() {
@@ -21,7 +22,7 @@ export default function StockScreenPreview({ active }) {
     }
     poll();
     return () => { stopped = true; window.clearTimeout(timer); };
-  }, [active]);
+  }, [active, shared]);
   const rows = stockPreviewRows(status);
   const date = rows.map(row => row.date).filter(Boolean).sort()[0];
   const notice = rows.some(row => row.stale) ? "缓存行情 · 已过期"

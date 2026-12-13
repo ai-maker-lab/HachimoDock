@@ -527,12 +527,43 @@ pub(super) fn ensure_healthy(skill: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// One-use proof for a local build immediately imported on this worker. The
+/// package is still validated after staging. External files never carry proof.
+#[derive(Debug)]
+pub(crate) struct CheckedWasm {
+    module: [u8; 32],
+    runner: String,
+}
+
+impl CheckedWasm {
+    fn matches(&self, module: &[u8], runner: &Path) -> bool {
+        let digest: [u8; 32] = Sha256::digest(module).into();
+        self.module == digest && sha(runner).is_ok_and(|s| s == self.runner)
+    }
+
+    pub(crate) fn accepts(self, module: &[u8]) -> bool {
+        checker().is_ok_and(|path| self.matches(module, &path))
+    }
+}
+
+#[test]
+fn build_receipt_is_bound_to_the_module_and_checker_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = root.path().join("fixture");
+    fs::write(&runner, b"runner").unwrap();
+    let receipt = CheckedWasm { module: Sha256::digest(b"module").into(), runner: sha(&runner).unwrap() };
+    assert!(receipt.matches(b"module", &runner));
+    assert!(!receipt.matches(b"modulE", &runner));
+    fs::write(&runner, b"runneR").unwrap();
+    assert!(!receipt.matches(b"module", &runner));
+}
+
 pub(super) fn build_project(
     resources: &Path,
     skill: &Path,
     project: &Path,
     output: &Path,
-) -> Result<(), String> {
+) -> Result<Option<CheckedWasm>, String> {
     let code = project.join("app.c");
     let module = match fs::symlink_metadata(&code) {
         Ok(meta) if meta.is_file() => Some(Compiler::open(resources, skill)?.compile(&code)?),
@@ -550,7 +581,7 @@ pub(super) fn build_project(
 }
 
 fn pack(source: &Path, compiled: Option<Vec<u8>>, output: &Path) -> Result<(), String> {
-    pack_with_trace(source, compiled, output, None)
+    pack_with_trace(source, compiled, output, None).map(|_| ())
 }
 
 fn pack_with_trace(
@@ -558,7 +589,8 @@ fn pack_with_trace(
     compiled: Option<Vec<u8>>,
     output: &Path,
     trace: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Option<CheckedWasm>, String> {
+    let mut receipt = None;
     if !output
         .extension()
         .and_then(OsStr::to_str)
@@ -615,6 +647,11 @@ fn pack_with_trace(
         return Err(clawpkg::LEGACY_AUDIO_SYNC_BLOCK.into());
     }
     clawpkg::complete_p4_runtime_containers(&mut widget);
+    if module.is_some() {
+        widget
+            .entry("engine")
+            .or_insert_with(|| json!(clawpkg::P4_RUNTIME_ENGINE_V4));
+    }
     clawpkg::validate_p4_runtime_shell(&Value::Object(widget.clone()))?;
     let require_game = compiled_source && component["kind"] == "game";
     clawpkg::validate_component_services(&Value::Object(widget.clone()), module.as_deref())?;
@@ -630,10 +667,12 @@ fn pack_with_trace(
         let staged_trace = trace
             .map(|path| stage_input_trace(path, &bindings, require_game, require_touch))
             .transpose()?;
+        let runner = checker().ok().and_then(|path| sha(&path).ok());
         run_wasm_check(
             &module,
             staged_trace.as_ref().map(|trace| trace.path()),
         )?;
+        receipt = runner.map(|runner| CheckedWasm { module: Sha256::digest(&module).into(), runner });
         for (key, enabled, profile) in [
             ("hachiCanvas", canvas, clawpkg::HACHI_NATIVE_CANVAS),
             ("hachiHost", host, clawpkg::HACHI_HOST_PROFILE),
@@ -699,7 +738,7 @@ fn pack_with_trace(
     let staged = staged.into_temp_path();
     validate(&staged)?;
     staged.persist(output).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(receipt)
 }
 
 fn validate(path: &Path) -> Result<(), String> {
@@ -1038,6 +1077,9 @@ mod tests {
         let home = scratch.path().join("test-user");
         let entry = component_library::import_hachiapp(&home, &output).unwrap();
         assert_eq!(entry.id, "rust-authoring-test");
+        let packed: Value =
+            serde_json::from_slice(&fs::read(Path::new(&entry.path).join(WIDGET)).unwrap()).unwrap();
+        assert!(packed.get("engine").is_none(), "declarative packages keep their original profile");
         assert!(Path::new(&entry.path).join("pc/cover.png").is_file());
         let share: Value = serde_json::from_slice(
             &fs::read(Path::new(&entry.path).join("share.json")).unwrap(),
@@ -1220,6 +1262,7 @@ void hachi_frame(int ms) {{ (void)ms; if ({condition}) hachi_sprite(0, 0, sample
         let entry = component_library::import_hachiapp(&home, &output).unwrap();
         let widget = fs::read(Path::new(&entry.path).join(WIDGET)).unwrap();
         let widget: Value = serde_json::from_slice(&widget).unwrap();
+        assert_eq!(widget["engine"], clawpkg::P4_RUNTIME_ENGINE_V4);
         assert_eq!(widget["hachiCanvas"], clawpkg::HACHI_NATIVE_CANVAS);
         assert_eq!(widget["vars"], json!({}));
         assert_eq!(widget["transitions"], json!([]));
@@ -1228,5 +1271,32 @@ void hachi_frame(int ms) {{ (void)ms; if ({condition}) hachi_sprite(0, 0, sample
             widget["hachiWasm"],
             format!("{:x}", Sha256::digest(&rust_module))
         );
+        let source_path = source.join(WIDGET);
+        let mut source_widget: Value =
+            serde_json::from_slice(&fs::read(&source_path).unwrap()).unwrap();
+        assert!(source_widget.get("engine").is_none());
+
+        // Loading a precompiled module must produce the same package as compiling it here.
+        fs::write(source.join(WASM), &rust_module).unwrap();
+        pack(&source, None, &output).unwrap();
+        let precompiled = component_library::import_hachiapp(&home, &output).unwrap();
+        assert_eq!(precompiled.version_hash, entry.version_hash);
+
+        source_widget["engine"] = json!("p4-bounded-runtime-v3");
+        fs::write(&source_path, serde_json::to_vec(&source_widget).unwrap()).unwrap();
+        pack(&source, None, &output).unwrap();
+        let entry = component_library::import_hachiapp(&home, &output).unwrap();
+        let widget: Value =
+            serde_json::from_slice(&fs::read(Path::new(&entry.path).join(WIDGET)).unwrap()).unwrap();
+        assert_eq!(widget["engine"], "p4-bounded-runtime-v3");
+
+        // An invalid declaration must never be silently upgraded or replace the last good archive.
+        let previous = fs::read(&output).unwrap();
+        for invalid in [Value::Null, json!("p4-bounded-runtime-v99")] {
+            source_widget["engine"] = invalid;
+            fs::write(&source_path, serde_json::to_vec(&source_widget).unwrap()).unwrap();
+            assert!(pack(&source, None, &output).is_err());
+            assert_eq!(fs::read(&output).unwrap(), previous);
+        }
     }
 }

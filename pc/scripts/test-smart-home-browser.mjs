@@ -18,7 +18,10 @@ try {
       window.homeCalls.push({ command, args });
       if (command === "open_external_url") return;
       if (command === "smart_home_cancel") return;
-      if (command === "smart_home_chat") return "请先说明要调整哪一个设备。";
+      if (command === "smart_home_chat") {
+        await new Promise(resolve => { window.finishChat = resolve; });
+        return "请先说明要调整哪一个设备。";
+      }
       if (command !== "smart_home_request") throw new Error("Unexpected command");
       const { operation, input } = args;
       if (operation === "status") return structuredClone(data);
@@ -83,7 +86,11 @@ try {
   await page.getByRole("tab", { name: "场景与任务" }).click();
   await page.getByRole("textbox", { name: "家居需求" }).fill("帮我调整音箱");
   await page.getByRole("button", { name: "交给哈基米" }).click();
+  await page.waitForFunction(() => typeof window.finishChat === "function");
+  await page.getByRole("textbox", { name: "家居需求" }).fill("下一条请求");
+  await page.evaluate(() => window.finishChat());
   await page.getByText("请先说明要调整哪一个设备。", { exact: false }).waitFor();
+  assert.equal(await page.getByRole("textbox", { name: "家居需求" }).inputValue(), "下一条请求");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   if (process.env.PET_TEST_SCREENSHOT) await page.screenshot({ path: process.env.PET_TEST_SCREENSHOT, fullPage: true });
   await page.setViewportSize({ width: 820, height: 700 });

@@ -9,9 +9,9 @@ export function featureTarget(usb, wifi) {
   if (usb?.connected && usb.boardDeviceId) {
     const boot = usb.bootId ?? usb.runtime?.bootId;
     const sameBoot = trusted && wifi.boardDeviceId === usb.boardDeviceId && boot && wifi.bootId === boot;
-    return {capabilities:usb.capabilities ?? {},wifiConnected:sameBoot ? true : usb.wifiConnected};
+    return {boardDeviceId:usb.boardDeviceId,capabilities:usb.capabilities ?? {},wifiConnected:sameBoot ? true : usb.wifiConnected};
   }
-  return trusted ? {capabilities:wifiComponentTarget(wifi)?.capabilities ?? {},wifiConnected:true} : null;
+  return trusted ? {boardDeviceId:wifi.boardDeviceId,capabilities:wifiComponentTarget(wifi)?.capabilities ?? {},wifiConnected:true} : null;
 }
 
 export function componentFeatures(item,target) {

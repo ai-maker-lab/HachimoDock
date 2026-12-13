@@ -1,5 +1,6 @@
 
 
+import WorkflowConfirm from "./WorkflowConfirm.jsx";
 import OfflineEditionButton from "./OfflineEditionButton.jsx";
 import React, { useEffect, useRef } from "react";
 import { AlertTriangle, Download, RotateCcw, Save, Settings2, Trash2, X } from "lucide-react";
@@ -27,7 +28,7 @@ import {componentFeatures} from "./component-features.js";
 const WasmComponentPreview = React.lazy(() => import("./WasmComponentPreview.jsx"));
 
 export default function ComponentPreviewModal({
-  active = true,
+  active: pageActive = true,
   capabilityTarget,
   component,
   usb,
@@ -48,13 +49,31 @@ export default function ComponentPreviewModal({
   onResetBindings,
   componentButtonsWillApply = false,
   installBlockedReason = "",
-  onInstall,
+  onInstall: install,
   onRepairThumbnail,
-  onDelete,
-  onClose,
+  onDelete: remove,
+  onClose: close,
   onSourceChange,
   onEditionImported,
 }) {
+  const [visible, setVisible] = React.useState(() => !document.hidden);
+  const [stock, setStock] = React.useState(null);
+  const [local, setLocal] = React.useState(null);
+  const [dirty, setDirty] = React.useState(false);
+  const [leave, setLeave] = React.useState(null);
+  useEffect(() => {
+    const changed = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", changed);
+    return () => document.removeEventListener("visibilitychange", changed);
+  }, []);
+  const active = pageActive && visible;
+  const guard = action => dirty ? setLeave(() => action) : action?.();
+  const onClose = () => guard(close);
+  const onInstall = install && (() => guard(install));
+  const onDelete = remove && (() => guard(remove));
+  const stockPanel = component.dataSource === "stocks.watchlist" || component.id === "stock-watchlist";
+  const localSnapshot = LOCAL_SOURCES.has(component.dataSource) && component.dataSource !== "todos.upcoming"
+    ? (local?.source === component.dataSource ? local.value : null) : undefined;
   const missingGlyphs = React.useMemo(() => missingDashboardGlyphs([component.dashboard, component.mediaSurface, component.defaultBindings, component.pcApplication?.content]), [component.dashboard, component.mediaSurface, component.defaultBindings, component.pcApplication]);
   const isDeviceOnly = component.isDeviceOnly === true;
   const isUpdatingCurrent = !isDeviceOnly && (
@@ -113,7 +132,9 @@ export default function ComponentPreviewModal({
   }, []);
 
   const features = componentFeatures(component,capabilityTarget);
+  const configBoardId = capabilityTarget?.boardDeviceId || "";
   return (
+    <>
     <div
       className="modal-backdrop"
       onClick={() => {
@@ -152,22 +173,22 @@ export default function ComponentPreviewModal({
           </Button>
         </div>
         <div className="modal-body">
-          {component.sourceAlternatives?.length>1&&<label className="component-source-picker">资源来源（切换会放弃未保存的按钮草稿）<select aria-label="选择组件来源" value={component.isLocal?'local':'builtin'} onChange={e=>{const selected=component.sourceAlternatives.find(c=>Boolean(c.isLocal)===(e.target.value==='local'));if(selected)onSourceChange?.({...selected,sourceAlternatives:component.sourceAlternatives});}} disabled={installing}>{component.sourceAlternatives.map(c=><option key={c.isLocal?'local':'builtin'} value={c.isLocal?'local':'builtin'}>{c.isLocal?'本地创作 / 下载':'客户端内置'} · {c.version||'版本未知'}</option>)}</select></label>}
+          {component.sourceAlternatives?.length>1&&<label className="component-source-picker">资源来源（切换会放弃未保存的按钮草稿）<select aria-label="选择组件来源" value={component.isLocal?'local':'builtin'} onChange={e=>{const selected=component.sourceAlternatives.find(c=>Boolean(c.isLocal)===(e.target.value==='local'));if(selected)guard(()=>onSourceChange?.({...selected,sourceAlternatives:component.sourceAlternatives}));}} disabled={installing}>{component.sourceAlternatives.map(c=><option key={c.isLocal?'local':'builtin'} value={c.isLocal?'local':'builtin'}>{c.isLocal?'本地创作 / 下载':'客户端内置'} · {c.version||'版本未知'}</option>)}</select></label>}
           <p className="component-preview-mode">{isDeviceOnly?'设备清单信息：本机没有安装源，不能试玩、修改按钮或重新同步；可以查看信息或移除设备副本。':component.appRuntime?.program?'画面为本机预览；后台程序按钮实际控制设备已安装版本。预览与设备存档独立，不会自动安装、录音或播放。':component.pcApplication||component.pcExtension||LOCAL_SOURCES.has(component.dataSource)||component.dataSource==='stocks.watchlist'?'真实服务控制：服务设置和数据操作会立即保存；底部“取消”只放弃未同步的按钮设置，不撤销已执行的服务操作。':'试玩预览：此处操作不会修改设备存档。按钮设置仅在同步成功后保存，取消不会修改设置。'}</p>
           <section aria-label="功能与数据来源"><h4>功能与数据来源</h4>
             {features.rows.length ? <dl>{features.rows.map(row=><React.Fragment key={row.id}><dt>{row.label}</dt><dd>{row.detail}{row.evidence&&<details><summary>查看所需能力</summary><small>{row.evidence}</small></details>}</dd></React.Fragment>)}</dl> : <p>{features.summary}</p>}
           </section>
           <ProgramBackgroundStart key={`${component.id}:${component.versionHash}`} component={component} isInstalled={isInstalled} installing={installing}/>
-          {(hasCodexAccounts(component) || (/Mac/i.test(navigator.platform) && hasCodexAccounts(component, "codex.history"))) && <CodexAccounts key={`accounts-${component.id}:${component.versionHash}`} component={component} />}
+          {(hasCodexAccounts(component) || (/Mac/i.test(navigator.platform) && hasCodexAccounts(component, "codex.history"))) && <CodexAccounts active={active} key={`accounts-${component.id}:${component.versionHash}`} component={component} />}
           {hasPythonPlugin(component) && <PythonPlugin key={`python-${component.id}:${component.versionHash}`} component={component} />}
-          {(component.mediaSource === "audio.player" || component.id === "music-player") && <MusicPlayer />}
-          {component.pcExtension && <ComponentMediaPanel key={`${component.id}:${component.versionHash}`} component={component} />}
-          {component.pcApplication && <ComponentAppPanel key={`${component.id}:${component.versionHash}`} component={{...component,defaultBindings:bindings}} active={active} />}
-          {component.wasmConfig && <WasmConfigPanel key={`wasm-cfg-${component.id}:${component.versionHash}`} component={component} boardDeviceId={capabilityTarget?.boardDeviceId || usb?.boardDeviceId || ""} />}
-          {(LOCAL_SOURCES.has(component.dataSource)||component.pcApplication?.service==="todos") && <LocalDataPanel key={component.id} source={component.pcApplication?.service==="todos"?"todos.upcoming":component.dataSource} deviceChecklist={component.pcApplication?.service==="todos"} />}
+          {(component.mediaSource === "audio.player" || component.id === "music-player") && <MusicPlayer active={active} />}
+          {component.pcExtension && <ComponentMediaPanel active={active} key={`${component.id}:${component.versionHash}`} component={component} />}
+          {component.pcApplication && <ComponentAppPanel onDraftChange={setDirty} key={`${component.id}:${component.versionHash}`} component={{...component,defaultBindings:bindings}} active={active} />}
+          {component.wasmConfig && <WasmConfigPanel key={`wasm-cfg-${component.id}:${component.versionHash}:${configBoardId}`} component={component} boardDeviceId={configBoardId} />}
+          {(LOCAL_SOURCES.has(component.dataSource)||component.pcApplication?.service==="todos") && <LocalDataPanel active={active} onSnapshot={setLocal} key={component.id} source={component.pcApplication?.service==="todos"?"todos.upcoming":component.dataSource} deviceChecklist={component.pcApplication?.service==="todos"} />}
           {AUTH_SOURCES.has(component.dataSource) && <AuthProviderPanel key={`auth-${component.id}`} source={component.dataSource} />}
-          {(component.dataSource === "stocks.watchlist" || component.id === "stock-watchlist") && (
-            <StockWatchlist key={component.id} usb={usb} />
+          {stockPanel && (
+            <StockWatchlist key={component.id} usb={usb} active={active} onSnapshot={setStock} />
           )}
           <div className="component-preview-modal__layout">
             <aside className="component-preview-modal__overview" aria-label="组件预览与说明">
@@ -181,7 +202,7 @@ export default function ComponentPreviewModal({
                     />
                   </React.Suspense>
                 ) : (
-                  <DeviceScreenPreview component={{...component,defaultBindings:bindings}} className="component-preview-modal__device" active={active} interactive />
+                  <DeviceScreenPreview component={{...component,defaultBindings:bindings}} className="component-preview-modal__device" active={active} interactive sharedStock={stockPanel ? stock : undefined} sharedLocal={localSnapshot} />
                 )}
               </div>}
               <div className="component-preview-modal__summary">
@@ -370,5 +391,8 @@ export default function ComponentPreviewModal({
         </div>
       </div>
     </div>
+    {leave && <WorkflowConfirm title="放弃未保存的修改？" description="笔记或网络白名单有尚未保存的内容。"
+      confirmLabel="放弃并继续" onCancel={() => setLeave(null)} onConfirm={() => { setLeave(null); leave(); }} />}
+    </>
   );
 }
