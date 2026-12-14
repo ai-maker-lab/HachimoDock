@@ -23,6 +23,19 @@ test('paid reference results, unknown videos and partial results stay recoverabl
   assert.equal(generationSessionNeedsProtection({reference:{bytes:new Uint8Array([1])},manifest:{}}),true);
 });
 import { runAvatarPipeline } from './run.js';
+
+test("recovery distinguishes published, approved but unsaved, and unreviewed clips", () => {
+  const clip = {videoBytes: new Uint8Array([1]), reviewMotion: true};
+  const actions = {
+    welcome: {...clip, validated: true, savedToAppearance: true},
+    working: {...clip, validated: true, savedToAppearance: false},
+    done: {...clip, savedToAppearance: false},
+  };
+  const summary = summarizeGenerationSession({appearanceId: "local", automatic: true, phase: "failed",
+    actions, manifest: {entries: Object.keys(actions).map(family => ({family}))}});
+  assert.equal(summary.completed, 1);
+  assert.match(summary.label, /1 段动画已生成，恢复时会先保存/);
+});
 import { buildVolcanoTaskPayload } from './providers/volcano.js';
 import { processImageForPipeline } from './image-processing.js';
 
@@ -129,8 +142,8 @@ test('saved-video local failure stays resumable without exposing raw diagnostics
 });
 
 test('partial job goes to history only when all remaining first frames require individual handling', async () => {
-  const { QUALITY_REVIEW_VERSION } = await import('./quality.js');
-  const rejected = { failed: true, startFrameQualityVersion: QUALITY_REVIEW_VERSION, startFrameQuality: { pass: false } };
+  const { ACTION_REVIEW_VERSION } = await import('./quality.js');
+  const rejected = { failed: true, startFrameQualityVersion: ACTION_REVIEW_VERSION, startFrameQuality: { pass: false } };
   const unknown = { failed: true, startFrameIntent: true };
   const session = { phase: 'partial', appearanceId: 'local', distinctStartFrames: true,
     actions: { saved: { videoBytes: new Uint8Array([1]) }, working: rejected, error: rejected, jump: rejected, touch: unknown } };
@@ -138,7 +151,7 @@ test('partial job goes to history only when all remaining first frames require i
   const summary = () => summarizeGenerationSession(session);
   assert.match(summary().manualNotice, /3 个动作的首帧未通过检查.*1 个动作的首帧请求结果未知/);
   for (const recoverable of [
-    {}, { ...rejected, startFrameQualityVersion: QUALITY_REVIEW_VERSION - 1 },
+    {}, { ...rejected, startFrameQualityVersion: ACTION_REVIEW_VERSION - 1 },
     { ...unknown, startFrameResult: {} }, { ...unknown, taskId: 'pollable' },
     { videoBytes: new Uint8Array([1]), failed: true },
   ]) {

@@ -25,13 +25,33 @@ mod data_link;
 pub(crate) mod features;
 #[path = "petui_inspection.rs"]
 mod inspection;
+#[path = "petui_profile.rs"]
+mod profile;
 
 static PREPARE: Mutex<()> = Mutex::new(());
 const MAX_PACKAGE_BYTES: usize = 7 * 1024 * 1024;
 const WASM: &str = "runtime/app.wasm";
 const WIDGET: &str = "runtime/widget.json";
+const CREATION_HEADERS: &[&str] = &[
+    "hachi_draw.h",
+    "hachi_motion.h",
+    "hachi_input.h",
+    "hachi_data.h",
+    "hachi_layout.h",
+    "hachi_state.h",
+    "hachi_source.h",
+    "hachi_render.h",
+];
 const PROBE_SOURCE: &str = r#"#define HACHI_NATIVE_CANVAS 1
 #include "hachi.h"
+#include "hachi_draw.h"
+#include "hachi_motion.h"
+#include "hachi_input.h"
+#include "hachi_data.h"
+#include "hachi_layout.h"
+#include "hachi_state.h"
+#include "hachi_source.h"
+#include "hachi_render.h"
 void hachi_init(void) { hachi_canvas640(); }
 void hachi_event(int a, int b, int c) { (void)a; (void)b; (void)c; }
 void hachi_frame(int ms) { (void)ms; hachi_rect(0, 0, 20, 20, 0xff00ff); }
@@ -246,22 +266,31 @@ pub(crate) fn checker() -> Result<PathBuf, String> {
     Ok(checker)
 }
 
-fn run_wasm_check(module: &[u8], trace: Option<&Path>) -> Result<(), String> {
+fn run_wasm_checks(
+    module: &[u8],
+    trace: Option<&Path>,
+    mut run: impl FnMut(Command, &Path, Option<&Path>, u64, &str) -> Result<(), String>,
+) -> Result<(), String> {
     let checker = checker()?;
     let work = tempfile::tempdir().map_err(|e| e.to_string())?;
     let path = work.path().join("app.wasm");
     fs::write(&path, module).map_err(|e| e.to_string())?;
-    for seed in ["1939960805","1234567","987654321"] {
+    for seed in ["1939960805", "1234567", "987654321"] {
         let mut command = Command::new(&checker);
-        command.arg(&path).env("PETUI_TEST_SEED",seed);
-        run_tool(command, 15, "组件 WASM 运行检查")?;
+        command.env("PETUI_TEST_SEED", seed);
+        run(command, &path, None, 15, "组件 WASM 运行检查")?;
     }
     if let Some(trace) = trace {
-        let mut command = Command::new(&checker);
-        command.arg(&path).arg(trace);
-        run_tool(command, 60, "组件 WASM 交互回放")?;
+        run(Command::new(&checker), &path, Some(trace), 60, "组件 WASM 交互回放")?;
     }
     Ok(())
+}
+
+fn run_wasm_check(module: &[u8], trace: Option<&Path>) -> Result<(), String> {
+    run_wasm_checks(module, trace, |mut cmd, path, replay, timeout, label| {
+        cmd.arg(path).args(replay);
+        run_tool(cmd, timeout, label)
+    })
 }
 
 pub(super) fn validate_wasm(module: &[u8]) -> Result<(), String> {
@@ -367,11 +396,20 @@ fn local_python() -> Option<PathBuf> {
         })
 }
 
-fn run_tool(mut command: Command, timeout_secs: u64, label: &str) -> Result<(), String> {
+fn run_tool(command: Command, timeout_secs: u64, label: &str) -> Result<(), String> {
+    run_tool_with_stdout(command, timeout_secs, label, Stdio::null())
+}
+
+fn run_tool_with_stdout(
+    mut command: Command,
+    timeout_secs: u64,
+    label: &str,
+    stdout: Stdio,
+) -> Result<(), String> {
     let mut log = tempfile::tempfile().map_err(|e| e.to_string())?;
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(log.try_clone().map_err(|e| e.to_string())?);
     #[cfg(windows)]
     {
@@ -493,7 +531,14 @@ pub(super) fn ensure_healthy(skill: &Path) -> Result<(), String> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let sdk_stamp = sha(&skill.join("sdk/hachi.h")).unwrap_or_default();
+    let mut sdk_hash = Sha256::new();
+    for name in std::iter::once("hachi.h").chain(CREATION_HEADERS.iter().copied()) {
+        let digest = sha(&skill.join("sdk").join(name))
+            .map_err(|e| format!("PetUI SDK 文件 {name} 无法读取：{e}"))?;
+        sdk_hash.update(name);
+        sdk_hash.update(digest);
+    }
+    let sdk_stamp = format!("{:x}", sdk_hash.finalize());
     let key = format!(
         "{}:{}:{}:{}:{}",
         exe.display(),
@@ -768,6 +813,19 @@ fn stage_input_trace(
 }
 
 fn check_package_wasm(path: &Path, trace: Option<&Path>, require_wasm: bool) -> Result<Vec<String>, String> {
+    let (warnings, checked) = inspect_package_wasm(path, trace, run_wasm_check)?;
+    if require_wasm && checked.is_none() {
+        return Err("组件包缺少 runtime/app.wasm".into());
+    }
+    Ok(warnings)
+}
+
+// Both commands use the exact same verified package, key mapping and trace rules.
+fn inspect_package_wasm<T>(
+    path: &Path,
+    trace: Option<&Path>,
+    inspect: impl FnOnce(&[u8], Option<&Path>) -> Result<T, String>,
+) -> Result<(Vec<String>, Option<T>), String> {
     validate(path)?;
     let files = if path.is_dir() {
         clawpkg::collect_clawpkg_directory_files(path)?
@@ -800,11 +858,7 @@ fn check_package_wasm(path: &Path, trace: Option<&Path>, require_wasm: bool) -> 
     };
     let warnings = device_text::warnings(&files);
     let Some(module) = files.get(WASM) else {
-        return if require_wasm {
-            Err("组件包缺少 runtime/app.wasm".into())
-        } else {
-            Ok(warnings)
-        };
+        return Ok((warnings, None));
     };
     let staged_trace = trace
         .map(|trace| {
@@ -821,11 +875,8 @@ fn check_package_wasm(path: &Path, trace: Option<&Path>, require_wasm: bool) -> 
             stage_input_trace(trace, &bindings, false, component["wasmTouch"] == true)
         })
         .transpose()?;
-    run_wasm_check(
-        module,
-        staged_trace.as_ref().map(|trace| trace.path()),
-    )?;
-    Ok(warnings)
+    let report = inspect(module, staged_trace.as_ref().map(|file| file.path()))?;
+    Ok((warnings, Some(report)))
 }
 
 pub(super) fn cli(args: &[OsString]) -> Result<String, String> {
@@ -835,7 +886,12 @@ pub(super) fn cli(args: &[OsString]) -> Result<String, String> {
             let entry=component_library::publish_authored(&home,Path::new(source))?;
             serde_json::to_string(&entry).map_err(|e|e.to_string())
         }
-        [command] if command == "tool-info" => Ok(json!({"version":env!("CARGO_PKG_VERSION"),"protocol":2,"target":target(),"pythonPlugin":"petui-python-v1","scopedWrite":"p4-scoped-write-v1","featureManifest":1,"inspection":["compatibility","first-data","install-rehearsal"]}).to_string()),
+        [command] if command == "tool-info" => Ok(json!({
+            "version":env!("CARGO_PKG_VERSION"),"protocol":2,"target":target(),
+            "pythonPlugin":"petui-python-v1","scopedWrite":"p4-scoped-write-v1","featureManifest":1,
+            "creationSdk":CREATION_HEADERS,"wasmProfile":1,"fieldLinks":1,"vectorArt":1,
+            "inspection":["compatibility","first-data","install-rehearsal"]
+        }).to_string()),
         [command, args @ ..] if matches!(command.to_str(), Some("compatibility" | "first-data" | "install-rehearsal")) => inspection::run(command.to_str().unwrap(), args),
         [command, args @ ..] if command == "data-link" => {
             let [runtime, report, scope @ ..] = args else { return Err(data_link::USAGE.into()); };
@@ -852,14 +908,15 @@ pub(super) fn cli(args: &[OsString]) -> Result<String, String> {
             if clawpkg::wasm_profile(&module) != Some((true, false, 2)) {
                 return Err("PetUI 创作工具链自检未生成原生画布 WASM".into());
             }
-            validate_wasm(&module)?;
-            Ok(json!({"ok":true, "wasmBytes":module.len()}).to_string())
+            profile::inspect(&module, None)?;
+            Ok(json!({"ok":true, "wasmBytes":module.len(), "creationSdk":CREATION_HEADERS, "wasmProfile":1}).to_string())
         }
         [command, source, output] if command == "pack" => {
             pack(Path::new(source), None, Path::new(output))?;
             Ok(Path::new(output).display().to_string())
         }
         [command, source, output] if command == "sprite" => write_sprite(Path::new(source), Path::new(output)),
+        [command, args @ ..] if command == "profile-wasm" => profile::run(args),
         [command, package] if command == "verify-wasm" => {
             check_package_wasm(Path::new(package), None, true)?;
             Ok("组件 WASM 运行检查通过".into())
@@ -926,7 +983,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<String, String> {
             }
             Ok(result)
         }
-        _ => Err(format!("用法：petui doctor | build <app.c> <package> <输出.hachiapp> | pack <package> <输出.hachiapp> | sprite <源.png> <精灵.bin> | verify-wasm <组件包> [--trace <game.trace>] | validate <组件包> | publish <组件包>\n{}\n{}", data_link::USAGE, inspection::USAGE)),
+        _ => Err(format!("用法：petui doctor | build <app.c> <package> <输出.hachiapp> | pack <package> <输出.hachiapp> | sprite <源.png> <精灵.bin> | profile-wasm <组件包> [--trace <game.trace>] | verify-wasm <组件包> [--trace <game.trace>] | validate <组件包> | publish <组件包>\n{}\n{}", data_link::USAGE, inspection::USAGE)),
     }
 }
 
@@ -1238,6 +1295,64 @@ void hachi_frame(int ms) {{ (void)ms; if ({condition}) hachi_sprite(0, 0, sample
             .unwrap_err()
             .contains("invalid sprite palette index"));
         assert_eq!(fs::read(&output).unwrap(), valid);
+    }
+
+    #[test]
+    fn creation_sdk_builds_replays_and_profiles_the_same_archive() {
+        if env::var_os("PETUI_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let package = source(tmp.path());
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+        let code = fixtures.join("creation_probe.c");
+        let trace = fixtures.join("creation_probe.trace");
+        let archive = tmp.path().join("probe.hachiapp");
+        let metadata = json!({"id":"rust-authoring-test","name":"Rust PetUI","version":"1.0.0",
+                              "kind":"tool","wasmTouch":true});
+        fs::write(package.join("component.json"), metadata.to_string()).unwrap();
+        let buttons = json!([{"event":"button.sw1.short_press","control":"SW1","action":"lab.a","label":"调节"}]);
+        fs::write(package.join("buttons.json"), buttons.to_string()).unwrap();
+        cli(&[
+            "build".into(),
+            code.into(),
+            package.into(),
+            archive.clone().into(),
+            "--trace".into(),
+            trace.clone().into(),
+        ])
+        .unwrap();
+        let original = sha(&archive).unwrap();
+        let args = [
+            "profile-wasm".into(),
+            archive.clone().into(),
+            "--trace".into(),
+            trace.into(),
+        ];
+        let report: Value = serde_json::from_str(&cli(&args).unwrap()).unwrap();
+        assert_eq!(report["memoryPages"], 2);
+        let runs = report["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[0]["frames"], 132);
+        assert_eq!(runs[0]["events"], 12);
+        let replay = &runs[3];
+        assert_eq!(replay["source"], "trace");
+        assert_eq!(replay["frames"], 16);
+        assert_eq!(replay["events"], 12);
+        assert_eq!(replay["peaks"]["textWork"]["used"], 2000);
+        assert_eq!(replay["peaks"]["saveWrites"]["used"], 1);
+        assert!(replay["peaks"]["drawCalls"]["used"].as_u64().unwrap() > 8);
+        assert_eq!(replay["nearLimit"], json!([]));
+        let bad = tmp.path().join("bad.trace");
+        fs::write(&bad, "frame 0\ntext invalid\n").unwrap();
+        assert!(cli(&[
+            "profile-wasm".into(),
+            archive.clone().into(),
+            "--trace".into(),
+            bad.into()
+        ])
+        .is_err());
+        assert_eq!(sha(&archive).unwrap(), original);
     }
 
     #[test]

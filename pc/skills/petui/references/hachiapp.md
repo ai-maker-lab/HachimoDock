@@ -37,6 +37,8 @@ petui="$HOME/.claw-pet/authoring/petui"
 
 ## WASM 组件
 
+[通用创作 SDK](creation.md) 提供可组合的绘图、手势、动画与数值序列接口。按需包含头文件，沿用现有 ABI 和设备协商。
+
 先按 PetUI 主流程[预览并确认 UI](../SKILL.md#按需预览与验收)，再使用以下实现步骤。
 
 1. 使用本技能的 `sdk/hachi.h`。用 C 实现 `hachi_init`、`hachi_event` 和 `hachi_frame`，检查模块、绘图和执行预算。WASM 导入受 SDK 白名单约束。需要联网时按组件契约选择 WiFi6 数据宿主或 PC 服务。
@@ -92,6 +94,8 @@ void hachi_frame(int elapsed_ms) {
 C/C++ 数据布局和 SSK1 资源配额。打包与测试使用链接了同一渲染器的 WAMR 检查器。
 
 ### WASM 执行预算验收
+
+`petui tool-info` 公布 `wasmProfile: 1` 后可用 `petui profile-wasm <组件.hachiapp> --trace game.trace` 定位峰值。参见 [预算报告](creation.md#如何定位超限)。旧版继续用 `verify-wasm` 验收。
 
 固件的 WAMR 对 `init`、每个事件和每帧分别计量，当前每次调用限 160,000 条
 指令。新固件最多接收 192 KiB 的模块，线性内存允许固定两页（128 KiB）

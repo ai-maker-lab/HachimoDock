@@ -32,6 +32,11 @@ export function usbNavigationOrigin(row, usb, active) {
   return row.agentId || active || null;
 }
 
+export function followRouteKey({usb,wifi}) {
+  if (usb.connected) return JSON.stringify(["usb", usb.boardDeviceId, usb.bootId, usb.connectionId]);
+  return wifi ? JSON.stringify(["wifi", wifi.boardDeviceId, wifi.bootId]) : "offline";
+}
+
 export function updateFollowQueue(current, operation, id, intent) {
   const enabled = new Set(current.enabledAgents);
   let active = current.activeAgentId;

@@ -524,17 +524,15 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
       <Card>
         <details onToggle={event => setHistoryOpen(event.currentTarget.open)}>
           <summary>生成历史{generationHistory && historyOpen ? "（" + generationHistory.length + "）" : ""}</summary>
-          <p className="muted small">旧任务已保留，不影响新建。恢复复用已有图片和视频；未完成的检查及未提交的动作可能产生费用，结果未知的视频提交不会重发。</p>
+          <p className="muted small">旧任务已保留。恢复时会复用已有成果，补做检查和生成新内容可能产生费用。提交结果未知的视频不会重复提交。</p>
           {historyError && <p role="alert">{historyError} <button type="button" onClick={() => setHistoryAttempt(n => n+1)}>重新读取</button></p>}
           {!historyError && !generationHistory && <p role="status">正在读取生成历史…</p>}
           {generationHistory?.length === 0 && <p>暂时没有历史任务。</p>}
           {historyOpen && generationHistory?.map(row => <div key={row.key} className="inline-row">
             <span>{row.appearanceName || "未命名形象"} · {row.createdAt ? new Date(row.createdAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" }) : "时间未知"} · {row.label} · 已保存 {row.completed}/{row.total} 段 · {String(row.id || row.key).slice(0, 8)}</span>
-            {row.manualNotice && <span className="muted small">{row.manualNotice}</span>}
-            {!row.dismissed && !row.finished && <RedrawFramesButton job={row} recordKey={row.key} disabled={task?.status === "running"} onError={setHistoryError}/>}
+            {row.manualNotice && !hasMotionRecovery(row) && <span className="muted small">{row.manualNotice}</span>}
+            {!row.dismissed && !row.finished && <GenerationRecoveryActions job={row} recordKey={row.key} history disabled={task?.status === "running"} onError={setHistoryError}/>}
             {row.manualNotice && row.appearanceId && <button type="button" onClick={() => onOpenDetail?.(row.appearanceId)}>查看形象</button>}
-            {!row.finished && !row.dismissed && (!row.manualNotice || row.unknownFrames?.length > 0) && <button type="button" disabled={task?.status === "running"}
-              onClick={() => { setHistoryError(""); void resumeGenerationTask(row.key, { expectedId: row.id, confirmUnknownFrames }).catch(error => setHistoryError(error.message)); }}>恢复此任务</button>}
           </div>)}
         </details>
       </Card>
@@ -1389,6 +1387,46 @@ function confirmUnknownFrames(count) {
   return window.confirm(`补交 ${count} 个结果未知的首帧？原请求可能已计费。每个动作将补交一次图片请求，并按原流程检查及生成未完成的视频。相关费用由服务商收取。`);
 }
 
+function hasMotionRecovery(job) {
+  return job?.motionResume === true || job?.motionRepairs?.length > 0;
+}
+
+function GenerationRecoveryActions({ job, recordKey = "current", history = false, disabled = false, onError }) {
+  const expectedId = job?.sessionId || job?.id;
+  const resume = options => {
+    onError("");
+    void resumeGenerationTask(recordKey, { expectedId, ...options }).catch(error => onError(error.message));
+  };
+  const count = job?.motionRepairs?.length;
+  if (count) {
+    if (disabled) return null;
+    const repair = <button type="button" className="btn-primary btn-sm" disabled={!expectedId} onClick={() => {
+        const expectedMotionFamilies = [...job.motionRepairs];
+        const names = expectedMotionFamilies.map(appearanceStateLabel).join("、");
+        if (!window.confirm(`付费重做 ${count} 个未通过检查的动作？\n${names}\n\n仅为这 ${count} 个动作各提交 1 段新视频并重新检查，已通过的片段会复用。试片通过后，将继续生成尚未提交的动作。视频和检查按服务商计费。`)) return;
+        resume({ repairMotion: true, expectedMotionFamilies });
+      }}>重做 {count} 个未通过的动作（付费）</button>;
+    if (!job.resumeOtherActions) return repair;
+    return <>
+      {repair}
+      <button type="button" className="btn-secondary btn-sm" disabled={!expectedId}
+        onClick={() => resume({ confirmUnknownFrames })}>继续其他动作</button>
+      <span className="muted small">继续其他动作会复用已通过的片段和已提交的请求，不重做这 {count} 个未通过的动画。新增检查和生成按服务商计费。</span>
+    </>;
+  }
+  const canResume = job?.motionResume || !job?.manualNotice || job?.unknownFrames?.length > 0;
+  return <>
+    {canResume && <button type="button" className={history ? "btn-secondary btn-sm" : "btn-primary btn-sm"}
+      disabled={disabled} onClick={() => resume({ confirmUnknownFrames })}>{history ? "恢复此任务" : "恢复已有任务"}</button>}
+    {job?.motionResume
+      ? <span className="muted small">恢复后将按新规则复核已有结果。起势相似时可用已通过检查的参考图继续生成，每段动画都会抽帧检查。复核和新生成的内容按服务商计费。</span>
+      : <>
+          {!history && canResume && <span className="muted small">复用已有成果，必要时补做检查或提示词，再继续未提交动作，会产生相应费用。</span>}
+          <RedrawFramesButton job={job} recordKey={recordKey} disabled={disabled} onError={onError}/>
+        </>}
+  </>;
+}
+
 function RedrawFramesButton({ job, recordKey = "current", disabled = false, onError }) {
   const count = job?.rejectedFrames?.length;
   if (!count) return null;
@@ -1414,7 +1452,9 @@ export function RunningTaskCard({ task, onAbort, onDismiss, onOpenDetail, onConf
   const currentFamily = families.find(
     ([, v]) => v.status === "submitting" || v.status === "polling" || v.status === "downloading",
   );
-  const stageMessage = progress?.message;
+  const stageMessage = task?.status !== "running" && progress?.motionRepairs?.length
+    ? `${progress.motionRepairs.length} 个动作未通过检查。已有结果已保留，确认付费后才会重做。`
+    : progress?.message;
   const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
   const partialId = task?.appearanceId;
   const isRunning = task?.status === "running";
@@ -1473,11 +1513,8 @@ export function RunningTaskCard({ task, onAbort, onDismiss, onOpenDetail, onConf
             <span className="muted small">点击确认后将提交新的生成请求，可能产生费用。取消可保留已有结果。</span>
           </div>
         )}
-        {!isRunning && task.resumable && <button className="btn-primary btn-sm" onClick={() => {
-          setResumeError(""); void resumeGenerationTask("current", { expectedId: progress?.sessionId, confirmUnknownFrames }).catch(error => setResumeError(error.message));
-        }}>恢复已有任务</button>}
-        {!isRunning && task.resumable && <span className="muted small">复用已有成果；必要时补做检查或提示词，再继续未提交动作，会产生相应费用，不重做已有视频。</span>}
-        {!isRunning && task.resumable && <RedrawFramesButton job={progress} onError={setResumeError}/>}
+        {!isRunning && (task.resumable || hasMotionRecovery(progress)) &&
+          <GenerationRecoveryActions job={progress} onError={setResumeError}/>}
         {resumeError && <span role="alert">{resumeError}</span>}
         {!isRunning && task.resumable && <button className="btn-ghost btn-sm" onClick={() => {
           if (window.confirm("放弃继续此任务？已保存的形象保留；云端已提交任务不会取消，也不会自动重新生成。")) {
@@ -1502,7 +1539,7 @@ export function RunningTaskCard({ task, onAbort, onDismiss, onOpenDetail, onConf
       {!isRunning && <GenerationDiagnostics since={task?.startedAt || 0} />}
       {isRunning && (
         <div className="muted small running-task-card__hint">
-          {task.automatic ? "可切换页面；自动检查参考图和试片，通过后继续全部动作。请保持客户端运行；重启后安全恢复已提交任务，不会重复收费提交。" : "可切换页面；参考图和试片需确认才继续。重启后可恢复已有云端任务，关闭客户端不会取消云端已提交任务。"}
+          {task.automatic ? "可切换页面。参考图和试片通过检查后，会继续生成剩余动作。请保持客户端运行，重启后会复用已提交的任务。" : "可切换页面；参考图和试片需确认才继续。重启后可恢复已有云端任务，关闭客户端不会取消云端已提交任务。"}
         </div>
       )}
     </div>

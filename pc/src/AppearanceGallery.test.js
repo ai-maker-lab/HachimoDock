@@ -5,12 +5,72 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { transformSync } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { appearanceStateLabel } from "./lib/appearance-state-label.js";
 
 const srcDir = dirname(fileURLToPath(import.meta.url));
 
 function readSource(fileName) {
   return readFileSync(join(srcDir, fileName), "utf8");
 }
+
+test("motion recovery confirms only the displayed families and never offers duplicate first-frame generation", () => {
+  const gallery = readSource("AppearanceGallery.jsx");
+  const helpers = gallery.slice(gallery.indexOf("function confirmUnknownFrames("), gallery.indexOf("export function RunningTaskCard("));
+  const calls = [], prompts = [];
+  let consent = false;
+  const render = runInNewContext(transformSync(helpers, {loader: "jsx"}).code + "\nGenerationRecoveryActions", {
+    React, appearanceStateLabel,
+    window: {confirm(message) { prompts.push(message); return consent; }},
+    resumeGenerationTask: async (key, options) => calls.push({key, options}),
+  });
+  const job = {sessionId: "original", rejectedFrames: ["done"], manualNotice: "old", motionRepairs: ["done", "idle.playing"]};
+  const props = {job, onError: message => assert.equal(message, "")};
+  assert.equal(render({...props, disabled: true}), null);
+  for (const history of [false, true]) {
+    const key = history ? "archive:original" : "current";
+    const view = render(history ? {...props, history, recordKey: key} : props);
+    const html = renderToStaticMarkup(view);
+    assert.match(html, /重做 2 个未通过的动作（付费）/);
+    assert.doesNotMatch(html, /恢复|首帧/);
+    consent = false;
+    view.props.onClick();
+    assert.equal(calls.length, 0);
+    assert.match(prompts.at(-1), /任务完成、玩耍[^]*各提交 1 段新视频[^]*试片通过后[^]*按服务商计费/);
+    consent = true;
+    view.props.onClick();
+    assert.equal(calls.length, 1);
+    const call = calls.pop();
+    assert.equal(call.key, key);
+    assert.equal(call.options.expectedId, job.sessionId);
+    assert.equal(call.options.repairMotion, true);
+    assert.deepEqual([...call.options.expectedMotionFamilies], job.motionRepairs);
+    assert.notEqual(call.options.expectedMotionFamilies, job.motionRepairs);
+    assert.equal(call.options.regenerateRejected, undefined);
+    const other = render({...props, history, recordKey: key, job: {...job, resumeOtherActions: true, unknownFrames: ["error"]}});
+    const mixed = renderToStaticMarkup(other);
+    assert.match(mixed, /重做 2 个未通过的动作（付费）[^]*继续其他动作[^]*不重做这 2 个未通过的动画/);
+    const continueButton = React.Children.toArray(other.props.children).find(child => child.props.children === "继续其他动作");
+    continueButton.props.onClick();
+    const ordinary = calls.pop();
+    assert.equal(ordinary.key, key);
+    assert.equal(ordinary.options.expectedId, job.sessionId);
+    assert.equal(ordinary.options.repairMotion, undefined);
+    consent = false;
+    assert.equal(ordinary.options.confirmUnknownFrames(1), false);
+    assert.match(prompts.at(-1), /补交 1 个结果未知的首帧/);
+    const recheck = render({...props, history, job: {...job, motionRepairs: [], motionResume: true}});
+    const recheckHtml = renderToStaticMarkup(recheck);
+    assert.match(recheckHtml, history ? /恢复此任务/ : /恢复已有任务/);
+    assert.match(recheckHtml, /复核已有结果[^]*按服务商计费/);
+    assert.doesNotMatch(recheckHtml, /重做/);
+  }
+  const legacy = renderToStaticMarkup(render({...props, job: {...job, motionRepairs: []}}));
+  assert.match(legacy, /重做 1 个未通过的首帧/);
+});
 
 function extractCssRule(css, selector) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

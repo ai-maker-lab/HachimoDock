@@ -119,3 +119,30 @@ def test_boot_history_is_explicitly_requested_only(include_boot):
     port = Port()
     probe.query(port, include_boot=include_boot)
     assert ('includeBootMemory' in port.request) is include_boot
+
+
+def test_optional_shared_ppa_totals_only():
+    value = payload()
+    value['runtime']['renderLifetime'] = {'title': 'private'}
+    assert 'renderCounters' not in probe.sanitize(value)
+    value['runtime']['renderLifetime']['ppaCopy'] = dict(
+        copies=14, fallbacks=0, mismatches=1, detail='private', additionalNumber=12345)
+    result = probe.sanitize(value)
+    assert result['renderCounters'] == {
+        'sharedPpaCopies': 14, 'sharedPpaFallbacks': 0, 'sharedPpaMismatches': 1}
+    assert 'private' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('counters', [
+    None, [], {}, dict(copies=1, fallbacks=0),
+    dict(copies=0, fallbacks=1, mismatches=1),
+    dict(copies=True, fallbacks=0, mismatches=0),
+    dict(copies=0, fallbacks=-1, mismatches=0),
+    dict(copies=1, fallbacks=0, mismatches=0.0),
+    dict(copies=2**32, fallbacks=0, mismatches=0),
+])
+def test_invalid_ppa_metadata_rejected(counters):
+    value = payload()
+    value['runtime']['renderLifetime'] = {'ppaCopy': counters}
+    with pytest.raises(ValueError):
+        probe.sanitize(value)

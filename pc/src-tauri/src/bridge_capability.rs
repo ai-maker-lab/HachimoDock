@@ -61,16 +61,15 @@ pub(crate) mod managed {
         }
     }
 
-    pub(super) fn load(role: &str) -> Option<Capability> {
+    pub(super) fn load(role: &str, instance: crate::bridge_runtime::Instance) -> Option<Capability> {
         let current = active().lock().ok()?;
         let (pid, bootstrap) = current.as_ref()?;
-        if !crate::managed_runtime::is_live(*pid) {
-            return None;
-        }
-        let (port, token) = match role {
-            "read" => (crate::DEFAULT_AGENT_BUS_PORT, &bootstrap.tokens.read),
-            "control" => (crate::DEFAULT_BRIDGE_PORT, &bootstrap.tokens.control),
-            "hook" => (crate::DEFAULT_BRIDGE_PORT, &bootstrap.tokens.hook),
+        if instance.pid != *pid { return None; }
+        let port = instance.ports.for_role(role)?;
+        let token = match role {
+            "read" => &bootstrap.tokens.read,
+            "control" => &bootstrap.tokens.control,
+            "hook" => &bootstrap.tokens.hook,
             _ => return None,
         };
         Some(Capability {
@@ -83,9 +82,16 @@ pub(crate) mod managed {
 
 pub(crate) fn load(role: &str) -> Result<Capability, String> {
     #[cfg(windows)]
-    if let Some(capability) = managed::load(role) {
-        return Ok(capability);
-    }
+    let endpoint = {
+        // Never route a request to the previous installation while our new
+        // child is starting. Both listeners were verified before publication.
+        let child = crate::bridge_runtime::ready().ok_or("bridge not ready")?;
+        if let Some(capability) = managed::load(role, child) {
+            return Ok(capability);
+        }
+        // The PowerShell launcher uses a protected descriptor instead of stdin.
+        child.ports.for_role(role).ok_or("invalid bridge role")?
+    };
     let name = if role == "hook" { "hook.json" } else { "client.json" };
     let file = std::env::var_os("HACHIMODOCK_BRIDGE_CAPABILITY_DIR")
         .map(|p| PathBuf::from(p).join(name))
@@ -154,6 +160,8 @@ pub(crate) fn load(role: &str) -> Result<Capability, String> {
         let v: Value = serde_json::from_str(&raw).map_err(|_| "invalid bridge capability")?;
         let port_key = if matches!(role, "control" | "hook") { "hookPort" } else if role == "read" { "busPort" } else { return Err("invalid bridge role".into()); };
         let port = v[port_key].as_u64().filter(|p| *p > 0 && *p <= 65535).ok_or("bridge endpoint unavailable")?;
+        #[cfg(windows)]
+        if port != u64::from(endpoint) { return Err("bridge descriptor is stale".into()); }
         if v["version"] != 1 { return Err("invalid bridge descriptor".into()); }
         let epoch = v["epoch"].as_str().ok_or("invalid bridge epoch")?;
         let token = v["tokens"][role]

@@ -1,0 +1,47 @@
+frame 0
+text 值 0.0
+observe
+event 1 90 80
+event 6 90 80
+frame 30
+unchanged
+observe
+event 1 140 85
+event 3 140 85
+frame 80
+appeared 值 5.0
+pixel-changed 90 85 ffff
+slot-changed 0 50
+frame 80
+observe
+input button.sw1.short_press
+frame 80
+appeared 值 6.0
+slot-changed 0 60
+frame 80
+observe
+event 1 160 85
+event 2 180 85
+event 3 200 85
+frame 80
+appeared 值 8.0
+slot-changed 0 80
+observe
+event 1 100 85
+event 3 220 85
+frame 80
+appeared 值 9.0
+slot-changed 0 90
+observe
+event 1 80 85
+frame 80
+frame 80
+frame 80
+frame 80
+frame 80
+frame 80
+frame 80
+event 3 80 85
+frame 80
+appeared 值 2.0
+slot-changed 0 20

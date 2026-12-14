@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -144,6 +145,22 @@ function directorySize(path) {
   const result = spawnSync("du", ["-sk", path], { encoding: "utf8" });
   if (result.status !== 0) return 0;
   return Number.parseInt(result.stdout.trim().split(/\s+/)[0], 10) || 0;
+}
+
+
+// Bind the private extraction to the build, including the shortcut icon.
+// The uninstaller is generated separately by WriteUninstaller at install time.
+function payloadDigest() {
+  const files = new Map([[shortcutIconName, appIcon]]);
+  for (const path of readdirSync(stageRoot, { recursive: true })) {
+    const file = join(stageRoot, path);
+    if (statSync(file).isFile()) files.set(path.replaceAll("\\", "/"), file);
+  }
+  const lines = [...files.keys()].sort().map(name => {
+    const hash = createHash("sha256").update(readFileSync(files.get(name))).digest("hex");
+    return hash.toUpperCase() + "  " + name;
+  });
+  return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
 function nsiPath(path) {
@@ -336,7 +353,7 @@ try {
   const iconPath = nsiPath(appIcon);
   const stagePath = nsiPath(stageRoot);
   const bootstrapperPath = nsiPath(webviewBootstrapper);
-  const stopOwnedRuntimesPath = nsiPath(stopOwnedRuntimesScript);
+  const hookDirectory = nsiPath(dirname(stopOwnedRuntimesScript));
   const installFilesPath = nsiPath(join(dirname(stopOwnedRuntimesScript), "install-files.ps1"));
   const removeLoginPath = nsiPath(join(dirname(stopOwnedRuntimesScript), "remove-login.ps1"));
   const outputPath = nsiPath(installerPath);
@@ -356,28 +373,50 @@ RequestExecutionLevel user
 !define WEBVIEW2APPGUID "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 !define UNINSTALLKEY "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${"${APPGUID}"}"
 
-!macro StopPetManagerOwnedRuntimes
-  InitPluginsDir
-  File "/oname=$PLUGINSDIR\\pet-manager-stop-owned-runtimes.ps1" "${stopOwnedRuntimesPath}"
-  nsExec::ExecToStack '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\pet-manager-stop-owned-runtimes.ps1" -InstallDir "$INSTDIR"'
-  Pop $1
-  Pop $2
-  ${"${If}"} $1 != 0
-    MessageBox MB_ICONSTOP "Quit Hachimodock from the tray and retry.$\\r$\\n$2" /SD IDOK
-    Abort
-  ${"${EndIf}"}
-!macroend
+!define PET_MANAGER_INSTALLER_HOOK_DIR "${hookDirectory}"
+!include /CHARSET=UTF8 "${hookDirectory}/hooks.nsh"
+LangString HachiFilesFailed 2052 "文件未能完整安装。请检查磁盘空间、目录写入权限和安装包完整性，再重新运行安装程序。"
+LangString HachiFilesFailed 1033 "Could not install all files. Check disk space, write permissions and package integrity, then run setup again."
+LangString HachiRegistrationFailed 2052 "无法保存安装记录。请检查当前用户的注册表写入权限，关闭其他安装程序后重试。"
+LangString HachiRegistrationFailed 1033 "Could not register the installation. Check registry permissions and close any other setup windows before retrying."
+LangString HachiSeparate 2052 "新版已完整安装到独立目录。旧版文件已保留。如果旧版仍在运行，请先退出旧版，再从开始菜单打开新版。"
+LangString HachiSeparate 1033 "The new version is installed separately. Previous files were kept. Quit any running copy before opening the new version from Start."
+LangString HachiLoginWarning 2052 "新版已安装。开机启动项暂时无法切换，请在退出旧版后检查开机启动设置。"
+LangString HachiLoginWarning 1033 "Installed. Could not switch the login item. Check login settings after quitting the old version."
+LangString HachiWebView 2052 "尚未检测到 WebView2 运行时。请联网后重试，或先安装 WebView2 运行时。"
+LangString HachiWebView 1033 "WebView2 was not detected. Connect to the internet and retry, or install the WebView2 Runtime first."
+
+Var FallbackDir
+Var PreviousDir
+Var Relocated
 
 !macro ApplyPackageFiles ACTION
+  !insertmacro HACHI_STAGE_RUNTIME_CHECK
   File "/oname=$PLUGINSDIR\\install-files.ps1" "${installFilesPath}"
-  nsExec::ExecToStack '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\install-files.ps1" -InstallDir "$INSTDIR" -Operation ${"${ACTION}"} -Payload "$PLUGINSDIR\\payload" -UseRegistration'
+  hachi_retry_files:
+  !if "${"${ACTION}"}" == "Install"
+    nsExec::ExecToStack '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\install-files.ps1" -InstallDir "$INSTDIR" -Operation Install -Payload "$PLUGINSDIR\\payload" -UseRegistration -FallbackDir "$FallbackDir" -PayloadDigest "${payloadDigest()}" -PackageVersion "${version}" -InstalledKiB ${estimatedSizeKiB}'
+  !else
+    nsExec::ExecToStack '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\install-files.ps1" -InstallDir "$INSTDIR" -Operation Uninstall -UseRegistration'
+  !endif
   Pop $1
   Pop $2
-  ${"${If}"} $1 != 0
-    MessageBox MB_ICONSTOP "Hachimodock could not update the selected folder.$\\r$\\n$2" /SD IDOK
+  ; Only known preflight failures leave the payload intact for a retry.
+  ${"${If}"} $1 == "14"
+    MessageBox MB_ICONSTOP|MB_OK "$(HachiRegistrationFailed)" /SD IDOK
     SetErrorLevel 1
     Abort
   ${"${EndIf}"}
+  ${"${If}"} $1 != "0"
+  ${"${AndIf}"} $1 != "10"
+  ${"${AndIf}"} $1 != "11"
+  ${"${AndIf}"} $1 != "12"
+  ${"${AndIf}"} $1 != "13"
+    MessageBox MB_ICONSTOP|MB_OK "$(HachiFilesFailed)" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${"${EndIf}"}
+  !insertmacro HACHI_RUNTIME_RESULT $1 hachi_retry_files
 !macroend
 
 Name "${"${APPNAME}"}"
@@ -398,11 +437,34 @@ VIAddVersionKey /LANG=1033 "FileDescription" "Hachimodock Setup"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW HachiFinish
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
+
+Function HachiFinish
+  ${"${If}"} $Relocated == "1"
+    SendMessage $mui.FinishPage.Run ${"${BM_SETCHECK}"} ${"${BST_UNCHECKED}"} 0
+    ${"${NSD_SetText}"} $mui.FinishPage.Text "$(HachiSeparate)"
+  ${"${EndIf}"}
+FunctionEnd
+
+Function CheckWebView
+  ReadRegStr $4 HKLM "SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\${"${WEBVIEW2APPGUID}"}" "pv"
+  ${"${If}"} $4 == ""
+  ${"${OrIf}"} $4 == "0.0.0.0"
+    ReadRegStr $4 HKLM "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\${"${WEBVIEW2APPGUID}"}" "pv"
+  ${"${EndIf}"}
+  ${"${If}"} $4 == ""
+  ${"${OrIf}"} $4 == "0.0.0.0"
+    ReadRegStr $4 HKCU "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\${"${WEBVIEW2APPGUID}"}" "pv"
+  ${"${EndIf}"}
+  ${"${If}"} $4 == "0.0.0.0"
+    StrCpy $4 ""
+  ${"${EndIf}"}
+FunctionEnd
 
 Section "Hachimodock" SEC_APP
   ${"${IfNot}"} ${"${RunningX64}"}
@@ -411,26 +473,28 @@ Section "Hachimodock" SEC_APP
   ${"${EndIf}"}
 
   SetRegView 64
-  StrCpy $4 ""
-  ReadRegStr $4 HKLM "SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\${"${WEBVIEW2APPGUID}"}" "pv"
-  ${"${If}"} $4 == ""
-    ReadRegStr $4 HKLM "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\${"${WEBVIEW2APPGUID}"}" "pv"
-  ${"${EndIf}"}
-  ${"${If}"} $4 == ""
-    ReadRegStr $4 HKCU "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\${"${WEBVIEW2APPGUID}"}" "pv"
-  ${"${EndIf}"}
+  ReadRegStr $PreviousDir HKCU "${"${UNINSTALLKEY}"}" "InstallLocation"
+  System::Call 'kernel32::GetCurrentProcessId() i .r0'
+  System::Call 'kernel32::GetTickCount() i .r1'
+  StrCpy $FallbackDir "$LOCALAPPDATA\\Programs\\Hachimodock-${version}-$0-$1"
+  StrCpy $Relocated ""
+  Call CheckWebView
   ${"${If}"} $4 == ""
     InitPluginsDir
     File "/oname=$PLUGINSDIR\\MicrosoftEdgeWebview2Setup.exe" "${bootstrapperPath}"
+    webview_retry:
     DetailPrint "Installing Microsoft Edge WebView2 Runtime..."
     ExecWait '"$PLUGINSDIR\\MicrosoftEdgeWebview2Setup.exe" /silent /install' $1
-    ${"${If}"} $1 != 0
-      MessageBox MB_ICONSTOP "WebView2 Runtime installation failed (code $1). Check your internet connection and run setup again."
+    Call CheckWebView
+    ${"${If}"} $4 == ""
+      MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$(HachiWebView)" /SD IDCANCEL IDRETRY webview_retry
+      SetErrorLevel 1
       Abort
     ${"${EndIf}"}
   ${"${EndIf}"}
 
-  !insertmacro StopPetManagerOwnedRuntimes
+  ; WebView2 may already be installed. Always initialize before extracting the payload.
+  InitPluginsDir
   ClearErrors
   SetOutPath "$PLUGINSDIR\\payload"
   File /r "${stagePath}/*"
@@ -442,7 +506,33 @@ Section "Hachimodock" SEC_APP
   ${"${EndIf}"}
   SetOutPath "$PLUGINSDIR"
   !insertmacro ApplyPackageFiles Install
-  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "InstallReceipt" "$2"
+  ; PowerShell registers the verified files while rollback is still possible.
+  StrCpy $3 $2 2
+  ${"${If}"} $3 == "F:"
+    StrCpy $INSTDIR "$FallbackDir"
+    StrCpy $2 $2 "" 2
+    StrCpy $Relocated "1"
+  ${"${EndIf}"}
+  ReadRegStr $3 HKCU "${"${UNINSTALLKEY}"}" "InstallReceipt"
+  ReadRegStr $4 HKCU "${"${UNINSTALLKEY}"}" "InstallLocation"
+  StrLen $5 $2
+  ${"${If}"} $5 != 64
+  ${"${OrIf}"} $2 != $3
+  ${"${OrIf}"} $4 != $INSTDIR
+    MessageBox MB_ICONSTOP|MB_OK "$(HachiRegistrationFailed)" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${"${EndIf}"}
+  ${"${If}"} $PreviousDir != ""
+  ${"${AndIf}"} $PreviousDir != $INSTDIR
+    StrCpy $Relocated "1"
+    File "/oname=$PLUGINSDIR\\pet-manager-remove-login.ps1" "${removeLoginPath}"
+    nsExec::Exec '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\pet-manager-remove-login.ps1" -InstallDir "$PreviousDir" -ReplacementDir "$INSTDIR"'
+    Pop $1
+    ${"${If}"} $1 != "0"
+      MessageBox MB_ICONEXCLAMATION|MB_OK "$(HachiLoginWarning)" /SD IDOK
+    ${"${EndIf}"}
+  ${"${EndIf}"}
   SetOutPath "$INSTDIR"
   Delete "$SMPROGRAMS\\Pet Manager.lnk"
   Delete "$DESKTOP\\Pet Manager.lnk"
@@ -456,21 +546,10 @@ Section "Hachimodock" SEC_APP
   System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x0005, w "$SMPROGRAMS\\Hachimodock.lnk", p 0)'
   System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x0005, w "$DESKTOP\\Hachimodock.lnk", p 0)'
 
-  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "DisplayName" "${"${APPNAME}"}"
-  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "DisplayVersion" "${version}"
-  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "DisplayIcon" "$INSTDIR\\${appExeName}"
-  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "Publisher" "Hachimodock"
-  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "UninstallString" '"$INSTDIR\\Uninstall.exe"'
-  WriteRegStr HKCU "${"${UNINSTALLKEY}"}" "QuietUninstallString" '"$INSTDIR\\Uninstall.exe" /S'
-  WriteRegDWORD HKCU "${"${UNINSTALLKEY}"}" "NoModify" 1
-  WriteRegDWORD HKCU "${"${UNINSTALLKEY}"}" "NoRepair" 1
-  WriteRegDWORD HKCU "${"${UNINSTALLKEY}"}" "EstimatedSize" ${estimatedSizeKiB}
 SectionEnd
 
 Section "Uninstall"
   SetRegView 64
-  !insertmacro StopPetManagerOwnedRuntimes
   !insertmacro ApplyPackageFiles Uninstall
   File "/oname=$PLUGINSDIR\\pet-manager-remove-login.ps1" "${removeLoginPath}"
   nsExec::ExecToStack '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\pet-manager-remove-login.ps1" -InstallDir "$INSTDIR"'

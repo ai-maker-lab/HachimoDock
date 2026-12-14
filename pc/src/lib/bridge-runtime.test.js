@@ -84,3 +84,44 @@ test("forced bridge readiness bypasses the ready cache", async () => {
   assert.equal(forced.pid, 2);
   assert.equal(forced.forceRestart, true);
 });
+
+test("ordinary callers await the latest forced restart, including a check already running", async () => {
+  let resolveCheck;
+  const first = new Promise(resolve => { resolveCheck = resolve; });
+  const calls = [];
+  const ensure = createBridgeRuntimeEnsurer({invokeCommand: async (_, {input}) => {
+    calls.push(input.forceRestart);
+    if (calls.length === 1) return first;
+    return {running:true,pid:calls.length};
+  }});
+  const oldCheck = ensure();
+  const firstRestart = ensure({forceRestart:true});
+  const during = ensure();
+  const secondRestart = ensure({forceRestart:true});
+  const latest = ensure();
+  await Promise.resolve();
+  assert.deepEqual(calls,[false]);
+  resolveCheck({running:true,pid:1});
+  assert.equal((await firstRestart).pid,2);
+  assert.equal((await secondRestart).pid,3);
+  for (const result of await Promise.all([oldCheck,during,latest,ensure()])) assert.equal(result.pid,3);
+  assert.deepEqual(calls,[false,true,true]);
+});
+
+test("a failed restart invalidates cache without suppressing another membership change", async () => {
+  const calls=[];
+  const ensure=createBridgeRuntimeEnsurer({invokeCommand:async (_, {input})=>{
+    calls.push(input.forceRestart);
+    if(calls.length===2) throw new Error("first update failed");
+    return {running:true,pid:calls.length};
+  }});
+  assert.equal((await ensure()).pid,1);
+  const failed=ensure({forceRestart:true});
+  const observer=ensure();
+  const next=ensure({forceRestart:true});
+  await assert.rejects(failed,/first update failed/);
+  assert.equal((await next).pid,3);
+  assert.equal((await observer).pid,3);
+  assert.equal((await ensure({fresh:true})).pid,4);
+  assert.deepEqual(calls,[false,true,true,false]);
+});

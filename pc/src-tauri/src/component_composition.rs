@@ -13,6 +13,8 @@ use std::{
     },
 };
 
+pub(crate) mod sharing;
+
 pub const ENGINE: &str = "pc-app-composition-v1";
 pub const ENGINE_V2: &str = "pc-app-composition-v2";
 pub const ENGINE_V3: &str = "pc-app-composition-v3";
@@ -22,6 +24,8 @@ pub fn is_engine(engine: &str) -> bool {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Plan {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exports: BTreeMap<String, sharing::Export>,
     sources: BTreeMap<String, Source>,
     bindings: BTreeMap<String, Binding>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -84,6 +88,7 @@ enum Source {
         value: Value,
     },
     Clock {},
+    SharedField { component: String, field: String, unit: String },
     LocalTelemetry { source: String },
     Counter {
         initial: i32,
@@ -402,7 +407,7 @@ pub fn validate(d: &Declaration, r: &Value) -> Result<(), String> {
                     validate_public_get(&PublicGet { endpoint: endpoint.clone(), hosts: hosts.clone(), pointer: pointer.clone() })?;
                 }
             }
-            Source::Clock {} => {}
+            Source::Clock {} | Source::SharedField { .. } => {}
             Source::Workflow { workflow } => {
                 if !p.async_workflows.contains_key(workflow) {
                     return Err("流程状态源引用未声明异步流程".into());
@@ -444,6 +449,8 @@ pub fn validate(d: &Declaration, r: &Value) -> Result<(), String> {
             }
         }
     }
+    if !v2 && d.content[0].get("exports").is_some() {return Err(bad())}
+    sharing::validate(&p, r, v2)?;
     validate_workflows(&p, d, r)?;
     validate_async_workflows(&p, d)?;
     source_order(&p)?;
@@ -1030,6 +1037,7 @@ pub(crate) fn library_mutation<T>(id:&str,rename:impl FnOnce()->Result<T,String>
     let _transaction=record_transaction().lock().map_err(|_|"记录事务暂不可用")?;
     if LIBRARY_REVISION.load(Ordering::Acquire)==u64::MAX{return Err("组件库版本计数已耗尽".into());}
     let result=rename()?;
+    sharing::forget(id);
     LIBRARY_REVISION.fetch_add(1,Ordering::AcqRel);
     crate::component_python::disable(id);
     checkpoint_retired(revoke_component_jobs(id));
@@ -1038,7 +1046,7 @@ pub(crate) fn library_mutation<T>(id:&str,rename:impl FnOnce()->Result<T,String>
 pub fn disable(id: &str) {
     crate::component_python::disable(id);
     let jobs=revoke_component_jobs(id);
-    if let Ok(_guard)=record_transaction().lock(){checkpoint_retired(jobs);}
+    if let Ok(_guard)=record_transaction().lock(){sharing::forget(id);checkpoint_retired(jobs);}
 }
 // A separate non-initializing handle makes disabling a package side-effect free.
 static NETWORK_ACCESS: OnceLock<&'static Network> = OnceLock::new();
@@ -1585,6 +1593,7 @@ fn source_value(
             if selected_source != source { return Err(bad()); }
             crate::local_telemetry::snapshot(source, slot, now, op)
         }
+        Source::SharedField { .. } => Err("共享字段需要本机授权".into()),
         Source::Constant { value } => Ok(value.clone()),
         Source::Clock {} => {
             use chrono::{Datelike, TimeZone, Timelike};
@@ -1741,6 +1750,7 @@ fn collection_value(alias:&str,source:&Source,state:&mut Saved,
 }
 fn snapshot_sources(
     id: &str,
+    live_hash: Option<&str>,
     p: &Plan,
     runtime: &Value,
     state: &mut Saved,
@@ -1754,6 +1764,12 @@ fn snapshot_sources(
     for alias in source_order(p)? {
         let source = &p.sources[&alias];
         let op = selected.filter(|(a, _)| *a == alias).map(|(_, op)| op);
+        if matches!(source, Source::SharedField { .. }) {
+            let (v, phase) = sharing::read(id, live_hash, &alias);
+            values.insert(alias.clone(), v);
+            status.insert(alias, phase);
+            continue;
+        }
         if matches!(source, Source::JsonGet { .. }) {
             let pool = network();
             let _ = NETWORK_ACCESS.set(pool);
@@ -1822,6 +1838,15 @@ fn request_with_dispatch(
     r: &Value,
     input: &Value,
     dispatch: &dyn Fn(WorkflowJob) -> bool,
+) -> Result<Value, String> {
+    request_live(id, dir, d, r, input, dispatch, None)
+}
+pub(crate) fn request_installed(id: &str, dir: &Path, d: &Declaration, r: &Value, input: &Value, hash: &str) -> Result<Value, String> {
+    request_live(id,dir,d,r,input,&enqueue_workflow,Some(hash))
+}
+fn request_live(
+    id: &str, dir: &Path, d: &Declaration, r: &Value, input: &Value,
+    dispatch: &dyn Fn(WorkflowJob) -> bool, live_hash: Option<&str>,
 ) -> Result<Value, String> {
     // UI commands and device events run on separate threads. Serialize the
     // bounded local read/modify/atomic-replace transaction so neither can
@@ -2040,7 +2065,7 @@ fn request_with_dispatch(
     if let Some(("flow", flow)) = effective {
         let known = p.sources.keys().cloned().collect();
         for step in &p.workflows[flow] {
-            let (values, _) = snapshot_sources(id, &p, r, &mut state, now, None, &event)?;
+            let (values, _) = snapshot_sources(id, live_hash, &p, r, &mut state, now, None, &event)?;
             let ctx = json!({"sources":values,"event":event});
             if let Some(condition) = &step.when {
                 let allowed = crate::component_expr::eval(condition, &ctx, &known)?
@@ -2080,6 +2105,7 @@ fn request_with_dispatch(
     }
     let (sources, status) = snapshot_sources(
         id,
+        live_hash,
         &p,
         r,
         &mut state,
@@ -2235,6 +2261,7 @@ fn request_with_dispatch(
             }
         }
     }
+    if let Some(hash) = live_hash {sharing::complete(id, hash, &p, &status, &mut response, now);}
     Ok(response)
 }
 

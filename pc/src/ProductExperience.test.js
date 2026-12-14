@@ -406,7 +406,23 @@ test("Windows installers respect managed exit and check only exact install paths
   assert.match(stopScript, /StringComparer\]::OrdinalIgnoreCase/);
   assert.doesNotMatch(stopScript, /taskkill|Stop-Process/i);
   assert.match(crossInstaller, /stop-owned-runtimes\.ps1/);
-  assert.match(crossInstaller, /StopPetManagerOwnedRuntimes/);
+  assert.match(crossInstaller, /hooks\.nsh/);
+  assert.match(crossInstaller, /!insertmacro HACHI_STAGE_RUNTIME_CHECK/);
+  assert.match(crossInstaller, /!insertmacro HACHI_RUNTIME_RESULT \$1 hachi_retry_files/);
+  assert.match(hooks, /MB_RETRYCANCEL.*\/SD IDCANCEL IDRETRY/);
+  assert.match(hooks, /HachiRuntimeOpen 2052/);
+  assert.match(hooks, /HachiAppOpen 1033/);
+  const fileMacro = crossInstaller.match(/!macro ApplyPackageFiles[\s\S]*?!macroend/)[0];
+  assert.doesNotMatch(hooks + fileMacro, /MessageBox[^\n]*\$[12]\b/);
+  assert.match(crossInstaller, /InitPluginsDir\s+ClearErrors\s+SetOutPath "\$PLUGINSDIR\\\\payload"/);
+  assert.match(fileMacro, /-Operation Install .*?-FallbackDir "\$FallbackDir" -PayloadDigest /);
+  assert.doesNotMatch(fileMacro, /-Operation Uninstall[^\n]*-FallbackDir/);
+  assert.match(crossInstaller, /StrCpy \$INSTDIR "\$FallbackDir"[\s\S]*?InstallReceipt[\s\S]*?-ReplacementDir "\$INSTDIR"[\s\S]*?CreateShortcut/);
+  assert.match(crossInstaller, /ExecWait .*Webview2Setup\.exe.*\n\s*Call CheckWebView/);
+  assert.match(crossInstaller, /\$Relocated == "1"[\s\S]*?BST_UNCHECKED/);
+  const transaction = readSource("src-tauri/installer/windows/install-files.ps1");
+  assert.match(transaction, /if \(\$UseRegistration -or \$CheckRuntime\)[\s\S]+?& \$guard -InstallDir \$root[\s\S]+?Move-File \(Target \$root/);
+  assert.match(transaction, /Digest \$destination[\s\S]*?Set-InstallRegistration \$root/);
 });
 
 test("desktop packages statically vendor libusb instead of linking a build-machine path", () => {

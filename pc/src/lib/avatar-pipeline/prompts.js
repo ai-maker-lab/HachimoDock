@@ -1,7 +1,7 @@
 import {SUBJECT_MOTION_POLICY_EN} from './motion-semantics.js';
 
 
-import { FAMILIES } from "./families.js";
+import { CUSTOM_GENERATION_FAMILIES, FAMILIES } from "./families.js";
 import { parseStrictModelJson } from './model-json.js';
 import { KEEP_CHIBI_STYLE_EN } from './character-style.js';
 
@@ -44,6 +44,46 @@ export function normalizeFamilies(rawFamilies) {
 
 function promptTextFromItem(item) {
   return String(item.prompt || item.video_prompt || "").trim();
+}
+
+// Stay within the requested custom batch. Only trusted built-in motion definitions
+// can supply missing actions. Never infer an ID from a prompt's position or text.
+export function completePartialPromptResponse({ response, families }) {
+  const requested = normalizeFamilies(families);
+  const expected = new Set(requested.map(item => item.family));
+  if (!Array.isArray(response?.prompts) || !response.prompts.length) throw new Error("empty prompts");
+  const byFamily = new Map();
+  for (const item of response.prompts) {
+    if (typeof item?.family !== "string") throw new Error("missing prompt family");
+    const id = normalizeFamilyId(item.family);
+    if (!expected.has(id)) throw new Error("unknown prompt family");
+    const text = item.prompt ?? item.video_prompt;
+    if (typeof text !== "string") throw new Error("invalid prompt");
+    // Blank entries leave a gap. A later valid entry can fill it, but cannot
+    // replace an earlier valid prompt for the same action.
+    if (text.trim() && !byFamily.has(id)) byFamily.set(id, item);
+  }
+  if (!byFamily.size) throw new Error("empty prompts");
+  const identity = response.persona?.identity_summary;
+  const prompts = requested.map(({family}) => {
+    if (byFamily.has(family)) return byFamily.get(family);
+    const definition = CUSTOM_GENERATION_FAMILIES.find(item => item.family === family);
+    if (!definition || typeof identity !== "string" || !identity.trim()) throw new Error("missing action or identity");
+    const prompt = [
+      `Preserve the subject in the approved reference image. Visual description only: ${JSON.stringify(identity.trim().slice(0, 384))}.`,
+      definition.motion_brief,
+      definition.playback === "one_shot_entry"
+        ? "Perform a single greeting with a relaxed natural finish."
+        : "Use a fluid repeat rhythm and a natural transition between cycles.",
+      "Keep a fixed camera, steady lighting and pure black background.",
+      definition.spatial_path,
+      definition.prop_policy,
+      KEEP_CHIBI_STYLE_EN,
+      SUBJECT_MOTION_POLICY_EN,
+    ].join(" ");
+    return { family, prompt, variation_notes: definition.variation_hint };
+  });
+  return { ...response, prompts };
 }
 
 export function normalizePromptResponse({ response, families }) {

@@ -26,6 +26,7 @@ import KeyboardConfiguration from "./dashboard/KeyboardConfiguration.jsx";
 import BoardButtonPanel from "./dashboard/BoardButtonPanel.jsx";
 import VoiceAssistantPanel, { buildVoiceSummary, formatVoiceSessionOption } from "./dashboard/VoiceAssistantPanel.jsx";
 import {voiceRuntimeTarget,createVoiceRuntimePoller} from "./dashboard/voice-runtime-target.js";
+import { createVoiceSignalQueue, waitForVoiceBridge } from "./dashboard/voice-restore.js";
 import RealtimeChatPanel, { realtimeStateLabel } from "./dashboard/RealtimeChatPanel.jsx";
 import { isRecoveringAsr, realtimeErrorMessage } from "./lib/realtime-feedback.js";
 import { pollWhileVisible } from "./lib/visible-poll.js";
@@ -780,7 +781,7 @@ function useVoiceBusStatus(active, selectedAgentId, voiceDispatch) {
           body = await fetchAgentBusStatus(ctl.signal);
         } catch {
           if (cancelled || ctl.signal.aborted) return;
-          const runtime = await ensureBridgeRuntime();
+          const runtime = await ensureBridgeRuntime({ fresh: true });
           if (!runtime?.running) {
             throw new Error(runtime?.message || "本地 Bridge 未启动");
           }
@@ -820,15 +821,19 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const [editingPersona, setEditingPersona] = useState(null);
   // Native signaling now runs off the UI thread. Keep start/stop ordering
   // across auto-rearm, button configuration and manual toggles.
-  const audioSignalQueueRef = useRef(Promise.resolve());
-  const sendAudioBridgeSignal = useCallback(({ wifiTarget, ...input }) => {
-    const pending = audioSignalQueueRef.current
-      .catch(() => {})
-      .then(() => wifiTarget
+  const audioSignalQueueRef = useRef(null);
+  if (!audioSignalQueueRef.current) audioSignalQueueRef.current = createVoiceSignalQueue();
+  const voiceRestoreRef = useRef(null);
+  const voicePausedRef = useRef(false);
+  const voiceSessionRef = useRef(0);
+  const sendAudioBridgeSignal = useCallback(({ wifiTarget, ...input }, current) => {
+    const session = voiceSessionRef.current;
+    const startKey = input.action === "start" ? JSON.stringify([session, input.voiceButton]) : null;
+    return audioSignalQueueRef.current(startKey,
+      () => session === voiceSessionRef.current && !voicePausedRef.current && current(),
+      () => wifiTarget
         ? wifiDeviceControl(invoke, wifiTarget, input.action === "start" ? "enableMicrophone" : "disableMicrophone")
         : invoke("audio_bridge_signal", input));
-    audioSignalQueueRef.current = pending.catch(() => {});
-    return pending;
   }, []);
   const {
     usb,
@@ -948,6 +953,10 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const voiceTargetKeyRef = useRef(voiceTarget.key);
   // Update during render: an old Promise may settle before effect cleanup.
   voiceTargetKeyRef.current = voiceTarget.key;
+  useLayoutEffect(() => () => {
+    voiceSessionRef.current += 1;
+    voiceRestoreRef.current?.abort();
+  }, [voiceTarget.key]);
   const p4VoiceRow = p4VoiceRuntime
     ? preferredVoiceRow(P4_BUTTON_CONTROL_ROWS, voiceConfig.buttonActions, voiceConfig.trigger)
     : null;
@@ -1337,7 +1346,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
       let voiceSetupWarning = "";
       if (!usbIsBle) {
         try {
-          if (isP4Runtime && requestedRuntimeVoiceEnabled) {
+          if (isP4Runtime && requestedRuntimeVoiceEnabled && !voicePausedRef.current) {
             setVoiceConfigOtaState({ pending: true, tone: "", message: "按钮配置已写入，正在准备设备麦克风识别通道..." });
             const bridgeRuntime = await ensureBridgeRuntime();
             if (!bridgeRuntime?.running) {
@@ -1354,11 +1363,13 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
               expectedConnectionId: usb.connectionId,
               action: "start",
               voiceButton: requestedVoiceTriggerId,
-            });
+            }, isCurrent);
             if (!isCurrent()) return;
-            if (!audio?.usbSent) throw new Error(audio?.usbError || "设备麦克风信令未通过 USB 送达");
-            voiceDispatch({ type: "set_audio_bridge_state", enabled: true, ok: true, message: "设备麦克风已通过 USB 接入" });
-          } else if (voiceState.audioBridgeEnabled) {
+            if (!voicePausedRef.current) {
+              if (!audio?.usbSent) throw new Error(audio?.usbError || "设备麦克风信令未通过 USB 送达");
+              voiceDispatch({ type: "set_audio_bridge_state", enabled: true, ok: true, message: "设备麦克风已通过 USB 接入" });
+            }
+          } else if (!requestedRuntimeVoiceEnabled && voiceState.audioBridgeEnabled) {
             await sendAudioBridgeSignal({
               boardDeviceId: targetBoardDeviceId,
               expectedConnectionId: usb.connectionId,
@@ -1414,6 +1425,8 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   }, [applyButtonConfigOverWifi, applyVoiceConfigOverUsb, buttonPanelRuntime, usb.connected, voiceConfig, voiceOnWifi, storeButtonDraft]);
 
   const updateVoiceEnabled = useCallback(async (enabled) => {
+    voiceRestoreRef.current?.abort();
+    voicePausedRef.current = !enabled;
     buttonConfigRevisionRef.current += 1;
     const next = applyVoiceEnabledForRuntime(voiceConfig, enabled, buttonPanelRuntime);
     const stored = storeButtonDraft(next);
@@ -1431,37 +1444,33 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
 
   useEffect(() => {
     if (
-      !runtimeVoiceEnabled
+      !runtimeVoiceEnabled || voicePausedRef.current
       || (voiceOnWifi && !wifiVoiceTarget)
       || (!voiceOnWifi && (usbIsBle || !isP4Runtime || !usb.connected || !p4TargetBoardDeviceId
         || buttonConfigHydratedFor !== p4TargetBoardDeviceId))
     ) return undefined;
-    let cancelled = false;
+    const controller = new AbortController();
+    voiceRestoreRef.current = controller;
     const wifiTarget = voiceOnWifi ? wifiVoiceTarget : null;
     const runtimeKey = voiceTarget.key;
-    const current = () => !cancelled && voiceTargetKeyRef.current === runtimeKey;
+    const current = () => !controller.signal.aborted && !voicePausedRef.current && voiceTargetKeyRef.current === runtimeKey;
 
     const rearmDeviceVoice = async () => {
       try {
-        const bridgeRuntime = await ensureBridgeRuntime();
+        await waitForVoiceBridge(ensureBridgeRuntime, current, controller.signal);
         if (!current()) return;
-        if (bridgeRuntime?.running === false) {
-          throw new Error(bridgeRuntime?.message || "本地 Bridge 未启动");
-        }
         const voiceRuntime = await invoke("ensure_device_voice_runtime", {
           input: { interactive: false },
         });
         if (!current()) return;
         if (voiceRuntime?.deferred) {
-          if (!cancelled) {
-            voiceDispatch({
-              type: "set_audio_bridge_state",
-              enabled: false,
-              ok: null,
-              deferred: true,
-              message: voiceRuntime?.message || "打开语音输入区域后将继续恢复设备麦克风",
-            });
-          }
+          voiceDispatch({
+            type: "set_audio_bridge_state",
+            enabled: false,
+            ok: null,
+            deferred: true,
+            message: voiceRuntime?.message || "打开语音输入区域后将继续恢复设备麦克风",
+          });
           return;
         }
         if (!voiceRuntime?.running) {
@@ -1473,11 +1482,10 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
           expectedConnectionId: usb.connectionId,
           action: "start",
           voiceButton: activeVoiceTriggerId,
-        });
+        }, current);
+        if (!current()) return;
         if (!wifiTarget && !audio?.usbSent) throw new Error(audio?.usbError || "设备麦克风信令未通过 USB 送达");
-        if (current()) {
-          voiceDispatch({ type: "set_audio_bridge_state", enabled: true, ok: true, message: "设备麦克风已自动恢复" });
-        }
+        voiceDispatch({ type: "set_audio_bridge_state", enabled: true, ok: true, message: "设备麦克风已自动恢复" });
       } catch (error) {
         if (current()) {
           voiceDispatch({ type: "set_audio_bridge_state", enabled: false, ok: false, message: `设备麦克风自动恢复失败: ${error}` });
@@ -1486,9 +1494,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     };
 
     rearmDeviceVoice();
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [
     activeVoiceTriggerId,
     buttonConfigHydratedFor,
@@ -1508,8 +1514,12 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const toggleAudioBridge = useCallback(async (action) => {
     const requestedEnabled = action === "start";
     const targetKey=voiceTarget.key;
-    const current=()=>voiceTargetKeyRef.current===targetKey;
-    if(voiceTarget.kind==="waiting")return;
+    if (voiceTarget.kind === "waiting" || voiceTargetKeyRef.current !== targetKey) return;
+    voiceRestoreRef.current?.abort();
+    voicePausedRef.current = !requestedEnabled;
+    const session = voiceSessionRef.current;
+    const current = () => voiceTargetKeyRef.current === targetKey && voiceSessionRef.current === session
+      && voicePausedRef.current !== requestedEnabled;
     const wifiTarget = voiceOnWifi ? wifiVoiceTarget : null;
     const targetBoardDeviceId = wifiTarget?.boardDeviceId || usb.boardDeviceId;
     voiceDispatch({ type: "set_audio_bridge_pending", value: true });
@@ -1532,7 +1542,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
         expectedConnectionId: usb.connectionId,
         action,
         voiceButton: activeVoiceTriggerId,
-      });
+      }, current);
       if (!current()) return;
       if (!wifiTarget && !res?.usbSent) throw new Error(res?.usbError || "设备麦克风信令未通过 USB 送达");
       const transport = wifiTarget ? "Wi-Fi" : "USB";
@@ -1544,7 +1554,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   }, [voiceTarget.key, activeVoiceTriggerId, p4VoiceRuntime, sendAudioBridgeSignal, usb.boardDeviceId, usb.connectionId, voiceOnWifi, wifiVoiceTarget]);
 
   const resumeDeviceVoiceAfterCredentialAccess = useCallback(() => {
-    if (!runtimeVoiceEnabled || (!voiceOnWifi && (usbIsBle || !isP4Runtime || !usb.connected || !p4TargetBoardDeviceId))) {
+    if (voicePausedRef.current || !runtimeVoiceEnabled || (!voiceOnWifi && (usbIsBle || !isP4Runtime || !usb.connected || !p4TargetBoardDeviceId))) {
       return undefined;
     }
     return toggleAudioBridge("start");

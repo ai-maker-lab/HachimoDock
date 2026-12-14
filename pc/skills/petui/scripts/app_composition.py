@@ -9,7 +9,7 @@ ENGINE = 'pc-app-composition-v1'
 ENGINE_V2 = 'pc-app-composition-v2'
 ENGINE_V3 = 'pc-app-composition-v3'
 LOCAL_TELEMETRY = json.loads(Path(__file__).with_name('local_telemetry_sources.json').read_text(encoding='utf-8'))
-OPERATIONS = {'constant': set(), 'clock': set(), 'counter': {'increment', 'decrement', 'reset'},
+OPERATIONS = {'shared-field': set(), 'constant': set(), 'clock': set(), 'counter': {'increment', 'decrement', 'reset'},
               'timer': {'start', 'pause', 'reset'}, 'json-get': {'refresh'}, 'local-telemetry': set(), 'python': {'refresh'},
               'ledger': {'append','remove_latest','previous','next'},'computed':set(),'document':{'set','append','remove'},
               'workflow': {'start', 'resume', 'cancel'},
@@ -144,8 +144,15 @@ def composition_errors(value, runtime):
         _require(isinstance(variables, dict) and 1 <= len(variables) <= max_vars)
         _require(isinstance(value['content'], list) and len(value['content']) == 1)
         plan = value['content'][0]
-        _require(isinstance(plan, dict) and {'sources', 'bindings'} <= set(plan) and set(plan) <= {'sources', 'bindings', 'workflows', 'asyncWorkflows'} and (v2 or 'workflows' not in plan) and (v3 or 'asyncWorkflows' not in plan))
+        _require(isinstance(plan, dict) and {'sources', 'bindings'} <= set(plan) and set(plan) <= {'sources', 'bindings', 'workflows', 'asyncWorkflows', 'exports'} and (v2 or 'workflows' not in plan) and (v3 or 'asyncWorkflows' not in plan))
         sources, bindings = plan['sources'], plan['bindings']
+        exports = plan.get('exports', {})
+        units = {'count','percent','ms','s','min','steps','centi-celsius','bytes','points'}
+        _require(isinstance(exports, dict) and len(exports) <= 8 and (v2 or 'exports' not in plan))
+        for key, export in exports.items():
+            _require(isinstance(export, dict) and set(export) == {'unit','ttl_sec'} and export['unit'] in units)
+            _require(type(export['ttl_sec']) is int and 1 <= export['ttl_sec'] <= 3600)
+            _require(variables[key]['type'] == 'int' and sources[bindings[key]['source']]['kind'] in ('counter','timer','ledger','clock'))
         _require(isinstance(sources, dict) and 1 <= len(sources) <= (8 if v2 else 4))
         _require(not v2 or 'flow' not in sources)
         workflows = plan.get('workflows', {})
@@ -167,12 +174,20 @@ def composition_errors(value, runtime):
             _require(kind in OPERATIONS)
             _require(v2 or kind not in ('computed', 'document', 'collection'))
             _require(v3 or kind != 'workflow')
-            fields = {'kind'} | {'constant': {'value'}, 'clock': set(), 'counter': {'initial', 'min', 'max', 'step'},
+            fields = {'kind'} | {'shared-field': {'component', 'field', 'unit'}, 'constant': {'value'}, 'clock': set(), 'counter': {'initial', 'min', 'max', 'step'},
                                  'timer': {'seconds'}, 'json-get': {'endpoint', 'hosts', 'refresh_sec'}, 'local-telemetry': {'source'},
                                  'python': {'entry', 'input', 'refresh_sec'},
                                  'ledger': {'unit', 'target', 'capacity', 'label'}, 'computed': {'expression'}, 'document': {'initial'}, 'workflow': {'workflow'}, 'collection': {'expression', 'view'}}[kind]
             _require(set(source) == fields)
-            if kind == 'local-telemetry':
+            if kind == 'shared-field':
+                _require(v2 and not exports and not async_workflows and not workflows)
+                _require(re.fullmatch(r'[a-z][a-z0-9_-]{0,43}', source['component']) and name(source['field'], 31))
+                _require(source['unit'] in units and any(b.get('source') == alias for b in bindings.values()))
+                types = {'/value':'int','/age_ms':'int','/unit':'string','/observed_at':'string','/state':'string'}
+                for key, binding in bindings.items():
+                    if binding.get('source') == alias:
+                        _require(types[binding['pointer']] == variables[key]['type'])
+            elif kind == 'local-telemetry':
                 provider = source['source']
                 _require(name(provider, 47))
                 if provider not in LOCAL_TELEMETRY:

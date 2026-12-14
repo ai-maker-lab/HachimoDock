@@ -8,6 +8,31 @@ import { dirname, join } from "node:path";
 
 const libDir = dirname(fileURLToPath(import.meta.url));
 
+test("a blocked Tauri write abandons the exact reservation and hides the local path", async t => {
+  const { replaceFamilyVideo } = await import("./appearance-store.js");
+  const { BaseDirectory } = await import("@tauri-apps/plugin-fs");
+  const previous = globalThis.window;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  const calls = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, payload, options) => {
+    calls.push({cmd, payload, options});
+    if (cmd === "plugin:fs|write_file") throw "forbidden path: PRIVATE_DIRECTORY/hidden";
+  } } };
+  const videoBytes = new Uint8Array([1, 2, 3]);
+  await assert.rejects(replaceFamilyVideo({ appearanceId: "demo", family: "working", videoBytes }),
+    error => error.code === "APPEARANCE_WRITE_DENIED" && !error.message.includes("PRIVATE_DIRECTORY"));
+  assert.deepEqual(calls.map(c => c.cmd), ["reserve_appearance_upload", "plugin:fs|write_file", "abandon_appearance_upload"]);
+  const [reservation, write, abandoned] = calls;
+  assert.deepEqual(abandoned.payload, reservation.payload);
+  assert.equal(write.payload, videoBytes);
+  assert.deepEqual(JSON.parse(write.options.headers.options), { baseDir: BaseDirectory.AppLocalData, createNew: true });
+  assert.equal(decodeURIComponent(write.options.headers.path),
+    "custom-appearances/demo/videos/.upload-" + reservation.payload.candidateId);
+});
+
 test("listAppearances is cached and storage mutations invalidate the cache", () => {
   const source = readFileSync(join(libDir, "appearance-store.js"), "utf8");
 

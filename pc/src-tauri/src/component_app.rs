@@ -544,7 +544,7 @@ fn request_for_board(id:&str,mut input:Value,explicit_board:Option<&str>)->Resul
     if d.service=="news"&&new_entry{input["_entered"]=true.into();}
     if d.service=="calendar"&&new_entry&&input["operation"]=="status"{input["operation"]="today".into();}
     if d.service=="books"&&new_entry&&input["operation"]=="status"{input["operation"]="random".into();input["_entered"]=true.into();}
-    let mut result=request_validated_for_board(id,&dir,&d,&runtime,input,&h.usb,explicit_board,&|payload|h.app.emit(crate::realtime_chat::REQUEST_EVENT,payload).map_err(|_|"无法打开实时对话".into()))?;
+    let mut result=request_validated_for_board(id,&dir,&d,&runtime,input,&h.usb,explicit_board,Some(&_version),&|payload|h.app.emit(crate::realtime_chat::REQUEST_EVENT,payload).map_err(|_|"无法打开实时对话".into()))?;
     if new_entry{let mut entered=h.entry_epoch.lock().unwrap();*entered=(*entered).max(generation);}
     // Only trusted device visibility events may auto-play. Desktop previews and
     // polling never do. Audio captures both request and physical-view authority;
@@ -637,9 +637,9 @@ fn resolve_board_id(explicit:Option<&str>,epoch:Option<&DeviceEpoch>,usb:&crate:
     usb.link_status().board_device_id
 }
 pub(crate) fn request_validated(id:&str,dir:&Path,d:&Declaration,runtime:&Value,input:Value,usb:&crate::usb_serial::UsbSerialManager,notify:&dyn Fn(Value)->Result<(),String>)->Result<Value,String>{
-    request_validated_for_board(id,dir,d,runtime,input,usb,None,notify)
+    request_validated_for_board(id,dir,d,runtime,input,usb,None,None,notify)
 }
-fn request_validated_for_board(id:&str,dir:&Path,d:&Declaration,runtime:&Value,input:Value,usb:&crate::usb_serial::UsbSerialManager,explicit_board:Option<&str>,notify:&dyn Fn(Value)->Result<(),String>)->Result<Value,String>{
+fn request_validated_for_board(id:&str,dir:&Path,d:&Declaration,runtime:&Value,input:Value,usb:&crate::usb_serial::UsbSerialManager,explicit_board:Option<&str>,live_hash:Option<&str>,notify:&dyn Fn(Value)->Result<(),String>)->Result<Value,String>{
     let operation=input["operation"].as_str().ok_or("缺少组件操作")?;
     if operation=="disable"{crate::service_bridge::native::disable(id);crate::pc_fetch::host::stop(id);crate::component_news::disable(id);crate::component_composition::disable(id);crate::component_audio::stop(Some(id));crate::component_notes::cancel(Some(id));crate::component_service_settings::set_enabled(&dir,false)?;let mut result=json!({"enabled":false});if d.engine==crate::service_bridge::ENGINE{result=bridge_disabled(d,runtime,defaults(runtime));}return Ok(result);}
     if operation=="enable"{crate::component_service_settings::set_enabled(&dir,true)?;}
@@ -656,7 +656,12 @@ fn request_validated_for_board(id:&str,dir:&Path,d:&Declaration,runtime:&Value,i
     }
     if d.engine==crate::service_bridge::ENGINE{return crate::service_bridge::native::request(id,dir,d,runtime,&input,usb,notify);}
     if d.engine==crate::pc_fetch::ENGINE{return crate::pc_fetch::host::request(id,dir,d,runtime,&input);}
-    if crate::component_composition::is_engine(&d.engine){return crate::component_composition::request(id,dir,d,runtime,&input);}
+    if crate::component_composition::is_engine(&d.engine){
+        return match live_hash {
+            Some(hash)=>crate::component_composition::request_installed(id,dir,d,runtime,&input,hash),
+            None=>crate::component_composition::request(id,dir,d,runtime,&input),
+        };
+    }
     let action=if let Some(action)=input["action"].as_str(){d.actions.get(action).ok_or("动作未在资源包声明")?.as_str()}else{operation};
     if (d.is_library()||matches!(d.service.as_str(),"todos"|"calendar"))&&!matches!(action,"status"|"enable")&&!d.actions.values().any(|v|v==action){return Err("动作未在资源包声明".into());}
     if !matches!(action,"status"|"enable")&&!app_services::operations(&d.service).contains(&action)&&!(d.service=="weather"&&matches!(action,"configure"|"locate"))&&!(d.service=="notes"&&action=="edit")&&!(d.service=="hotkeys"&&action=="configure"){return Err("不支持的组件操作".into());}
@@ -854,7 +859,17 @@ fn process_event(event:Value,lease:Lease){
 pub async fn component_app_request(component_id:String,input:Value)->Result<Value,String>{
     if input.as_object().is_none_or(|o|o.keys().any(|k|k.starts_with('_'))){return Err("组件请求包含保留字段".into());}
     let permit=HOST.get().ok_or("应用服务尚未初始化")?.desktop_admission.acquire().ok_or("组件请求队列繁忙，请稍后重试；未自动执行")?;
-    tauri::async_runtime::spawn_blocking(move||{let _permit=permit;request(&component_id,input)}).await.map_err(|_|"组件请求中断")?
+    tauri::async_runtime::spawn_blocking(move||{
+        let _permit=permit;
+        // Only the desktop details panel can change field permissions. Device
+        // actions and authoring previews never dispatch to this branch.
+        if matches!(input["operation"].as_str(),Some("field-link-offer"|"field-link-grant"|"field-link-revoke")){
+            let host=HOST.get().ok_or("应用服务尚未初始化")?;
+            let _lock=host.gate.shared_services.lock().map_err(|_|"共享服务暂不可用")?;
+            return crate::component_composition::sharing::desktop(&crate::get_home_dir()?,&host.root,&component_id,&input);
+        }
+        request(&component_id,input)
+    }).await.map_err(|_|"组件请求中断")?
 }
 
 #[cfg(test)]mod tests{use super::*;#[test]fn journey_reward_is_idempotent_and_survives_exit(){let d=Declaration{schema_version:1,auto_read:false,engine:"pc-app-services-v1".into(),service:"journey".into(),location:None,actions:Default::default(),content:vec![json!({"id":"coast"})]};let mut s=State{trip:Some(Trip{id:"coast".into(),started:100,arrival:160}),..Default::default()};assert!(!settle_trip(&mut s,&d,159));assert!(settle_trip(&mut s,&d,161));assert!(!settle_trip(&mut s,&d,200));assert_eq!(s.visits,1);assert_eq!(s.favorites,vec!["coast"]);}
@@ -1155,6 +1170,7 @@ fn active_wifi_board_id_resolves_for_desktop_tasks_without_usb() {
         json!({"operation": "action", "action": "host.voice"}),
         &usb,
         None,
+        None,
         &|_| Ok(()),
     )
     .unwrap_err();
@@ -1169,6 +1185,7 @@ fn active_wifi_board_id_resolves_for_desktop_tasks_without_usb() {
         json!({"operation": "action", "action": "host.voice"}),
         &usb,
         Some(wifi_board),
+        None,
         &|payload| {
             *notified.lock().unwrap() = Some(payload);
             Ok(())

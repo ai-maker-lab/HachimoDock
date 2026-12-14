@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { FAMILIES, CUSTOM_GENERATION_FAMILIES } from "./families.js";
-import { buildDryRunResponse, buildUserPrompt } from "./prompts.js";
+import { buildDryRunResponse, buildUserPrompt, completePartialPromptResponse, normalizePromptResponse } from "./prompts.js";
 import { SYSTEM_PROMPT_ZH } from "./system-prompt.js";
 
 function family(id) {
@@ -11,6 +11,53 @@ function family(id) {
   assert.ok(item, `Expected family definition for ${id}`);
   return item;
 }
+
+test("local completion retains paid identity and first valid prompts, filling only requested gaps", () => {
+  const families = CUSTOM_GENERATION_FAMILIES;
+  const persona = {identity_summary: "A teal rounded robot with a yellow cap", visual_constraints: ["teal body"]};
+  const working = {family: "working", video_prompt: "Focus with a rhythmic tilt", variation_notes: "Keep cap"};
+  const response = {persona, prompts: [
+    {family: "working", prompt: "  "}, working, {family: "working", prompt: "Different take"},
+    {family: "welcome", prompt: "Tilt to greet"},
+  ]};
+  const before = structuredClone(response);
+  const completed = completePartialPromptResponse({response, families});
+  assert.deepEqual(response, before);
+  assert.equal(completed.persona, persona);
+  assert.equal(completed.prompts.find(item => item.family === "working"), working);
+  const { entries } = normalizePromptResponse({response: completed, families});
+  assert.deepEqual(entries.map(item => item.family), families.map(item => item.family));
+  assert.equal(entries[0].prompt, "Tilt to greet");
+  assert.equal(entries.find(item => item.family === "working").prompt, working.video_prompt);
+  for (const item of entries.filter(item => !["welcome", "working"].includes(item.family))) {
+    assert.ok(item.prompt.includes(persona.identity_summary));
+    assert.ok(item.prompt.includes(item.motion_brief));
+    assert.match(item.prompt, /pure black/);
+    assert.match(item.prompt, /never invent limbs/i);
+  }
+  const subset = ["welcome", "done"];
+  const repeated = {persona, prompts: [{family: "done", prompt: "Lift up"}, {family: "done", prompt: "Settle"}]};
+  assert.throws(() => normalizePromptResponse({response: repeated, families: subset}), /duplicate prompt/);
+  const fixed = completePartialPromptResponse({response: repeated, families: subset});
+  assert.deepEqual(fixed.prompts.map(item => item.family), subset);
+  assert.match(fixed.prompts[0].prompt, /single greeting/);
+  assert.equal(fixed.prompts[1].prompt, "Lift up");
+});
+
+test("local completion requires a real prompt, an identified subject and a known action for each gap", () => {
+  const valid = {family: "done", prompt: "Cheer"};
+  const persona = {identity_summary: "A small orange robot"};
+  const complete = (prompts, identity = persona, families = ["done", "welcome"]) =>
+    completePartialPromptResponse({response:{persona:identity, prompts}, families});
+  for (const prompts of [[], [{...valid, prompt:" "}], [valid, null], [valid, {prompt:"Tilt"}],
+    [valid, {family:"other", prompt:"Unknown"}], [valid, {family:"welcome", prompt:{}}]]) {
+    assert.throws(() => complete(prompts));
+  }
+  assert.throws(() => complete([valid], {}));
+  assert.throws(() => complete([valid], {identity_summary: "  "}));
+  assert.throws(() => complete([valid], persona, ["done", "other"]));
+  assert.throws(() => complete([valid], persona, ["done", "done"]));
+});
 
 test("custom generation preserves original accessories through real and dry-run prompts",()=>{
   const user=buildUserPrompt({families:CUSTOM_GENERATION_FAMILIES});

@@ -5,7 +5,7 @@ import {ACTION_START_POSES,buildActionStartPrompt,ensureActionStartFrame} from '
 import {CUSTOM_GENERATION_FAMILIES} from './families.js';
 import {buildUserPrompt,buildDryRunResponse} from './prompts.js';
 import {SYSTEM_PROMPT_ZH} from './system-prompt.js';
-import {reviewVisual,checkpointedReview,QUALITY_REVIEW_VERSION} from './quality.js';
+import {reviewVisual,checkpointedReview,ACTION_REVIEW_VERSION,QUALITY_REVIEW_VERSION} from './quality.js';
 import {BLACK_BACKGROUND_EDIT_PROMPT} from './providers/volcano-image.js';
 
 test('all state first-frame designs express meaning without mandatory body parts or angles',()=>{
@@ -43,7 +43,7 @@ test('explicit recovery rechecks old anatomy rejection once without regenerating
   await assert.rejects(ensureActionStartFrame(opts),/首帧检查未通过/);assert.equal(reviews,0);
   assert.equal(await ensureActionStartFrame({...opts,retryReview:true}),original);
   assert.equal(reviews,1);assert.equal(generations,0);assert.equal(owner.startFrameQualityPrevious.verdict,rejected);
-  assert.equal(owner.startFrameQualityVersion,QUALITY_REVIEW_VERSION);
+  assert.equal(owner.startFrameQualityVersion,ACTION_REVIEW_VERSION);
   await ensureActionStartFrame({...opts,retryReview:true});assert.equal(reviews,1);
  }finally{globalThis.fetch=old;}
 });

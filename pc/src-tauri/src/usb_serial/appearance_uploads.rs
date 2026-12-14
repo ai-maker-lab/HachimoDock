@@ -307,6 +307,57 @@ pub(crate) fn recover(home: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webview_can_write_only_the_expected_hidden_uploads() {
+        use tauri::scope::fs::Pattern;
+
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../../capabilities/default.json")).unwrap();
+        let permissions = capability["permissions"].as_array().unwrap();
+        // Match tauri-plugin-fs's union of global and command scopes, with
+        // Tauri's Unix glob options even when this regression runs on Windows.
+        let matches = |scope: &str, path: &Path| {
+            permissions
+                .iter()
+                .filter(|p| p["identifier"] == scope)
+                .flat_map(|p| p["allow"].as_array().unwrap())
+                .any(|rule| {
+                    Pattern::new(rule["path"].as_str().unwrap())
+                        .unwrap()
+                        .matches_path_with(
+                            path,
+                            glob::MatchOptions {
+                                require_literal_separator: true,
+                                require_literal_leading_dot: true,
+                                ..Default::default()
+                            },
+                        )
+                })
+        };
+        let can_write =
+            |path: &Path| matches("fs:scope", path) || matches("fs:allow-write-file", path);
+        let dir = Path::new("$APPLOCALDATA/custom-appearances/pet");
+        let id = uuid::Uuid::new_v4();
+        let [stage, video] = candidate_paths(dir, id);
+        assert!(can_write(&video));
+        assert!(can_write(&dir.join("manifest.json")));
+        assert!(!matches("fs:scope", &stage));
+        assert!(can_write(&stage));
+        for blocked in [
+            owner_path(dir, id),
+            dir.join("videos/.upload-invalid"),
+            dir.join(format!("videos/.upload-{id}.bak")),
+            dir.join(format!("videos/subdir/.upload-{id}")),
+            dir.join(format!(".upload-{id}")),
+            dir.join(format!("nested/videos/.upload-{id}")),
+            dir.join(format!("videos/.upload-{}", uuid::Uuid::nil())),
+            Path::new("$APPLOCALDATA/other/pet/videos").join(format!(".upload-{id}")),
+        ] {
+            assert!(!can_write(&blocked), "{blocked:?}");
+        }
+    }
+
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("custom-appearances/pet");

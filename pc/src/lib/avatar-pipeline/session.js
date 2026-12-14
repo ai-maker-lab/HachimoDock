@@ -3,18 +3,20 @@
  * A submission intent without an ID is deliberately not replayable. */
 import { CUSTOM_GENERATION_FAMILIES } from "./families.js";
 import { buildImagePayload } from "./image.js";
-import { QUALITY_REVIEW_VERSION } from "./quality.js";
+import { ACTION_REVIEW_VERSION } from "./quality.js";
+import { canDriveFromReference, motionRepairFamilies } from "./motion-recovery.js";
 import { DEFAULT_VOLCANO_IMAGE_MODEL } from "./providers/volcano-image.js";
 
 // Reconstruct display state from durable evidence, never from an absent UI progress object.
 // No raw provider errors, titles, URLs or media are exposed by this summary.
 export function localVideoInspectionNotice(session) {
   const failed=Object.values(session?.actions||{}).some(action=>action?.videoBytes?.byteLength>0 && (
-    action.inspectionFailure || (action.failed && !action.inspection && !action.validated && !action.qualityIntent)));
+    action.inspectionFailure || (action.failed && !action.inspection && !action.validated && !action.qualityIntent && !action.motionQualityIntent && !action.motionQuality)));
   return failed ? "视频已生成并保存，本地视频检查未通过。恢复将复用已有视频，不会重新生成该片段。" : "";
 }
 
 export function rejectedStartFrames(session) {
+  if (canDriveFromReference(session)) return [];
   if (!session?.distinctStartFrames || !session.appearanceId || !session.trialApproved ||
       !session.referenceApproved || session.config?.provider !== "volcengine") return [];
   return (session.manifest?.entries || []).map(entry => entry.family).filter(id => {
@@ -43,7 +45,7 @@ function manualActionNotice(session, ids, actions) {
     if (action?.videoBytes?.byteLength && !action.failed) continue;
     if (!action?.failed || action.deferred || action.videoBytes?.byteLength || action.taskId) return "";
     if (!action.startFrameApproved && action.startFrameQuality?.pass === false &&
-        action.startFrameQualityVersion === QUALITY_REVIEW_VERSION) rejected++;
+        !canDriveFromReference(session) && action.startFrameQualityVersion === ACTION_REVIEW_VERSION) rejected++;
     else if (action.startFrameIntent && !action.startFrameResult && !action.startFrameRaw && !action.startFrame) unknown++;
     else return "";
   }
@@ -53,11 +55,27 @@ function manualActionNotice(session, ids, actions) {
   ].filter(Boolean).join(" ");
 }
 
+export function canSaveCachedClip(action, automatic) {
+  if (!action?.videoBytes?.byteLength || action.savedToAppearance) return false;
+  // Older manual runs did not record a pending flag on a failed write.
+  return action.validated === true || (!automatic && !action.reviewMotion && !action.failed);
+}
+
 export function summarizeGenerationSession(session) {
   const ids = session.manifest?.entries?.map(e => e.family) || CUSTOM_GENERATION_FAMILIES.map(e => e.family);
   const actions = session.actions || {};
-  const hasResult = id => actions[id]?.videoBytes?.byteLength > 0 ||
+  const motionRepairs = motionRepairFamilies(session);
+  const motionResume = canDriveFromReference(session) && !session.dismissed && !session.finished &&
+    ids.some(id => {
+      const a = actions[id];
+      return a?.startFrameQuality?.pass === false && !a.startFrameApproved &&
+        !a.taskId && !a.intent && !a.videoBytes?.byteLength;
+    });
+  const hasResult = id => (actions[id]?.videoBytes?.byteLength > 0 && actions[id].savedToAppearance !== false &&
+    (!actions[id].reviewMotion || actions[id].validated)) ||
     (session.finished === true && actions[id]?.videoArchived === true);
+  const resumeOtherActions = motionRepairs.length > 0 && session.trialApproved === true &&
+    ids.some(id => !motionRepairs.includes(id) && !hasResult(id));
   const completed = ids.filter(hasResult).length;
   const failed = ids.filter(id => actions[id]?.failed && !hasResult(id)).length;
   const total = ids.length;
@@ -75,7 +93,14 @@ export function summarizeGenerationSession(session) {
   if(status==="failed" && localInspectionNotice)label="视频已保存，本地检查未通过";
   const manualNotice = manualActionNotice(session, ids, actions);
   if (manualNotice) label = "部分已保存，剩余动作需单独处理";
-  return { sessionId: session.id, status, label, completed, total, failed, families, localInspectionNotice, manualNotice, unknownFrames: unknownStartFrames(session), rejectedFrames: rejectedStartFrames(session) };
+  if (motionRepairs.length) label = "已保留待改进的动画，可单独补做";
+  else if (motionResume) label = "可以复用已有角色图继续生成动作";
+  else if (status === "failed" && session.appearanceId && !localInspectionNotice) {
+    const pending = ids.filter(id => actions[id]?.savedToAppearance === false &&
+      canSaveCachedClip(actions[id], session.automatic)).length;
+    if (pending) label = `有 ${pending} 段动画已生成，恢复时会先保存到形象库`;
+  }
+  return { sessionId: session.id, status, label, completed, total, failed, families, motionRepairs, motionResume, resumeOtherActions, localInspectionNotice, manualNotice, unknownFrames: unknownStartFrames(session), rejectedFrames: rejectedStartFrames(session) };
 }
 
 export function canAutoResume(session) {
@@ -83,8 +108,18 @@ export function canAutoResume(session) {
   if(['failed','conversion_failed'].includes(session.phase))return false;
   if(session.imageIntent&&!session.reference&&!session.imageResult || session.thinkingIntent&&!session.manifest || session.referenceQualityIntent&&!session.referenceQuality)return false;
   if(session.referenceQuality?.pass===false)return false;
+  // Mixed batches can contain both a rejected clip and a paid job that is
+  // still running. Only the latter may be polled by this network recovery.
+  if (session.phase === "waiting_network" && session.trialApproved && session.referenceApproved &&
+      session.reference?.bytes?.byteLength && session.config?.provider === "volcengine" &&
+      session.manifest?.entries?.some(({family}) => {
+        const a = session.actions?.[family];
+        return a?.deferred && a.taskId && !a.videoBytes && !a.failed;
+      })) return true;
   return !Object.values(session.actions||{}).some(a=>a.failed || a.quality?.pass===false || a.qualityIntent&&!a.quality || a.intent&&!a.taskId&&!a.videoBytes
-    || a.startFrameIntent&&!a.startFrameRaw&&!a.startFrameResult || a.startFrameQuality?.pass===false || a.startFrameQualityIntent&&!a.startFrameQuality);
+    || a.motionQuality?.pass===false || a.motionQualityIntent&&!a.motionQuality&&!a.motionQualityResponse
+    || (!a.useReferenceMotion && (a.startFrameIntent&&!a.startFrameRaw&&!a.startFrameResult ||
+        a.startFrameQuality?.pass===false || a.startFrameQualityIntent&&!a.startFrameQuality)));
 }
 export function serialQueue() {
   let tail = Promise.resolve();
@@ -117,7 +152,7 @@ export function resumeGenerationImageEdit(session, current = {}) {
 
 export function assertResumableAction(action, provider) {
   if (action?.videoBytes) return;
-  if (action?.taskId && provider === "volcengine") return;
+  if (action?.taskId && (provider === "volcengine" || provider === "kling")) return;
   if (action?.intent) throw new Error("此动作曾提交，但无法确认云端结果；不会自动重复收费。请先在服务控制台核对，再决定单独重做。");
 }
 
@@ -178,6 +213,15 @@ export async function listGenerationHistory() {
           const indexed = key !== "current" && present.has(index);
           const request = store.get(indexed ? index : key);
           request.onsuccess = () => {
+            // An old summary may hide recovery behind the old redraw-only UI.
+            // Read the authoritative entry only for those unfinished jobs.
+            if (indexed && !request.result?.finished && !request.result?.dismissed &&
+                !Array.isArray(request.result?.motionRepairs) &&
+                (request.result?.manualNotice || request.result?.rejectedFrames?.length || request.result?.status === "failed")) {
+              const job = store.get(key);
+              job.onsuccess = () => { if (job.result) rows.push(historyRow(job.result, key)); };
+              return;
+            }
             const row = indexed ? request.result : historyRow(request.result, key);
             if (key === "current") currentId = row.id;
             if (key !== "current" || row.manualNotice) rows.push(row);
@@ -197,7 +241,8 @@ function compactFinishedSession(session) {
   if (!session?.finished || !session.appearanceId || session.phase !== "completed") return session;
   let actions;
   for (const [id, action] of Object.entries(session.actions || {})) {
-    if (!action?.videoBytes?.byteLength) continue;
+    if (!action?.videoBytes?.byteLength || action.savedToAppearance === false ||
+        (action.reviewMotion && !action.validated)) continue;
     const { videoBytes, videoUrl, ...metadata } = action;
     actions ??= { ...session.actions };
     actions[id] = { ...metadata, videoArchived: true };

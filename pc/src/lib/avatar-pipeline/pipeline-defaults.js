@@ -1,6 +1,6 @@
 
 
-/** Preserve video-reference detail; vision analysis uses a separate smaller copy. */
+/** Preserve video-reference detail. Smaller prompt-analysis copies are prepared locally. */
 export const PIPELINE_MAX_IMAGE_DIMENSION = 768;
 export const STANDARD_PIPELINE_MAX_IMAGE_DIMENSION = 1024;
 export const THINKING_IMAGE_DIMENSION = 400;

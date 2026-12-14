@@ -279,6 +279,30 @@ fn community_headers(home: &Path, owner: bool, identify: bool) -> Result<reqwest
     }
     Ok(headers)
 }
+// Only gallery lists expose transient transport failures to the UI. HTTP
+// error bodies and local validation messages remain plain, non-retryable text.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum CommunityError {
+    Message(String),
+    Transient { message: &'static str, retryable: bool },
+}
+
+impl From<String> for CommunityError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<CommunityError> for String {
+    fn from(error: CommunityError) -> Self {
+        match error {
+            CommunityError::Message(message) => message,
+            CommunityError::Transient { message, .. } => message.to_owned(),
+        }
+    }
+}
+
 fn request(
     home: &Path,
     path: &str,
@@ -286,13 +310,23 @@ fn request(
     owner: bool,
     identify: bool,
 ) -> Result<Value, String> {
+    request_classified(home, path, body, owner, identify).map_err(String::from)
+}
+
+fn request_classified(
+    home: &Path,
+    path: &str,
+    body: Option<Value>,
+    owner: bool,
+    identify: bool,
+) -> Result<Value, CommunityError> {
     if !path.starts_with("/api/v1/") || path.contains('#') {
-        return Err("社区请求路径无效".into());
+        return Err("社区请求路径无效".to_string().into());
     }
     let url = format!("{ORIGIN}{path}");
     let headers = community_headers(home, owner, identify)?;
     let bytes = response_bytes(network::send(home,&url,body,headers)?, MAX_RESPONSE)?;
-    serde_json::from_slice(&bytes).map_err(|_| "社区响应格式无效".into())
+    serde_json::from_slice(&bytes).map_err(|_| "社区响应格式无效".to_string().into())
 }
 fn with_query(path: &str, pairs: &[(&str, String)]) -> String {
     let mut url = reqwest::Url::parse(&format!("{ORIGIN}{path}")).expect("fixed public origin");
@@ -879,7 +913,7 @@ fn check_server_publication(home: &Path, prepared: &Prepared) -> Result<Vec<Stri
 }
 
 pub fn execute(home: &Path, input: CommunityInput, progress: Option<&dyn Fn(u64, Option<u64>)>) -> Result<Value, String> {
-    execute_with_cache(home, None, input, progress)
+    execute_with_cache(home, None, input, progress).map_err(String::from)
 }
 
 pub fn execute_with_cache(
@@ -887,7 +921,7 @@ pub fn execute_with_cache(
     preview_cache_dir: Option<&Path>,
     input: CommunityInput,
     progress: Option<&dyn Fn(u64, Option<u64>)>,
-) -> Result<Value, String> {
+) -> Result<Value, CommunityError> {
     let id = input.id.as_deref().unwrap_or("");
     if !id.is_empty()
         && !safe_id(id)
@@ -896,7 +930,7 @@ pub fn execute_with_cache(
             "image" | "appearanceMedia" | "appearanceOwnerPreview" | "appearancePreviewFetch"
         ) && valid_hash(id))
     {
-        return Err("组件标识无效".into());
+        return Err("组件标识无效".to_string().into());
     }
     match input.action.as_str() {
         "appearanceBrowse" | "appearanceMine" | "appearanceFavorites" => {
@@ -905,9 +939,21 @@ pub fn execute_with_cache(
                 "appearanceFavorites" => "/api/v1/appearances/favorites",
                 _ => "/api/v1/appearances",
             };
-            request(home, &with_query(path, &[("offset", input.offset.unwrap_or(0).to_string())]),
+            request_classified(home, &with_query(path, &[("offset", input.offset.unwrap_or(0).to_string())]),
                     None, input.action == "appearanceMine", true)
         }
+        _ => execute_other(home, preview_cache_dir, input, progress).map_err(CommunityError::Message),
+    }
+}
+
+fn execute_other(
+    home: &Path,
+    preview_cache_dir: Option<&Path>,
+    input: CommunityInput,
+    progress: Option<&dyn Fn(u64, Option<u64>)>,
+) -> Result<Value, String> {
+    let id = input.id.as_deref().unwrap_or("");
+    match input.action.as_str() {
         "appearanceUpload" | "appearanceSubmit" => {
             let path = if input.action == "appearanceUpload" { "/api/v1/appearances/uploads" } else { "/api/v1/appearances" };
             request(home, path, Some(input.metadata.ok_or("缺少形象资料")?), true, true)

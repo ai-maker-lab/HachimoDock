@@ -1,0 +1,43 @@
+frame 0
+text 观测项目 1
+text 焦点 1
+text 选中 0
+text 采样 0
+observe
+event 1 64 300
+event 2 64 200
+frame 40
+appeared 观测项目 10
+text 焦点 1
+observe
+event 6 64 200
+frame 40
+appeared 观测项目 1
+text 确认 0
+observe
+event 1 64 300
+event 2 64 240
+event 3 64 200
+frame 40
+appeared 焦点 3
+text 观测项目 10
+observe
+event 1 64 161
+event 3 64 161
+frame 40
+appeared 选中 5
+slot-changed 1 5
+pixel-changed 564 64 ffff
+text 采样 32
+observe
+event 1 64 300
+event 3 64 100
+frame 40
+appeared 焦点 7
+text 观测项目 14
+observe
+input button.sw1.short_press
+frame 40
+appeared 选中 7
+slot-changed 5 7
+text 确认 2

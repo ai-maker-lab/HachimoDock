@@ -255,6 +255,18 @@ fn live_authoring_distribution_refreshes_existing_skill_in_isolated_home() {
         "SKILL.md",
         "agents/openai.yaml",
         "references/authoring-inspection.md",
+        "references/creation.md",
+        "references/creation-data.md",
+        "references/creation-draw.md",
+        "references/creation-input.md",
+        "references/creation-motion.md",
+        "references/creation-layout.md",
+        "references/creation-state.md",
+        "references/creation-source.md",
+        "references/creation-render.md",
+        "references/creation-sharing.md",
+        "contracts/field-links-v1.json",
+        "scripts/prepare_art.py",
         "contracts/feature-compatibility-v1.json",
         "scripts/feature_profile.py",
         "references/foreground-hardware.md",
@@ -268,4 +280,14 @@ fn live_authoring_distribution_refreshes_existing_skill_in_isolated_home() {
     }
     let info: Value = serde_json::from_str(&super::cli(&["tool-info".into()]).unwrap()).unwrap();
     assert_eq!(info["featureManifest"], 1);
+    assert_eq!(info["wasmProfile"], 1);
+    assert_eq!(info["fieldLinks"], 1);
+    assert_eq!(info["vectorArt"], 1);
+    for name in super::CREATION_HEADERS {
+        assert_eq!(
+            std::fs::read(src.join("sdk").join(name)).unwrap(),
+            std::fs::read(installed.join("sdk").join(name)).unwrap()
+        );
+    }
+    assert_eq!(info["creationSdk"], json!(super::CREATION_HEADERS));
 }

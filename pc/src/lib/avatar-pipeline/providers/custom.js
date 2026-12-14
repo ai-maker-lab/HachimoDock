@@ -1,6 +1,7 @@
 
 
-import { downloadVideoWithRetry, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
+import { pipelineFetch, readJsonOrThrow, sleep } from "../http.js";
+import { downloadTaskVideo, pendingResult, queryVideoTask, videoUrlOrEmpty } from "./provider-transport.js";
 
 function joinUrl(baseUrl, path) {
   const trimmed = (baseUrl || "").replace(/\/+$/, "");
@@ -37,11 +38,13 @@ function inferStatus(json) {
       json?.data?.task_status ||
       json?.task_status ||
       "",
-  ).toLowerCase();
+  ).trim().toLowerCase();
 }
 
 const TERMINAL_OK = new Set(["succeeded", "success", "done", "completed", "complete", "succeed"]);
-const TERMINAL_FAIL = new Set(["failed", "error", "cancelled", "canceled"]);
+const TERMINAL_FAIL = new Set(["failed", "error", "cancelled", "canceled", "expired", "rejected"]);
+
+const RUNNING = new Set(["queued", "submitted", "pending", "processing", "running", "waiting", "in_progress"]);
 
 /**
  * Run one family end-to-end on a user-defined OpenAI-style provider.
@@ -91,73 +94,56 @@ export async function runCustomFamily({ config, prompt, imageDataUrl, signal, on
     prompt,
     image: imageDataUrl,
   };
-  const submitJson = await withRetry(
-    async () => {
-      const response = await pipelineFetch(submitUrl, {
-        diagnosticStage: "video_submit",
-        method: "POST",
-        signal,
-        headers,
-        body: JSON.stringify(payload),
-      });
-      return readJsonOrThrow(response, "custom submit");
-    },
-    { retries: 0, signal },
-  );
-
+  const response = await pipelineFetch(submitUrl, {
+    diagnosticStage: "video_submit", method: "POST", signal, headers, body: JSON.stringify(payload),
+  });
+  const submitJson = await readJsonOrThrow(response, "custom submit");
   const taskId = extractTaskId(submitJson);
-  let videoUrl = "";
+  const started = Date.now();
+  let attempt = 0;
 
-  if (!taskId) {
-    // Some providers respond synchronously with the video URL on submit.
-    const raw = pickValueByPath(submitJson, resultPath);
-    if (typeof raw === "string" && /^https?:\/\//i.test(raw)) {
-      videoUrl = raw;
-    } else {
-      throw new Error(`custom submit: missing task id and no direct video URL at ${resultPath}`);
-    }
-  } else {
-    onStage?.({ stage: "polling", detail: { taskId } });
-    const start = Date.now();
-    let attempt = 0;
-    while (!videoUrl) {
+  function resultUrl(json) {
+    const status = inferStatus(json);
+    if (TERMINAL_FAIL.has(status)) throw new Error(`custom task ${status}`);
+    // Some services echo a preview or input URL before the video is ready.
+    return RUNNING.has(status) ? "" : videoUrlOrEmpty(pickValueByPath(json, resultPath));
+  }
+
+  async function poll() {
+    const url = joinUrl(config.baseUrl, queryPath.replace("{id}", encodeURIComponent(taskId)));
+    while (true) {
       if (signal?.aborted) throw new DOMException("aborted", "AbortError");
-      if (Date.now() - start > timeoutMs) {
-        throw new Error(`custom provider: timed out after ${timeoutMs}ms waiting for task ${taskId}`);
-      }
-      const queryUrl = joinUrl(config.baseUrl, queryPath.replace("{id}", encodeURIComponent(taskId)));
-      const queryJson = await withRetry(
-        async () => {
-          const response = await pipelineFetch(queryUrl, { method: "GET", signal, headers, diagnosticStage: "video_poll" });
-          return readJsonOrThrow(response, "custom query");
+      if (Date.now() - started > timeoutMs) throw new Error(`custom provider: timed out after ${timeoutMs}ms waiting for task ${taskId}`);
+      const json = await queryVideoTask({
+        url, headers, signal, label: "custom query",
+        parse(value) {
+          const videoUrl = resultUrl(value);
+          const status = inferStatus(value);
+          if (!videoUrl && TERMINAL_OK.has(status)) throw pendingResult("自定义服务暂未返回视频地址。");
+          return { videoUrl, status };
         },
-        { retries: 3, signal },
-      );
-      const status = inferStatus(queryJson);
-      if (TERMINAL_FAIL.has(status)) {
-        throw new Error(`custom task ${status}: ${JSON.stringify(queryJson).slice(0, 300)}`);
-      }
-      if (TERMINAL_OK.has(status) || resultPath) {
-        const url = pickValueByPath(queryJson, resultPath);
-        if (typeof url === "string" && /^https?:\/\//i.test(url)) {
-          videoUrl = url;
-          break;
-        }
-      }
-      onStage?.({ stage: "polling", detail: { taskId, status, attempt } });
+      });
+      if (json.videoUrl) return json;
+      onStage?.({ stage: "polling", detail: { taskId, status: json.status, attempt } });
       await sleep(pollIntervalMs, signal);
-      attempt += 1;
+      attempt++;
     }
   }
 
-  onStage?.({ stage: "downloading", detail: { videoUrl } });
-  // Rust-side download bypasses plugin-http Headers TypeError on CDN responses.
-  const videoBytes = await downloadVideoWithRetry(videoUrl, signal);
+  // Custom endpoint settings can change across restarts. Only this invocation
+  // can refresh a known job, and synchronous responses can only retry the URL.
+  let result;
+  if (taskId) {
+    onStage?.({ stage: "polling", detail: { taskId } });
+    result = await poll();
+  } else {
+    const videoUrl = resultUrl(submitJson);
+    if (!videoUrl) throw new Error(`custom submit: missing task id and no direct video URL at ${resultPath}`);
+    result = { videoUrl };
+  }
+  const { videoBytes, videoUrl } = await downloadTaskVideo({
+    taskId, result, refresh: taskId ? poll : undefined, signal, onStage,
+  });
   onStage?.({ stage: "done", detail: { taskId } });
-  return {
-    taskId: taskId || "",
-    videoBytes,
-    videoUrl,
-    raw: { submit: submitJson },
-  };
+  return { taskId: taskId || "", videoBytes, videoUrl, raw: { submit: submitJson } };
 }

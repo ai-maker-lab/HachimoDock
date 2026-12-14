@@ -6,6 +6,9 @@ mod startup_supervision;
 mod dsh_approval;
 mod dsh_auth;
 mod bridge_capability;
+#[cfg(any(windows, test))]
+mod bridge_listener;
+mod bridge_runtime;
 #[cfg(target_os = "macos")]
 mod legacy_bridge_agent;
 mod dsh_desktop;
@@ -3513,7 +3516,7 @@ fn forward_usb_agent_input_to_bridge(
         if !status.is_success() {
             return Err(format!(
                 "usb device input inject http {} on {}: {}",
-                status, DEFAULT_BRIDGE_PORT, response_text
+                status, cap.base_url, response_text
             ));
         }
         println!("[usb-device-input] bridge response status {}", status);
@@ -6190,8 +6193,7 @@ fn clear_bridge_profile_blocking() -> Result<BridgeProfileResponse, String> {
     let config_path = get_bridge_profile_path()?;
     let runtime_paths = resolve_bridge_runtime_paths(&config_path)?;
 
-    stop_managed_bridge(&runtime_paths.pid_path);
-    thread::sleep(Duration::from_millis(180));
+    stop_managed_bridge(&runtime_paths.pid_path)?;
 
     #[cfg(windows)]
     if !lan_agent::has_pairing_record().unwrap_or(true) && windows_login::update(&runtime_paths, false).is_err() {
@@ -6405,9 +6407,7 @@ fn ensure_bridge_runtime_blocking(
     let auto_start_installed = false;
 
     if force_restart {
-        stop_managed_bridge(&runtime_paths.pid_path);
-        stop_legacy_bridge_runtime();
-        thread::sleep(Duration::from_millis(180));
+        stop_managed_bridge(&runtime_paths.pid_path)?;
         realtime_chat_log::record(
             "",
             "bridge_lifecycle",
@@ -6420,33 +6420,20 @@ fn ensure_bridge_runtime_blocking(
 
     stop_legacy_bridge_runtime();
 
-    let bridge_http_running = probe_bridge_running(DEFAULT_BRIDGE_PORT);
-    let agent_bus_running = probe_agent_bus_running(DEFAULT_AGENT_BUS_PORT);
-    let mut running = bridge_http_running && agent_bus_running;
-    let mut pid = read_live_managed_pid(&runtime_paths.pid_path);
-
-    // A busy but live managed Bridge can miss the short health timeout while
-    // it refreshes an Agent session list. Never launch a second process on the
-    // same strict port: give the existing child a bounded recovery window, and
-    // stop it before replacement if it remains unhealthy.
-    if !running {
-        if let Some(existing_pid) = pid.filter(|candidate| process_exists(*candidate)) {
-            running = wait_for_bridge_ready(DEFAULT_BRIDGE_PORT, existing_pid, 6, 250);
-            if !running {
-                eprintln!(
-                    "[bridge-runtime] managed bridge {existing_pid} is alive but unresponsive; replacing it"
-                );
-                stop_managed_bridge(&runtime_paths.pid_path);
-                thread::sleep(Duration::from_millis(180));
-                pid = None;
-            }
+    // A listener on a well-known port does not establish process ownership.
+    // Use the retained child even if a legacy launcher replaced the PID file.
+    let mut pid = None;
+    if let Some(existing) = bridge_runtime::current() {
+        if wait_for_bridge_ready(existing, 6, 250) {
+            pid = Some(existing.pid);
+        } else {
+            eprintln!("[bridge-runtime] managed service unavailable; replacing it");
+            stop_managed_bridge(&runtime_paths.pid_path)?;
         }
     }
-
-    // Do not adopt or terminate an external runtime based on its port/health text.
-    if pid.is_none() && (bridge_http_running || agent_bus_running) {
-        return Err("本地服务端口被其他实例占用，请关闭旧实例后重试；未终止其他程序。".into());
-    }
+    // launch_bridge_runtime selects ports *after* a confirmed stop. No
+    // health result from a previous process is carried across a restart.
+    let mut running = pid.is_some();
 
     let mut mode = if running { "ready" } else { "launching" };
     let mut message = if running {
@@ -6521,40 +6508,14 @@ fn stop_bridge_runtime_blocking(
         .as_ref()
         .map(|path| path.exists())
         .unwrap_or(false);
-    let pid_before = read_pid(&runtime_paths.pid_path);
-    let running_before = probe_bridge_running(DEFAULT_BRIDGE_PORT);
-
-    if pid_before.is_some() {
-        stop_managed_bridge(&runtime_paths.pid_path);
-        thread::sleep(Duration::from_millis(180));
-    }
+    let had_child = bridge_runtime::current().is_some();
+    stop_managed_bridge(&runtime_paths.pid_path)?;
     stop_legacy_bridge_runtime();
-
-    let running_after = probe_bridge_running(DEFAULT_BRIDGE_PORT);
-    let pid_after = read_pid(&runtime_paths.pid_path);
-    let (mode, message) = if running_after {
-        if pid_before.is_none() {
-            (
-                "ready",
-                "检测到 bridge 仍在运行，但当前没有 Pet Manager 的 pid 记录，无法直接断开。"
-                    .to_string(),
-            )
-        } else {
-            (
-                "error",
-                "已发送断开请求，但 bridge 仍在运行。请检查日志或手动结束进程。".to_string(),
-            )
-        }
-    } else if pid_before.is_some() || running_before {
-        (
-            "inactive",
-            format!("已断开 {} 的 MQTT bridge。", build_topic_base(&profile)),
-        )
+    let mode = "inactive";
+    let message = if had_child {
+        format!("已断开 {} 的 MQTT bridge。", build_topic_base(&profile))
     } else {
-        (
-            "inactive",
-            "当前没有正在运行的本地 MQTT bridge。".to_string(),
-        )
+        "当前没有正在运行的本地 MQTT bridge。".to_string()
     };
 
     Ok(build_bridge_runtime_status(
@@ -6566,7 +6527,7 @@ fn stop_bridge_runtime_blocking(
         mode,
         message,
     )
-    .with_runtime(running_after, pid_after))
+    .with_runtime(false, None))
 }
 
 #[tauri::command]
@@ -12145,7 +12106,7 @@ async fn community_request(
     webview: tauri::Webview,
     input: community::CommunityInput,
     progress: Option<tauri::ipc::JavaScriptChannelId>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, community::CommunityError> {
     let home = get_home_dir()?;
     let preview_cache_dir = webview
         .app_handle()
@@ -14322,8 +14283,7 @@ fn stop_background_runtimes_on_exit() {
 
     #[cfg(windows)]
     {
-        // The job is the fast path; PID cleanup below covers assignment
-        // failures and children inherited from an older desktop process.
+        // Retained child handles below also cover job assignment failures.
         terminate_windows_background_job();
     }
 
@@ -14332,11 +14292,7 @@ fn stop_background_runtimes_on_exit() {
     };
 
     if let Ok(runtime_paths) = resolve_bridge_runtime_paths(&config_path) {
-        if read_pid(&runtime_paths.pid_path).is_some() {
-            stop_managed_bridge(&runtime_paths.pid_path);
-        } else if probe_bridge_running(DEFAULT_BRIDGE_PORT) {
-            stop_process_on_port(DEFAULT_BRIDGE_PORT);
-        }
+        let _ = stop_managed_bridge(&runtime_paths.pid_path);
         stop_legacy_bridge_runtime();
     }
 
@@ -14945,6 +14901,7 @@ fn build_windows_bridge_launcher_script(
     profile: &BridgeProfileFile,
     bridge_assets: &ResolvedBridgeAssets,
     node_path: &Path,
+    ports: bridge_runtime::Ports,
 ) -> String {
     let node_path = child_process_path(node_path);
     let workspace_root = child_process_path(&bridge_assets.workspace_root);
@@ -15003,8 +14960,8 @@ Set-Content -LiteralPath {pid_path} -Value $process.Id -Encoding ascii\r\n",
                 .unwrap_or_default()
                 .as_str(),
         ),
-        bridge_port = powershell_quote(&DEFAULT_BRIDGE_PORT.to_string()),
-        agent_bus_port = powershell_quote(&DEFAULT_AGENT_BUS_PORT.to_string()),
+        bridge_port = powershell_quote(&ports.hook.to_string()),
+        agent_bus_port = powershell_quote(&ports.bus.to_string()),
         enabled_agents = powershell_quote(&enabled_agents_csv(profile)),
         selected_agent_id = powershell_quote(&profile.selected_agent_id),
         antigravity_enabled = powershell_quote(antigravity_monitor_enabled_env(profile)),
@@ -15229,6 +15186,7 @@ fn start_bridge_direct(
     profile: &BridgeProfileFile,
     log_path: &Path,
     pid_path: &Path,
+    ports: bridge_runtime::Ports,
 ) -> Result<u32, String> {
     if let Some(parent) = log_path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -15278,9 +15236,9 @@ fn start_bridge_direct(
     command.env("MQTT_PASSWORD", &profile.mqtt_password);
     command.env("STATUS_NAMESPACE", &profile.mqtt_namespace);
     command.env("STATUS_DEVICE_ID", &profile.desktop_device_id);
-    command.env("CLAWD_BRIDGE_PORT", DEFAULT_BRIDGE_PORT.to_string());
+    command.env("CLAWD_BRIDGE_PORT", ports.hook.to_string());
     command.env("CLAWD_BRIDGE_STRICT_PORT", "1");
-    command.env("AGENT_BUS_PORT", DEFAULT_AGENT_BUS_PORT.to_string());
+    command.env("AGENT_BUS_PORT", ports.bus.to_string());
     command.env("CLAWD_ENABLED_AGENTS", enabled_agents_csv(profile));
     command.env("CLAWD_SELECTED_AGENT_ID", &profile.selected_agent_id);
     command.env("CLAWD_ENABLE_ANTIGRAVITY_MONITOR", antigravity_monitor_enabled_env(profile));
@@ -15355,7 +15313,8 @@ fn start_bridge_direct(
         }
         let pid = remember_runtime_child(child, pid_path)?;
         if let Err(error) = bridge_capability::managed::set(pid, bootstrap) {
-            stop_managed_bridge(pid_path);
+            bridge_runtime::register(pid, ports);
+            stop_managed_bridge(pid_path)?;
             return Err(error);
         }
         return Ok(pid);
@@ -15375,15 +15334,18 @@ fn launch_bridge_runtime(
     profile: &BridgeProfileFile,
     runtime_paths: &BridgeRuntimePaths,
 ) -> Result<BridgeLaunch, String> {
+    let ports = bridge_runtime::Ports::for_launch()?;
     let direct_failure = match start_bridge_direct(
         node_path,
         bridge_assets,
         profile,
         &runtime_paths.log_path,
         &runtime_paths.pid_path,
+        ports,
     ) {
         Ok(pid) => {
-            if wait_for_bridge_ready(DEFAULT_BRIDGE_PORT, pid, 36, 200) {
+            let instance = bridge_runtime::register(pid, ports);
+            if wait_for_bridge_ready(instance, 36, 200) {
                 return Ok(BridgeLaunch { pid: Some(pid), failure: None });
             }
             let process_state = if process_exists(pid) {
@@ -15393,7 +15355,7 @@ fn launch_bridge_runtime(
             };
             let error = format!("直接启动进程 {pid} {process_state}");
             eprintln!("[bridge-runtime] {error}; trying managed launcher");
-            stop_managed_bridge(&runtime_paths.pid_path);
+            stop_managed_bridge(&runtime_paths.pid_path)?;
             error
         }
         Err(error) => {
@@ -15403,13 +15365,15 @@ fn launch_bridge_runtime(
         }
     };
 
+    // A process can claim a port between our bind check and Node startup.
+    let ports = bridge_runtime::Ports::for_launch()?;
     #[cfg(target_os = "windows")]
     let fallback_script_path = {
         // Only stage the credential-bearing fallback when direct startup
         // actually failed. TempPath removes it on all return paths.
         let temp = tempfile::Builder::new().suffix(".ps1").tempfile_in(&runtime_paths.config_dir)
             .map_err(|error| error.to_string())?.into_temp_path();
-        let launcher = build_windows_bridge_launcher_script(runtime_paths, profile, bridge_assets, node_path);
+        let launcher = build_windows_bridge_launcher_script(runtime_paths, profile, bridge_assets, node_path, ports);
         write_powershell_script_utf8_bom(&temp, &launcher)?;
         temp
     };
@@ -15432,21 +15396,20 @@ fn launch_bridge_runtime(
         node_path,
     )
     .map_err(|error| format!("{direct_failure}；备用启动失败: {error}"))?;
-    if wait_for_bridge_ready(DEFAULT_BRIDGE_PORT, fallback_pid, 36, 200) {
+    let instance = bridge_runtime::register(fallback_pid, ports);
+    if wait_for_bridge_ready(instance, 36, 200) {
         return Ok(BridgeLaunch { pid: Some(fallback_pid), failure: None });
     }
-
-    let failure = match (
-        probe_bridge_running(DEFAULT_BRIDGE_PORT),
-        probe_agent_bus_running(DEFAULT_AGENT_BUS_PORT),
-    ) {
-        (true, true) => return Ok(BridgeLaunch { pid: Some(fallback_pid), failure: None }),
-        (false, true) => "Bridge 状态服务（23333）未通过健康检查。",
-        (true, false) => "Agent Bus（8181）未通过健康检查。",
-        (false, false) if !process_exists(fallback_pid) => "本地桥接进程在服务就绪前退出。",
-        (false, false) => "Bridge 状态服务（23333）和 Agent Bus（8181）均未通过健康检查。",
+    let failure = if !managed_runtime::is_live(fallback_pid) {
+        "本地桥接进程在服务就绪前退出。"
+    } else if !instance.owns_listeners() {
+        "无法确认本地联动和会话服务均由当前客户端提供。"
+    } else if !probe_bridge_running(ports.hook) {
+        "Bridge 状态服务未通过健康检查。"
+    } else {
+        "Agent Bus 未通过健康检查。"
     };
-    stop_managed_bridge(&runtime_paths.pid_path);
+    stop_managed_bridge(&runtime_paths.pid_path)?;
     eprintln!(
         "[bridge-runtime] fallback process {} {}; log={}",
         fallback_pid,
@@ -15513,7 +15476,10 @@ fn build_voice_agent_env_pairs(profile: &BridgeProfileFile) -> Vec<(&'static str
         // is always loopback-only and shares the bridge's lifecycle.
         (
             "VOICE_BUS_URL",
-            std::env::var("VOICE_BUS_URL").unwrap_or_else(|_| "http://127.0.0.1:8181".to_string()),
+            std::env::var("VOICE_BUS_URL").unwrap_or_else(|_| {
+                let ports = bridge_runtime::ready().map_or(bridge_runtime::Ports::DEFAULT, |c| c.ports);
+                format!("http://127.0.0.1:{}", ports.bus)
+            }),
         ),
         // Empty / "auto" means the bus picks the user's most recent session
         // for the selected agent (see resolveActive() — 永远续最近). Pet-
@@ -15697,11 +15663,20 @@ mod managed_runtime {
             }
         }
     }
+    fn live_status(pid: u32) -> Option<bool> {
+        let mut owned = processes().lock().ok()?;
+        let Some(process) = owned.get_mut(&pid) else { return Some(false) };
+        // An OS query failure is not a confirmed exit. Keep the only handle
+        // that lets us safely retry a stop without trusting a reused PID.
+        let live = process.live().ok()?;
+        if !live { owned.remove(&pid); }
+        Some(live)
+    }
     pub(super) fn is_live(pid: u32) -> bool {
-        let Ok(mut owned) = processes().lock() else { return false; };
-        let result = owned.get_mut(&pid).is_some_and(|process| matches!(process.live(), Ok(true)));
-        if !result { owned.remove(&pid); }
-        result
+        live_status(pid) == Some(true)
+    }
+    pub(super) fn confirmed_gone(pid: u32) -> bool {
+        live_status(pid) == Some(false)
     }
     pub(super) fn stop(pid: u32) -> bool {
         let Ok(mut owned) = processes().lock() else { return false; };
@@ -15791,13 +15766,16 @@ fn remember_runtime_child(child: std::process::Child, pid_path: &Path) -> Result
     Ok(pid)
 }
 
-fn stop_managed_bridge(pid_path: &Path) {
+fn stop_managed_bridge(pid_path: &Path) -> Result<(), String> {
+    let previous = bridge_runtime::retire()?;
     #[cfg(windows)]
     bridge_capability::managed::clear();
-    if let Some(pid) = read_pid(pid_path) {
-        let _ = stop_process(pid);
+    if let Some(child) = previous {
+        if read_pid(pid_path) == Some(child.pid) {
+            let _ = fs::remove_file(pid_path);
+        }
     }
-    let _ = fs::remove_file(pid_path);
+    Ok(())
 }
 
 fn stop_managed_process(pid_path: &Path) {
@@ -15994,13 +15972,16 @@ fn probe_voice_service_running(port: u16) -> bool {
     false
 }
 
-fn wait_for_bridge_ready(port: u16, pid: u32, attempts: usize, sleep_ms: u64) -> bool {
+fn wait_for_bridge_ready(child: bridge_runtime::Instance, attempts: usize, sleep_ms: u64) -> bool {
     for attempt in 0..attempts {
-        if !managed_runtime::is_live(pid) {
+        if !managed_runtime::is_live(child.pid) {
             return false;
         }
-        if probe_bridge_running(port) && probe_agent_bus_running(DEFAULT_AGENT_BUS_PORT) {
-            return true;
+        if probe_bridge_running(child.ports.hook)
+            && probe_agent_bus_running(child.ports.bus)
+            && child.owns_listeners()
+        {
+            return bridge_runtime::publish(child);
         }
         if attempt + 1 < attempts {
             thread::sleep(Duration::from_millis(sleep_ms));
@@ -18267,6 +18248,7 @@ mod tests {
             &profile,
             &bridge_assets,
             Path::new(r"\\?\C:\Users\TestUser\AppData\Local\Pet Manager\bridge\runtime\node.exe"),
+            bridge_runtime::Ports::DEFAULT,
         );
 
         assert!(script.contains(r#"$entryArg = '"' + $entryPath + '"'"#));

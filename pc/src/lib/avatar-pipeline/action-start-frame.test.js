@@ -119,3 +119,30 @@ test('exact duplicates exhaust a single redraw and an ambiguous replacement is n
     assert.equal(count,2);assert.equal(owner.frameRedrawUsed,true);
   }
 });
+
+test("an abort during the frame reservation only clears a new unused intent",async()=>{
+  for(const intent of [false,true]){
+    const controller=new AbortController(), owner={startFrameIntent:intent};
+    let calls=0;
+    await assert.rejects(ensureActionStartFrame({owner,actions:{welcome:owner},family:"welcome",reference:{dataUrl:"original"},
+      retryUnknownStartFrame:true,signal:controller.signal,cloudBackground:{apiKey:"fixture"},
+      generate:async()=>{calls++;},commit:async()=>controller.abort()}),{name:"AbortError"});
+    assert.equal(!!owner.startFrameIntent,intent);
+    assert.equal(calls,0);
+  }
+});
+test("duplicate and identity-inconsistent candidates never become video references",async()=>{
+  for(const value of [1,2]){
+    const reference={bytes:new Uint8Array([1]),dataUrl:"approved"};
+    const owner={startFrameRaw:{bytes:new Uint8Array([value])},frameRedrawUsed:true};
+    if(value===2) owner.startFrameQuality={pass:false,motionOnly:false,issues:["角色不一致"]};
+    let calls=0;
+    const options={owner,actions:{welcome:owner},family:"welcome",reference,approvedMotionReference:true,
+      normalize:async raw=>raw.bytes,commit:async()=>{},generate:async()=>{calls++;}};
+    assert.equal(await ensureActionStartFrame(options),reference);
+    assert.equal(await ensureActionStartFrame(options),reference);
+    assert.equal(owner.useReferenceMotion,true);
+    assert.ok(!owner.startFrameApproved);
+    assert.equal(calls,0);
+  }
+});

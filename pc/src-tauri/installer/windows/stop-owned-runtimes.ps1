@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string]$InstallDir
+    [string]$InstallDir,
+    # Only the verified file transaction can leave the complete runtime in place.
+    [switch]$KeepRuntime
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,28 +39,43 @@ function Test-ExclusiveWriteAccess {
     }
 }
 
-$normalizedInstallDir = Resolve-NormalizedPath -Path $InstallDir
-if (-not $normalizedInstallDir) {
-    throw "Invalid Pet Manager installation directory."
-}
-
-$ownedPaths = @(
-    (Join-Path $normalizedInstallDir "pet-manager-tauri.exe"),
-    (Join-Path $normalizedInstallDir "Pet Manager.exe"),
-    (Join-Path $normalizedInstallDir "HachimiDock.exe"),
-    (Join-Path $normalizedInstallDir "Hachimodock.exe"),
-    (Join-Path $normalizedInstallDir "bridge\runtime\node.exe")
-)
-
-# Only the application knows whether an OTA, a recording or an edit is pending.
-# Check one snapshot, then require a normal tray exit; never terminate a process tree.
-$targets = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($path in $ownedPaths) { [void]$targets.Add($path) }
-foreach ($process in Get-CimInstance Win32_Process -ErrorAction Stop) {
-    if ($process.ExecutablePath -and $targets.Contains((Resolve-NormalizedPath $process.ExecutablePath))) {
-        throw "Hachimodock is open. Quit from its tray menu and retry."
+# Exit codes consumed by hooks.nsh. Only the app can safely decide when
+# recordings, firmware uploads and unsaved work are ready for a normal exit.
+function Get-RuntimeStatus {
+    $bridgeRunning = $false
+    foreach ($process in Get-CimInstance Win32_Process -Property ExecutablePath -Filter $filter -OperationTimeoutSec 5 -ErrorAction Stop) {
+        if (-not $process.ExecutablePath) { continue }
+        $path = Resolve-NormalizedPath $process.ExecutablePath
+        if ($desktop.Contains($path)) { return 10 }
+        if (-not $KeepRuntime -and $path -eq $bridge) { $bridgeRunning = $true }
     }
+    if ($bridgeRunning) { return 11 }
+    foreach ($path in $ownedPaths) {
+        if (-not (Test-ExclusiveWriteAccess $path)) { return 12 }
+    }
+    return 0
 }
-foreach ($path in $ownedPaths) {
-    if (-not (Test-ExclusiveWriteAccess $path)) { throw "A release file is in use: $path" }
+
+try {
+    $root = Resolve-NormalizedPath $InstallDir
+    if (-not $root) { exit 13 }
+    $desktop = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $names = @('pet-manager-tauri.exe', 'Pet Manager.exe', 'HachimiDock.exe', 'Hachimodock.exe')
+    foreach ($name in $names) { [void]$desktop.Add((Join-Path $root $name)) }
+    $bridge = Join-Path $root 'bridge\runtime\node.exe'
+    $ownedPaths = @($desktop)
+    if (-not $KeepRuntime) { $ownedPaths += $bridge }
+    # Limit each query to candidate names. Ownership still requires the full path.
+    $filter = (($names + 'node.exe') | ForEach-Object { "Name = '$_'" }) -join ' OR '
+    # A running editor hook can outlive the desktop by a few seconds.
+    for ($attempt = 0; $attempt -le 20; $attempt++) {
+        if ($attempt) { Start-Sleep -Milliseconds 500 }
+        $status = Get-RuntimeStatus
+        if ($status -eq 0) { exit 0 }
+        if ($status -ne 11 -and $attempt -ge 6) { break }
+    }
+    exit $status
+} catch {
+    # Never send machine paths or a PowerShell exception to the installer UI.
+    exit 13
 }

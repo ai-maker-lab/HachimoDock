@@ -1,7 +1,8 @@
 import {withSubjectMotionPolicy} from '../motion-semantics.js';
 
 
-import { downloadVideoWithRetry, pipelineFetch, readJsonOrThrow, sleep, withRetry } from "../http.js";
+import { pipelineFetch, readJsonOrThrow, sleep } from "../http.js";
+import { downloadTaskVideo, pendingResult, queryVideoTask, videoUrlOrEmpty } from "./provider-transport.js";
 
 export const DEFAULT_VOLCANO_BASE_URL = "https://ark.cn-beijing.volces.com";
 export const VOLCANO_TASK_PATH = "/api/v3/contents/generations/tasks";
@@ -245,57 +246,35 @@ export function normalizeVolcanoSubmitErrorMessage(message, model) {
   return raw;
 }
 
-function shouldRetryVolcanoHttp(err) {
-  const message = String(err?.cause?.message || err?.message || err || "");
-  const match = /HTTP\s+(\d{3})/.exec(message);
-  if (!match) return false; // Unknown POST outcome: do not resubmit billable jobs.
-  const status = Number(match[1]);
-  return status === 408 || status === 409 || status === 425 || status === 429 || status >= 500;
-}
-
 function extractTaskId(json) {
-  return json?.data?.task_id || json?.id || json?.task_id || "";
+  const value = json?.data?.task_id || json?.id || json?.task_id || json?.data?.id || json?.task?.id;
+  return typeof value === "string" ? value.trim() : Number.isSafeInteger(value) ? String(value) : "";
 }
 
-function looksLikeVideoUrl(v) {
-  return typeof v === "string" && /^https?:\/\/.+/i.test(v);
-}
-
-const URL_KEY_CANDIDATES = new Set([
-  "video_url",
-  "video_url_url",
-  "videoUrl",
-  "output_url",
-  "video",
-  "url",
-  "result_url",
-  "file_url",
-]);
-
-function findVideoUrl(obj) {
-  if (!obj || typeof obj !== "object") return "";
+// Prefer explicit video output over envelope URLs and never traverse echoed
+// inputs, thumbnails or reference-image fields to find a download target.
+function findVideoUrl(obj, depth = 0) {
+  if (!obj || typeof obj !== "object" || depth > 8) return "";
+  if (/image|audio|thumbnail|cover/i.test(obj.type || "")) return "";
   if (Array.isArray(obj)) {
     for (const item of obj) {
-      const found = findVideoUrl(item);
-      if (found) return found;
+      const url = findVideoUrl(item, depth + 1);
+      if (url) return url;
     }
     return "";
   }
-  for (const [k, v] of Object.entries(obj)) {
-    if (URL_KEY_CANDIDATES.has(k) && looksLikeVideoUrl(v)) return v;
-    if (typeof v === "string" && (k.toLowerCase().includes("url") || k.toLowerCase().includes("file")) && looksLikeVideoUrl(v)) {
-      return v;
-    }
-    if (typeof v === "object") {
-      const found = findVideoUrl(v);
-      if (found) return found;
-    }
+  for (const key of ["video_url", "videoUrl", "video_url_url", "video", "output_video_url",
+    "output_url", "result_url", "file_url", "download_url",
+    "output", "outputs", "result", "videos", "files", "content", "data", "task", "file", "url"]) {
+    const value = obj[key];
+    const url = videoUrlOrEmpty(value) || findVideoUrl(value, depth + 1);
+    if (url) return url;
   }
   return "";
 }
 
-const TERMINAL_OK = new Set(["succeeded", "success", "done", "completed", "complete"]);
-const TERMINAL_FAIL = new Set(["failed", "error", "cancelled", "canceled"]);
+const TERMINAL_OK = new Set(["succeeded", "success", "done", "completed", "complete", "succeed"]);
+const TERMINAL_FAIL = new Set(["failed", "error", "cancelled", "canceled", "expired", "rejected"]);
 const STILL_RUNNING = new Set(["running", "pending", "processing", "queued", "waiting"]);
 
 async function submitTask({
@@ -328,54 +307,48 @@ async function submitTask({
     seed,
     firstFrameOnly,
   });
-  const json = await withRetry(
-    async () => {
-      const response = await pipelineFetch(apiUrl, {
-        diagnosticStage: "video_submit",
-        method: "POST",
-        signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(payload),
-      });
-      try {
-        return await readJsonOrThrow(response, "volcano submit");
-      } catch (err) {
-        const envelope = parseVolcanoErrorEnvelope(err?.message);
-        if (["ModelNotOpen", "InvalidEndpointOrModel.NotFound"].includes(envelope?.error?.code)) rejectModel(apiKey, model);
-        const diagnostics = JSON.stringify(buildVolcanoTaskDiagnostics(payload));
-        const message = normalizeVolcanoSubmitErrorMessage(err?.message || String(err), model);
-        throw new Error(`${message}\nVolcano payload summary: ${diagnostics}`, {
-          cause: err,
-        });
-      }
-    },
-    { retries: 0, signal, shouldRetry: shouldRetryVolcanoHttp },
-  );
+  const response = await pipelineFetch(apiUrl, {
+    diagnosticStage: "video_submit", method: "POST", signal,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify(payload),
+  });
+  let json;
+  try {
+    json = await readJsonOrThrow(response, "volcano submit");
+  } catch (err) {
+    const envelope = parseVolcanoErrorEnvelope(err?.message);
+    if (["ModelNotOpen", "InvalidEndpointOrModel.NotFound"].includes(envelope?.error?.code)) rejectModel(apiKey, model);
+    const diagnostics = JSON.stringify(buildVolcanoTaskDiagnostics(payload));
+    const message = normalizeVolcanoSubmitErrorMessage(err?.message || String(err), model);
+    throw new Error(`${message}\nVolcano payload summary: ${diagnostics}`, { cause: err });
+  }
   const taskId = extractTaskId(json);
-  if (!taskId) throw new Error(`volcano submit: missing task_id in response: ${JSON.stringify(json).slice(0, 200)}`);
+  if (!taskId) throw new Error("volcano submit: missing task_id in response");
   return { taskId, raw: json };
 }
 
-async function queryTask({ apiKey, baseUrl, taskId, signal }) {
-  const apiUrl = `${joinUrl(baseUrl, VOLCANO_TASK_PATH)}/${encodeURIComponent(taskId)}`;
-  return withRetry(
-    async () => {
-      const response = await pipelineFetch(apiUrl, {
-        diagnosticStage: "video_poll",
-        method: "GET",
-        signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-      });
-      return readJsonOrThrow(response, "volcano query");
+function queryTask({ apiKey, baseUrl, taskId, signal }) {
+  return queryVideoTask({
+    url: `${joinUrl(baseUrl, VOLCANO_TASK_PATH)}/${encodeURIComponent(taskId)}`,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+    signal, label: "volcano query",
+    parse(json) {
+      const status = String(json.status || json.data?.status || json.task?.status || "").trim().toLowerCase();
+      const detail = json.error || json.data?.error || json.task?.error;
+      if (TERMINAL_FAIL.has(status) || (!status && detail)) {
+        // Preserve explicit moderation codes but never echo the complete task.
+        if (detail) throw new Error(normalizeVolcanoSubmitErrorMessage(
+          `volcano task ${status || "failed"}: ${JSON.stringify({ error: detail })}`,
+        ));
+        throw new Error(`volcano task ${status}`);
+      }
+      if (!status) throw pendingResult("火山任务暂未返回状态。");
+      if (!TERMINAL_OK.has(status)) return { status };
+      const videoUrl = findVideoUrl(json);
+      if (!videoUrl) throw pendingResult("火山任务已完成，暂未返回视频地址。");
+      return { status, videoUrl, raw: json };
     },
-    { retries: 3, signal, shouldRetry: shouldRetryVolcanoHttp },
-  );
+  });
 }
 
 // Cap total polling time so a family stuck in Volcano's server-side queue
@@ -385,48 +358,26 @@ async function queryTask({ apiKey, baseUrl, taskId, signal }) {
 // account-level concurrency limit.
 const POLL_TIMEOUT_MS = 20 * 60 * 1000;
 
-async function pollUntilTerminal({ apiKey, baseUrl, taskId, signal, onPoll }) {
-  const start = Date.now();
+async function pollUntilTerminal({ apiKey, baseUrl, taskId, signal, onPoll, start }) {
   let attempt = 0;
   while (true) {
     if (signal?.aborted) throw new DOMException("aborted", "AbortError");
     const elapsed = Date.now() - start;
     if (elapsed > POLL_TIMEOUT_MS) {
-      throw new Error(
-        `volcano task ${taskId} timed out after ${Math.round(elapsed / 1000)}s (likely account-level queue). Retry this family from the detail page once others finish.`,
-      );
+      throw pendingResult("火山任务查询超时，请稍后继续查询。");
     }
-    const json = await queryTask({ apiKey, baseUrl, taskId, signal });
-    const status = String(json?.status || json?.data?.status || json?.task?.status || "").toLowerCase();
-    const videoUrl = findVideoUrl(json);
-    if (TERMINAL_OK.has(status)) {
-      if (!videoUrl) throw new Error("volcano task succeeded but no video URL was found");
-      return { status, videoUrl, raw: json };
-    }
-    if (TERMINAL_FAIL.has(status)) {
-      // Do not truncate away the error code (or copyright reason) in a large task envelope.
-      const detail = json?.error || json?.data?.error || json?.task?.error;
-      if (detail) {
-        throw new Error(normalizeVolcanoSubmitErrorMessage(
-          `volcano task ${status}: ${JSON.stringify({ error: detail })}`,
-        ));
-      }
-      throw new Error(`volcano task ${status}: ${JSON.stringify(json).slice(0, 300)}`);
-    }
-    if (!STILL_RUNNING.has(status) && status !== "") {
+    const result = await queryTask({ apiKey, baseUrl, taskId, signal });
+    if (result.videoUrl) return result;
+    const { status } = result;
+    if (!STILL_RUNNING.has(status)) {
       // unknown status: keep polling for a bit but cap attempts
       if (attempt > 60) throw new Error(`volcano task unknown status: ${status}`);
     }
-    onPoll?.({ status: status || "running", attempt, elapsedMs: elapsed });
+    onPoll?.({ status, attempt, elapsedMs: elapsed });
     const intervalMs = elapsed < 30000 ? 5000 : 10000;
     await sleep(intervalMs, signal);
     attempt += 1;
   }
-}
-
-async function downloadVideo({ videoUrl, signal }) {
-  // Use Rust-side download to bypass plugin-http Headers TypeError on TOS CDN.
-  return downloadVideoWithRetry(videoUrl, signal);
 }
 
 /**
@@ -442,6 +393,10 @@ async function downloadVideo({ videoUrl, signal }) {
  */
 export async function runVolcanoFamily({ config, prompt, imageDataUrl, signal, onStage, resumeTaskId, onSubmitted }) {
   if (!config?.apiKey) throw new Error("Volcano API key is required");
+  if (Number.isSafeInteger(resumeTaskId)) resumeTaskId = String(resumeTaskId);
+  if (resumeTaskId != null && (typeof resumeTaskId !== "string" || !resumeTaskId.trim())) {
+    throw new Error("火山视频任务编号无效，未提交新任务。");
+  }
   if (!resumeTaskId && isVolcanoModelRejected(config.apiKey, config.model)) throw new Error("当前 API Key 无法调用此模型，请重新选择可用模型。");
   if (!resumeTaskId) onStage?.({ stage: "submitting" });
   const { taskId, raw: submitRaw } = resumeTaskId ? { taskId: resumeTaskId, raw: null } : await submitTask({
@@ -463,15 +418,18 @@ export async function runVolcanoFamily({ config, prompt, imageDataUrl, signal, o
   // Commit ID before polling. Failure here must never cause a second POST.
   if (!resumeTaskId) await onSubmitted?.(taskId);
   onStage?.({ stage: "polling", detail: { taskId } });
-  const { videoUrl, raw: pollRaw } = await pollUntilTerminal({
+  const start = Date.now();
+  const poll = () => pollUntilTerminal({
+    start,
     apiKey: config.apiKey,
     baseUrl: config.baseUrl,
     taskId,
     signal,
     onPoll: (e) => onStage?.({ stage: "polling", detail: { taskId, ...e } }),
   });
-  onStage?.({ stage: "downloading", detail: { taskId, videoUrl } });
-  const videoBytes = await downloadVideo({ videoUrl, signal });
+  const { videoBytes, videoUrl, raw: pollRaw } = await downloadTaskVideo({
+    taskId, result: await poll(), refresh: poll, signal, onStage,
+  });
   onStage?.({ stage: "done", detail: { taskId } });
   return { taskId, videoBytes, videoUrl, raw: { submit: submitRaw, poll: pollRaw } };
 }

@@ -75,6 +75,6 @@ action，并且恰好使用 `every_ms` 或 `at_ms_var`；可选 background 和�
 占用时保持 pending，周期追赶为 O(1)，不会循环补发旧周期。取消与删除只影响
 对应闹钟；存档入队或 RAM ACK 不等于断电耐久证明，需重启读回验收。
 
-源码与共享向量分别见 `scripts/capability_ext.py`、`contracts/events-v1.json`；
-联网数据、页面、文本表单和通知 UI 另见
-`d-host-and-surfaces.md`；PC 托管本地媒体播放器见 `service-bridge.md`。
+事件声明与示例见 `scripts/capability_ext.py` 和 `contracts/events-v1.json`。
+设备验证步骤见[四板自治验收](authoring-inspection.md#四板自治验收)。
+联网数据、页面、文本表单和通知 UI 见 `d-host-and-surfaces.md`。PC 托管的本地媒体播放器见 `service-bridge.md`。

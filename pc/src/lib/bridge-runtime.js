@@ -12,44 +12,48 @@ export function createBridgeRuntimeEnsurer({
   let inFlight = null;
   let lastReadyResult = null;
   let lastReadyAt = 0;
+  function readiness(request) {
+    request.ready ??= request.operation.then(
+      result => inFlight ? readiness(inFlight) : result,
+      error => { if (inFlight) return readiness(inFlight); throw error; },
+    );
+    return request.ready;
+  }
 
-  return function ensureBridgeRuntime({ forceRestart = false } = {}) {
+  return function ensureBridgeRuntime({ forceRestart = false, fresh = false } = {}) {
     const requestedAt = now();
-    if (!forceRestart && inFlight) return inFlight;
+    if (!forceRestart && inFlight) return readiness(inFlight);
     if (
-      !forceRestart
+      !forceRestart && !fresh
       && lastReadyResult?.running
       && requestedAt - lastReadyAt < readyCacheMs
     ) {
       return Promise.resolve(lastReadyResult);
     }
 
-    let request;
-    request = Promise.resolve()
+    // A membership update must run even if another restart was already queued
+    // or failed. Ordinary checks waiting on the old process follow its successor.
+    const previous = inFlight;
+    const request = {};
+    inFlight = request;
+    lastReadyResult = null;
+    request.operation = (previous ? previous.operation.catch(() => {}) : Promise.resolve())
       .then(() => invokeCommand("ensure_bridge_runtime", {
         input: { forceRestart },
       }))
       .then((result) => {
-        if (result?.running) {
+        if (inFlight === request && result?.running) {
           lastReadyResult = result;
           lastReadyAt = now();
-        } else {
-          lastReadyResult = null;
-          lastReadyAt = 0;
         }
         return result;
-      })
-      .catch((error) => {
-        lastReadyResult = null;
-        lastReadyAt = 0;
-        throw error;
       })
       .finally(() => {
         if (inFlight === request) inFlight = null;
       });
 
-    if (!forceRestart) inFlight = request;
-    return request;
+    // A forced caller needs the result of its own update, even when superseded.
+    return forceRestart ? request.operation : readiness(request);
   };
 }
 

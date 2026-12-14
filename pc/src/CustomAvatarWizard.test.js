@@ -29,6 +29,20 @@ test("generation explains portrait authorization and independent video moderatio
   assert.match(wizard, /上传 MP4 替换/);
 });
 
+test("both start screens expose the same optional paid motion repair only for automatic Ark jobs with cleanup", () => {
+  const wizard = readSource("CustomAvatarWizard.jsx");
+  assert.match(wizard, /\[autoRepairMotion, setAutoRepairMotion\] = useState\(true\)/);
+  assert.match(wizard, /const motionReviewEnabled = isVolcengine && processBackground && !manualReview/);
+  assert.match(wizard, /startGenerationTask\(\{[^]*?autoRepairMotion: motionReviewEnabled && autoRepairMotion/);
+  assert.match(wizard, /const motionRepairControl = motionReviewEnabled &&/);
+  assert.match(wizard, /checked=\{autoRepairMotion\}[^]*?aria-describedby=\{motionRepairHintId\}[^]*?setAutoRepairMotion\(event.target.checked\)/);
+  assert.match(wizard, /自动补救未通过的动画[^]*?id=\{motionRepairHintId\}[^]*?最多额外生成 1 段视频并重新检查[^]*?费用由服务商收取/);
+  assert.match(wizard, /最多自动重画 1 次首帧[^]*?已通过检查的角色参考图[^]*?每段动画都会抽帧检查/);
+  assert.match(wizard, /<AvatarWizardStep1\b[^]*?\{motionRepairControl\}[^]*?<\/AvatarWizardStep1>/);
+  assert.match(wizard, /<AvatarWizardStep2\b[^]*?motionRepairControl=\{motionRepairControl\}/);
+  assert.match(wizard, /export function AvatarWizardStep2\([^]*?motionRepairControl = null[^]*?\{motionRepairControl\}/);
+});
+
 test("full avatar generation exposes reusable step UI for single-state modal regeneration", () => {
   const wizard = readSource("CustomAvatarWizard.jsx");
 

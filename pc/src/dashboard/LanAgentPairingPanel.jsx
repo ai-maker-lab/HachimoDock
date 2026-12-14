@@ -57,6 +57,8 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
   const rollbackBlocked = firmwareDisposition !== "latest" && Boolean(deviceStatus &&
     (deviceStatus.bundledFirmwareRollbackBlocked || rollbackBoardId === deviceStatus.boardDeviceId));
   const canMutateOverLan = !usbConnected && Boolean(deviceStatus?.controlTrusted);
+  const canUpdateFirmware = canMutateOverLan && deviceStatus?.wirelessOta &&
+    firmwareDisposition === "update" && !rollbackBlocked;
   const savedPeerUnpaired = address && !deviceStatus && devices.some(device =>
     device.ip === address && device.ready && device.paired === false);
 
@@ -206,7 +208,7 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
   const updateFirmware = async () => {
     const expectedBoardDeviceId = deviceStatus?.boardDeviceId;
     const expectedBootId = deviceStatus?.bootId;
-    if (!canMutateOverLan || busy || rollbackBlocked || !expectedBoardDeviceId || !expectedBootId) return;
+    if (!canUpdateFirmware || busy || !expectedBoardDeviceId || !expectedBootId) return;
     const owner = feedbackGeneration.current;
     setBusy("ota");
     setError("");
@@ -327,7 +329,7 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
             <button type="button" className="btn-secondary btn-sm" disabled={!!busy || !deviceStatus.bootId} onClick={rebootDevice}>
               {busy === "reboot" ? "等待设备上线…" : "无线重启"}
             </button>}
-          {canMutateOverLan && deviceStatus?.wirelessOta && firmwareDisposition !== "latest" && !rollbackBlocked &&
+          {canUpdateFirmware &&
             <button type="button" className="btn-secondary btn-sm" disabled={!!busy || !deviceStatus.bootId} onClick={updateFirmware}>
               {busy === "ota" ? "正在升级…" : "无线更新固件"}
             </button>}

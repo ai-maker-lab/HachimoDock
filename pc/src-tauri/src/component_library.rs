@@ -722,7 +722,7 @@ fn publish_with_receipt(
     }))?;
     let selections=components_root(home).join("selected");
     fs::create_dir_all(&selections).map_err(|e|e.to_string())?;
-    atomic_write_json(&selections.join(format!("{}.json",entry.id)),&serde_json::json!({"hash":entry.version_hash,"importedAt":now_ms()}))?;
+    atomic_write_json(&selections.join(format!("{}.json",entry.id)),&serde_json::json!({"hash":entry.version_hash,"importedAt":now_ms(),"selectionId":uuid::Uuid::new_v4().to_string()}))?;
     Ok(entry)
 }
 pub(crate) fn import_hachiapp(home: &Path, source: &Path) -> Result<ComponentLibraryEntry, String> {
@@ -1036,6 +1036,24 @@ struct SelectedPackage {
 
 fn is_package_address(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// A CLI import can change the selected package in another process. Check
+// a bounded receipt and the selected directory without taking the library
+// lock from inside a composition transaction. No component contents are read.
+pub(crate) fn link_receipt(home:&Path,id:&str,hash:&str)->Option<[u8;32]> {
+    use std::io::Read;
+    if !crate::component_extension::valid_id(id) || !is_package_address(hash) {return None}
+    let root=library_root(home).join(id);
+    if !fs::symlink_metadata(&root).ok()?.is_dir() || !fs::symlink_metadata(root.join(hash)).ok()?.is_dir(){return None}
+    let path=components_root(home).join("selected").join(format!("{id}.json"));
+    if !fs::symlink_metadata(&path).ok()?.is_file(){return None}
+    let mut bytes=Vec::new();
+    fs::File::open(path).ok()?.take(1025).read_to_end(&mut bytes).ok()?;
+    if bytes.len()>1024{return None}
+    let selection:serde_json::Value=serde_json::from_slice(&bytes).ok()?;
+    if selection["hash"]!=hash || !selection["importedAt"].is_u64(){return None}
+    Some(Sha256::digest(bytes).into())
 }
 
 /// The UI and the host must follow the same import, even after a downgrade.

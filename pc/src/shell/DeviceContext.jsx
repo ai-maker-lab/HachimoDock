@@ -10,6 +10,7 @@ import React, {
   useState,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { ensureBridgeRuntime } from "../lib/bridge-runtime.js";
 import { boundedLanRead, LAN_AGENT_PAIRING_UPDATED, readRealtimeWifiBoard } from "../dashboard/lanAgentPairing.js";
 import { buildUsageHelp } from "../lib/usage-help.js";
 import { createRealtimePressHandler } from "../lib/realtime-press.js";
@@ -35,7 +36,7 @@ import {
 } from "../lib/desktop-pet-assignment.js";
 import { APPEARANCE_RETRY_STALE_MESSAGE, appearanceRetryMatches } from "../lib/appearance-switch-retry.js";
 import { fetchAgentBusStatus, fetchAgentSessions } from "../lib/agent-bus-client.js";
-import { agentFollowSnapshot, dispatchFollowSwitch, ensureFollowQueueRuntime, updateFollowQueue, usbNavigationOrigin, workbuddyFollowSnapshot } from "../lib/follow-queue.js";
+import { agentFollowSnapshot, dispatchFollowSwitch, ensureFollowQueueRuntime, followRouteKey, updateFollowQueue, usbNavigationOrigin, workbuddyFollowSnapshot } from "../lib/follow-queue.js";
 import { wifiAppearanceProgress } from "../lib/appearance-delivery.js";
 import { getAppearance, listAppearances } from "../lib/appearance-store.js";
 import { BUILTIN_TERRIER_APPEARANCE_ID } from "../lib/builtin-appearances.js";
@@ -475,7 +476,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     setActiveAgentId(selected);
     saveEnabledAgents(bridgeEnabled);
     if (needsInitialSelection) {
-      await invoke("ensure_bridge_runtime", { input: { forceRestart: true } });
+      await ensureBridgeRuntime({ forceRestart: true });
     }
     if (!readActiveAppearanceId()) {
       const legacy = loadAgentAppearanceMap(await listAppearances());
@@ -905,7 +906,14 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const sourceRoute = useRef();
   sourceRoute.current = { dismissedBySource, usb, wifi, realtimeActive: realtimeChat.active };
   const changeSources = useCallback((operation, id, intent) => {
+    const requestedRoute = followRouteKey(sourceRoute.current);
+    const routeCurrent = () => {
+      if (requestedRoute === followRouteKey(sourceRoute.current)) return true;
+      if (intent) return false;
+      throw new Error("设备连接已变化，请重新选择跟随的 Agent。");
+    };
     const write = profileWrites.current.then(async () => {
+      if (!routeCurrent()) return;
       const current = currentSources.current;
       const { usb, wifi, realtimeActive } = sourceRoute.current;
       const route = usb.connected ? usb : wifi;
@@ -926,7 +934,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         let initialSessions = null;
         if (active === "workbuddy") {
           initialSessions = workbuddyFollowSnapshot(await fetchAgentSessions(active).catch(async () => {
-            const bridge = await invoke("ensure_bridge_runtime", { input: { forceRestart: false } });
+            const bridge = await ensureBridgeRuntime({ fresh: true });
             if (!bridge?.running) throw new Error("会话服务尚未就绪，请稍后再切换。");
             return fetchAgentSessions(active).catch(() => { throw new Error("暂时读不到 WorkBuddy 会话，请重试。"); });
           }), dismissedAt);
@@ -936,6 +944,8 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
             initialSessions = agentFollowSnapshot(active, rows, dismissedAt);
           }
         }
+        if (!routeCurrent()) return;
+        if (sourceRoute.current.realtimeActive) throw new Error("请先结束实时对话，再调整跟随。");
         await dispatchFollowSwitch({ invoke, readBridgeSelection, usb, wifi, current, next, initialSessions });
       } else {
         // Offline and inactive-member edits have no device side effects.
@@ -946,12 +956,18 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       setActiveAgentId(active);
       setEnabledAgents(enabled);
       saveEnabledAgents(enabled);
-      await ensureFollowQueueRuntime(operation, fetchAgentBusStatus, forceRestart =>
-        invoke("ensure_bridge_runtime", { input: { forceRestart } }));
+      try {
+        await ensureFollowQueueRuntime(operation, fetchAgentBusStatus, forceRestart =>
+          ensureBridgeRuntime({ forceRestart, fresh: true }));
+      } catch (error) {
+        // The selection is already committed. Never replay device I/O for a
+        // runtime failure, or tell the user their confirmed switch failed.
+        pushToast?.({ tone: "warning", title: "跟随已保存，本地服务尚未就绪", message: String(error?.message || error) });
+      }
     });
     profileWrites.current = write.catch(() => {});
     return write;
-  }, [readBridgeSelection]);
+  }, [readBridgeSelection, pushToast]);
 
   const lastNavigation = useRef({});
   const navigate = useCallback((transport, board, boot, sequence, origin, direction, connection) => {

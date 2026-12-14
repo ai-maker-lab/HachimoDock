@@ -94,3 +94,33 @@ test("a partial task with an unknown first frame only resumes after explicit con
   assert.equal(api.getGenerationTask().status, "running");
   assert.equal(session.actions.done.startFrameIntent, true);
 });
+
+test("paid clip repair requires the confirmed job and exact families, then reserves only those clips", async () => {
+  const session = {
+    id:"current-job", phase:"partial", appearanceId:"saved", automatic:true, trialApproved:true, distinctStartFrames:true,
+    config:{provider:"volcengine"}, original:{bytes:image}, referenceApproved:true,
+    reference:{bytes:image,dataUrl:"approved"}, manifest:{entries:[{family:"welcome"},{family:"working"},{family:"done"}]},
+    actions:{welcome:{videoBytes:image,validated:true},working:{videoBytes:image,taskId:"known",reviewMotion:true,
+      motionQuality:{pass:false,issues:["静止"]}},done:{intent:true}},
+  };
+  const reserved=deferred();
+  const api=harness({
+    loadGenerationSession:async()=>session,loadProviderConfig:()=>({}),loadArkImageConfig:()=>({}),
+    resumeGenerationImageEdit:()=>({}),saveGenerationSession:async s=>{reserved.resolve(s);await new Promise(()=>{});},
+  });
+  const before=structuredClone(session);
+  const consent={repairMotion:true,expectedId:session.id,expectedMotionFamilies:["working"]};
+  for(const wrong of [{expectedId:"other"},{expectedMotionFamilies:[]},{expectedMotionFamilies:["welcome"]},
+    {expectedMotionFamilies:["working","done"]},{regenerateRejected:true}]){
+    await assert.rejects(api.resumeGenerationTask("current",{...consent,...wrong}),/任务已变更|待补做的动作已变化/);
+  }
+  await api.resumeGenerationTask("current",{...consent,automaticResume:true});
+  assert.deepEqual(session,before);
+  await api.resumeGenerationTask("current",consent);
+  const snap=await reserved.promise;
+  assert.deepEqual([...snap.frameRepair.families],["working"]);
+  assert.equal(snap.actions.working.rejectedClip.taskId,"known");
+  assert.equal(snap.actions.working.motionAttempt,1);
+  assert.deepEqual(snap.actions.welcome,before.actions.welcome);
+  assert.deepEqual(snap.actions.done,before.actions.done);
+});

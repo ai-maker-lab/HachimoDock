@@ -104,6 +104,21 @@ async function buildChecker(cache, scratch, stage, target, name, stackArchive) {
     const exporter = windows ? "mirui-pack-stack.exe" : "mirui-pack-stack";
     copyFileSync(join(dirname(stackArchive), exporter), join(stage, "bin", exporter));
   }
+  if (windows && process.platform !== "win32") {
+    // MinGW import symbols can encode the build directory even without DWARF.
+    // Strip only our staged tools, before taking the runtime fingerprints.
+    const tools = [stagedChecker];
+    if (stackArchive) tools.push(join(stage, "bin", "mirui-pack-stack.exe"));
+    execFileSync("x86_64-w64-mingw32-strip", ["--strip-all", ...tools], { stdio: "inherit" });
+    for (const tool of tools) {
+      const data = readFileSync(tool);
+      const pe = data.readUInt32LE(0x3c);
+      if (data.readUInt16LE(0) !== 0x5a4d || data.readUInt32LE(pe) !== 0x4550
+          || data.readUInt32LE(pe + 12) !== 0 || data.readUInt32LE(pe + 16) !== 0) {
+        throw new Error("Windows 创作工具格式异常或仍含 COFF 符号表");
+      }
+    }
+  }
 }
 
 async function sha(path) {

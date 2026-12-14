@@ -463,7 +463,7 @@ export async function replaceFamilyVideo({ appearanceId, family, videoBytes, tas
   const dir = `${ROOT_DIR}/${appearanceId}`;
   const candidateId = crypto.randomUUID();
   const staging = `${dir}/${VIDEO_DIR}/.upload-${candidateId}`;
-  const options = { baseDir: BaseDirectory.AppLocalData };
+  const options = { baseDir: BaseDirectory.AppLocalData, createNew: true };
   await invoke("reserve_appearance_upload", { appearanceId, candidateId });
   let manifest;
   try {
@@ -473,6 +473,11 @@ export async function replaceFamilyVideo({ appearanceId, family, videoBytes, tas
     });
   } catch (error) {
     await invoke("abandon_appearance_upload", { appearanceId, candidateId }).catch(() => {});
+    if (/forbidden path/i.test(String(error?.message || error))) {
+      const denied = new Error("客户端未获准写入动作暂存文件，原有视频已保留。");
+      denied.code = "APPEARANCE_WRITE_DENIED";
+      throw denied;
+    }
     throw error;
   }
   invalidateAppearanceCache();

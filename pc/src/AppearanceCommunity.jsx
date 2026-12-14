@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { appearanceRequest, coverBytes, readPreviewFile, getAppearanceDownloads, subscribeAppearanceDownloads, installAppearance, mediaUrl, publishAppearance } from "./lib/community-appearance.js";
+import { loadAppearanceList } from "./lib/appearance-list.js";
 import { communityPreviewManager } from "./lib/community-preview-cache.js";
 import { readSubmissionPreview } from "./lib/submission-preview.js";
 import { shareVoice, importVoice } from "./lib/community-appearance-voice.js";
@@ -199,6 +200,31 @@ function useOwnerPreviewBlob(enabled, hash, mimeType, family, localItems, attemp
   return media;
 }
 
+// Mounted by cover hash. Only a failed lazy image triggers a native read, which
+// verifies the SHA-256 before returning base64. A data URL needs no blob registry.
+function PublicCover({ hash, src, name }) {
+  const [image, setImage] = useState({ stage: "remote", src });
+  useEffect(() => {
+    if (image.stage !== "loading") return;
+    let active = true;
+    appearanceRequest("appearanceMedia", { id: hash })
+      .then(encoded => {
+        if (!active) return;
+        setImage(typeof encoded === "string" && encoded.startsWith("/9j/")
+          ? { stage: "local", src: "data:image/jpeg;base64," + encoded }
+          : { stage: "failed" });
+      })
+      .catch(() => { if (active) setImage({ stage: "failed" }); });
+    return () => { active = false; };
+  }, [hash, image.stage]);
+
+  if (!image.src) {
+    return <span className="pet-media-status">{image.stage === "loading" ? "正在读取封面…" : "封面暂不可用"}</span>;
+  }
+  return <img className="pet-media-cover" src={image.src} alt={name + "封面"} loading="lazy"
+    onError={() => setImage({ stage: image.stage === "remote" ? "loading" : "failed" })}/>;
+}
+
 function CommunityMedia({ coverHash, videoHash, localVideoSrc, playing, ownerPreview, name, family, localItems }) {
   const frameRef = useRef(null);
   const videoRef = useRef(null);
@@ -348,9 +374,9 @@ function CommunityMedia({ coverHash, videoHash, localVideoSrc, playing, ownerPre
 
   return (
     <div ref={frameRef} className="pet-media-layer">
-      {coverSrc
-        ? <img className="pet-media-cover" src={coverSrc} alt={name + "封面"} loading="lazy"/>
-        : (!mountVideo && <span className="pet-media-status" role="status">正在读取预览…</span>)}
+      {coverSrc && !ownerPreview && <PublicCover key={coverHash} hash={coverHash} src={coverSrc} name={name}/>}
+      {coverSrc && ownerPreview && <img className="pet-media-cover" src={coverSrc} alt={name + "封面"} loading="lazy"/>}
+      {!coverSrc && !mountVideo && <span className="pet-media-status" role="status">正在读取预览…</span>}
       {mountVideo && (
         <video
           ref={videoRef}
@@ -400,18 +426,22 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
   const [page,setPage] = useState(0);
   const [revision,setRevision] = useState(0);
   const [list,setList] = useState(null);
-  const [error,setError] = useState("");
+  const [listError,setListError] = useState("");
+  const [actionError,setActionError] = useState("");
+  const error = actionError || listError;
   const [notice,setNotice] = useState("");
   const [busy,setBusy] = useState("");
   const [preview,setPreview] = useState(null);
-  useEffect(()=>{
-    let active = true;
-    setList(null); setError(""); setPreview(null);
-    const action = {browse:"appearanceBrowse",favorites:"appearanceFavorites",mine:"appearanceMine"}[tab];
-    appearanceRequest(action,{offset:page*24}).then(result=>{if(active)setList(result);})
-      .catch(e=>{if(active)setError(message(e));});
-    return ()=>{active=false;};
-  },[tab,page,revision]);
+  useEffect(() => {
+    setList(null); setListError(""); setActionError(""); setPreview(null);
+    return loadAppearanceList(tab, page, {
+      request: appearanceRequest,
+      onResult(result) { setListError(""); setList(result); },
+      onError(failure, retrying) {
+        setListError(message(failure) + (retrying ? " 稍后将自动重试。" : ""));
+      },
+    });
+  }, [tab, page, revision]);
   useEffect(() => {
     const items = list?.items;
     if (!items?.length) return undefined;
@@ -438,18 +468,18 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
   }, [list]);
   async function addToGallery(item) {
     if (busy) return;
-    setBusy(item.id); setNotice(""); setError("");
+    setBusy(item.id); setNotice(""); setActionError("");
     try {
       const record = await installAppearance(item, settings);
       setAdded(current => [...current, record.id]);
       await refreshLocal();
       setNotice("已添加到「我的形象」");
-    } catch (e) { setNotice(""); setError(message(e)); } finally { setBusy(""); }
+    } catch (e) { setNotice(""); setActionError(message(e)); } finally { setBusy(""); }
   }
   async function favorite(item) {
-    setBusy(item.id); setError("");
+    setBusy(item.id); setActionError("");
     try { await appearanceRequest("appearanceFavorite",{id:item.id,active:!item.favorite}); setRevision(r=>r+1); }
-    catch(e){setError(message(e));} finally{setBusy("");}
+    catch(e){setActionError(message(e));} finally{setBusy("");}
   }
   return <section className="appearance-community" aria-label="形象社区">
     {downloads.map(task => <DownloadProgress key={task.id} task={task}/>)}

@@ -6,6 +6,7 @@ import { normalizeGenerationErrorMessage } from "./generation-issue.js";
 export { normalizeGenerationErrorMessage };
 import { replaceFamilyVideo, saveAppearance, prepareSavedAppearance } from "./appearance-store.js";
 import { assertNoActiveAction } from "./appearance-jobs.js";
+import { motionRepairFamilies, reserveClipRepair } from "./avatar-pipeline/motion-recovery.js";
 import { recordDiagnostic } from "./avatar-pipeline/diagnostics.js";
 import { loadGenerationSession, saveGenerationSession, beginGenerationSession, publicGenerationConfig, resumeGenerationImageEdit, rejectedStartFrames, unknownStartFrames, generationSessionNeedsProtection, summarizeGenerationSession, canAutoResume } from "./avatar-pipeline/session.js";
 import { loadProviderConfig, loadArkImageConfig } from "./avatar-pipeline/provider-config.js";
@@ -98,7 +99,7 @@ export function initializeGenerationRecovery() {
   return initialization;
 }
 
-export async function resumeGenerationTask(key = "current", { automaticResume = false, regenerateRejected = false, expectedId, confirmUnknownFrames } = {}) {
+export async function resumeGenerationTask(key = "current", { automaticResume = false, regenerateRejected = false, repairMotion = false, expectedMotionFamilies, expectedId, confirmUnknownFrames } = {}) {
   if (isGenerationRunning() || sessionTransitionPending) return;
   sessionTransitionPending = true;
   let restoredInput;
@@ -108,10 +109,17 @@ export async function resumeGenerationTask(key = "current", { automaticResume = 
     if (!["volcengine", "kling"].includes(session.config.provider)) throw new Error("自定义接口任务暂不支持跨重启恢复，避免将旧任务发送到不同服务；请在原服务核对结果。");
     if (expectedId && expectedId !== session.id) throw new Error("任务已变更，请刷新后重试。");
     if (automaticResume && !canAutoResume(session)) return;
+    const motionFamilies = repairMotion ? motionRepairFamilies(session) : null;
+    if (repairMotion && (automaticResume || regenerateRejected || !expectedId ||
+        !motionFamilies.length || !Array.isArray(expectedMotionFamilies) ||
+        expectedMotionFamilies.length !== motionFamilies.length ||
+        motionFamilies.some((id, index) => id !== expectedMotionFamilies[index]))) {
+      throw new Error("待补做的动作已变化，请刷新后重新确认。");
+    }
     const repairFamilies = regenerateRejected ? rejectedStartFrames(session) : null;
     if (regenerateRejected && !repairFamilies.length) throw new Error("没有可重做的首帧。");
-    const unknownFrames = automaticResume || regenerateRejected ? [] : unknownStartFrames(session);
-    if (session.phase === "partial" && !regenerateRejected && !unknownFrames.length) {
+    const unknownFrames = automaticResume || regenerateRejected || repairMotion ? [] : unknownStartFrames(session);
+    if (session.phase === "partial" && !repairMotion && !regenerateRejected && !unknownFrames.length) {
       const { manualNotice } = summarizeGenerationSession(session);
       if (manualNotice) throw new Error(manualNotice);
     }
@@ -120,7 +128,8 @@ export async function resumeGenerationTask(key = "current", { automaticResume = 
     if (saved.storageError) throw new Error("请先重新读取生成配置，再继续任务。");
     const imageEdit = resumeGenerationImageEdit(session, loadArkImageConfig());
     if (unknownFrames.length && !confirmUnknownFrames?.(unknownFrames.length)) return;
-    restoredInput = { imageFile: session.imageFile, repairFamilies, appearanceName: session.appearanceName,
+    const pollPendingOnly = automaticResume && session.phase === "waiting_network" && session.trialApproved === true;
+    restoredInput = { imageFile: session.imageFile, repairFamilies, motionFamilies, pollPendingOnly, appearanceName: session.appearanceName,
       personality: session.personality, styleDescription: session.styleDescription || '', skipProcessing: session.skipProcessing, session, restoreArchived: key !== "current",
       manualReview: session.automatic !== true,
       retryReview: !automaticResume,
@@ -366,6 +375,9 @@ async function runTask(input) {
     id: crypto.randomUUID(), config: publicGenerationConfig(providerConfig),
     appearanceName, personality, styleDescription: input.styleDescription || '', skipProcessing, actions: {}, createdAt: Date.now(),
     distinctStartFrames: !skipProcessing && providerConfig.provider==='volcengine',
+    motionReviewEnabled: !skipProcessing && providerConfig.provider === 'volcengine' && input.manualReview !== true,
+    autoRepairMotion: input.autoRepairMotion === true && !skipProcessing &&
+      providerConfig.provider === 'volcengine' && input.manualReview !== true,
     autoCorrectStartFrames: !skipProcessing && providerConfig.provider === 'volcengine' && input.manualReview !== true,
     ...(input.referencePreview?.bytes?.byteLength && !skipProcessing ? {reference:input.referencePreview} : {}),
     automatic: input.manualReview !== true,
@@ -375,6 +387,14 @@ async function runTask(input) {
   session.dismissed = false;
   session.pausedByUser = false;
   if (input.automaticResume) session.autoResumes = (session.autoResumes || 0) + 1;
+  if (input.retryReview && summarizeGenerationSession(session).motionResume) session.motionReviewEnabled = true;
+  if (input.motionFamilies?.length) {
+    for (const family of input.motionFamilies) session.actions[family] = reserveClipRepair(session.actions[family]);
+    // A failed trial has no siblings yet. Let the normal trial gate launch
+    // them after acceptance. Later repairs may only submit the confirmed set.
+    if (session.trialApproved) session.frameRepair = { motion: true, families: input.motionFamilies };
+    else delete session.frameRepair;
+  }
   if (input.repairFamilies) session.frameRepair = { families: input.repairFamilies, started: {} };
   if (input.session && !input.restoreArchived) await saveGenerationSession(session);
   else await beginGenerationSession(session);
@@ -386,7 +406,7 @@ async function runTask(input) {
           ? {
               family: family.family,
               ok: true,
-              prompt: entry.prompt,
+              prompt: family.prompt,
               videoBytes: family.videoBytes,
               taskId: family.taskId,
               videoUrl: family.videoUrl,
@@ -449,6 +469,7 @@ async function runTask(input) {
       session,
       checkpoint: saveGenerationSession,
       automatic: session.automatic,
+      pollPendingOnly: input.pollPendingOnly === true,
       retryReview: input.retryReview === true,
       confirmedUnknownFrames: input.confirmedUnknownFrames,
       confirmReference: session.automatic ? undefined : (reference) => awaitPreview("reference", reference.bytes, reference.mime,
@@ -480,12 +501,16 @@ async function runTask(input) {
       session.appearanceId = savedId;
     }
     session.allVideosReady = result.families.every(f => f.ok);
+    // Limit paid repairs to this request. A deferred sibling outside the
+    // selection must not lock regular recovery out of polling its own task.
+    if (session.frameRepair && !session.frameRepair.families.some(id => session.actions[id]?.deferred)) {
+      delete session.frameRepair;
+    }
     session.phase='converting';await saveGenerationSession(session);
     setState({progress:{...state.progress,stage:'saving',message:'动画已保存，正在准备设备格式…'}});
     await prepareSavedAppearance(savedId);
     session.finished = session.allVideosReady;
     session.phase = session.finished ? "completed" : "partial";
-    if (session.frameRepair && !Object.values(session.actions).some(a => a.deferred)) delete session.frameRepair;
     if(Object.values(session.actions).some(a=>a.deferred))session.phase='waiting_network';
     await saveGenerationSession(session);
     if (session.phase === 'partial' && moveManualResultToHistory(session)) return;
@@ -525,7 +550,7 @@ async function runTask(input) {
     }
     if (isAbort) {
       // Cancelled before anything saved — just go back to idle.
-      setState({ status: "failed", progress: null, error: protectedWork
+      setState({ status: "failed", progress: protectedWork ? state.progress : null, error: protectedWork
         ? "生成已停止，已提交任务进度已保留，可恢复。"
         : "生成已停止，尚未提交视频任务，可以直接新建。" });
       return;

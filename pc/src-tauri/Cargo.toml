@@ -1,6 +1,6 @@
 [package]
 name = "pet-manager-tauri"
-version = "0.1.295"
+version = "0.1.303"
 description = "pet-manager Tauri client"
 authors = ["pet-manager contributors"]
 license-file = "../../LICENSE"
@@ -38,6 +38,8 @@ sysinfo = { version = "0.39", default-features = false, features = ["system", "n
 chrono = "0.4"
 chrono-tz = "0.10"
 reqwest = { version = "0.12", features = ["blocking", "json", "stream", "native-tls", "system-proxy", "gzip", "multipart"] }
+# Use reqwest's own proxy selection rules for the fixed community origin.
+hyper-util = { version = "0.1.20", features = ["client-proxy", "client-proxy-system"] }
 uuid = { version = "1", features = ["v4"] }
 flate2 = "1"
 futures-util = "0.3"
@@ -74,7 +76,7 @@ tempfile = "3.27.0"
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }
 winreg = "0.52"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"
@@ -89,4 +91,5 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 objc2-core-bluetooth = { version = "=0.3.2", default-features = false, features = ["CBAdvertisementData", "CBAttribute", "CBPeer", "CBCentralManager", "CBPeripheral", "CBCharacteristic", "CBService", "CBUUID", "CBManager", "dispatch2"] }
 
 [dev-dependencies]
+glob = "0.3"
 tempfile = "3.27.0"

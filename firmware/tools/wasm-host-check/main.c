@@ -59,9 +59,74 @@ static uint32_t random_word(void) {
     return random_state;
 }
 
+/* Desktop-only measurement of the existing interpreter counters. Report each
+ * maximum independently: adding maxima from different callbacks is misleading.
+ * No guest text, addresses, inputs, service payloads or saved values are emitted. */
+typedef struct { unsigned used, callback; } peak_t;
+typedef struct {
+    unsigned frames, events, pending;
+    peak_t draws, pixels, lines, text_work, saves, tones, services, credentials;
+} profile_t;
+static profile_t *profile;
+
+static void record_peak(peak_t *peak, unsigned used, unsigned callback) {
+    if (used > peak->used) *peak = (peak_t){used, callback};
+}
+
+static void measure(const hachi_runtime_t *rt, bool frame) {
+    if (!profile) return;
+    /* #0 = init; then callback order, including synthetic default probes. */
+    unsigned id = profile->events + profile->frames;
+    record_peak(&profile->draws, rt->operations, id);
+    record_peak(&profile->pixels, rt->area, id);
+    record_peak(&profile->saves, rt->writes, id);
+    record_peak(&profile->tones, rt->tone_count, id);
+    record_peak(&profile->services, rt->service_calls, id);
+    record_peak(&profile->credentials, rt->credential_calls, id);
+    if (frame) {
+        /* Events retain the previous text layer. Count only actual submission. */
+        record_peak(&profile->lines, rt->text.count, id);
+        record_peak(&profile->text_work, rt->text_work, id);
+        if (rt->frame_pending) ++profile->pending;
+    }
+}
+
+static void print_peak(const char *key, peak_t peak, unsigned limit) {
+    printf("\"%s\":{\"used\":%u,\"limit\":%u,\"callback\":%u}",
+           key, peak.used, limit, peak.callback);
+}
+
+static void report_profile(const hachi_runtime_t *rt) {
+    printf("{\"schema\":1,\"frames\":%u,\"events\":%u,\"pendingFrames\":%u,"
+           "\"instructionLimitPerCall\":160000,\"peaks\":{",
+           profile->frames, profile->events, profile->pending);
+    print_peak("drawCalls", profile->draws, 128);
+    putchar(','); print_peak("drawPixels", profile->pixels, 4u * rt->width * rt->height);
+    putchar(','); print_peak("textLines", profile->lines, HACHI_TEXT_LIMIT);
+    putchar(','); print_peak("textWork", profile->text_work, HACHI_TEXT_WORK);
+    putchar(','); print_peak("saveWrites", profile->saves, 8);
+    putchar(','); print_peak("tones", profile->tones, 8);
+    putchar(','); print_peak("serviceCalls", profile->services, 8);
+    putchar(','); print_peak("credentialCalls", profile->credentials, HACHI_CREDENTIAL_CALLS);
+    puts("}}");
+}
+
+static bool event(hachi_runtime_t *rt, int type, int a, int b) {
+    if (!hachi_event_run(rt, type, a, b)) return false;
+    if (profile) {
+        ++profile->events;
+        measure(rt, false);
+    }
+    return true;
+}
+
 static bool draw(hachi_runtime_t *runtime, int elapsed) {
     monotonic_ms += (unsigned)elapsed;
     if (!hachi_frame_run(runtime, elapsed > 80 ? 80 : elapsed)) return false;
+    if (profile) {
+        ++profile->frames;
+        measure(runtime, true);
+    }
     if (runtime->frame_continuation) {
         if (runtime->frame_pending) runtime->text = displayed_text;
         else displayed_text = runtime->text;
@@ -100,12 +165,12 @@ static bool run_trace(hachi_runtime_t *runtime, FILE *trace, unsigned *step) {
         /* Imported/precompiled modules receive the same bounded input probe.
          * No gameplay assertion: a legal no-op is compatible. Traps are not. */
         for (int key = 1; key <= 6; ++key) {
-            if (!hachi_event_run(runtime, 4, key, 0) || !draw(runtime, 33)) return false;
+            if (!event(runtime, 4, key, 0) || !draw(runtime, 33)) return false;
             ++*step;
         }
         for(int x=runtime->width/4;x<runtime->width;x+=runtime->width/4){
-            if(!hachi_event_run(runtime,1,x,runtime->height/2)||!draw(runtime,33)||
-               !hachi_event_run(runtime,3,x,runtime->height/2)||!draw(runtime,33))return false;
+            if(!event(runtime,1,x,runtime->height/2)||!draw(runtime,33)||
+               !event(runtime,3,x,runtime->height/2)||!draw(runtime,33))return false;
             *step+=2;
         }
         return true;
@@ -141,7 +206,7 @@ static bool run_trace(hachi_runtime_t *runtime, FILE *trace, unsigned *step) {
             have_frame = true;
         } else if (sscanf(line, "event %d %d %d %c", &a, &b, &c, &extra) == 3
                    && a >= 1 && a <= 6 && b >= 0 && b <= 640 && c >= 0 && c <= 480) {
-            if (!hachi_event_run(runtime, a, b, c)) return false;
+            if (!event(runtime, a, b, c)) return false;
         } else if (sscanf(line, "sample %d %c", &a, &extra) == 1
                    && a >= HACHI_SAMPLE_NONE && a < HACHI_SAMPLE_MAX) {
             if (runtime->sample_index != a) {
@@ -265,10 +330,16 @@ int main(int argc, char **argv) {
         if (error) fprintf(stderr, "%s: %s\n", argv[4], error);
         return error ? 1 : 0;
     }
-    const bool interactive = argc == 3 && !strcmp(argv[2], "--serve");
-    const bool first = argc == 3 && !strcmp(argv[2], "--first-frame");
+    profile_t counters = {0};
+    if (argc >= 3 && !strcmp(argv[1], "--profile")) {
+        profile = &counters;
+        --argc;
+        ++argv;
+    }
+    const bool interactive = !profile && argc == 3 && !strcmp(argv[2], "--serve");
+    const bool first = !profile && argc == 3 && !strcmp(argv[2], "--first-frame");
     if (argc < 2 || argc > 3) {
-        fprintf(stderr, "usage: petui-wasm-check app.wasm [trace.txt]\n");
+        fprintf(stderr, "usage: petui-wasm-check [--profile] app.wasm [trace.txt]\n");
         return 2;
     }
     FILE *module = fopen(argv[1], "rb");
@@ -315,10 +386,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s\n", error);
         return 1;
     }
+    measure(&runtime, false);
     unsigned step = 0;
     const bool ok = interactive ? serve(&runtime) : first ? (++step, draw(&runtime, 33)) : run_trace(&runtime, trace, &step);
     if (trace) fclose(trace);
-    if (ok && !interactive) printf("WAMR: %dx%d, %u steps passed\n", runtime.width, runtime.height, step);
+    if (ok && profile && !profile->events && !profile->frames) {
+        fprintf(stderr, "profile requires at least one frame or event\n");
+        hachi_close(&runtime);
+        return 1;
+    }
+    if (ok && profile) report_profile(&runtime);
+    else if (ok && !interactive) printf("WAMR: %dx%d, %u steps passed\n", runtime.width, runtime.height, step);
     else if (!ok) {
         const char *exception = wasm_runtime_get_exception(runtime.instance);
         fprintf(stderr, "WAMR step %u: %s\n", step, exception ? exception : "trace failed");

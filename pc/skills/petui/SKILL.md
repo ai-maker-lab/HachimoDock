@@ -11,6 +11,10 @@ description: Generate, validate, and publish ESP32-P4 desktop-pet games, tools, 
 
 ## 创作工具
 
+需要自定义触控、滑杆或滚动、动态曲线、圆角和渐变、关键帧或中文数值时，先看 [P4 组件创作工具箱](references/creation.md)。按需组合 C 头文件，先核对 `petui tool-info` 的 `creationSdk`。支持 `wasmProfile: 1` 时用 `petui profile-wasm` 检查最终包在密集输入和复杂画面下的峰值。SDK 的可用性与设备能力分开核验。
+
+为长列表、中文排版与焦点导航使用[自适应布局](references/creation-layout.md)。静态曲线可[预编译为精灵](references/creation-render.md)。实时字段使用[只读数值源](references/creation-source.md)，上次选择可用[版本化小存档](references/creation-state.md)。桌面组合应用之间共享指定整数时，须先核对工具支持 `fieldLinks: 1` 并由用户在组件详情[授权当前会话](references/creation-sharing.md)。
+
 进入「组件中心」会自动维护 PetUI 技能和命令入口。使用用户目录下的 `.claw-pet/authoring/petui`（Windows 使用同目录的 `petui.cmd`）构建、校验、打包和发布。路径含空格时加引号。构建可使用本机 Python，无可用 Python 时由 Rust 调用随包编译器。校验、打包与本地发布均使用 Rust。按工具版本缓存编译、运行自检；`petui doctor` 可查看诊断。
 
 有设备诊断文件时，用 `petui data-link <runtime/widget.json> <diagnostics.json>` 离线核对该数据源的 USB 和 Wi-Fi 接收计数与时效。按 [实时数据验收](references/live-data.md#离线核对接收证据) 选定板卡和启动范围。

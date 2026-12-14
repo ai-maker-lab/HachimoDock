@@ -120,6 +120,7 @@ fn compatibility(entry: &Entry, runtime: &Value, diagnostics: Option<&Value>) ->
         grants.push("pc-service-account");
     }
     for spec in plan.into_iter().flatten().map(|(_, v)| v) {
+        if spec["kind"] == "shared-field" {grants.push("grant-session-field");}
         if spec["kind"] == "python" {
             grants.push("enable-python");
             match spec["input"]["kind"].as_str() {

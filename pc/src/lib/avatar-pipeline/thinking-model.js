@@ -2,7 +2,7 @@
 
 import { pipelineFetch, withRetry, readJsonOrThrow, shouldRetryTransientHttp } from "./http.js";
 import { DEFAULT_LITE_MODEL } from "../text-models.js";
-import { buildUserPrompt, parseModelJson } from "./prompts.js";
+import { buildUserPrompt, completePartialPromptResponse, parseModelJson } from "./prompts.js";
 import { SYSTEM_PROMPT_ZH } from "./system-prompt.js";
 import { FAMILIES } from "./families.js";
 
@@ -29,6 +29,7 @@ function collectResponseText(value) {
   if (typeof value === "string") return [value];
   if (Array.isArray(value)) return value.flatMap((item) => collectResponseText(item));
   if (typeof value !== "object") return [];
+  if (value.type === "reasoning" || value.type === "summary_text") return [];
   if (typeof value.output_text === "string") return [value.output_text];
   if (typeof value.text === "string") return [value.text];
   if (typeof value.content === "string") return [value.content];
@@ -57,6 +58,51 @@ function extractMessageContent(responseJson) {
       .trim();
   }
   throw new Error("Thinking model response did not contain message content");
+}
+
+// A valid-looking JSON fragment cannot turn an incomplete or refused response
+// into permission to generate videos. Persist just this flag with the text.
+function blockedOutput(item) {
+  return !!item && (item.blocked === true || item.pass === false || item.type === "refusal" ||
+    item.type === "error" || !!item.refusal || !!item.error ||
+    item.truncated === true || !!item.incomplete_details ||
+    (item.status != null && !["completed", "success", "ok"].includes(item.status)) ||
+    (item.finish_reason != null && item.finish_reason !== "stop"));
+}
+
+export function responseBlocked(raw) {
+  if (blockedOutput(raw) || blockedOutput(raw?.data)) return true;
+  for (const items of [raw?.output, raw?.data?.output, raw?.choices]) {
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      const message = item?.message || item;
+      if (blockedOutput(item) || blockedOutput(message) ||
+          (Array.isArray(message?.content) && message.content.some(blockedOutput))) return true;
+    }
+  }
+  return false;
+}
+
+function blockedResponseError() {
+  return Object.assign(new Error("提示词服务未正常完成或拒绝了请求。参考图已保留，未补写提示词或提交新视频。"), { code: "PROMPT_RESPONSE_BLOCKED" });
+}
+
+export function parseThinkingModelResponse(raw, { families = FAMILIES, repairPartialPrompts = false } = {}) {
+  if (raw?.blocked === true || (repairPartialPrompts && responseBlocked(raw))) throw blockedResponseError();
+  const text = extractMessageContent(raw);
+  try {
+    if (raw.truncated || ["incomplete", "failed"].includes(raw.status)) throw new Error("incomplete");
+    const parsed = parseModelJson(text);
+    if (!repairPartialPrompts) return parsed;
+    if (blockedOutput(parsed) || blockedOutput(parsed.persona) ||
+        (Array.isArray(parsed.prompts) && parsed.prompts.some(blockedOutput))) throw blockedResponseError();
+    return completePartialPromptResponse({response: parsed, families});
+  } catch (cause) {
+    if (cause.code === "PROMPT_RESPONSE_BLOCKED") throw cause;
+    const error = new Error("动作提示词返回格式异常，参考图已保留，尚未提交新视频任务。");
+    error.code = "PROMPT_OUTPUT_INVALID";
+    throw error;
+  }
 }
 
 function supportsImageInput(thinking) {
@@ -118,6 +164,7 @@ export function buildThinkingModelRequest({
  * @param {{ dataUrl: string }} args.image
  * @param {string} [args.appearanceName]
  * @param {string} [args.personality]
+ * @param {boolean} [args.repairPartialPrompts] Fill missing custom motion prompts from an identified subject and valid siblings.
  * @param {AbortSignal} [args.signal]
  * @returns {Promise<{ persona: object, prompts: Array<{ family: string, prompt: string, variation_notes?: string }>, raw: object }>}
  */
@@ -130,6 +177,7 @@ export async function callThinkingModel({
   signal,
   cachedResponse,
   onResponse,
+  repairPartialPrompts = false,
 }) {
   if (!thinking?.apiKey) throw new Error("Missing thinking-model API key");
   const { apiUrl, body } = buildThinkingModelRequest({
@@ -161,15 +209,15 @@ export async function callThinkingModel({
     },
   );
 
-  const text = extractMessageContent(responseJson);
-  if (!cachedResponse) await onResponse?.({ output_text: text.slice(0,128*1024),
-    status: responseJson.status, truncated: text.length>128*1024 });
-  let parsed;
-  try {
-    if(responseJson.truncated || ['incomplete','failed'].includes(responseJson.status))throw Error('incomplete');
-    parsed = parseModelJson(text);
+  let receipt = cachedResponse;
+  if (!receipt) {
+    const blocked = repairPartialPrompts && responseBlocked(responseJson);
+    const text = blocked ? "" : extractMessageContent(responseJson);
+    receipt = { output_text: text.slice(0, 128 * 1024), status: responseJson.status,
+      truncated: !!responseJson.truncated || text.length > 128 * 1024, ...(blocked ? {blocked: true} : {}) };
+    await onResponse?.(receipt);
   }
-  catch { const error = new Error('动作提示词返回格式异常，参考图已保留，尚未提交新视频任务。'); error.code='PROMPT_OUTPUT_INVALID'; throw error; }
+  const parsed = parseThinkingModelResponse(receipt, {families, repairPartialPrompts});
   return {
     persona: parsed.persona || {},
     prompts: Array.isArray(parsed.prompts) ? parsed.prompts : [],

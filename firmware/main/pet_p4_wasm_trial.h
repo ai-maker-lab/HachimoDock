@@ -34,7 +34,8 @@ typedef enum {
   PET_WASM_DRAW_FAILED
 } pet_wasm_draw_state_t;
 pet_wasm_draw_state_t pet_p4_wasm_trial_draw(
-    const char *id, unsigned revision, uint16_t *frame, void (*draw_text)(const hachi_text_t *));
+    const char *id, unsigned revision, uint16_t *frame, void (*draw_text)(const hachi_text_t *),
+    void (*copy_frame)(void *, const void *, size_t));
 void pet_p4_wasm_trial_tone(int hz, int ms, int volume);
 
 /* Queried and updated on the protocol thread. */

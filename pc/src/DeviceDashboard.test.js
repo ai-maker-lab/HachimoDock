@@ -537,7 +537,7 @@ test("P4 reconnect automatically rearms device microphone relay without PC captu
   const source = readSource("DeviceDashboard.jsx");
 
   assert.match(source, /const rearmDeviceVoice = async \(\) =>/);
-  assert.match(source, /const bridgeRuntime = await ensureBridgeRuntime\(\);\s*if \(!current\(\)\) return;/);
+  assert.match(source, /await waitForVoiceBridge\(ensureBridgeRuntime, current, controller\.signal\);\s*if \(!current\(\)\) return;/);
   assert.match(source, /invoke\("ensure_device_voice_runtime"\)/);
   assert.match(source, /input: \{ interactive: false \},\s*\}\);\s*if \(!current\(\)\) return;/);
   assert.match(source, /input: \{ interactive: false \}/);
@@ -928,23 +928,17 @@ test("voice bus polling self-heals the managed bridge after a local port failure
   assert.match(client, /setTimeout\(abortFromCaller, AGENT_BUS_REQUEST_TIMEOUT_MS\)/);
   assert.match(client, /Promise\.race/);
   assert.match(client, /invoke\("local_bridge_request"/);
-  assert.match(source, /const runtime = await ensureBridgeRuntime\(\)/);
+  assert.match(source, /const runtime = await ensureBridgeRuntime\(\{ fresh: true \}\)/);
   assert.match(source, /if \(cancelled \|\| ctl\.signal\.aborted\) return;/);
   assert.match(source, /if \(!runtime\?\.running\)/);
   assert.match(
     source,
     /body = await fetchAgentBusStatus\(ctl\.signal\);[\s\S]*body = await fetchAgentBusStatus\(ctl\.signal\);/,
   );
-  assert.match(
-    rust,
-    /pid\.filter\(\|candidate\| process_exists\(\*candidate\)\)[\s\S]*wait_for_bridge_ready\(DEFAULT_BRIDGE_PORT, existing_pid, 6, 250\)/,
-  );
-  assert.match(
-    rust,
-    /managed bridge \{existing_pid\} is alive but unresponsive; replacing it[\s\S]*stop_managed_bridge/,
-  );
-  assert.match(rust, /probe_agent_bus_running\(DEFAULT_AGENT_BUS_PORT\)/);
-  assert.match(rust, /fn wait_for_bridge_ready[\s\S]*?if !managed_runtime::is_live\(pid\) \{\s*return false;/);
+  assert.match(rust, /bridge_runtime::current\(\)[\s\S]*?wait_for_bridge_ready\(existing, 6, 250\)/);
+  assert.match(rust, /stop_managed_bridge\(&runtime_paths.pid_path\)\?[\s\S]*?launch_bridge_runtime\(/);
+  assert.doesNotMatch(rust, /pid\.is_none\(\) && \(bridge_http_running \|\| agent_bus_running\)/);
+  assert.match(rust, /fn wait_for_bridge_ready[\s\S]*?!managed_runtime::is_live\(child.pid\)[\s\S]*?probe_bridge_running\(child.ports.hook\)[\s\S]*?probe_agent_bus_running\(child.ports.bus\)[\s\S]*?child.owns_listeners\(\)[\s\S]*?bridge_runtime::publish\(child\)/);
   assert.match(rust, /GET \/agent\/health HTTP\/1\.1/);
 });
 
@@ -965,7 +959,7 @@ test("managed Node runtimes clear inspector options and bind the expected lifecy
 
   assert.match(rust, /command\.env_remove\("NODE_OPTIONS"\)/);
   assert.match(rust, /command\.env\("PET_MANAGER_PARENT_PID", std::process::id\(\)\.to_string\(\)\)/);
-  assert.match(rust, /command\.env\("AGENT_BUS_PORT", DEFAULT_AGENT_BUS_PORT\.to_string\(\)\)/);
+  assert.match(rust, /command\.env\("AGENT_BUS_PORT", ports.bus\.to_string\(\)\)/);
   assert.match(rust, /fn voice_runtime_lifecycle_lock\(\)/);
   assert.match(rust, /VOICE_SERVICE_AGENT_ID_FILE_NAME/);
 });

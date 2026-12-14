@@ -3,9 +3,79 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import { transformSync } from "esbuild";
+import React from "react";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "AppearanceCommunity.jsx"), "utf8");
+
+// Exercise the real cover JSX and its effect without a browser or a Tauri process.
+const coverCode = transformSync(source + "\nexport { PublicCover };", { loader: "jsx", format: "cjs" }).code;
+function coverFixture(request) {
+  const module = { exports: {} };
+  let image, effect, dispose;
+  const hooks = {
+    ...React,
+    useState(initial) { return [image ??= initial, value => { image = value; }]; },
+    useEffect(fn, deps) { effect = { fn, deps }; },
+  };
+  runInNewContext(coverCode, { module, require: name => name === "react" ? hooks : { appearanceRequest: request } });
+  const hash = "a".repeat(64);
+  let previous;
+  return {
+    hash,
+    render() {
+      const view = module.exports.PublicCover({ hash, src: "remote", name: "伙伴" });
+      if (!previous || effect.deps.some((v, i) => v !== previous[i])) {
+        dispose?.();
+        dispose = effect.fn();
+        previous = effect.deps;
+      }
+      return view;
+    },
+    unmount() { dispose?.(); },
+    state() { return image.stage; },
+  };
+}
+
+test("only failed lazy public covers read the same digest once, without requesting video or owner media", async () => {
+  assert.match(source, /coverSrc && !ownerPreview && <PublicCover key=\{coverHash\} hash=\{coverHash\}/);
+  const calls = [];
+  const cover = coverFixture(async (action, { id }) => { calls.push([action, id]); return "/9j/2Q=="; });
+  const first = cover.render();
+  assert.equal(first.props.loading, "lazy");
+  assert.equal(first.props.src, "remote");
+  assert.equal(calls.length, 0);
+  first.props.onError();
+  first.props.onError();
+  assert.equal(cover.render().type, "span");
+  cover.render();
+  await new Promise(setImmediate);
+  const local = cover.render();
+  assert.equal(local.props.src, "data:image/jpeg;base64,/9j/2Q==");
+  local.props.onError();
+  assert.equal(cover.render().props.children, "封面暂不可用");
+  assert.deepEqual(calls, [["appearanceMedia", cover.hash]]);
+});
+
+test("failed native reads stop and an old cover cannot receive late image data", async () => {
+  for (const request of [async () => "invalid", async () => { throw Error("unavailable"); }]) {
+    const cover = coverFixture(request);
+    cover.render().props.onError();
+    cover.render();
+    await new Promise(setImmediate);
+    assert.equal(cover.render().props.children, "封面暂不可用");
+  }
+  let finish;
+  const stale = coverFixture(() => new Promise(resolve => { finish = resolve; }));
+  stale.render().props.onError();
+  stale.render();
+  stale.unmount();
+  finish("/9j/2Q==");
+  await new Promise(setImmediate);
+  assert.equal(stale.state(), "loading");
+});
 
 test("AppearanceCommunity uses explicit click-button preview with action switching and no hover autoplay or background prefetch", () => {
   assert.match(source, /f\.family === "welcome"/, "default click preview prefers the welcome action");

@@ -7666,10 +7666,39 @@ static void render_component_unavailable(const char *title, const char *message)
 #include "pet_p4_ble_accessory_draw.inc"
 #endif
 
+#if PET_P4_APP_PPA_COPY
+#include "pet_p4_wasm_copy.h"
+static void wasm_frame_copy(void *out, const void *in, size_t bytes) {
+  static pet_wasm_copy_policy_t policy;
+  if (policy.disabled || g_ppa_copy_disabled || !g_ppa_srm_client ||
+      !g_framebuffer_ppa_compatible || bytes != 640 * 480 * sizeof(uint16_t) ||
+      (((uintptr_t)out | (uintptr_t)in) & 63u)) {
+    memcpy(out, in, bytes);
+    return;
+  }
+  const bool calibrating = policy.samples < 8;
+  const bool hardware = pet_wasm_try_ppa(&policy);
+  const int64_t start = calibrating ? esp_timer_get_time() : 0;
+  if (hardware) app_frame_copy_ppa(out, in, bytes);
+  else memcpy(out, in, bytes);
+  if (calibrating && !g_ppa_copy_disabled) {
+    int64_t elapsed = esp_timer_get_time() - start;
+    if (hardware && !pet_wasm_copy_verify(&policy, out, in, bytes)) {
+      pet_render_counter_increment(&g_ppa_copy_mismatches);
+      g_ppa_copy_disabled = true;
+      return;
+    }
+    pet_wasm_copy_time(&policy, elapsed);
+  }
+}
+#else
+#define wasm_frame_copy NULL
+#endif
+
 static __attribute__((noinline)) bool render_wasm_trial(
     const pet_p4_miniapp_view_t *app, unsigned revision) {
   pet_wasm_draw_state_t result =
-      pet_p4_wasm_trial_draw(app->widget_id, revision, g_framebuffer, draw_wasm_text);
+      pet_p4_wasm_trial_draw(app->widget_id, revision, g_framebuffer, draw_wasm_text, wasm_frame_copy);
   if (result == PET_WASM_DRAW_NONE) return false;
   if (result == PET_WASM_DRAW_PENDING) render_component_loading();
   else if (result == PET_WASM_DRAW_FAILED) {

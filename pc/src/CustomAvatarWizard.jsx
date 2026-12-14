@@ -80,6 +80,9 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
   const [arkImage, setArkImage] = useState(loadArkImageConfig);
   const processBackground = removeBg && (providerId !== "kling" || Boolean(arkImage.apiKey));
   const [manualReview, setManualReview] = useState(false);
+  const [autoRepairMotion, setAutoRepairMotion] = useState(true);
+  const motionReviewEnabled = isVolcengine && processBackground && !manualReview;
+  const motionRepairHintId = React.useId();
   const [fastGeneration, setFastGeneration] = useState(true);
   const [videoParameters, setVideoParameters] = useState({});
   const [modelDiscovery, setModelDiscovery] = useState({ loading: false, error: "" });
@@ -263,6 +266,7 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
         providerConfig,
         skipProcessing: !processBackground,
         manualReview: manualReview || providerId === "kling",
+        autoRepairMotion: motionReviewEnabled && autoRepairMotion,
       });
     } catch (error) {
       startingRef.current = false;
@@ -296,6 +300,8 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
     referencePreview.busy,
     processBackground,
     manualReview,
+    motionReviewEnabled,
+    autoRepairMotion,
     onExit,
   ]);
 
@@ -304,6 +310,17 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
   const discardDraft = () => {
     if (!hasDraft || window.confirm("放弃这份形象草稿？已选择的参考图和填写的内容将从草稿移除。")) onExit?.();
   };
+  const motionRepairControl = motionReviewEnabled && (
+    <section className="field" aria-label="动画检查与补救">
+      <p className="muted small">先检查角色参考图，再为 11 个动作分别生成首帧。角色或画质有问题时，每个动作最多自动重画 1 次首帧。起势相似或首帧仍不合格时，会改用已通过检查的角色参考图生成动画。每段动画都会抽帧检查，图片、重画、视频和检查按服务商计费。</p>
+      <label className="row" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <input type="checkbox" checked={autoRepairMotion} disabled={starting || taskRunning}
+          aria-describedby={motionRepairHintId} onChange={event => setAutoRepairMotion(event.target.checked)} />
+        <strong>自动补救未通过的动画</strong>
+      </label>
+      <p id={motionRepairHintId} className="muted small">开启后，每个未通过检查的动作最多额外生成 1 段视频并重新检查，费用由服务商收取。关闭后仍会检查动画，由你决定是否重做。</p>
+    </section>
+  );
   return (
     <div className="page page-appearance-wizard" onChangeCapture={() => onDraftChange?.(true)}>
       <div className="page-toolbar" style={{ marginBottom: 4 }}>
@@ -359,7 +376,8 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
               onCancel={()=>previewController.current.invalidate()}
               disabled={!file || !processBackground || taskRunning || starting}
               processingEnabled={processBackground}/>
-            {isVolcengine && <p className="muted small">默认自动清理主体并检查参考图，再为 11 个动作分别生成不同的起始姿势图片，检查后生成对应动画，不需要中途确认。首帧重复或未通过检查时，每个动作最多自动重画一次，再次失败会保留结果供你处理。图片、重画、检查和视频按服务商计费，已完成的视频会复用。请保持客户端运行，完成后可一键应用到设备。</p>}
+            {motionRepairControl}
+            {isVolcengine && !motionReviewEnabled && <p className="muted small">将按当前设置检查参考图和试片。生成图片、视频和模型检查按服务商计费。</p>}
             <p className="muted small">支持人物、动物、玩偶和机器人。留空使用默认风格；开启主体清理后可预览，生成时会复用预览结果。</p>
             <p className="muted small">{manualReview || providerId === "kling" ? "当前：逐步确认模式" : "当前：全自动模式"} · {processBackground ? "完整主体清理已开启" : "使用原图，未清理背景"}</p>
             {generationReadyIssue && <p role="alert">{generationReadyIssue}</p>}
@@ -405,6 +423,7 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
             onFastGeneration={setFastGeneration}
             onBack={() => setStep(0)}
             onStart={handleStartGenerate}
+            motionRepairControl={motionRepairControl}
             startLabel="生成整套 · 11 段"
           />
         </>)}
@@ -582,6 +601,7 @@ export function AvatarWizardStep2({
   onBack,
   onStart,
   progress,
+  motionRepairControl = null,
   title = "第 2 步 · 生成配置",
   backLabel = "上一步",
   startLabel = "开始生成",
@@ -739,6 +759,7 @@ export function AvatarWizardStep2({
         </p>
       )}
       {isVolcengine && <VideoGenerationSettings value={videoParameters} onChange={onVideoParameters} fastGeneration={fastGeneration} model={model} />}
+      {motionRepairControl}
 
       {submitError && (
         <div className="message-banner message-banner--error" style={{ marginTop: 8, whiteSpace: "pre-wrap" }}>

@@ -2,7 +2,7 @@ import {SUBJECT_MOTION_POLICY_ZH} from './motion-semantics.js';
 import {editImageBackgroundWithArk} from './providers/volcano-image.js';
 import {processImageForPipeline} from './image-processing.js';
 import {bytesToDataUrl,uint8ToBase64} from './image.js';
-import {checkpointedReview, QUALITY_REVIEW_VERSION} from './quality.js';
+import {checkpointedReview, ACTION_REVIEW_VERSION} from './quality.js';
 
 export const ACTION_START_POSES=Object.freeze({
  "welcome": "清晰友善的迎接起势，可轻微倾斜、舒展、摆动或起伏，让人读出欢迎和关注",
@@ -33,20 +33,33 @@ function correctionPrompt(issues) {
 // Persist the single redraw allowance before generation so restart cannot renew it.
 export async function ensureActionStartFrame(options) {
   const { owner, commit, signal } = options;
+  if (options.approvedMotionReference && owner.useReferenceMotion) return options.reference;
   try {
     return await generateAndCheckFrame(options);
   } catch (error) {
-    if (error.code !== "START_FRAME_REJECTED" || !options.allowCorrection ||
-        owner.frameRedrawUsed || signal?.aborted || owner.intent || owner.taskId || owner.videoBytes) throw error;
+    if (error.code !== "START_FRAME_REJECTED" || signal?.aborted || owner.intent ||
+        owner.taskId || owner.videoBytes || owner.startFrameQuality?.pass !== false) throw error;
+    // Static pose ambiguity is better resolved in motion. For a damaged or
+    // inconsistent candidate, first try the existing bounded redraw when allowed.
+    if (options.approvedMotionReference && (owner.startFrameQuality.motionOnly === true ||
+        owner.duplicateStartFrame || !options.allowCorrection || owner.frameRedrawUsed)) {
+      owner.useReferenceMotion = true;
+      owner.reviewMotion = true;
+      await commit({});
+      options.onReferenceMotion?.();
+      return options.reference;
+    }
+    if (!options.allowCorrection || owner.frameRedrawUsed) throw error;
     const feedback = owner.startFrameQuality.issues;
     for (const key of Object.keys(owner)) {
       if (key.startsWith("startFrame")) delete owner[key];
     }
+    delete owner.duplicateStartFrame;
     owner.frameRedrawUsed = true;
     owner.correctionIssues = feedback;
     await commit({});
     options.onCorrection?.();
-    return generateAndCheckFrame(options);
+    return ensureActionStartFrame(options);
   }
 }
 
@@ -64,8 +77,13 @@ async function generateAndCheckFrame({owner,actions,family,reference,cloudBackgr
    if(!owner.startFrameResult){
     // Keep the old intent durable until the provider returns a receipt.
     signal?.throwIfAborted();
+    const previousIntent=owner.startFrameIntent;
     owner.startFrameIntent=true;
     await commit({});
+    if(signal?.aborted&&!previousIntent){
+      delete owner.startFrameIntent;
+      await commit({});
+    }
     signal?.throwIfAborted();
    }
    const result=await generate({...cloudBackground,imageDataUrl:identityUrl,prompt:buildActionStartPrompt(family)+correctionPrompt(owner.correctionIssues)+' 保留参考图中已有物件及其原有连接或携带关系；有手持关系时继续持握，无手臂时沿用原有支撑或连接结构，不新增手脚。物件可以随主体整体运动，禁止把原有物件隐藏或丢弃。',signal,resumeResult:owner.startFrameResult,onResult:async result=>{owner.startFrameResult=result;await commit({});}});
@@ -77,13 +95,14 @@ async function generateAndCheckFrame({owner,actions,family,reference,cloudBackgr
   const same=(a,b)=>a?.byteLength===b?.byteLength&&a.every((v,i)=>v===b[i]);
   if(same(bytes,reference.bytes)||Object.values(actions).some(a=>a!==owner&&same(bytes,a.startFrame?.bytes))){
     owner.startFrameQuality = {pass:false, issues:["动作首帧与参考图或已有首帧完全重复，请改变起势。"]};
-    owner.startFrameQualityVersion = QUALITY_REVIEW_VERSION;
+    owner.startFrameQualityVersion = ACTION_REVIEW_VERSION;
+    owner.duplicateStartFrame = true;
     await commit({});
     throw rejection("动作首帧与已有图片完全重复，未提交此动作视频。");
   }
   owner.startFrame={bytes,mime:'image/png',base64:uint8ToBase64(bytes),dataUrl:bytesToDataUrl(bytes,'image/png'),filename:family+'.png'};await commit({});
  }
- const verdict=await checkpointedReview({owner,key:'startFrameQuality',commit,retryReview,thinking,images:[identityUrl,owner.startFrame.dataUrl],kind:'action_reference',signal,styleDescription:buildActionStartPrompt(family)});
+ const verdict=await checkpointedReview({owner,key:'startFrameQuality',commit,retryReview,thinking,images:[identityUrl,owner.startFrame.dataUrl],kind:'action_reference',signal,styleDescription:family+"，"+ACTION_START_POSES[family]});
  if(!verdict.pass)throw rejection('动作首帧检查未通过：'+verdict.issues.join('；')+'。图片和已有动画已保留，未重复生成。');
  owner.startFrameApproved=true;await commit({});return owner.startFrame;
 }

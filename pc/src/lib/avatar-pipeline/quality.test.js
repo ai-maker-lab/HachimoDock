@@ -157,7 +157,7 @@ async function videoFixture(options, run) {
    if(options.deliverOldFrame && this===video && this.callbacks.has(id))lateFrame=this.callbacks.get(id);
    stats.cancelled++;this.callbacks.delete(id);
   }
-  present(mediaTime=this._time){trace.push('present');this.presentedTime=mediaTime;const callbacks=[...this.callbacks.values()];this.callbacks.clear();for(const cb of callbacks)cb(0,{mediaTime});}
+  present(mediaTime=this._time){trace.push('present');this.presentedTime=mediaTime;const callbacks=[...this.callbacks.values()];this.callbacks.clear();for(const cb of callbacks)cb(0,{mediaTime:options.staleTime ? 0 : mediaTime});}
   transition(event,missing=false){queueMicrotask(()=>{
    if(options.deliverOldFrame && this!==video && event==='seeked'){
     assert.ok(lateFrame);
@@ -194,7 +194,16 @@ async function videoFixture(options, run) {
  const video=new Video();if(options.noRvfc){video.requestVideoFrameCallback=undefined;video.cancelVideoFrameCallback=undefined;}
  const videos=[],blobs=[];
  const canvas={width:0,height:0,getContext:()=>({drawImage(){stats.draws++;assert.equal(videos.at(-1).callbacks.size,0);assert.equal(stats.attached,1);},
-   getImageData(){if(options.canvasError)throw Error('fixture private URL must not escape');return {data:new Uint8ClampedArray(options.black?[0,0,0,255]:[21,0,0,255])};}}),toDataURL:()=> 'data:image/jpeg;base64,AQID'};
+   getImageData(){
+     if(options.canvasError)throw Error('fixture private URL must not escape');
+     if(options.paint){
+       const data=new Uint8ClampedArray(canvas.width * canvas.height * 4).fill(255);
+       const current = videos.at(-1);
+       options.paint(data, Math.round(1000 * current.currentTime / current.duration) / 1000);
+       return {data};
+     }
+     return {data:new Uint8ClampedArray(options.black?[0,0,0,255]:[21,0,0,255])};
+   }}),toDataURL:()=> options.labelFrames ? 'sample-'+stats.draws : 'data:image/jpeg;base64,AQID'};
  globalThis.document={body:{appendChild(node){assert.equal(node,videos.at(-1));assert.equal(stats.attached++,0);}},createElement(kind){
   if(kind!=='video')return canvas;
   const node=videos.length?new Video():video;videos.push(node);return node;
@@ -207,6 +216,84 @@ async function videoFixture(options, run) {
   for(const id of timers)old.clearTimeout(id);
  }
 }
+const motionInspection = () => inspectVideo(new Uint8Array([1]), undefined, {assessMotion:true});
+
+test('motion sampling requires explicit opt-in and five equal complete presentations to flag stillness', async () => {
+  for (const options of [undefined, {assessMotion:false}, {assessMotion:'true'}]) {
+    await videoFixture({paint(){}}, async ({stats}) => {
+      const checked = await inspectVideo(new Uint8Array([1]), undefined, options);
+      assert.equal('motion' in checked, false);
+      assert.equal(stats.draws, 3);
+    });
+  }
+  const positions = [];
+  await videoFixture({paint:(_, at) => positions.push(at), labelFrames:true}, async ({stats, timers}) => {
+    const checked = await motionInspection();
+    assert.deepEqual(positions, [0.02, 0.25, 0.5, 0.75, 0.98]);
+    assert.deepEqual(checked.frames, ['sample-1','sample-3','sample-5']);
+    assert.deepEqual(checked.motion, {static:true});
+    assert.equal(stats.removed, 1);
+    assert.equal(stats.revoked, 1);
+    assert.equal(timers.size, 0);
+  });
+});
+
+test('the strongest interior pose can occur before or after the midpoint', async () => {
+  for (const [peak, selected] of [[0.25, 'sample-2'], [0.75, 'sample-4']]) {
+    await videoFixture({labelFrames:true, paint(data, at) {
+      data[0] = at === peak ? 32 : at === 0.5 ? 240 : 255;
+    }}, async () => {
+      const checked = await motionInspection();
+      assert.equal(checked.motion.static, false);
+      assert.deepEqual(checked.frames, ['sample-1',selected,'sample-5']);
+    });
+  }
+});
+
+test('a distinct process pose takes precedence over an early held ending pose', async () => {
+  await videoFixture({labelFrames:true, paint(data, at) {
+    data[0] = at === 0.25 ? 150 : at >= 0.5 ? 32 : 255;
+  }}, async () => {
+    assert.deepEqual((await motionInspection()).frames, ['sample-1','sample-2','sample-5']);
+  });
+});
+
+test('a single channel changing by one at any sample rules out a freeze even with identical JPEGs', async () => {
+  for (const position of [0.02, 0.25, 0.5, 0.75, 0.98]) {
+    await videoFixture({paint(data, at) { if (at === position) data[data.length - 2]--; }}, async () => {
+      const checked = await motionInspection();
+      assert.equal(new Set(checked.frames).size, 1);
+      assert.equal(checked.motion.static, false);
+    });
+  }
+});
+
+test('short pixel buffers and unproven presentation times cannot establish a freeze', async () => {
+  for (const fixture of [{}, {paint(){}, noRvfc:true}, {paint(){}, staleTime:true}]) {
+    await videoFixture(fixture, async () => {
+      const checked = await motionInspection();
+      assert.equal(checked.frames.length, 3);
+      assert.equal(checked.motion.static, false);
+    });
+  }
+});
+
+test('a black off-centre sample, decode error or timeout remains a local inspection failure', async () => {
+  for (const [fixture, code] of [
+    [{paint(data, at) { if (at === 0.75) data.fill(0); }}, 'VIDEO_INSPECTION_BLACK_FRAME'],
+    [{loadError:true}, 'VIDEO_INSPECTION_DECODE_ERROR'],
+    [{missingFrame:true}, 'VIDEO_INSPECTION_FRAME_TIMEOUT'],
+  ]) {
+    await videoFixture(fixture, async ({stats, timers, blobs}) => {
+      await assert.rejects(motionInspection(), fixture.paint ? {code, confirmedBlackFrame:true} : {code});
+      if (fixture.paint) assert.equal(stats.draws, 8);
+      assert.equal(new Set(blobs).size, 1);
+      assert.equal(stats.attached, 0);
+      assert.equal(timers.size, 0);
+    });
+  }
+});
+
 for(const frameFirst of [false,true])test(`video waits for both seeked and presented frame (frameFirst=${frameFirst})`,async()=>{
  await videoFixture({frameFirst},async({video,stats,trace,timers})=>{
   const result=await inspectVideo(new Uint8Array([1,2,3]));assert.equal(result.frames.length,3);

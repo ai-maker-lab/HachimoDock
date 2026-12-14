@@ -20,23 +20,25 @@ const committed = { ...old, selectedAgentId:"claude-code" };
 const pending = { ...old, pendingFollow:{ agent:"claude-code" } };
 const noop = () => {};
 
-function fixture(link, native) {
+function fixture(link, native, overrides={}) {
   const calls = [];
+  const warnings = [];
+  const sourceRoute = { current:{ dismissedBySource:{}, usb:link === usb ? usb : {connected:false},
+    wifi:link === wifi ? wifi : null, realtimeActive:false } };
   const currentSources = { current:{ activeAgentId:old.selectedAgentId, enabledAgents:new Set(old.enabledAgents) } };
   const change = runInNewContext('"use strict";\n' + callbacks + '\nchangeSources', {
     ...queue, currentSources, confirmAppearance:noop, readActiveAppearanceId:()=>true,
     profileWrites:{ current:Promise.resolve() }, useCallback:fn=>fn,
-    sourceRoute:{ current:{ dismissedBySource:{}, usb:link === usb ? usb : {connected:false},
-      wifi:link === wifi ? wifi : null, realtimeActive:false } },
+    sourceRoute, pushToast:row=>warnings.push(row),
     setPendingFollow:noop, setActiveAgentId:noop, setEnabledAgents:noop, saveEnabledAgents:noop,
     fetchAgentBusStatus:async()=>({ok:true}), fetchAgentSessions:async()=>null,
-    invoke:async (name, params)=>{
+    ...overrides, invoke:async (name, params)=>{
       calls.push({name, params});
       if (name === "get_or_create_desktop_device_id") return "desktop-A";
       return native?.(name, params, calls) ?? old;
     },
   });
-  return { calls, currentSources, change };
+  return { calls, currentSources, change, sourceRoute, warnings };
 }
 
 test("connected USB and Wi-Fi switches commit queue and device together without a second save", async () => {
@@ -97,4 +99,55 @@ test("offline selection writes only local preferences", async () => {
   const f = fixture(null);
   await f.change("select", "claude-code");
   assert.deepEqual(f.calls.map(x=>x.name), ["save_agent_selection"]);
+});
+
+test("a post-commit Bridge failure warns without replaying or rejecting the confirmed selection", async () => {
+  const checks=[];
+  const f=fixture(wifi,null,{
+    fetchAgentBusStatus:async()=>{throw Error("stale");},
+    ensureBridgeRuntime:async options=>{checks.push({...options});throw Error("unavailable");},
+  });
+  await f.change("select","claude-code");
+  await f.change("select","claude-code");
+  assert.deepEqual(f.calls.map(x=>x.name),["lan_follow_agent"]);
+  assert.deepEqual(checks,[{forceRestart:false,fresh:true}]);
+  assert.equal(f.currentSources.current.activeAgentId,"claude-code");
+  assert.match(f.warnings[0].title,/跟随已保存/);
+  assert.equal(f.warnings[0].message,"unavailable");
+});
+
+test("WorkBuddy recovery must succeed before the hardware switch, and each membership change reloads monitors", async () => {
+  const checks=[];
+  let unavailable=true;
+  const f=fixture(wifi,null,{
+    fetchAgentSessions:async()=>{ if(unavailable)throw Error("offline");return []; },
+    ensureBridgeRuntime:async options=>{
+      checks.push({...options});
+      if(unavailable)throw Error("Bridge busy");
+      return {running:true};
+    },
+  });
+  await assert.rejects(f.change("enable","workbuddy"),/Bridge busy/);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.currentSources.current.activeAgentId,"codex");
+  unavailable=false;
+  await f.change("enable","workbuddy");
+  await f.change("remove","workbuddy");
+  assert.deepEqual(checks,[{fresh:true},{forceRestart:true,fresh:true},{forceRestart:true,fresh:true}]);
+  assert.deepEqual(f.calls.map(x=>x.name),["lan_follow_agent","lan_follow_agent"]);
+});
+
+test("a delayed switch never writes to a new connection or after a realtime call started", async () => {
+  for(const change of ["queued","disconnected","realtime"]){
+    const f=fixture(usb,null,{fetchAgentSessions:async()=>{
+      if(change==="realtime")f.sourceRoute.current.realtimeActive=true;
+      else f.sourceRoute.current.usb={connected:false};
+      return [];
+    }});
+    const pendingChange=f.change("select","claude-code");
+    if(change==="queued")f.sourceRoute.current.usb={...usb,connectionId:"99"};
+    await assert.rejects(pendingChange,/设备连接已变化|实时对话/);
+    assert.equal(f.calls.length,0);
+    assert.equal(f.currentSources.current.activeAgentId,"codex");
+  }
 });

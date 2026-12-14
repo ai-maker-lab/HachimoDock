@@ -1,0 +1,273 @@
+//! Select a route before sending a request, including a non-replayable POST.
+//! Only the fixed community origin may recover from a stopped local proxy.
+use super::super::ORIGIN;
+use hyper_util::client::proxy::matcher::Matcher;
+use reqwest::blocking::Client;
+use std::{
+    hash::{BuildHasher, RandomState},
+    io,
+    net::{SocketAddr, TcpStream},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    System,
+    Managed(u64),
+    Local(SocketAddr),
+    Stopped(SocketAddr),
+}
+
+struct Pool {
+    route: Route,
+    created: Instant,
+    client: Client,
+}
+
+static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+fn configured(matcher: &Matcher, explicit: bool) -> Route {
+    let Some(proxy) = matcher.intercept(&ORIGIN.parse().expect("fixed community URI")) else {
+        return Route::System;
+    };
+    // Numeric loopback only. Never resolve or probe a hostname or a LAN address.
+    if !explicit
+        && proxy.uri().scheme_str() == Some("http")
+        && proxy.basic_auth().is_none()
+        && proxy.raw_auth().is_none()
+    {
+        if let Some(addr) = proxy
+            .uri()
+            .authority()
+            .and_then(|a| a.as_str().parse::<SocketAddr>().ok())
+        {
+            if addr.ip().is_loopback() && addr.port() != 0 {
+                return Route::Local(addr);
+            }
+        }
+    }
+    // Partition pools on proxy changes without logging addresses or credentials.
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    Route::Managed(KEY.hash_one((proxy.uri(), proxy.basic_auth(), proxy.raw_auth())))
+}
+
+fn system_route() -> Route {
+    let explicit = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    configured(&Matcher::from_system(), explicit)
+}
+
+fn check_listener(addr: SocketAddr) -> io::Result<()> {
+    // No CONNECT, application data or credentials. Timeouts and policy errors
+    // are inconclusive and must leave the normal proxy in effect.
+    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).map(drop)
+}
+
+fn select(
+    lookup: impl Fn() -> Route,
+    cached_live: Option<SocketAddr>,
+    probe: impl FnOnce(SocketAddr) -> io::Result<()>,
+) -> Route {
+    let route = lookup();
+    let Route::Local(addr) = route else {
+        return route;
+    };
+    if cached_live == Some(addr) {
+        return Route::Local(addr);
+    }
+    if probe(addr).is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused) {
+        // Re-read the OS configuration in case it changed during the check.
+        let confirmed = lookup();
+        return if confirmed == route {
+            Route::Stopped(addr)
+        } else {
+            confirmed
+        };
+    }
+    Route::Local(addr)
+}
+
+fn build(route: Route) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(100))
+        .retry(reqwest::retry::never())
+        .pool_idle_timeout(Duration::from_secs(45))
+        .pool_max_idle_per_host(4)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("HachimoDock/", env!("CARGO_PKG_VERSION")));
+    builder = match route {
+        Route::System | Route::Managed(_) => builder,
+        // Bind to the exact authority selected for this pool.
+        Route::Local(addr) => builder.proxy(
+            reqwest::Proxy::https(format!("http://{addr}")).map_err(|_| "系统代理配置无效")?,
+        ),
+        Route::Stopped(_) => builder.no_proxy(),
+    };
+    builder.build().map_err(|_| "无法初始化社区连接".into())
+}
+
+pub(super) fn client(refresh: bool, write: bool) -> Result<Client, String> {
+    let mut pool = POOL.lock().map_err(|_| "社区连接暂不可用")?;
+    pooled_client(&mut pool, refresh, write, system_route)
+}
+
+fn pooled_client(
+    pool: &mut Option<Pool>,
+    refresh: bool,
+    write: bool,
+    lookup: impl Fn() -> Route,
+) -> Result<Client, String> {
+    let fresh = pool
+        .as_ref()
+        .filter(|p| !refresh && p.created.elapsed() < Duration::from_secs(60));
+    // A live listener can be reused for reads. If it exits, the bounded GET
+    // retry checks again. Writes decide up front and are never sent twice.
+    let live = fresh.and_then(|p| match p.route {
+        Route::Local(addr) if !write => Some(addr),
+        _ => None,
+    });
+    // Share the connection pool, never cache permission to go direct.
+    let route = select(lookup, live, check_listener);
+    if let Some(p) = fresh.filter(|p| p.route == route) {
+        return Ok(p.client.clone());
+    }
+    let client = build(route)?;
+    *pool = Some(Pool {
+        route,
+        created: Instant::now(),
+        client: client.clone(),
+    });
+    Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, net::TcpListener};
+
+    #[test]
+    fn detect_only_anonymous_os_http_loopback_for_the_actual_origin() {
+        let origin = reqwest::Url::parse(ORIGIN).unwrap();
+        for value in [
+            "127.0.0.1:1234",
+            "http://127.0.0.1:1234",
+            "http://[::1]:1234",
+        ] {
+            let matcher = Matcher::builder().https(value).build();
+            assert!(
+                matches!(configured(&matcher, false), Route::Local(addr) if addr.ip().is_loopback() && addr.port()==1234)
+            );
+            assert!(matches!(configured(&matcher, true), Route::Managed(_)));
+        }
+        let http_only = Matcher::builder().http("127.0.0.1:1234").build();
+        assert_eq!(configured(&http_only, false), Route::System);
+        let excluded = Matcher::builder()
+            .https("127.0.0.1:1234")
+            .no(origin.host_str().unwrap())
+            .build();
+        assert_eq!(configured(&excluded, false), Route::System);
+        for value in [
+            "localhost:1234",
+            "proxy.example:1234",
+            "192.0.2.1:1234",
+            "https://127.0.0.1:1234",
+            "http://u:p@127.0.0.1:1234",
+            "socks5://127.0.0.1:1234",
+            "127.0.0.1:0",
+        ] {
+            assert!(matches!(
+                configured(&Matcher::builder().https(value).build(), false),
+                Route::Managed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn pool_identity_changes_when_entering_or_switching_managed_networks() {
+        let key = |proxy| configured(&Matcher::builder().https(proxy).build(), false);
+        let first = key("proxy.example:8090");
+        assert_eq!(key(""), Route::System);
+        assert_ne!(first, Route::System);
+        assert_eq!(first, key("proxy.example:8090"));
+        assert_ne!(first, key("proxy.example:8091"));
+        assert_ne!(
+            key("http://user:a@proxy.example:8090"),
+            key("http://user:b@proxy.example:8090")
+        );
+    }
+
+    #[test]
+    fn only_refusal_of_unchanged_local_listener_allows_direct() {
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let lookup = || Route::Local(addr);
+        let refused = |_| Err(io::ErrorKind::ConnectionRefused.into());
+        assert_eq!(
+            select(|| Route::System, None, |_| panic!("no local proxy")),
+            Route::System
+        );
+        assert_eq!(select(lookup, None, refused), Route::Stopped(addr));
+        assert_eq!(select(lookup, None, |_| Ok(())), Route::Local(addr));
+        for error in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                select(lookup, None, |_| Err(error.into())),
+                Route::Local(addr)
+            );
+        }
+        let previous = Cell::new(Route::Local(addr));
+        assert_eq!(
+            select(|| previous.replace(Route::Managed(1)), None, refused),
+            Route::Managed(1)
+        );
+    }
+
+    #[test]
+    fn local_proxy_stop_restart_and_writes_recheck_the_listener() {
+        let mut pool = None;
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = first.local_addr().unwrap();
+        let lookup = || Route::Local(addr);
+        drop(first);
+        pooled_client(&mut pool, false, false, lookup).unwrap();
+        assert_eq!(pool.as_ref().unwrap().route, Route::Stopped(addr));
+        let restored = TcpListener::bind(addr).unwrap();
+        pooled_client(&mut pool, false, false, lookup).unwrap();
+        assert_eq!(pool.as_ref().unwrap().route, Route::Local(addr));
+        drop(restored);
+        pooled_client(&mut pool, false, true, lookup).unwrap();
+        assert_eq!(pool.as_ref().unwrap().route, Route::Stopped(addr));
+        pooled_client(&mut pool, false, false, || Route::System).unwrap();
+        assert_eq!(pool.as_ref().unwrap().route, Route::System);
+    }
+
+    #[test]
+    #[ignore = "read-only public HTTPS check with a simulated stopped system proxy"]
+    fn public_gallery_with_closed_local_proxy() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let matcher = Matcher::builder().https(addr.to_string()).build();
+        let mut pool = None;
+        let home = tempfile::tempdir().unwrap();
+        let response = super::super::send_with(
+            home.path(),
+            &format!("{}/api/v1/appearances?offset=0", ORIGIN),
+            None,
+            Default::default(),
+            |refresh| pooled_client(&mut pool, refresh, false, || configured(&matcher, false)),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(pool.unwrap().route, Route::Stopped(addr));
+        assert_eq!(response.status(), 200);
+        let data: serde_json::Value = response.json().unwrap();
+        assert!(data["items"].is_array());
+    }
+}

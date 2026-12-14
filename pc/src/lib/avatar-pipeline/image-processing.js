@@ -97,7 +97,7 @@ export async function processImageForPipeline(imageBlob, options = {}) {
     signal,
     allowOriginalFallback = false,
     styleDescription = '',
-    imageResult, onImageResult,
+    imageResult, beforeImageRequest, onImageResult,
   } = options;
 
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
@@ -112,9 +112,11 @@ export async function processImageForPipeline(imageBlob, options = {}) {
     try {
       const inputBytes = imageResult ? null : new Uint8Array(await imageBlob.arrayBuffer());
       const inputMime = imageBlob.type || "image/png";
+      const imageDataUrl = inputBytes ? bytesToDataUrl(inputBytes, inputMime) : undefined;
+      if (!imageResult && beforeImageRequest) await beforeImageRequest();
       const edited = await editImageBackgroundWithArk({
         ...cloudBackground,
-        imageDataUrl: inputBytes ? bytesToDataUrl(inputBytes, inputMime) : undefined,
+        imageDataUrl,
         signal,
         styleDescription,
         resumeResult: imageResult, onResult: onImageResult,

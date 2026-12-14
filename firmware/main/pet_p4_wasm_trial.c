@@ -600,8 +600,19 @@ static void *worker(void *arg) {
   for (;;) {
     pool = heap_caps_malloc(2 * HACHI_POOL_BYTES, flags);
     binary = heap_caps_malloc(HACHI_MAX_MODULE, flags);
-    drawing = heap_caps_malloc(FRAME_PIXELS * sizeof(*drawing), flags);
-    shown = heap_caps_malloc(FRAME_PIXELS * sizeof(*shown), flags);
+    /* Both buffers rotate into display ownership. Reserve no extra frame
+     * and keep the previous allocator as a fallback under fragmentation. */
+#if PET_P4_APP_PPA_COPY
+    drawing = heap_caps_aligned_alloc(64, FRAME_PIXELS * sizeof(*drawing), flags);
+    shown = heap_caps_aligned_alloc(64, FRAME_PIXELS * sizeof(*shown), flags);
+    if (!drawing || !shown) {
+      free(drawing);
+      free(shown);
+      drawing = shown = NULL;
+    }
+#endif
+    if (!drawing) drawing = heap_caps_malloc(FRAME_PIXELS * sizeof(*drawing), flags);
+    if (!shown) shown = heap_caps_malloc(FRAME_PIXELS * sizeof(*shown), flags);
     if (pool && binary && drawing && shown && hachi_runtime_init(pool,2*HACHI_POOL_BYTES)) break;
     atomic_store(&worker_failed,true);
     free(pool); free(binary); free(drawing); free(shown);
@@ -1024,7 +1035,8 @@ bool pet_p4_wasm_trial_action(const char *action, bool *accepted) {
 }
 
 pet_wasm_draw_state_t pet_p4_wasm_trial_draw(
-    const char *id, unsigned revision, uint16_t *frame, void (*draw_text)(const hachi_text_t *)) {
+    const char *id, unsigned revision, uint16_t *frame, void (*draw_text)(const hachi_text_t *),
+    void (*copy_frame)(void *, const void *, size_t)) {
   if (!frame || !revision || !strcmp(id, "city-radio")) return PET_WASM_DRAW_NONE;
   if (atomic_load(&worker_failed)) return PET_WASM_DRAW_FAILED;
   unsigned session = atomic_load(&requested);
@@ -1034,7 +1046,10 @@ pet_wasm_draw_state_t pet_p4_wasm_trial_draw(
   bool failed = atomic_load(&failed_session) == session;
   render_text.count = 0;
   if (ready) {
-    memcpy(frame, shown, FRAME_PIXELS * sizeof(*shown));
+    /* Never submit an asynchronous job here. The worker can reuse shown
+     * for its next frame immediately after the semaphore is released. */
+    if (copy_frame) copy_frame(frame, shown, FRAME_PIXELS * sizeof(*shown));
+    else memcpy(frame, shown, FRAME_PIXELS * sizeof(*shown));
     render_text.count = shown_text.count;
     memcpy(render_text.items, shown_text.items, render_text.count * sizeof(render_text.items[0]));
   }

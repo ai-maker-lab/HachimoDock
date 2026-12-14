@@ -1,0 +1,32 @@
+{
+  "runtime": {
+    "schema_version": 1, "engine": "p4-bounded-runtime-v4", "host": true,
+    "host_context": "p4-host-context-v1", "input": {"engine": "p4-input-v1"},
+    "states": ["ready"], "initial_state": "ready", "tick": [], "transitions": [],
+    "dashboard": {"title": "Progress", "visualStyle":"clean", "visualPalette":"mint", "visualLayout":"tool", "visualSprite":"target"},
+    "vars": {"score": {"type": "int", "init": 0}, "phase":{"type":"string","init":"waiting"}},
+    "surface": {
+      "engine": "p4-app-surface-v1", "graphics": "p4-app-graphics-v1",
+      "bindings": "p4-variable-bindings-v1", "background": 0,
+      "elements": [
+        {"type":"text","x":20,"y":20,"w":300,"h":48,"color":65535,"var_bind":"phase"},
+        {"type":"meter","x":20,"y":90,"w":300,"h":20,"color":65535,"var_bind":"score"}
+      ]
+    }
+  },
+  "source": {
+    "schemaVersion": 1, "engine": "pc-app-composition-v2", "service": "composition", "actions": {},
+    "content": [{
+      "sources": {"progress":{"kind":"counter","initial":37,"min":0,"max":100,"step":1},"label":{"kind":"constant","value":"Progress"}},
+      "bindings": {"score":{"source":"progress","pointer":"/value","fallback":0},"phase":{"source":"label","pointer":"","fallback":"waiting"}},
+      "exports": {"score":{"unit":"percent","ttl_sec":60}}
+    }]
+  },
+  "target": {
+    "schemaVersion": 1, "engine": "pc-app-composition-v2", "service": "composition", "actions": {},
+    "content": [{
+      "sources":{"link":{"kind":"shared-field","component":"lab-counter","field":"score","unit":"percent"}},
+      "bindings":{"score":{"source":"link","pointer":"/value","fallback":0},"phase":{"source":"link","pointer":"/state","fallback":"waiting"}}
+    }]
+  }
+}

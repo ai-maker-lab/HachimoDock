@@ -6,6 +6,7 @@ import {
   DEFAULT_THINKING_MODEL,
   buildThinkingModelRequest,
   callThinkingModel,
+  parseThinkingModelResponse,
 } from "./thinking-model.js";
 
 test("analysis access failures retain the actual requested model ID", async () => {
@@ -35,6 +36,61 @@ test('prompt JSON is constrained, persisted before parse and replayed locally wi
     await assert.rejects(callThinkingModel({...args,cachedResponse:saved}));assert.equal(calls,1);
     const valid=await callThinkingModel({...args,cachedResponse:{output_text:'{"persona":{},"prompts":[]}'}});assert.deepEqual(valid.prompts,[]);assert.equal(calls,1);
   }finally{globalThis.fetch=old;}
+});
+
+test("explicit partial recovery uses the same local result before and after a restart without another POST", async () => {
+  const persona = {identity_summary: "A brown dog with a blue collar"};
+  const prompts = [{family: "done", prompt: "Lift in delight"}, {family: "done", prompt: "Another take"}];
+  const text = JSON.stringify({persona, prompts});
+  const args = {thinking:{apiKey:"fixture"}, image:{}, families:["welcome", "done"], repairPartialPrompts:true};
+  const old = globalThis.fetch;
+  let requests = 0, receipt;
+  globalThis.fetch = async () => {
+    requests++;
+    return Response.json({status:"completed", output:[{type:"message", content:[{type:"output_text", text}]}]});
+  };
+  try {
+    const fresh = await callThinkingModel({...args, onResponse: async raw => {receipt = raw;}});
+    assert.equal(receipt.output_text, text);
+    const cached = await callThinkingModel({...args, cachedResponse:receipt});
+    assert.deepEqual(cached.prompts, fresh.prompts);
+    assert.deepEqual(parseThinkingModelResponse(receipt, args).prompts, fresh.prompts);
+    assert.deepEqual(cached.persona, persona);
+    assert.deepEqual(cached.prompts.map(item => item.family), args.families);
+    assert.deepEqual(cached.prompts[1], prompts[0]);
+    const strict = await callThinkingModel({...args, repairPartialPrompts:false, cachedResponse:receipt});
+    assert.deepEqual(strict.prompts, prompts);
+    assert.equal(requests, 1);
+  } finally { globalThis.fetch = old; }
+});
+
+test("refusals survive a checkpoint and block even a usable-looking partial response", async () => {
+  const opts = {thinking:{apiKey:"fixture"}, image:{}, families:["welcome", "done"], repairPartialPrompts:true};
+  const partial = {persona:{identity_summary:"A teal robot"},prompts:[{family:"done",prompt:"Lift up"}]};
+  const output_text = JSON.stringify(partial);
+  const blocked = error => error.code === "PROMPT_RESPONSE_BLOCKED";
+  for (const raw of [
+    {status:"incomplete"}, {status:"failed"}, {status:"in_progress"}, {truncated:true}, {error:{code:"blocked"}},
+    {output:[{content:[{type:"refusal"}]}]}, {choices:[{finish_reason:"content_filter"}]},
+    {output_text:JSON.stringify({...partial, refusal:"declined"})},
+    {output_text:JSON.stringify({...partial, prompts:[...partial.prompts,{family:"welcome", refusal:"declined"}]})},
+  ]) assert.throws(() => parseThinkingModelResponse({output_text, ...raw}, opts), blocked);
+  for (const text of ["", "{broken", "[]", "{}", JSON.stringify({...partial, prompts:[]}), output_text+" more"]) {
+    assert.throws(() => parseThinkingModelResponse({output_text:text}, opts), {code:"PROMPT_OUTPUT_INVALID"});
+  }
+  const old = globalThis.fetch;
+  let requests = 0, receipt;
+  globalThis.fetch = async () => {
+    requests++;
+    return Response.json({status:"completed",output_text,output:[{type:"message",content:[{type:"refusal",refusal:"declined"}]}]});
+  };
+  try {
+    await assert.rejects(callThinkingModel({...opts,onResponse:async value => {receipt=value;}}), blocked);
+    assert.equal(receipt.blocked, true);
+    assert.equal(receipt.output_text, "");
+    await assert.rejects(callThinkingModel({...opts,cachedResponse:receipt}), blocked);
+    assert.equal(requests, 1);
+  } finally { globalThis.fetch = old; }
 });
 
 test("default Doubao 2.0 thinking request uses Ark Responses API with image input", () => {

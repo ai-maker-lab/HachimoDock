@@ -3,6 +3,8 @@
 
 An idle sample is NOT an AEC, playback or Wi-Fi acceptance test. Raw protocol
 traffic and session data are deliberately excluded from the resulting report.
+Optional sharedPpa counters cover all APP and WASM frame copies together.
+Copies include repaired mismatches. Fallbacks count reported driver errors only.
 """
 import argparse
 import hashlib
@@ -25,6 +27,8 @@ RUNTIME_FIELDS = (
 )
 WASM_RENDER_FIELDS = ('wasmFramesPublished', 'wasmFrameContinuations', 'wasmDroppedInputs',
                       'wasmWorldTerrainUs', 'wasmWorldModelsUs', 'wasmWorldResolveUs')
+SHARED_PPA = {'copies': 'sharedPpaCopies', 'fallbacks': 'sharedPpaFallbacks',
+              'mismatches': 'sharedPpaMismatches'}
 BOOT_STAGES = ('entry', 'storage', 'catalog', 'builtins', 'manifest', 'transport',
                'display', 'audio', 'first_frame', 'rx_tasks', 'afe', 'ready')
 BOOT_FIELDS = ('uptimeMs', 'freeInternalBytes', 'minimumFreeInternalBytes',
@@ -76,6 +80,17 @@ def sanitize(payload):
     underruns = scanout.get('underruns') if isinstance(scanout, dict) else None
     render_counters = {k: payload[k] for k in WASM_RENDER_FIELDS
                        if type(payload.get(k)) is int and payload[k] >= 0}
+    # Extract only the three uint32_t totals. Never record other lifetime data.
+    lifetime = runtime.get('renderLifetime', {})
+    if not isinstance(lifetime, dict):
+        raise ValueError('Invalid renderer lifetime metadata')
+    if 'ppaCopy' in lifetime:
+        ppa = lifetime['ppaCopy']
+        if (not isinstance(ppa, dict) or
+                any(type(ppa.get(k)) is not int or not 0 <= ppa[k] <= 0xffffffff for k in SHARED_PPA)
+                or ppa['mismatches'] > ppa['copies']):
+            raise ValueError('Invalid shared PPA frame copy counters')
+        render_counters.update({label: ppa[key] for key, label in SHARED_PPA.items()})
     if type(underruns) is int and underruns >= 0:
         render_counters['lcdScanoutUnderruns'] = underruns
     return {
