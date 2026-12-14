@@ -164,7 +164,7 @@ static int nvs_set_blob(int h,const char *key,const void *data,size_t n){
  assert(!strcmp(key,"retire")&&h==1&&n<=sizeof record);memcpy(record,data,n);size=n;return ESP_OK;
 }
 static int nvs_erase_key(int h,const char *key){assert(!strcmp(key,"retire")&&h==1);size=0;return ESP_OK;}
-static bool storage_scope_begin(int *scope,bool job){assert(!job);return *scope=1;}
+static bool storage_scope_begin(int *scope,bool job){assert(!job);*scope=1;return true;}
 static void storage_scope_finish(int *scope){assert(*scope);}
 static bool pet_p4_wasm_hold_guests(void){return true;}
 static void copy_utf8(char *p,size_t n,const char *s){snprintf(p,n,"%s",s);}
