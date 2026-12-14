@@ -678,7 +678,7 @@ mod tests {
         let log = tempfile::tempdir().unwrap();
         let now = Utc::now().timestamp_millis();
         let p = log.path().join("log");
-        fs::write(&p, session_log("a", 2, now, 0)).unwrap();
+        fs::write(&p, session_log("a", 6, now, 0)).unwrap();
         let mut s = Session::default();
         let mut b = SCAN_BATCH_BYTES;
         s.update(&p, now - 31 * DAY, &mut b).unwrap();
