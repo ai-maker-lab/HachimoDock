@@ -62,7 +62,25 @@ fn system_route() -> Route {
 fn check_listener(addr: SocketAddr) -> io::Result<()> {
     // No CONNECT, application data or credentials. Timeouts and policy errors
     // are inconclusive and must leave the normal proxy in effect.
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).map(drop)
+    // Windows may retry a loopback SYN before reporting a refused connection.
+    // Allow that same probe to finish. A timeout still cannot authorize direct access.
+    #[cfg(windows)]
+    let budget = Duration::from_secs(4);
+    #[cfg(not(windows))]
+    let budget = Duration::from_millis(250);
+    #[cfg(test)]
+    let started = Instant::now();
+    let result = TcpStream::connect_timeout(&addr, budget).map(drop);
+    #[cfg(test)]
+    if let Err(err) = &result {
+        eprintln!(
+            "loopback listener probe {:?}, OS code {:?}, elapsed {:?}",
+            err.kind(),
+            err.raw_os_error(),
+            started.elapsed()
+        );
+    }
+    result
 }
 
 fn select(
@@ -110,28 +128,29 @@ fn build(route: Route) -> Result<Client, String> {
 }
 
 pub(super) fn client(refresh: bool, write: bool) -> Result<Client, String> {
-    let mut pool = POOL.lock().map_err(|_| "社区连接暂不可用")?;
-    pooled_client(&mut pool, refresh, write, system_route)
+    pooled_client(&POOL, refresh, write, system_route)
 }
 
 fn pooled_client(
-    pool: &mut Option<Pool>,
+    pool: &Mutex<Option<Pool>>,
     refresh: bool,
     write: bool,
     lookup: impl Fn() -> Route,
 ) -> Result<Client, String> {
-    let fresh = pool
-        .as_ref()
-        .filter(|p| !refresh && p.created.elapsed() < Duration::from_secs(60));
-    // A live listener can be reused for reads. If it exits, the bounded GET
-    // retry checks again. Writes decide up front and are never sent twice.
-    let live = fresh.and_then(|p| match p.route {
-        Route::Local(addr) if !write => Some(addr),
-        _ => None,
-    });
-    // Share the connection pool, never cache permission to go direct.
+    let fresh = |p: &Pool| !refresh && p.created.elapsed() < Duration::from_secs(60);
+    // Only reads may reuse the last live listener. Writes recheck before sending.
+    let live = {
+        let guard = pool.lock().map_err(|_| "社区连接暂不可用")?;
+        guard.as_ref().and_then(|p| match p.route {
+            Route::Local(addr) if !write && fresh(p) => Some(addr),
+            _ => None,
+        })
+    };
+    // System configuration and loopback probes can block. Never serialize them
+    // behind the pool lock, and never reuse a previous decision to go direct.
     let route = select(lookup, live, check_listener);
-    if let Some(p) = fresh.filter(|p| p.route == route) {
+    let mut pool = pool.lock().map_err(|_| "社区连接暂不可用")?;
+    if let Some(p) = pool.as_ref().filter(|p| fresh(p) && p.route == route) {
         return Ok(p.client.clone());
     }
     let client = build(route)?;
@@ -229,21 +248,33 @@ mod tests {
 
     #[test]
     fn local_proxy_stop_restart_and_writes_recheck_the_listener() {
-        let mut pool = None;
+        let pool = Mutex::new(None);
         let first = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = first.local_addr().unwrap();
-        let lookup = || Route::Local(addr);
+        let lookup = || {
+            assert!(pool.try_lock().is_ok(), "proxy lookup held the pool lock");
+            Route::Local(addr)
+        };
         drop(first);
-        pooled_client(&mut pool, false, false, lookup).unwrap();
-        assert_eq!(pool.as_ref().unwrap().route, Route::Stopped(addr));
+        pooled_client(&pool, false, false, lookup).unwrap();
+        assert_eq!(
+            pool.lock().unwrap().as_ref().unwrap().route,
+            Route::Stopped(addr)
+        );
         let restored = TcpListener::bind(addr).unwrap();
-        pooled_client(&mut pool, false, false, lookup).unwrap();
-        assert_eq!(pool.as_ref().unwrap().route, Route::Local(addr));
+        pooled_client(&pool, false, false, lookup).unwrap();
+        assert_eq!(
+            pool.lock().unwrap().as_ref().unwrap().route,
+            Route::Local(addr)
+        );
         drop(restored);
-        pooled_client(&mut pool, false, true, lookup).unwrap();
-        assert_eq!(pool.as_ref().unwrap().route, Route::Stopped(addr));
-        pooled_client(&mut pool, false, false, || Route::System).unwrap();
-        assert_eq!(pool.as_ref().unwrap().route, Route::System);
+        pooled_client(&pool, false, true, lookup).unwrap();
+        assert_eq!(
+            pool.lock().unwrap().as_ref().unwrap().route,
+            Route::Stopped(addr)
+        );
+        pooled_client(&pool, false, false, || Route::System).unwrap();
+        assert_eq!(pool.lock().unwrap().as_ref().unwrap().route, Route::System);
     }
 
     #[test]
@@ -254,18 +285,21 @@ mod tests {
             .local_addr()
             .unwrap();
         let matcher = Matcher::builder().https(addr.to_string()).build();
-        let mut pool = None;
+        let pool = Mutex::new(None);
         let home = tempfile::tempdir().unwrap();
         let response = super::super::send_with(
             home.path(),
             &format!("{}/api/v1/appearances?offset=0", ORIGIN),
             None,
             Default::default(),
-            |refresh| pooled_client(&mut pool, refresh, false, || configured(&matcher, false)),
+            |refresh| pooled_client(&pool, refresh, false, || configured(&matcher, false)),
             Duration::ZERO,
         )
         .unwrap();
-        assert_eq!(pool.unwrap().route, Route::Stopped(addr));
+        assert_eq!(
+            pool.into_inner().unwrap().unwrap().route,
+            Route::Stopped(addr)
+        );
         assert_eq!(response.status(), 200);
         let data: serde_json::Value = response.json().unwrap();
         assert!(data["items"].is_array());

@@ -182,7 +182,7 @@ jobs:
             $env:PETUI_TEST_RESOURCES = Join-Path $env:RUNNER_TEMP 'petui-release-resources'
             ./pc/scripts/test-native-windows.ps1
           } else {
-            ./pc/scripts/test-native-windows.ps1 -Suites 'shared_font::','openai_tts::','component_python::','usb_serial::appearance_edit::','usb_serial::appearance_uploads::','appearance_gallery::','follow_transaction::','session_lease::','usb_serial::firmware_transaction::','usb_serial::firmware_chip::','usb_serial::tests::real_firmware_update','usb_serial::tests::firmware_manual_','lan_agent::ota::','wireless_ota::'
+            ./pc/scripts/test-native-windows.ps1 -Suites 'shared_font::','community::network::route::','openai_tts::','component_python::','usb_serial::appearance_edit::','usb_serial::appearance_uploads::','appearance_gallery::','follow_transaction::','session_lease::','usb_serial::firmware_transaction::','usb_serial::firmware_chip::','usb_serial::tests::real_firmware_update','usb_serial::tests::firmware_manual_','lan_agent::ota::','wireless_ota::'
           }
       - name: Exercise native fonts, speech, Python components and macOS account storage
         if: runner.os != 'Windows'
