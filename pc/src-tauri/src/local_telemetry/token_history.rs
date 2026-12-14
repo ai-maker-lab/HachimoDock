@@ -95,16 +95,37 @@ struct HeaderPayload {
 #[cfg(unix)]
 type FileId = (u64, u64);
 #[cfg(unix)]
-fn file_id(metadata: &fs::Metadata) -> FileId {
+fn file_id(_file: &File, metadata: &fs::Metadata) -> io::Result<FileId> {
     use std::os::unix::fs::MetadataExt;
-    (metadata.dev(), metadata.ino())
+    Ok((metadata.dev(), metadata.ino()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+type FileId = (u32, u64);
+
+#[cfg(windows)]
+fn file_id(file: &File, _metadata: &fs::Metadata) -> io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    // A replacement can have identical size and timestamps. Identify the
+    // opened file so cached offsets and usage cannot cross account boundaries.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file keeps its handle alive and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, index))
+}
+
+#[cfg(not(any(unix, windows)))]
 type FileId = Option<SystemTime>;
-#[cfg(not(unix))]
-fn file_id(metadata: &fs::Metadata) -> FileId {
-    metadata.created().ok()
+#[cfg(not(any(unix, windows)))]
+fn file_id(_file: &File, metadata: &fs::Metadata) -> io::Result<FileId> {
+    Ok(metadata.created().ok())
 }
 
 #[derive(Default)]
@@ -268,7 +289,7 @@ impl Session {
                 "expected a session file",
             ));
         }
-        let id = file_id(&metadata);
+        let id = file_id(&file, &metadata)?;
         let modified = metadata.modified()?;
         let len = metadata.len();
         if self.file_id != Some(id)
@@ -663,7 +684,25 @@ mod tests {
         s.update(&p, now - 31 * DAY, &mut b).unwrap();
         let replacement = log.path().join("replacement");
         fs::write(&replacement, session_log("b", 8, now, 0)).unwrap();
+        let original = fs::metadata(&p).unwrap();
+        let times = fs::FileTimes::new().set_modified(original.modified().unwrap());
+        #[cfg(windows)]
+        let times = {
+            use std::os::windows::fs::FileTimesExt;
+            times.set_created(original.created().unwrap())
+        };
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
         fs::rename(replacement, &p).unwrap();
+        let replaced = fs::metadata(&p).unwrap();
+        assert_eq!(original.len(), replaced.len());
+        assert_eq!(original.modified().unwrap(), replaced.modified().unwrap());
+        #[cfg(windows)]
+        assert_eq!(original.created().unwrap(), replaced.created().unwrap());
         s.update(&p, now - 31 * DAY, &mut b).unwrap();
         assert_eq!(s.owner.as_ref().unwrap().account, "b");
         assert_eq!(s.samples.len(), 1);
