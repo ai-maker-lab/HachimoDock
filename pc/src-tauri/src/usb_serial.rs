@@ -29,6 +29,10 @@ mod windows_configuration;
 mod firmware_transaction;
 mod firmware_begin_wait;
 mod firmware_diagnostics;
+mod firmware_validation;
+mod firmware_fast;
+mod firmware_upload;
+use firmware_upload::{ChunkFrame, UploadTiming};
 mod firmware_chip;
 pub(crate) use firmware_chip::{board_model_from_device, bundled_resource_for_device, P4BoardModel, P4ChipTarget, BOARD_MODEL_REQUIRED};
 use firmware_chip::chip_target_from_device;
@@ -84,11 +88,10 @@ use appearance_transaction::{
 use connection_handle::serial_open_error_is_transient;
 use connection_handle::{open_serial_pair_with_retry, ProbedSerialPort, UsbConnection};
 use firmware_transaction::{
-    evaluate_firmware_validation, firmware_chunk_error_is_retryable, firmware_base64_rejection_unapplied,
+    evaluate_firmware_validation, firmware_chunk_error_is_retryable,
     firmware_corruption_fallback_size, firmware_recovery_chunk_size, initial_firmware_chunk_size,
     preferred_firmware_chunk_size,
     FirmwareCommandError, VerifiedFirmware,
-    P4_FIRMWARE_CHUNK_ACK_TIMEOUT,
     P4_FIRMWARE_CHUNK_MAX_ATTEMPTS, P4_FIRMWARE_COMMIT_ACK_TIMEOUT,
     P4_FIRMWARE_CORRUPTION_RETRIES_BEFORE_FALLBACK,
     P4_FIRMWARE_RECONNECT_TIMEOUT,
@@ -1178,22 +1181,29 @@ fn probe_serial_port(
     desktop_device_id: &str,
     probe_timeout: Duration,
     p4_bridge: bool,
+    deadline: Option<Instant>,
 ) -> Result<ProbedSerialPort, String> {
     probe_serial_port_with(port_name, baud_candidates, desktop_device_id, probe_timeout,
-        p4_bridge, open_serial_pair_with_retry, |port, baud| port.set_baud_rate(baud))
+        p4_bridge, deadline, |port, baud| connection_handle::open_serial_pair_until(port, baud, deadline),
+        |port, baud| port.set_baud_rate(baud))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_serial_port_with(
     port_name: &str,
     baud_candidates: &[u32],
     desktop_device_id: &str,
     probe_timeout: Duration,
     p4_bridge: bool,
+    deadline: Option<Instant>,
     mut open: impl FnMut(&str, u32) -> connection_handle::SerialPortPairResult,
     mut change_baud: impl FnMut(&mut dyn serialport::SerialPort, u32) -> serialport::Result<()>,
 ) -> Result<ProbedSerialPort, String> {
     if baud_candidates.is_empty() {
         return Err("no baud candidates for serial probe".into());
+    }
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err("serial probe deadline expired".into());
     }
     // Open once at a supported baseline. Drivers may reject 4 Mbaud after
     // opening the physical port; test high rates on the same live handles.
@@ -1203,6 +1213,9 @@ fn probe_serial_port_with(
     let mut failures = Vec::new();
     let mut first = true;
     for baud in baud_candidates.iter().copied() {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("serial probe deadline expired".into());
+        }
         if configured_baud != Some(baud) {
             configured_baud = None;
             if let Err(error) = change_baud(writer.as_mut(), baud) {
@@ -1214,7 +1227,10 @@ fn probe_serial_port_with(
             let _ = writer.clear(serialport::ClearBuffer::Input);
         }
 
-        let attempt_timeout = serial_probe_attempt_timeout(first, baud, probe_timeout, p4_bridge);
+        let normal_timeout = serial_probe_attempt_timeout(first, baud, probe_timeout, p4_bridge);
+        let attempt_timeout = deadline.map_or(normal_timeout, |end|
+            normal_timeout.min(end.saturating_duration_since(Instant::now())));
+        if attempt_timeout.is_zero() { return Err("serial probe deadline expired".into()); }
         first = false;
         transfer_log::record(
             "connection",
@@ -1232,7 +1248,7 @@ fn probe_serial_port_with(
         let mut line_buffer = Vec::with_capacity(32 * 1024);
         let mut rejections = receive_diagnostics::Rejections::default();
         let mut integrity_rejections=[0u64;6];
-        while started.elapsed() < attempt_timeout {
+        while started.elapsed() < attempt_timeout && deadline.is_none_or(|end| Instant::now() < end) {
             if Instant::now() >= next_handshake_at {
                 if let Err(error) = send_serial_probe_handshakes(writer.as_mut(), desktop_device_id,&control_nonce,p4_bridge)
                 {
@@ -2004,6 +2020,7 @@ fn ensure_p4_native_full_pack_supported(assets: &[AppearanceAssetEntry]) -> Resu
 struct OtaSerialRebind {
     original_generation: u64,
     rebound_generation: u64,
+    binding: bool,
 }
 
 struct OtaSerialRebindScope<'a>(&'a Mutex<OtaSerialRebind>);
@@ -2747,6 +2764,22 @@ impl UsbSerialManager {
         self.connect_with_probe_timeout(port_name, SERIAL_PROBE_TIMEOUT, on_message)
     }
 
+    pub(crate) fn try_firmware_connection_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.firmware_reconnect_guard.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => "固件升级进行中，请等待设备完成验证".to_owned(),
+            std::sync::TryLockError::Poisoned(error) => error.to_string(),
+        })
+    }
+
+    pub(crate) fn connect_for_ota<F>(
+        &self, port_name: &str, deadline: Instant, on_message: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(String, serde_json::Value) + Send + 'static,
+    {
+        self.connect_with_reset_option(port_name, SERIAL_PROBE_TIMEOUT, None, false, Some(deadline), on_message)
+    }
+
     pub fn connect_for_auto<F>(&self, port_name: &str, on_message: F) -> Result<bool, String>
     where
         F: Fn(String, serde_json::Value) + Send + 'static,
@@ -2759,7 +2792,7 @@ impl UsbSerialManager {
             Err(error) => return Err(error.to_string()),
         };
         eprintln!("[usb-auto] probing {port_name}");
-        match self.connect_with_reset_option(port_name, SERIAL_AUTO_PROBE_TIMEOUT, None, true, on_message) {
+        match self.connect_with_reset_option(port_name, SERIAL_AUTO_PROBE_TIMEOUT, None, true, None, on_message) {
             Err(reason) if reason == "usb_auto_connection_already_active" => Ok(false),
             result => result.map(|()| true),
         }
@@ -2774,7 +2807,7 @@ impl UsbSerialManager {
     where
         F: Fn(String, serde_json::Value) + Send + 'static,
     {
-        self.connect_with_reset_option(port_name, probe_timeout, None, false, on_message)
+        self.connect_with_reset_option(port_name, probe_timeout, None, false, None, on_message)
     }
 
     pub(crate) fn appearance_serial_reset_required(&self, board: &str) -> Result<bool, String> {
@@ -2785,7 +2818,7 @@ impl UsbSerialManager {
     where
         F: Fn(String, serde_json::Value) + Send + 'static,
     {
-        self.connect_with_reset_option("", SERIAL_PROBE_TIMEOUT, Some(board), false, on_message)
+        self.connect_with_reset_option("", SERIAL_PROBE_TIMEOUT, Some(board), false, None, on_message)
     }
 
     fn connect_with_reset_option<F>(
@@ -2794,6 +2827,7 @@ impl UsbSerialManager {
         probe_timeout: Duration,
         recovery_board: Option<&str>,
         automatic: bool,
+        deadline: Option<Instant>,
         on_message: F,
     ) -> Result<(), String>
     where
@@ -2870,7 +2904,7 @@ impl UsbSerialManager {
             .unwrap_or_default();
         let probe = match &recovery {
             Some((target, _)) => appearance_reset::probe_after_reset(port_name, target, &desktop_id),
-            None => probe_serial_port(port_name, &baud_candidates, &desktop_id, probe_timeout, p4_bridge),
+            None => probe_serial_port(port_name, &baud_candidates, &desktop_id, probe_timeout, p4_bridge, deadline),
         };
         let probed = match probe {
                 Ok(probed) => probed,
@@ -3165,6 +3199,7 @@ impl UsbSerialManager {
                     inbound_owner.publish(new_generation);
                     cache_usb_status(status_snapshot, Some(c));
                     ota.rebound_generation = new_generation;
+                    ota.binding = false;
                     drop(ota);
                     drop(conn);
                     ota_hello = None;
@@ -3190,6 +3225,11 @@ impl UsbSerialManager {
                             && inbound_owner::is_framing_offer(&msg.payload, frame.integrity.framed) {
                             if let Some(pending) = status_snapshot.lock().ok()
                                 .and_then(|old| PendingOtaHello::from_offer(&msg.payload, &old)) {
+                                // Publish the offer under the reader's dispatch lease, even
+                                // when the first bind write has to wait for the wire lock.
+                                let Ok(mut ota) = self.ota_serial_rebind.lock() else { break; };
+                                if ota.original_generation != connection_id || ota.rebound_generation != 0 { break; }
+                                ota.binding = true;
                                 ota_hello = Some(pending);
                                 continue;
                             }
@@ -4325,11 +4365,14 @@ impl UsbSerialManager {
         expected_connection_id: Option<u64>,
         write_slice_bytes: Option<usize>,
     ) -> Result<(), String> {
-        self.send_inner_admitted(topic,payload,flush,expected_board_device_id,expected_connection_id,write_slice_bytes,None,false)
+        let frame = write_slice_bytes.map(|slice_bytes| ChunkFrame {
+            binary: None, slice_bytes, gap: P4_CH343_SERIAL_WRITE_GAP,
+        });
+        self.send_inner_admitted(topic,payload,flush,expected_board_device_id,expected_connection_id,frame,None,false)
     }
     fn send_inner_admitted(
         &self,topic:&str,payload:&serde_json::Value,flush:bool,
-        expected_board_device_id:Option<&str>,expected_connection_id:Option<u64>,write_slice_bytes:Option<usize>,program_epoch:Option<u64>,test_speech:bool,
+        expected_board_device_id:Option<&str>,expected_connection_id:Option<u64>,frame:Option<ChunkFrame<'_>>,program_epoch:Option<u64>,test_speech:bool,
     )->Result<(),String>{
         if program_epoch.is_none() && expected_connection_id.is_some_and(crate::ble_transport::is_ble_generation) {
             return self.send_ble_admitted(topic, payload, expected_board_device_id, expected_connection_id, test_speech);
@@ -4488,15 +4531,24 @@ impl UsbSerialManager {
             &conn.board_device_id,
         )?;
         Self::attach_host_clock(topic, &mut payload, &conn.capabilities, conn.connection_id);
-        let msg = serde_json::json!({
-            "topic": topic,
-            "payload": payload,
-        });
-
-        let mut line = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
-        line.push('\n');
-
-        let bytes = line.as_bytes();
+        // Both encodings share the same generation, writer, ownership checks,
+        // and partial-write failure handling. A binary frame is one complete
+        // LF-delimited line, never a transition to a raw-body receive mode.
+        let json_bytes;
+        let bytes = if let Some(bytes) = frame.and_then(|frame| frame.binary) {
+            if topic != "firmware/chunk" || expected_connection_id.is_none()
+                || expected_board_device_id.is_none()
+                || conn.capabilities["firmwareUpdate"]["binaryChunk"] != "p4-bin1" {
+                return Err("firmware chunk capability or session changed".into());
+            }
+            bytes
+        } else {
+            let msg = serde_json::json!({"topic": topic, "payload": payload});
+            let mut line = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+            line.push(b'\n');
+            json_bytes = line;
+            &json_bytes
+        };
         if let Some(attempt)=&appearance {
             if appearance_safety::mutation(topic) { attempt.before_mutation(topic,appearance_safety::command_id(topic,&payload)?)?; }
         }
@@ -4505,7 +4557,7 @@ impl UsbSerialManager {
         // and asset transaction headers can otherwise be truncated before the
         // board parser sees a newline, which presents to the UI as a missing
         // ACK and makes an identical second attempt appear to fix itself.
-        let paced_slice_bytes = write_slice_bytes.filter(|size| *size > 0).or_else(|| {
+        let paced_slice_bytes = frame.map(|f| f.slice_bytes).filter(|size| *size > 0).or_else(|| {
             (conn.baud_rate >= P4_USB_UART_BAUD && conn.runtime.eq_ignore_ascii_case("esp-p4"))
                 .then_some(P4_CH343_SERIAL_WRITE_SLICE_BYTES)
         });
@@ -4572,7 +4624,7 @@ impl UsbSerialManager {
                         conn.writer.as_mut(),
                         bytes,
                         write_slice_bytes,
-                        P4_CH343_SERIAL_WRITE_GAP,
+                        frame.map_or(P4_CH343_SERIAL_WRITE_GAP, |frame| frame.gap),
                     )
                     .map_err(|error| format!("Paced serial write failed: {error}"))
                 } else {
@@ -4976,8 +5028,24 @@ impl UsbSerialManager {
         connection_id: Option<u64>,
         request_topic: &str,
         response_topic: &str,
-        mut payload: serde_json::Value,
+        payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.send_device_payload_and_wait_until(expected_board_device_id, connection_id,
+            request_topic, response_topic, payload, None)
+    }
+
+    fn send_device_payload_and_wait_until(
+        &self,
+        expected_board_device_id: &str,
+        connection_id: Option<u64>,
+        request_topic: &str,
+        response_topic: &str,
+        mut payload: serde_json::Value,
+        deadline: Option<Instant>,
+    ) -> Result<serde_json::Value, String> {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(format!("device response timed out for {request_topic}"));
+        }
         let expected_board_device_id = validate_expected_board_device_id(expected_board_device_id)?;
         let request_id = format!("device-request-{}", uuid::Uuid::new_v4());
         payload["requestId"]=request_id.clone().into();
@@ -5007,8 +5075,9 @@ impl UsbSerialManager {
         } else {
             P4_DEVICE_RESPONSE_TIMEOUT
         };
+        let remaining = deadline.map_or(timeout, |end| timeout.min(end.saturating_duration_since(Instant::now())));
         let response = receiver
-            .recv_timeout(timeout)
+            .recv_timeout(remaining)
             .map_err(|_| {
                 self.remove_device_response_waiter(&request_id, response_topic);
                 format!("device response timed out for {request_topic}")
@@ -5142,6 +5211,18 @@ impl UsbSerialManager {
         expected_board_device_id: &str,
         expected_connection_id: u64,
     ) -> Result<serde_json::Value, String> {
+        self.query_firmware_status_until(expected_board_device_id, expected_connection_id, None)
+    }
+
+    fn query_firmware_status_until(
+        &self,
+        expected_board_device_id: &str,
+        expected_connection_id: u64,
+        deadline: Option<Instant>,
+    ) -> Result<serde_json::Value, String> {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err("firmware status query timed out".into());
+        }
         let request_id = format!("firmware-status-{}", uuid::Uuid::new_v4());
         let (sender, receiver) = mpsc::channel();
         self.firmware_status_waiters
@@ -5160,8 +5241,10 @@ impl UsbSerialManager {
             self.remove_firmware_status_waiter(&request_id);
             return Err(error);
         }
+        let remaining = deadline.map_or(P4_FIRMWARE_STATUS_TIMEOUT, |end|
+            P4_FIRMWARE_STATUS_TIMEOUT.min(end.saturating_duration_since(Instant::now())));
         receiver
-            .recv_timeout(P4_FIRMWARE_STATUS_TIMEOUT)
+            .recv_timeout(remaining)
             .map_err(|_| {
                 self.remove_firmware_status_waiter(&request_id);
                 "firmware status query timed out".to_string()
@@ -5209,7 +5292,7 @@ impl UsbSerialManager {
     ) -> Result<FirmwareUpdateResult, String>
     where
         F: Fn(u64, u64, &str),
-        R: FnMut() -> Result<(), String>,
+        R: FnMut(Instant) -> Result<(), String>,
     {
         let mut ota_diagnostic = firmware_diagnostics::Diagnostic::new(false, record_firmware_failure_snapshot);
         let expected_board_device_id =
@@ -5301,13 +5384,20 @@ impl UsbSerialManager {
         {
             return Err("USB 设备连接或板型已切换".into());
         }
-        let begin_payload = serde_json::json!({
+        let binary_offered = firmware_upload::binary_offered(&status);
+        // Enumeration only. Never open a second port to infer the active link.
+        let fast_link = cfg!(target_os = "macos") && status.baud_rate == P4_UNIFIED_UART_BAUD
+            && status.protocol_schema >= 6 && self.scan_devices().iter().any(|dev|
+                dev.port_name == status.port_name && dev.vid == 0x1a86 && matches!(dev.pid, 0x55d3 | 0x55d4));
+        let mut begin_payload = serde_json::json!({
             "transferId": transfer_id,
             "size": total_bytes,
             "sha256": sha256,
             "chipRevisionMin": chip_range.min,
             "chipRevisionMax": chip_range.max,
         });
+        if binary_offered { begin_payload["binaryChunk"] = "p4-bin1".into(); }
+        let erase_plan = firmware_upload::ErasePlan::request(&status, &mut begin_payload);
         ota_diagnostic.request(firmware_diagnostics::Phase::Begin, Some(0), 0, 0, 1);
         let begin_ack = self.begin_firmware_transfer(
             &expected_board_device_id,
@@ -5325,6 +5415,10 @@ impl UsbSerialManager {
             })?
             .to_string();
 
+        let mut binary = binary_offered && begin_ack["binaryChunk"] == "p4-bin1";
+        let erase_plan = erase_plan.confirmed(&begin_ack);
+        let mut pacing = firmware_fast::Pacing::new(fast_link, binary);
+        let mut timing = UploadTiming::default();
         let upload_started = Instant::now();
         let mut upload_attempts = 0usize;
         let mut upload_corruption_rejections = 0usize;
@@ -5339,11 +5433,10 @@ impl UsbSerialManager {
                     let chunk_end = offset.saturating_add(chunk_size).min(firmware.len());
                     let chunk = &firmware[offset..chunk_end];
                     let received_bytes = chunk_end as u64;
-                    let payload = serde_json::json!({
+                    let mut payload = serde_json::json!({
                         "transferId": transfer_id,
                         "seq": sequence,
                         "decodedSize": chunk.len(),
-                        "data": base64::engine::general_purpose::STANDARD.encode(chunk),
                     });
                     let mut chunk_result = Err(FirmwareCommandError::Send(
                         "firmware chunk was not attempted".to_string(),
@@ -5351,7 +5444,18 @@ impl UsbSerialManager {
                     let mut fallback_size = None;
                     let mut retried_after_status = false;
                     let mut corruption_rejections = 0usize;
+                    let mut resume_binary_on_ack = false;
                     for attempt in 1..=P4_FIRMWARE_CHUNK_MAX_ATTEMPTS {
+                        let encoded = if binary {
+                            Some(firmware_fast::encode(&transfer_id, sequence, chunk)?)
+                        } else {
+                            if payload.get("data").is_none() {
+                                payload["data"] = base64::engine::general_purpose::STANDARD.encode(chunk).into();
+                            }
+                            None
+                        };
+                        let (slice_bytes, gap) = pacing.current();
+                        let frame = ChunkFrame { binary: encoded.as_deref(), slice_bytes, gap };
                         upload_attempts += 1;
                         ota_diagnostic.request(firmware_diagnostics::Phase::Chunk, Some(sequence), offset as u64, received_bytes, attempt as u64);
                         chunk_result = self.send_firmware_command_and_wait(
@@ -5363,17 +5467,35 @@ impl UsbSerialManager {
                             "chunk",
                             sequence + 1,
                             received_bytes,
-                            P4_FIRMWARE_CHUNK_ACK_TIMEOUT,
+                            erase_plan.chunk_timeout(offset, chunk_end),
+                            Some((frame, &mut timing)),
                         );
                         if chunk_result.is_ok() {
+                            // Resume only after a direct ACK for the replacement
+                            // JSON chunk. The slower pacing is permanent.
+                            binary |= resume_binary_on_ack;
+                            pacing.success();
                             ota_diagnostic.ack(firmware_diagnostics::Phase::Chunk, sequence + 1, received_bytes);
                             break;
                         }
+                        // Fall back in this transaction only. An encoding change
+                        // never authorizes replay of an unconfirmed write.
+                        let was_binary = binary;
+                        binary = false;
+                        resume_binary_on_ack = false;
+                        pacing.degrade();
                         if matches!(chunk_result, Err(FirmwareCommandError::Timeout { .. })) {
                             // Query the same physical session. An exact status
                             // can prove the chunk was applied or never arrived.
                             // Unknown progress never authorizes another write.
-                            if let Ok(status) = self.query_firmware_status(&expected_board_device_id, firmware_connection_id) {
+                            let observe = || self.query_firmware_status(&expected_board_device_id, firmware_connection_id);
+                            // With a lost final LF the first read-only query can
+                            // terminate the damaged frame. Never replay a write
+                            // until we have positive evidence of unchanged state.
+                            let observed = observe().or_else(|e| if was_binary && e.contains("timed out") {
+                                observe()
+                            } else { Err(e) });
+                            if let Ok(status) = observed {
                                 use firmware_transaction::FirmwareChunkProgress::*;
                                 match firmware_transaction::firmware_chunk_progress(
                                     &status, &transfer_id, total_bytes, sequence, offset as u64, received_bytes,
@@ -5394,6 +5516,16 @@ impl UsbSerialManager {
                                     _ => {}
                                 }
                             }
+                        }
+                        if was_binary && matches!(&chunk_result,
+                            Err(FirmwareCommandError::Rejected(message)) if message == "firmware chunk crc mismatch")
+                            && attempt < P4_FIRMWARE_CHUNK_MAX_ATTEMPTS {
+                            // The ACK validator proved zero bytes written for
+                            // this sequence. Only the first CRC rejection can
+                            // recover. A second fault locks the link to JSON.
+                            upload_corruption_rejections += 1;
+                            resume_binary_on_ack = upload_corruption_rejections == 1;
+                            continue;
                         }
                         if matches!(
                             chunk_result.as_ref().unwrap_err(),
@@ -5474,6 +5606,7 @@ impl UsbSerialManager {
                 Ok::<u64, String>(sequence)
         })();
 
+        timing.record(upload_started.elapsed(), upload_attempts);
         let expected_next_sequence = match transfer_result {
             Ok(sequence) => {
                 eprintln!(
@@ -5507,7 +5640,7 @@ impl UsbSerialManager {
         let commit = self.send_firmware_command_and_wait(
             &expected_board_device_id, firmware_connection_id, "firmware/commit",
             &commit_payload, &transfer_id, "commit", expected_next_sequence,
-            total_bytes, P4_FIRMWARE_COMMIT_ACK_TIMEOUT,
+            total_bytes, P4_FIRMWARE_COMMIT_ACK_TIMEOUT, None,
         );
         let confirmed = match commit {
             Ok(ref ack) if ack["sha256"] == sha256 && ack["targetPartition"] == target_partition
@@ -5531,18 +5664,33 @@ impl UsbSerialManager {
         *self.ota_serial_rebind.lock().map_err(|e| e.to_string())? = OtaSerialRebind {
             original_generation: firmware_connection_id,
             rebound_generation: 0,
+            binding: false,
         };
         if confirmed {
             ota_diagnostic.ack(firmware_diagnostics::Phase::Commit, expected_next_sequence, total_bytes);
             transfer_log::record("firmware", "commit_acknowledged",
                 serde_json::json!({"transferId":transfer_id.as_str(),"attempt":1}));
         }
-        on_progress(total_bytes, total_bytes, if confirmed { "reboot" } else { "validate" });
+        if confirmed && firmware_upload::receipt_offered(&status) {
+            // This is a best-effort notification after proof of commit.
+            // No response is required. A lost receipt keeps the old timer.
+            let receipt = serde_json::json!({
+                "transferId": transfer_id, "sha256": sha256, "targetPartition": target_partition,
+            });
+            let sent = self.send_firmware_to_board(&expected_board_device_id, firmware_connection_id,
+                "firmware/receipt", &receipt).is_ok();
+            transfer_log::record("firmware", "commit_receipt", serde_json::json!({"ok":sent}));
+            #[cfg(test)]
+            eprintln!("[ota-metrics] receipt={sent}");
+        }
+        on_progress(total_bytes, total_bytes, "reboot");
 
         ota_diagnostic.snapshot.phase = firmware_diagnostics::Phase::Validate;
         ota_diagnostic.snapshot.stage = firmware_diagnostics::Stage::ValidateBoot;
         let (verified, verified_connection_id) = self.wait_for_firmware_validation(
             &expected_board_device_id,
+            firmware_connection_id,
+            !status.boot_id.is_empty() && status.capabilities["serialControlIntegrity"] == control_integrity::ENGINE,
             &descriptor.version,
             &target_partition,
             &original_version,
@@ -5670,10 +5818,49 @@ impl UsbSerialManager {
             state.original_generation == generation && state.rebound_generation == 0)
     }
 
+    fn firmware_validation_step(
+        &self,
+        policy: &mut firmware_validation::Policy,
+        board: &str,
+        started: Instant,
+    ) -> Result<firmware_validation::Step, String> {
+        use firmware_validation::{Link, Step};
+        // HELLO handling holds this same dispatch lease. Check and retire a
+        // stale generation atomically so a late rebind cannot lose its port
+        // to the previous generation's failed diagnostics.
+        let (_lease, mut connection) = self.inbound_owner.connection(&self.connection)?;
+        let current = connection.as_mut().filter(|c|
+            self.inbound_owner.is_current(c.connection_id) && !c.cancel_reader.load(Ordering::Acquire));
+        let link = match current.as_ref() {
+            Some(c) if c.board_device_id == board => {
+                let ota = self.ota_serial_rebind.lock().map_err(|e| e.to_string())?;
+                if ota.original_generation == c.connection_id && ota.binding {
+                    Link::Binding(c.connection_id)
+                } else if c.connected {
+                    Link::Active(c.connection_id)
+                } else {
+                    Link::Offline
+                }
+            }
+            _ => Link::Offline,
+        };
+        let step = policy.next(started.elapsed(), link);
+        if step == Step::Reconnect {
+            if let Some(c) = current {
+                c.cancel_reader.store(true, Ordering::Release);
+                self.inbound_owner.retire(c.connection_id);
+                cache_usb_status(&self.status_snapshot, Some(c));
+            }
+        }
+        Ok(step)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn wait_for_firmware_validation<F, R>(
         &self,
         expected_board_device_id: &str,
+        original_generation: u64,
+        expects_offer: bool,
         expected_version: &str,
         expected_partition: &str,
         original_version: &str,
@@ -5686,169 +5873,136 @@ impl UsbSerialManager {
     ) -> Result<(VerifiedFirmware, u64), String>
     where
         F: Fn(u64, u64, &str),
-        R: FnMut() -> Result<(), String>,
+        R: FnMut(Instant) -> Result<(), String>,
     {
-        thread::sleep(Duration::from_secs(1));
+        use firmware_validation::{Policy, Step};
         let started = Instant::now();
-        // Native USB often keeps its serial handle across an application reboot.
-        // Closing/reopening it immediately after commit toggles DTR/RTS and can
-        // interrupt the new image before its 8-second health check completes.
-        // Keep the working reader; only reopen after a real disconnect/error,
-        // with time for delayed reboot, initialization and health validation.
-        let mut force_reconnect = false;
-        let mut query_failed_on_connection = None;
+        let deadline = started + P4_FIRMWARE_RECONNECT_TIMEOUT;
+        let mut policy = Policy::new(original_generation, expects_offer, P4_FIRMWARE_RECONNECT_TIMEOUT);
         let mut last_observation = "waiting for the device to reboot".to_string();
-
-        while started.elapsed() < P4_FIRMWARE_RECONNECT_TIMEOUT {
-            let rebound_generation = self.ota_serial_rebind.lock().ok()
-                .map_or(0, |state| state.rebound_generation);
-            // Leave the boot self-test a quiet window, while the reader keeps
-            // draining boot output. Diagnostics are multi-kilobyte replies;
-            // polling them during validation can delay render/RX health samples.
-            if rebound_generation == 0 && started.elapsed() < Duration::from_secs(20) {
-                on_progress(total_bytes, total_bytes, "reboot");
-                thread::sleep(Duration::from_millis(500));
-                continue;
-            }
-            let status = self.status();
-            if force_reconnect
-                || !status.connected
-                || status.board_device_id != expected_board_device_id
-            {
-                // Reopening can reset the USB-UART bridge. Keep a longer
-                // grace period for reopen than for read-only diagnostics.
-                if started.elapsed() < Duration::from_secs(30) {
+        let pause = || thread::sleep(Duration::from_millis(250)
+            .min(deadline.saturating_duration_since(Instant::now())));
+        while Instant::now() < deadline {
+            let step = self.firmware_validation_step(&mut policy, expected_board_device_id, started)?;
+            let (connection_id, include_memory) = match step {
+                Step::Expired => break,
+                Step::Wait => {
                     on_progress(total_bytes, total_bytes, "reboot");
-                    thread::sleep(Duration::from_millis(500));
+                    pause();
                     continue;
                 }
-                transfer_log::record(
-                    "firmware",
-                    "validation_reconnect_started",
-                    serde_json::json!({ "elapsedMs": started.elapsed().as_millis() }),
-                );
-                force_reconnect = false;
-                if let Err(error) = reconnect() {
-                    transfer_log::record(
-                        "firmware",
-                        "validation_reconnect_failed",
-                        serde_json::json!({ "boardDeviceId": expected_board_device_id, "error": error.as_str() }),
-                    );
-                    last_observation = error;
-                    thread::sleep(Duration::from_millis(400));
-                    continue;
-                }
-            }
-
-            let Ok((_, connection_id)) = self.connected_board_snapshot(expected_board_device_id) else {
-                last_observation =
-                    format!("reconnected board identity did not match {expected_board_device_id}");
-                thread::sleep(Duration::from_millis(400));
-                continue;
-            };
-
-            if connection_id == rebound_generation {
-                // The small status reply lets us wait for OTA validity without
-                // polling multi-kilobyte diagnostics during the health check.
-                match self.query_firmware_status(expected_board_device_id, connection_id) {
-                    Ok(status) if matches!(status["imageState"].as_str(), Some("pending_verify" | "new")) => {
-                        query_failed_on_connection = None;
-                        on_progress(total_bytes, total_bytes, "reboot");
-                        thread::sleep(Duration::from_millis(500));
-                        continue;
+                Step::Reconnect => {
+                    on_progress(total_bytes, total_bytes, "recover");
+                    transfer_log::record("firmware", "validation_reconnect_started",
+                        serde_json::json!({ "elapsedMs": started.elapsed().as_millis() }));
+                    if let Err(error) = reconnect(deadline) {
+                        transfer_log::record("firmware", "validation_reconnect_failed",
+                            serde_json::json!({ "boardDeviceId": expected_board_device_id, "error": error.as_str() }));
+                        last_observation = error;
+                        pause();
                     }
-                    _ => {}
+                    // Re-sample the admitted board and generation, including
+                    // after a physical port change, before sending any query.
+                    continue;
                 }
-            }
-
-            on_progress(total_bytes, total_bytes, "validate");
-            match self.query_diagnostics(expected_board_device_id) {
-                Ok(diagnostics) => match evaluate_firmware_validation(
-                    &diagnostics,
-                    expected_version,
-                    expected_partition,
-                    original_version,
-                    original_partition,
-                    baseline_boot_count,
-                ) {
-                    Ok(Some(verified)) => {
-                        if let Some((old_boot, elf)) = unconfirmed {
-                            let identity = self.send_device_payload_and_wait_scoped(
-                                expected_board_device_id, Some(connection_id), "debug/identity",
-                                "debug/identity", serde_json::json!({}),
-                            )?;
-                            if !firmware_transaction::matches_new_identity(&identity, expected_board_device_id, old_boot, elf)
-                                || !self.inbound_owner.is_current(connection_id)
-                            {
-                                return Err(firmware_transaction::COMMIT_UNKNOWN.into());
-                            }
+                Step::Health(id) => {
+                    on_progress(total_bytes, total_bytes, "health");
+                    let status = self.query_firmware_status_until(expected_board_device_id, id, Some(deadline));
+                    if !self.inbound_owner.is_current(id) { continue; }
+                    let image = status.as_ref().ok().and_then(|s| s["imageState"].as_str());
+                    match policy.after_health(image) {
+                        Step::Validate(id, memory) => (id, memory),
+                        _ => {
+                            last_observation = "new firmware is still pending validation".into();
+                            thread::sleep(Duration::from_millis(500)
+                                .min(deadline.saturating_duration_since(Instant::now())));
+                            continue;
                         }
-                        if let Ok((_dispatch, mut conn)) = self.inbound_owner.connection(&self.connection) {
-                            if let Some(c) = conn.as_mut().filter(|c|
-                                c.connected && c.connection_id == connection_id
-                                    && c.board_device_id == expected_board_device_id
-                                    && self.inbound_owner.is_current(connection_id)) {
-                                // Diagnostics have proved the boot even if the
-                                // new HELLO has not yet replaced cached metadata.
+                    }
+                }
+                Step::Validate(id, memory) => (id, memory),
+            };
+            if Instant::now() >= deadline { break; }
+            on_progress(total_bytes, total_bytes, "validate");
+            let payload = if include_memory { serde_json::json!({"includeBootMemory": true}) }
+                else { serde_json::json!({}) };
+            let result = self.send_device_payload_and_wait_until(
+                expected_board_device_id, Some(connection_id), "diagnostics/query",
+                "diagnostics/status", payload, Some(deadline),
+            );
+            if !self.inbound_owner.is_current(connection_id) { continue; }
+            match result {
+                Ok(diagnostics) => {
+                    if let Some(failure) = diagnostics["runtime"].get("wasmLastFailure") {
+                        transfer_log::record_runtime_failure(failure);
+                    }
+                    match evaluate_firmware_validation(
+                        &diagnostics,
+                        expected_version,
+                        expected_partition,
+                        original_version,
+                        original_partition,
+                        baseline_boot_count,
+                    ) {
+                        Ok(Some(verified)) => {
+                            if let Some((old_boot, elf)) = unconfirmed {
+                                let identity = self.send_device_payload_and_wait_until(
+                                    expected_board_device_id, Some(connection_id), "debug/identity",
+                                    "debug/identity", serde_json::json!({}), Some(deadline),
+                                )?;
+                                if !firmware_transaction::matches_new_identity(&identity, expected_board_device_id, old_boot, elf)
+                                    || !self.inbound_owner.is_current(connection_id)
+                                {
+                                    return Err(firmware_transaction::COMMIT_UNKNOWN.into());
+                                }
+                            }
+                            {
+                                let (_dispatch, mut conn) = self.inbound_owner.connection(&self.connection)?;
+                                if Instant::now() >= deadline { break; }
+                                let Some(c) = conn.as_mut().filter(|c|
+                                    c.connected && !c.cancel_reader.load(Ordering::Acquire)
+                                        && c.connection_id == connection_id && c.board_device_id == expected_board_device_id
+                                        && self.inbound_owner.is_current(connection_id)) else { continue; };
+                                // Diagnostics have proved the boot even if the new
+                                // HELLO has not yet replaced cached metadata.
                                 c.firmware = expected_version.to_owned();
                                 cache_usb_status(&self.status_snapshot, Some(c));
                             }
+                            transfer_log::record_ota_boot(&diagnostics, baseline_boot_count, started.elapsed());
+                            return Ok((verified, connection_id));
                         }
-                        return Ok((verified, connection_id));
-                    }
-                    Ok(None) => {
-                        query_failed_on_connection = None;
-                        last_observation = "new firmware is still pending validation".to_string();
-
-                        transfer_log::record(
-
-                            "firmware",
-
-                            "validation_pending",
-
-                            serde_json::json!({
-
-                                "boardDeviceId": expected_board_device_id,
-
+                        Ok(None) => {
+                            policy.pending();
+                            last_observation = "new firmware is still pending validation".to_string();
+                            transfer_log::record("firmware", "validation_pending", serde_json::json!({
                                 "expectedVersion": expected_version,
-
                                 "baselineBootCount": baseline_boot_count,
-
-                                "diagnostics": diagnostics.clone(),
-
-                            }),
-
-                        );
+                            }));
+                        }
+                        Err(code) => {
+                            transfer_log::record(
+                                "firmware",
+                                "validation_rejected",
+                                serde_json::json!({
+                                    "errorCode": code,
+                                    "elapsedMs": started.elapsed().as_millis(),
+                                    "bootCountDelta": diagnostics["bootCount"].as_u64()
+                                        .and_then(|count| count.checked_sub(baseline_boot_count)),
+                                    "resetReasonCode": diagnostics["lastResetReasonCode"].as_u64(),
+                                }),
+                            );
+                            return Err(code.to_owned());
+                        }
                     }
-                    Err(code) => {
-                        transfer_log::record(
-                            "firmware",
-                            "validation_rejected",
-                            serde_json::json!({
-                                "errorCode": code,
-                                "elapsedMs": started.elapsed().as_millis(),
-                                "bootCountDelta": diagnostics["bootCount"].as_u64()
-                                    .and_then(|count| count.checked_sub(baseline_boot_count)),
-                                "resetReasonCode": diagnostics["lastResetReasonCode"].as_u64(),
-                            }),
-                        );
-                        return Err(code.to_owned());
-                    }
-                },
+                }
                 Err(error) => {
-                    transfer_log::record(
-                        "firmware",
-                        "validation_query_failed",
-                        serde_json::json!({ "boardDeviceId": expected_board_device_id, "error": error.as_str() }),
-                    );
+                    transfer_log::record("firmware", "validation_query_failed",
+                        serde_json::json!({ "boardDeviceId": expected_board_device_id, "error": error.as_str() }));
                     last_observation = error;
-                    // A single missed read after reboot is not proof that the serial
-                    // handle died. Try one more read before reopening this connection.
-                    force_reconnect = query_failed_on_connection == Some(connection_id);
-                    query_failed_on_connection = Some(connection_id);
+                    policy.query_failed(include_memory);
                 }
             }
-            thread::sleep(Duration::from_millis(500));
+            pause();
         }
 
         let error = format!(
@@ -5880,7 +6034,7 @@ impl UsbSerialManager {
         begin_payload: &serde_json::Value, transfer_id: &str, timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.send_firmware_command_and_wait(expected_board_device_id, expected_connection_id,
-            "firmware/begin", begin_payload, transfer_id, "begin", 0, 0, timeout)
+            "firmware/begin", begin_payload, transfer_id, "begin", 0, 0, timeout, None)
             .map_err(|error| format!("firmware begin failed: {error}; no replay or automatic abort; read-only reconciliation required"))
     }
 
@@ -5896,6 +6050,7 @@ impl UsbSerialManager {
         expected_next_sequence: u64,
         expected_received_bytes: u64,
         timeout: Duration,
+        chunk: Option<(ChunkFrame<'_>, &mut UploadTiming)>,
     ) -> Result<serde_json::Value, FirmwareCommandError> {
         let mut diagnostic = firmware_diagnostics::Diagnostic::new(true, record_firmware_failure_snapshot);
         let diagnostic_phase = firmware_diagnostics::Phase::from_command(phase);
@@ -5916,12 +6071,15 @@ impl UsbSerialManager {
             )
             .map_err(FirmwareCommandError::Send)?;
         diagnostic.snapshot.stage = firmware_diagnostics::Stage::Write;
-        if let Err(error) = self.send_firmware_to_board(
-            expected_board_device_id,
-            expected_connection_id,
-            topic,
-            payload,
-        ) {
+        let frame = chunk.as_ref().map(|(frame, _)| *frame);
+        let started = Instant::now();
+        let written = if let Some(frame) = frame {
+            self.send_inner_admitted(topic, payload, true, Some(expected_board_device_id),
+                Some(expected_connection_id), Some(frame), None, false)
+        } else {
+            self.send_firmware_to_board(expected_board_device_id, expected_connection_id, topic, payload)
+        };
+        if let Err(error) = written {
             self.remove_firmware_ack_waiter(
                 transfer_id,
                 phase,
@@ -5930,6 +6088,8 @@ impl UsbSerialManager {
             );
             return Err(FirmwareCommandError::Send(error));
         }
+        let write_time = started.elapsed();
+        let wait_started = Instant::now();
         diagnostic.snapshot.stage = firmware_diagnostics::Stage::WaitAck;
         let ack_result = if phase == "begin" {
             firmware_begin_wait::wait(&receiver, timeout,
@@ -5944,6 +6104,9 @@ impl UsbSerialManager {
         } else {
             receiver.recv_timeout(timeout).map_err(|_| FirmwareCommandError::Timeout { phase: phase.to_string() })
         };
+        if let Some((sent, timing)) = chunk {
+            timing.observe(sent, write_time, wait_started.elapsed(), timeout);
+        }
         let ack = ack_result.map_err(|error| {
             self.remove_firmware_ack_waiter(
                 transfer_id, phase, expected_next_sequence, expected_received_bytes,
@@ -5956,9 +6119,10 @@ impl UsbSerialManager {
             Some(false) => {
                 let message = ack.get("error").or_else(|| ack.get("message"))
                     .and_then(serde_json::Value::as_str).unwrap_or("device rejected firmware OTA command");
-                if message == "firmware chunk base64 mismatch"
-                    && (phase != "chunk" || !firmware_base64_rejection_unapplied(
-                        &ack, payload, expected_next_sequence, expected_received_bytes))
+                let binary = frame.is_some_and(|f| f.binary.is_some());
+                if matches!(message, "firmware chunk base64 mismatch" | "firmware chunk crc mismatch")
+                    && (phase != "chunk" || !firmware_transaction::chunk_rejection_unapplied(
+                        &ack, payload, expected_next_sequence, expected_received_bytes, binary))
                 {
                     return Err(FirmwareCommandError::Send(
                         "firmware rejection does not prove unchanged progress; result unknown; no replay".into()));
@@ -10878,7 +11042,7 @@ manager.activate_memory_test_connection();
             let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("firmware/esp32-p4").join(name);
             let result = manager.update_firmware(&image, "p4-test", None, None, None,
                 |_,_,_| panic!("incompatible firmware must not start transfer"),
-                || panic!("incompatible firmware must not reconnect"));
+                |_| panic!("incompatible firmware must not reconnect"));
             assert!(result.unwrap_err().contains("芯片版本不匹配"));
             assert!(recorded.lock().unwrap().writes.is_empty());
         }
@@ -11742,7 +11906,7 @@ manager.activate_memory_test_connection();
         });
         let mut changed = Vec::new();
         let mut probed = probe_serial_port_with("test-pty", &[4_000_000, 9_600, 19_200], "desktop-1",
-            Duration::from_millis(250), false, |_, baud| {
+            Duration::from_millis(250), false, None, |_, baud| {
                 assert_eq!(baud, LEGACY_USB_SERIAL_BAUD);
                 Ok(handles.take().expect("a fallback must never reopen the port"))
             }, |_, baud| {
@@ -13636,6 +13800,27 @@ manager.activate_memory_test_connection();
         assert!(written.lock().unwrap().is_empty());
     }
 
+    // Decode actual bytes collected across writer slices. Record binary and
+    // JSON bodies in a common shape so fallback must preserve every byte.
+    fn firmware_test_frame(line: &[u8]) -> serde_json::Value {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        if !line.starts_with(b"~P4B1:") {
+            return serde_json::from_slice(line).unwrap();
+        }
+        let id = std::str::from_utf8(&line[6..51]).unwrap();
+        let seq = u64::from_str_radix(std::str::from_utf8(&line[52..60]).unwrap(), 16).unwrap();
+        let mut bytes = line[75..line.len() - 1].iter().copied();
+        let mut data = Vec::new();
+        while let Some(b) = bytes.next() {
+            data.push(if b == 0x1b { bytes.next().unwrap() ^ 0x40 } else { b });
+        }
+        assert_eq!(line, firmware_fast::encode(id, seq, &data).unwrap());
+        serde_json::json!({
+            "topic":"firmware/chunk", "binary":true,
+            "payload":{"transferId":id,"seq":seq,"decodedSize":data.len(),"data":STANDARD.encode(data)}
+        })
+    }
+
     // A per-instance scripted wire resolves the production waiters. Any extra
     // abort/replay/restart is an unexpected real frame, not a source-text pin.
     fn firmware_once_test_manager(script: Vec<(&'static str, Option<serde_json::Value>)>)
@@ -13657,7 +13842,7 @@ manager.activate_memory_test_connection();
                 assert!(self.pending.len() < 16384);
                 while let Some(at) = self.pending.iter().position(|b| *b == b'\n') {
                     let line = self.pending.drain(..=at).collect::<Vec<_>>();
-                    let request: serde_json::Value = serde_json::from_slice(&line).unwrap();
+                    let request = firmware_test_frame(&line);
                     self.trace.lock().unwrap().push(request.clone());
                     let topic = request["topic"].as_str().unwrap();
                     let (expected, reply) = self.script.pop_front().expect("unexpected replay/abort/restart frame");
@@ -13676,6 +13861,9 @@ manager.activate_memory_test_connection();
                             reply["requestId"] = p["requestId"].clone();
                             reply["boardDeviceId"] = "p4-board-a".into();
                             resolve_device_response(&self.replies, "diagnostics/status", &reply);
+                        } else if topic == "debug/identity" {
+                            reply["requestId"] = p["requestId"].clone();
+                            resolve_device_response(&self.replies, "debug/identity", &reply);
                         } else {
                             let phase = topic.strip_prefix("firmware/").expect("firmware-only script");
                             reply["transferId"] = p["transferId"].clone();
@@ -13722,6 +13910,96 @@ manager.activate_memory_test_connection();
     }
 
     #[test]
+    fn ota_owner_distinguishes_an_in_progress_bind_from_reader_exit() {
+        use firmware_validation::{Policy, Step};
+        let (manager, trace) = firmware_once_test_manager(vec![]);
+        let guard = manager.try_firmware_connection_guard().unwrap();
+        assert!(manager.try_firmware_connection_guard().is_err());
+        drop(guard);
+        manager.connection.lock().unwrap().as_mut().unwrap().connected = false;
+        *manager.ota_serial_rebind.lock().unwrap() = OtaSerialRebind {
+            original_generation: 1, binding: true, ..Default::default()
+        };
+        let mut policy = Policy::new(1, true, P4_FIRMWARE_RECONNECT_TIMEOUT);
+        let started = Instant::now() - Duration::from_secs(71);
+        let step = |policy: &mut Policy| manager.firmware_validation_step(policy, "p4-board-a", started).unwrap();
+        assert_eq!(step(&mut policy), Step::Wait);
+        assert!(manager.inbound_owner.is_current(1));
+        manager.inbound_owner.retire(1);
+        assert_eq!(step(&mut policy), Step::Reconnect);
+        assert!(trace.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ota_validation_probes_status_then_pins_final_diagnostics_and_identity_to_new_generation() {
+        use serde_json::json;
+        for same_port in [false, true] {
+            let mut script = vec![("firmware/query", Some(json!({"imageState":"pending_verify"}))),
+                ("firmware/query", Some(json!({"imageState":"valid"})))];
+            if !same_port {
+                script.push(("diagnostics/query", Some(json!({"ok":false,"error":"unsupported"}))));
+            }
+            script.push(("diagnostics/query", Some(json!({"bootCount":4, "runtime":{
+                "firmware":"new","runningPartition":"ota_1","imageState":"valid"}}))));
+            script.push(("debug/identity", Some(json!({"engine":"p4-evidence-identity-v1",
+                "boardDeviceId":"p4-board-a","bootId":"0123456789abcdef","appElfSha256":"22".repeat(32)}))));
+            let (manager, trace) = firmware_once_test_manager(script);
+            manager.connection.lock().unwrap().as_mut().unwrap().connection_id = 2;
+            manager.activate_memory_test_connection();
+            *manager.ota_serial_rebind.lock().unwrap() = OtaSerialRebind {
+                original_generation: 1, rebound_generation: if same_port { 2 } else { 0 }, binding: false,
+            };
+            let progress = Mutex::new(Vec::new());
+            let (_, id) = manager.wait_for_firmware_validation(
+                "p4-board-a", 1, true, "new", "ota_1", "old", "ota_0", 3,
+                Some(("eeee1111eeee1111", &[0x22;32])), &mut |_| panic!("unexpected reopen"),
+                &|_, _, stage| progress.lock().unwrap().push(stage.to_string()), 1,
+            ).unwrap();
+            assert_eq!(id, 2);
+            let requests = trace.lock().unwrap();
+            assert_eq!(requests[2]["payload"]["includeBootMemory"], true);
+            if !same_port {
+                assert!(requests[3]["payload"].get("includeBootMemory").is_none());
+            }
+            assert_eq!(requests.last().unwrap()["topic"], "debug/identity");
+            assert!(manager.firmware_status_waiters.lock().unwrap().is_empty());
+            assert!(manager.device_response_waiters.lock().unwrap().is_empty());
+            assert_eq!(&progress.into_inner().unwrap()[..3], ["health", "health", "validate"]);
+        }
+    }
+
+    #[test]
+    fn ota_valid_status_cannot_bypass_rollback_check() {
+        use serde_json::json;
+        let (manager, _) = firmware_once_test_manager(vec![
+            ("firmware/query", Some(json!({"imageState":"valid"}))),
+            ("diagnostics/query", Some(json!({"bootCount":4,"runtime":{
+                "firmware":"old","runningPartition":"ota_0","imageState":"valid"}}))),
+        ]);
+        manager.connection.lock().unwrap().as_mut().unwrap().connection_id = 2;
+        manager.activate_memory_test_connection();
+        let result = manager.wait_for_firmware_validation(
+            "p4-board-a", 1, true, "new", "ota_1", "old", "ota_0", 3, None,
+            &mut |_| panic!("unexpected reopen"), &|_,_,_| {}, 1,
+        );
+        assert!(matches!(result, Err(error) if error == crate::firmware_rollback::ROLLED_BACK));
+    }
+
+    #[test]
+    fn ota_expired_deadline_never_opens_or_sends_on_a_serial_port() {
+        let expired = Some(Instant::now());
+        let (manager, trace) = firmware_once_test_manager(vec![]);
+        assert!(manager.query_firmware_status_until("p4-board-a", 1, expired).is_err());
+        assert!(manager.send_device_payload_and_wait_until(
+            "p4-board-a", Some(1), "diagnostics/query", "diagnostics/status",
+            serde_json::json!({}), expired,
+        ).is_err());
+        assert!(probe_serial_port_with("memory", &[4_000_000], "desktop", SERIAL_PROBE_TIMEOUT,
+            true, expired, |_, _| panic!("unexpected open"), |_, _| panic!("unexpected baud change")).is_err());
+        assert!(trace.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn firmware_preflight_keeps_an_interrupted_or_unknown_transfer_read_only() {
         for (status, allowed) in [
             (serde_json::json!({"active":true,"transferId":"interrupted"}),false),
@@ -13757,7 +14035,7 @@ manager.activate_memory_test_connection();
                 let (manager,trace)=firmware_once_test_manager(vec![(topic,Some(ack))]);
                 let error=manager.send_firmware_command_and_wait("p4-board-a",1,topic,
                     &serde_json::json!({"transferId":"malformed-test","seq":0,"decodedSize":16}),
-                    "malformed-test",phase,next,received,Duration::from_millis(25)).unwrap_err();
+                    "malformed-test",phase,next,received,Duration::from_millis(25),None).unwrap_err();
                 assert!(matches!(&error,FirmwareCommandError::Send(message) if message.contains("result unknown")),"{phase}: {error}");
                 assert!(!firmware_chunk_error_is_retryable(&error));
                 assert!(firmware_corruption_fallback_size(P4_FIRMWARE_FAST_CHUNK_SIZE,&error).is_none());
@@ -13769,7 +14047,7 @@ manager.activate_memory_test_connection();
                     Some(serde_json::json!({"ok":ok,"error":if phase=="chunk" {"firmware chunk base64 mismatch"} else {"explicit rejection"}})))]);
                 let result=manager.send_firmware_command_and_wait("p4-board-a",1,topic,
                     &serde_json::json!({"transferId":"explicit-test","seq":0,"decodedSize":16}),
-                    "explicit-test",phase,next,received,Duration::from_millis(25));
+                    "explicit-test",phase,next,received,Duration::from_millis(25),None);
                 if ok {assert!(result.is_ok());}
                 else {assert!(matches!(result,Err(FirmwareCommandError::Rejected(_))));}
                 assert_eq!(trace.lock().unwrap().len(),1);
@@ -13812,9 +14090,200 @@ manager.activate_memory_test_connection();
             if corrupt { image[180] ^= 1; }
             std::fs::write(&path, image).unwrap();
             let error = manager.update_firmware(&path, "p4-board-a", Some("1"), confirmed, None,
-                |_,_,_| panic!("must not begin"), || panic!("must not reconnect")).unwrap_err();
+                |_,_,_| panic!("must not begin"), |_| panic!("must not reconnect")).unwrap_err();
             assert!(error.contains(reason), "{error}");
             assert!(trace.lock().unwrap().is_empty());
+        }
+    }
+
+    fn configure_binary_ota_test_link(manager: &UsbSerialManager) {
+        {
+            let mut guard = manager.connection.lock().unwrap();
+            let connection = guard.as_mut().unwrap();
+            connection.baud_rate = 2_000_000;
+            connection.protocol_schema = 7;
+            connection.capabilities = serde_json::json!({
+                "serialControlIntegrity":control_integrity::ENGINE,
+                "debugBootId":"0123456789abcdef",
+                "firmwareUpdate":{"chipRevision":103,"chunkBytes":4096,
+                    "binaryChunk":"p4-bin1","commitReceipt":"p4-receipt1","eraseWindowBytes":65536}
+            });
+        }
+        manager.activate_memory_test_connection();
+    }
+
+    #[test]
+    fn binary_ota_receipt_requires_verified_commit_and_still_validates_the_new_boot() {
+        use serde_json::json;
+        let version = "0.7.103-p4-r40-wifi6";
+        let mut image = app_image_fixture(P4_FIRMWARE_PROJECT_NAME, version);
+        image[12..14].copy_from_slice(&18u16.to_le_bytes());
+        image[15..17].copy_from_slice(&103u16.to_le_bytes());
+        image[17..19].copy_from_slice(&103u16.to_le_bytes());
+        image[23] = 1;
+        image[176..208].fill(0x22);
+        image.extend_from_slice(&Sha256::digest(&image));
+        let digest = format!("{:x}", Sha256::digest(&image));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firmware.bin");
+        std::fs::write(&path, &image).unwrap();
+        for confirmed in [true, false] {
+            let mut script = vec![
+                ("firmware/query", Some(json!({"supported":true,"active":false,
+                    "runningPartition":{"label":"ota_0"},"nextPartition":{"label":"ota_1","size":2621440}}))),
+                ("diagnostics/query", Some(json!({"bootCount":1,"runtime":{
+                    "firmware":"0.7.103-p4-old","runningPartition":"ota_0"}}))),
+                ("firmware/begin", Some(json!({"ok":true,"targetPartition":"ota_1","binaryChunk":"p4-bin1","eraseWindowBytes":65536}))),
+                ("firmware/chunk", Some(json!({"ok":true}))),
+                ("firmware/commit", Some(json!({"ok":true,"targetPartition":"ota_1",
+                    "version":version,"projectName":P4_FIRMWARE_PROJECT_NAME,"bytes":image.len(),
+                    "sha256":if confirmed { digest.as_str() } else { "mismatched" }}))),
+            ];
+            if confirmed {
+                script.push(("firmware/receipt", None));
+            }
+            script.push(("firmware/query", Some(json!({"imageState":"valid"}))));
+            script.push(("diagnostics/query", Some(json!({"bootCount":2,"runtime":{
+                "firmware":version,"runningPartition":"ota_1","imageState":"valid"}}))));
+            if !confirmed {
+                script.push(("debug/identity", Some(json!({"engine":"p4-evidence-identity-v1",
+                    "boardDeviceId":"p4-board-a","bootId":"0123456789abcdee","appElfSha256":"22".repeat(32)}))));
+            }
+            let frames = script.len();
+            let (manager, trace) = firmware_once_test_manager(script);
+            configure_binary_ota_test_link(&manager);
+            let result = manager.update_firmware(
+                &path, "p4-board-a", Some("1"), Some("wifi6"), None,
+                |_, _, stage| {
+                    if stage != "reboot" { return; }
+                    {
+                        let mut guard = manager.connection.lock().unwrap();
+                        let connection = guard.as_mut().unwrap();
+                        assert_eq!(connection.connection_id, 1);
+                        connection.connection_id = 2;
+                        connection.capabilities["debugBootId"] = "0123456789abcdee".into();
+                    }
+                    manager.activate_memory_test_connection();
+                    manager.ota_serial_rebind.lock().unwrap().rebound_generation = 2;
+                },
+                |_| panic!("unexpected physical reopen"),
+            ).unwrap();
+            assert_eq!(result.connection_id, "2");
+            assert_eq!(result.target_partition, "ota_1");
+            assert_eq!(result.version, version);
+            assert_eq!(result.image_state, "valid");
+            assert!(!result.pending_reboot);
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.len(), frames);
+            assert_eq!(trace[2]["payload"]["eraseWindowBytes"], 65536);
+            assert_eq!(trace[3]["binary"], true);
+            if confirmed {
+                assert_eq!(trace[5]["payload"], json!({
+                    "transferId":result.transfer_id,"sha256":digest,"targetPartition":"ota_1"
+                }));
+            } else {
+                assert_eq!(trace.last().unwrap()["topic"], "debug/identity");
+            }
+        }
+    }
+
+    #[test]
+    fn binary_ota_requires_begin_confirmation_and_never_replays_uncertain_writes() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use serde_json::json;
+        let mut image = app_image_fixture(P4_FIRMWARE_PROJECT_NAME, "0.7.103-p4-r40-wifi6");
+        image[12..14].copy_from_slice(&18u16.to_le_bytes());
+        image[15..17].copy_from_slice(&103u16.to_le_bytes());
+        image[17..19].copy_from_slice(&103u16.to_le_bytes());
+        image[23] = 1;
+        image.extend((0..8192).map(|i| i as u8));
+        image.extend_from_slice(&Sha256::digest(&image));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firmware.bin");
+        std::fs::write(&path, &image).unwrap();
+        let split = P4_FIRMWARE_FAST_CHUNK_SIZE;
+        let crc = "firmware chunk crc mismatch";
+        for case in [
+            "binary", "no-echo", "bad-echo", "crc", "crc-twice", "crc-advanced", "crc-duplicate",
+            "wrong-codec", "timeout-applied", "timeout-unchanged", "timeout-conflict",
+        ] {
+            let mut begin = json!({"ok":true,"targetPartition":"ota_1","binaryChunk":"p4-bin1"});
+            match case {
+                "no-echo" => { begin.as_object_mut().unwrap().remove("binaryChunk"); }
+                "bad-echo" => begin["binaryChunk"] = "unknown".into(),
+                _ => {}
+            }
+            let mut script = vec![
+                ("firmware/query", Some(json!({"supported":true,"active":false,
+                    "runningPartition":{"label":"ota_0"},"nextPartition":{"label":"ota_1","size":2621440}}))),
+                ("diagnostics/query", Some(json!({"bootCount":1,"runtime":{
+                    "firmware":"0.7.103-p4-old","runningPartition":"ota_0"}}))),
+                ("firmware/begin", Some(begin)),
+            ];
+            let response = match case {
+                "crc" | "crc-twice" => Some(json!({"ok":false,"error":crc})),
+                "crc-advanced" => Some(json!({"ok":false,"error":crc,"receivedBytes":split})),
+                "crc-duplicate" => Some(json!({"ok":false,"error":crc,"duplicate":true})),
+                "wrong-codec" => Some(json!({"ok":false,"error":"firmware chunk base64 mismatch"})),
+                name if name.starts_with("timeout-") => None,
+                _ => Some(json!({"ok":true})),
+            };
+            script.push(("firmware/chunk", response));
+            if case.starts_with("timeout-") {
+                script.push(("firmware/query", Some(json!({
+                    "active":true, "nextSequence":u64::from(case != "timeout-unchanged"),
+                    "receivedBytes":if case == "timeout-applied" {split} else {0}
+                }))));
+            }
+            let retry = matches!(case, "crc" | "crc-twice" | "timeout-unchanged");
+            if retry {
+                script.push(("firmware/chunk", Some(json!({"ok":true}))));
+            }
+            let stop = matches!(case, "crc-advanced" | "crc-duplicate" | "wrong-codec" | "timeout-conflict");
+            if !stop {
+                if case == "crc-twice" {
+                    script.push(("firmware/chunk", Some(json!({"ok":false,"error":crc,"nextSequence":1}))));
+                }
+                script.push(("firmware/chunk", Some(json!({"ok":true,"nextSequence":2}))));
+                script.push(("firmware/chunk", Some(json!({"ok":true,"nextSequence":3}))));
+                // Stop at the final commit boundary. No reboot or port enumeration.
+                script.push(("firmware/commit", Some(json!({"ok":false,"error":"commit rejected"}))));
+            }
+            let frame_count = script.len();
+            let (manager, trace) = firmware_once_test_manager(script);
+            configure_binary_ota_test_link(&manager);
+            let error = manager.update_firmware(
+                &path, "p4-board-a", Some("1"), Some("wifi6"), None, |_,_,_| {},
+                |_| panic!("reconnect after unknown write or rejected commit"),
+            ).unwrap_err();
+            let reason = match case {
+                "timeout-conflict" => "timed out",
+                _ if stop => "result unknown",
+                _ => "commit rejected",
+            };
+            assert!(error.contains(reason), "{case}: {error}");
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.len(), frame_count, "{case}");
+            let request = &trace[2]["payload"];
+            assert_eq!(request["binaryChunk"], "p4-bin1");
+            let chunks = trace.iter().filter(|r| r["topic"] == "firmware/chunk").collect::<Vec<_>>();
+            assert_eq!(chunks[0]["binary"] == true, !matches!(case, "no-echo" | "bad-echo"));
+            for (index, row) in chunks.iter().enumerate() {
+                let payload = &row["payload"];
+                let seq = index.saturating_sub(usize::from(retry))
+                    - usize::from(case == "crc-twice" && index >= 3);
+                assert_eq!(payload["transferId"], request["transferId"], "{case}");
+                assert_eq!(payload["seq"], seq, "{case}");
+                let decoded = STANDARD.decode(payload["data"].as_str().unwrap()).unwrap();
+                assert_eq!(decoded, &image[seq * split..image.len().min((seq + 1) * split)]);
+                if index != 0 {
+                    let resumed = (case == "crc" && index >= 2) || (case == "crc-twice" && index == 2);
+                    assert_eq!(row["binary"] == true, case == "binary" || resumed, "{case}");
+                }
+            }
+            assert!(manager.firmware_ack_waiters.lock().unwrap().is_empty());
+            assert!(manager.firmware_status_waiters.lock().unwrap().is_empty());
+            assert!(manager.device_response_waiters.lock().unwrap().is_empty());
         }
     }
 
@@ -13881,12 +14350,12 @@ manager.activate_memory_test_connection();
             std::fs::write(&image_path,&image).unwrap();
             let started = Instant::now();
             let error = manager.update_firmware(&image_path,"p4-board-a",Some("1"),Some("wifi6"),None,|_,_,_|{},
-                ||panic!("unknown/rejected transaction must not reconnect or validate")).unwrap_err();
+                |_|panic!("unknown/rejected transaction must not reconnect or validate")).unwrap_err();
             let reason = match phase {"commit-timeout"=>firmware_transaction::COMMIT_UNKNOWN, "begin-metadata"=>"targetPartition", "begin-rejected"=>"another firmware transfer is active",
                 "chunk-mismatch"=>"firmware transferId mismatch", "commit-rejected"|"chunk-base64-known"|"chunk-timeout-applied"|"chunk-timeout-unchanged"=>"commit rejected",
                 p if p.starts_with("chunk-ok-") || p.starts_with("chunk-progress-") => "result unknown", _=>"timed out"};
             assert!(error.contains(reason),"{phase}: {error}");
-            if phase=="chunk-timeout" {assert!(started.elapsed()>=P4_FIRMWARE_CHUNK_ACK_TIMEOUT);}
+            if phase=="chunk-timeout" {assert!(started.elapsed()>=firmware_transaction::P4_FIRMWARE_CHUNK_ACK_TIMEOUT);}
             if phase=="commit-timeout" {assert!(started.elapsed()>=P4_FIRMWARE_COMMIT_ACK_TIMEOUT);}
             let trace=trace.lock().unwrap();
             assert_eq!(trace.iter().map(|r|r["topic"].as_str().unwrap()).collect::<Vec<_>>(),expected,"{phase}");
@@ -14782,12 +15251,17 @@ manager.activate_memory_test_connection();
     }
 
     #[test]
-    #[ignore = "requires a connected ESP32-P4 and P4_FIRMWARE_BIN"]
+    #[ignore = "requires an explicitly selected ESP32-P4, expected board ID and application image"]
     fn p4_firmware_ota_hardware_reboots_into_valid_inactive_slot() {
-        let port_name = std::env::var("P4_SERIAL_PORT").unwrap_or_else(|_| "COM5".to_string());
+        let port_name = std::env::var("P4_SERIAL_PORT").expect("explicit port");
+        let expected = std::env::var("P4_EXPECTED_BOARD_ID").expect("explicit board");
         let firmware_path = std::env::var("P4_FIRMWARE_BIN")
             .map(PathBuf::from)
             .expect("P4_FIRMWARE_BIN is required");
+        if let Ok(digest) = std::env::var("P4_EXPECTED_IMAGE_SHA256") {
+            let image = std::fs::read(&firmware_path).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(image)), digest);
+        }
         let manager = UsbSerialManager::new();
         manager.set_desktop_device_id("radio-ota-hil");
         manager
@@ -14804,11 +15278,16 @@ manager.activate_memory_test_connection();
         assert_eq!(manager.status().runtime, "esp-p4");
         let expected_board_device_id = manager.status().board_device_id;
         assert!(!expected_board_device_id.is_empty());
-        if let Ok(expected) = std::env::var("P4_EXPECTED_BOARD_ID") {
-            assert_eq!(expected_board_device_id, expected, "refusing OTA to a different board");
-        }
-        manager.send_to_board(&expected_board_device_id, "audio/conversation", &serde_json::json!({"enabled":false})).expect("stop test audio before OTA");
+        assert!(expected_board_device_id == expected, "refusing OTA to a different board");
+        let connection = manager.status().connection_id;
         let before = manager.query_diagnostics(&expected_board_device_id).unwrap();
+        assert_ne!(before["runtime"]["audioPlaybackActive"], true, "board is busy");
+        if let Ok(version) = std::env::var("P4_EXPECTED_SOURCE_VERSION") {
+            assert_eq!(before["runtime"]["firmware"], version);
+        }
+        if let Ok(boot) = std::env::var("P4_EXPECTED_BOOT_COUNT") {
+            assert_eq!(before["bootCount"], boot.parse::<u64>().unwrap());
+        }
         let inventory_before = manager.query_widget_inventory(&expected_board_device_id).unwrap();
         assert_eq!(inventory_before["complete"], true);
         let buttons_before = manager.query_button_config(&expected_board_device_id).unwrap();
@@ -14819,26 +15298,28 @@ manager.activate_memory_test_connection();
         let reconnect_board_device_id = expected_board_device_id.clone();
 
         let confirmed_board_model = std::env::var("P4_CONFIRMED_BOARD_MODEL").ok();
+        let started = Instant::now();
         let result = manager
             .update_firmware(
                 &firmware_path,
                 &expected_board_device_id,
-                None,
+                Some(&connection),
                 confirmed_board_model.as_deref(),
                 None,
                 |sent, total, stage| {
                     if stage != "upload" || sent == total || sent % (64 * 1024) == 0 {
-                        eprintln!("[p4-firmware-hil] stage={stage} bytes={sent}/{total}");
+                        eprintln!("[p4-firmware-hil] ms={} stage={stage} bytes={sent}/{total}", started.elapsed().as_millis());
                     }
                 },
-                move || {
+                move |validation_deadline| {
+                    eprintln!("[p4-firmware-hil] ms={} reopening serial", started.elapsed().as_millis());
                     reconnect_manager.disconnect();
-                    let deadline = Instant::now() + Duration::from_secs(20);
+                    let deadline = validation_deadline.min(Instant::now() + Duration::from_secs(20));
                     loop {
-                        match reconnect_manager.connect(&reconnect_port_name, |_topic, _payload| {})
+                        match reconnect_manager.connect_for_ota(&reconnect_port_name, deadline, |_topic, _payload| {})
                         {
                             Ok(()) => {
-                                let hello_deadline = Instant::now() + Duration::from_secs(5);
+                                let hello_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
                                 while Instant::now() < hello_deadline {
                                     let status = reconnect_manager.status();
                                     if status.connected
@@ -14861,6 +15342,7 @@ manager.activate_memory_test_connection();
                 },
             )
             .expect("firmware OTA transfer");
+        eprintln!("[p4-firmware-hil] ms={} verified", started.elapsed().as_millis());
         assert!(!result.pending_reboot);
         assert_eq!(result.image_state, "valid");
         assert!(!result.target_partition.is_empty());
@@ -14899,7 +15381,8 @@ manager.activate_memory_test_connection();
         let bundle:serde_json::Value=serde_json::from_str(include_str!("../../../firmware/factory-config.json")).unwrap();
         let bundled:HashSet<String>=bundle["components"]["ids"].as_array().unwrap().iter().map(|v|v.as_str().unwrap().to_owned()).collect();
         assert!(after_ids.difference(&before_ids).all(|id|bundled.contains(id)),"OTA may only add declared builtins");
-        assert_eq!(buttons_before["config"], manager.query_button_config(&expected_board_device_id).unwrap()["config"]);
+        assert!(buttons_before["config"] == manager.query_button_config(&expected_board_device_id).unwrap()["config"],
+            "button configuration changed");
         assert_eq!(before["storage"]["activeAppearanceSlot"], after["storage"]["activeAppearanceSlot"]);
         manager.disconnect();
     }

@@ -110,8 +110,8 @@ int main(void) {
 def test_wifi_voice_confirm_enforces_context_gesture_and_connection_guards(tmp_path):
     root = Path(__file__).resolve().parents[1]
     input_src = (root / "main/pet_p4_input.c").read_text()
-    start = input_src.index("static void send_input_event(")
-    emit = input_src[start:input_src.index("/* R5 DSH approval", start)]
+    start = input_src.index("static bool usb_voice_confirm_allowed(")
+    emit = input_src[start:input_src.index("/* Run after the input queue", start)]
     harness = tmp_path / "wifi_confirm.c"
     harness.write_text(r'''
 #include "pet_p4_protocol.h"
@@ -123,7 +123,7 @@ def test_wifi_voice_confirm_enforces_context_gesture_and_connection_guards(tmp_p
 #define PET_P4_INPUT_CONFIG_VERSION 1
 typedef struct { unsigned control; int delta; uint64_t ts_ms; } pet_p4_input_event_t;
 typedef struct { char action[20], value[20]; } pet_p4_input_binding_t;
-static unsigned g_event_sequence, confirms, sent_lines;
+static unsigned g_event_sequence, g_input_config_epoch, confirms, sent_lines;
 static uint64_t last_press_ms, last_now_ms;
 static atomic_uint g_dropped_events;
 static bool queue_full;

@@ -425,6 +425,8 @@ static bool disk_budget_ok(void) {
   return budget_scan_current(epoch, deadline, 0);
 }
 static bool persist_locked(size_t slot, uint8_t generation, const pet_cext_runtime_t *r);
+static uint64_t media_remove_snapshot(size_t slot);
+static bool unlink_media_candidate(const char *path, size_t slot, uint64_t present);
 bool pet_cmedia_persist(size_t slot, uint8_t generation, const pet_cext_runtime_t *r) {
   if (slot >= PET_CEV_COMPONENTS || generation > 1 || !pet_cmedia_stage_matches(r, NULL, 0)) return false;
   lock();
@@ -437,13 +439,25 @@ bool pet_cmedia_persist(size_t slot, uint8_t generation, const pet_cext_runtime_
 static bool persist_locked(size_t slot, uint8_t generation, const pet_cext_runtime_t *r) {
   if (!r) return true;
   if (!pet_cmedia_stage_matches(r, NULL, 0)) return false;
+  /* Most built-ins have no media. A missing path costs a full SPIFFS lookup.
+   * Use one guarded presence scan only for cleanup-only transactions. Any
+   * staged writes or inconclusive scan retain the original per-file checks. */
+  bool cleanup_only = !g_stage.count;
+#if PET_P4_WASM_AUDIO
+  cleanup_only = cleanup_only && !g_speech_stage.size;
+#endif
+  const uint64_t present = cleanup_only ? media_remove_snapshot(slot) : UINT64_MAX;
   char path[32], tmp[32];
   for (pet_cext_media_kind_t kind = PET_CEXT_MEDIA_SAMPLE; kind <= PET_CEXT_MEDIA_BIG; kind++) {
     unsigned count = kind == PET_CEXT_MEDIA_SAMPLE ? r->sample_count : kind == PET_CEXT_MEDIA_CLIP ? r->clip_count : r->big_count;
     unsigned max = kind == PET_CEXT_MEDIA_SAMPLE ? PET_SAMPLE_MAX_SLOTS : kind == PET_CEXT_MEDIA_CLIP ? PET_CEXT_CLIP_MAX : PET_CEXT_BIG_MAX;
     for (unsigned i = 0; i < max; i++) {
       media_path(slot, generation, kind, i, false, path, sizeof(path)); media_path(slot, generation, kind, i, true, tmp, sizeof(tmp));
-      if (i >= count) { unlink(path); unlink(tmp); continue; }
+      if (i >= count) {
+        (void)unlink_media_candidate(path, slot, present);
+        (void)unlink_media_candidate(tmp, slot, present);
+        continue;
+      }
       const char *id = kind == PET_CEXT_MEDIA_SAMPLE ? r->sample[i].id : kind == PET_CEXT_MEDIA_CLIP ? r->clips[i].id : r->bigs[i].id;
       const cmedia_file_t *f = staged(kind, id);
       if (!f || !write_atomic(tmp, path, g_stage.arena + f->offset, f->size)) { ESP_LOGW(TAG, "component media persist failed %s", path); return false; }
@@ -454,11 +468,11 @@ static bool persist_locked(size_t slot, uint8_t generation, const pet_cext_runti
   speech_path(slot, generation, true, tmp);
   /* The storage owner selected the spare generation. SPIFFS rename refuses
    * existing names, so remove only the inactive sidecar before replacing it. */
-  if (unlink(path) != 0 && errno != ENOENT) return false;
+  if (!unlink_media_candidate(path, slot, present)) return false;
   if (r->speech_sha256[0]) {
     if (!speech_write(tmp, path, g_speech_stage.bytes, g_speech_stage.used)) return false;
   } else {
-    unlink(tmp);
+    (void)unlink_media_candidate(tmp, slot, present);
   }
 #endif
   return true;
@@ -516,11 +530,17 @@ static uint64_t media_remove_snapshot(size_t slot) {
   return UINT64_MAX;
 }
 
-static void unlink_media_candidate(const char *path, size_t slot, uint64_t present) {
+static bool unlink_media_candidate(const char *path, size_t slot, uint64_t present) {
   /* If the formatter ever grows a new layout, retain the original unlink. */
   const char *name = strrchr(path, '/');
   uint64_t bit = name ? media_remove_bit(name + 1, slot) : 0;
-  if (!bit || (present & bit)) (void)unlink(path);
+  if (bit && !(present & bit)) return true;
+  bool ok = unlink(path) == 0 || errno == ENOENT;
+#ifdef ESP_PLATFORM
+  /* The fallback can still issue many full misses. Yield outside VFS. */
+  vTaskDelay(1);
+#endif
+  return ok;
 }
 void pet_cmedia_remove(size_t slot) {
   if (slot >= PET_CEV_COMPONENTS) return;

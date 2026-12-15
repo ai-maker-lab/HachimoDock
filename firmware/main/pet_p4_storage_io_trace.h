@@ -153,6 +153,10 @@ void pet_storage_io_protocol_window(bool enabled);
 bool pet_storage_io_register(pet_storage_io_actor_t actor,void *task);
 bool pet_storage_io_ready(void);
 uint32_t pet_storage_io_begin(uint32_t duration_us);
+#if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
+/* Opt in only for the catalog worker's own physical package read lease. */
+void pet_storage_io_catalog_stream(uint32_t generation);
+#endif
 bool pet_storage_io_stop(uint32_t generation);
 bool pet_storage_io_status(uint32_t generation,pet_storage_io_status_t *out);
 /* Read-only latest metadata, no admission, reset, stop or physical IO. The

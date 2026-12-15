@@ -30,8 +30,12 @@ typedef struct {
   char text[PET_VOICE_TEXT_BYTES];
   uint8_t bars[PET_VOICE_BARS];
   uint32_t revision;
+  uint64_t started_ms;
   uint64_t since_ms;
   uint64_t presented_ms;
+  uint64_t released_ms;
+  uint64_t pending_press_ms;
+  unsigned int release_epoch;
   pet_voice_phase_t phase;
   bool ended;
   bool inserted;
@@ -41,6 +45,11 @@ typedef struct {
 
 void pet_voice_feedback_clear(pet_voice_feedback_t *view);
 uint32_t pet_voice_feedback_begin(pet_voice_feedback_t *view, uint64_t now);
+/* Only the input owner supplies a physical SW1 hold end and the subsequent
+ * short press. The release and the original click share a binding epoch. */
+void pet_voice_feedback_release(pet_voice_feedback_t *view, uint64_t release_ms, unsigned int epoch);
+bool pet_voice_feedback_latch(pet_voice_feedback_t *view, uint64_t press_ms, uint64_t now, unsigned int epoch);
+bool pet_voice_feedback_pending_ready(const pet_voice_feedback_t *view, uint64_t now);
 uint8_t pet_voice_pcm_level(const uint8_t *pcm, size_t bytes);
 bool pet_voice_feedback_sync(pet_voice_feedback_t *view, const pet_voice_meter_t *meter, uint64_t now);
 bool pet_voice_feedback_update(pet_voice_feedback_t *view, uint32_t token, const char *capture,

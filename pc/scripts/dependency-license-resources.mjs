@@ -16,8 +16,8 @@ export const dependencyLicenseResources = Object.freeze([
   ['MPL-2.0.txt', '3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04'],
   ['DEPENDENCY-LICENSE-NOTICE.md', '357b4e159c983730eb6fda2b312226f52b511793a223189c8e991f79396c6782'],
   ['Node-26.13.1-LICENSE.txt', '8e603aa87c70d36e497004f0dec63111511cb61b7d65ace12e10ea791599286c'],
-  ['DESKTOP-RUNTIME-LICENSES.txt', '5703008e1ebb71f3b2f6f938f300b5cca694be6c95d37957375fffe63f96b813'],
-  ['DESKTOP-RUNTIME-DEPENDENCIES.json', 'edab9f2b8c2133c24838fb2b35907fbe256bd5f593ae3ce481e566db18579ca4'],
+  ['DESKTOP-RUNTIME-LICENSES.txt', '478f32d8e3eb9cd57de90fc8a174e3c60d8edf49c879127d2a9ea01d8093be20'],
+  ['DESKTOP-RUNTIME-DEPENDENCIES.json', 'eb940b8724eec76f8374e7323eeab9510e3ce8f673269139ab3241667a1f13d9'],
 ].map(([name, sha256]) => Object.freeze({ name, sha256 })));
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');

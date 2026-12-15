@@ -24,7 +24,8 @@ test("firmware module exposes Update only for older devices and Up to date other
   assert.match(source, /disposition === "latest"[\s\S]*已最新/);
   assert.match(source, /usb_get_bundled_firmware_info/);
   assert.match(source, /usb_update_bundled_firmware/);
-  assert.match(source, /usb-firmware-update-progress/);
+  assert.match(source, /const progress = useFirmwareProgress\(\)/);
+  assert.match(source, /runFirmwareUpdate\(wifiUpdate, updateId => wifiUpdate/);
 });
 
 
@@ -38,7 +39,7 @@ test("Wi-Fi shares the firmware comparison and suppresses the action when alread
   assert.match(source, /wifiUpdate = !usb\.connected && wifi\?\.wirelessOta && wifiDisposition === "update"/);
   assert.match(source, /wifiDisposition === "latest"[\s\S]*?已最新/);
   assert.match(source, /invoke\("lan_update_bundled_firmware", \{\s*expectedBoardDeviceId: wifiScope.boardDeviceId,\s*expectedBootId: wifiScope.previousBootId/);
-  assert.match(source, /lan-firmware-update-progress/);
+  assert.match(source, /progress\.label[\s\S]*?progress\.elapsed/);
   assert.doesNotMatch(source, /Wi-Fi 升级/);
 });
 

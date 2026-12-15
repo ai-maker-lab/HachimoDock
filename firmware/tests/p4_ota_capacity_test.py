@@ -61,11 +61,11 @@ int main(void) {
         uint8_t frame[256] = {5};
         assert(ota_wire_request(NULL, frame, 1)==5 && frame[0]==1);
         assert(ota_wire_u32(frame + 1)==next.size && !begins);
-        assert(begin_transfer("a","00",next.size+1,true,300,399));
-        assert(begin_transfer("a","00",next.size-131071,true,300,399));
-        assert(begin_transfer("a","00",next.size-131071,false,0,0));
+        assert(begin_transfer("a","00",next.size+1,true,300,399,true));
+        assert(begin_transfer("a","00",next.size-131071,true,300,399,true));
+        assert(begin_transfer("a","00",next.size-131071,false,0,0,false));
         assert(!begins);
-        assert(!begin_transfer("a","00",next.size-131072,true,300,399) && begins==1);
+        assert(!begin_transfer("a","00",next.size-131072,true,300,399,true) && begins==1);
         g_active=false; begins=0;
     }
     next.address=running.address;

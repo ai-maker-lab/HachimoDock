@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ensureBridgeRuntime } from "./lib/bridge-runtime.js";
+import { isFirmwareUpdating, useFirmwareUpdating } from "./lib/firmware-progress.js";
 import {
   Cable,
   CheckCircle2,
@@ -38,6 +39,7 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
   const [phase, setPhase] = useState("scanning");
   const [message, setMessage] = useState("正在自动查找已连接的桌宠…");
   const [device, setDevice] = useState(null);
+  const firmwareUpdating = useFirmwareUpdating();
   const scanInFlightRef = useRef(null);
   const failedPortCooldownRef = useRef(new Map());
   const completedRef = useRef(false);
@@ -85,6 +87,7 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
   }, [finish]);
 
   const scan = useCallback(async ({ quiet = false, automatic = false } = {}) => {
+    if (isFirmwareUpdating()) return;
     if (completedRef.current) return;
     if (quiet && typeof document !== "undefined" && document.hidden) return;
     if (scanInFlightRef.current) return scanInFlightRef.current;
@@ -104,10 +107,12 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
         }
 
         let status = normalizedUsbStatus(await invoke("usb_get_status"));
+        if (isFirmwareUpdating()) return;
         if (!status.connected || !status.boardDeviceId) {
           const candidates = await invoke("usb_scan_devices");
           const now = Date.now();
           for (const candidate of Array.isArray(candidates) ? candidates : []) {
+            if (isFirmwareUpdating()) return;
             const portName = String(candidate?.portName || "").trim();
             if (!portName) continue;
             const lastFailedAt = failedPortCooldownRef.current.get(portName) || 0;
@@ -187,7 +192,7 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
     );
   }
 
-  const busy = phase === "scanning" || phase === "connected";
+  const busy = firmwareUpdating || phase === "scanning" || phase === "connected";
 
   return (
     <div className="setup--wizard usb-setup">
@@ -203,7 +208,8 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
         <div className="usb-setup-card__copy">
           <span className="usb-setup-card__eyebrow">{phase === "unbound" ? "USB 连接" : "USB 自动连接"}</span>
           <h2>{phase === "connected" ? "已发现桌宠" : "连接你的桌宠"}</h2>
-          <p>{phase === "error" ? "请检查数据线连接，然后重新扫描。"
+          <p>{firmwareUpdating ? "正在升级固件，已暂停 USB 扫描。"
+            : phase === "error" ? "请检查数据线连接，然后重新扫描。"
             : phase === "unbound" ? "设备已解绑。需要再次连接时，请点击重新扫描。" : message}</p>
         </div>
 
@@ -232,7 +238,7 @@ export default function DeviceSetup({ onComplete, onOpenPairing } = {}) {
           onClick={() => scan()}
         >
           {busy ? <Loader2 size={16} className="spin" /> : <RefreshCw size={16} />}
-          {busy ? "正在检测" : "重新扫描"}
+          {firmwareUpdating ? "升级结束后可扫描" : busy ? "正在检测" : "重新扫描"}
         </button>
 
         {onOpenPairing && <div className="usb-setup-alternative">

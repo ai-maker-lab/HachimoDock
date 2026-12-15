@@ -1411,12 +1411,13 @@ change:
 
 The PC serializes firmware updates with other large transfers and binds every
 request to the board id that opened the dialog. It parses the ESP-IDF app
-descriptor before upload and accepts only `pet_manager_p4_runtime`. It sends
-4KB decoded chunks and waits for an ACK whose next sequence and byte count
-match that exact chunk. A missing ACK retries the same sequence up to three
-times; the board treats the immediately previous sequence and commit as
-idempotent retries. The board independently validates total size, chunk
-sequence, SHA-256, and project identity before selecting the inactive slot.
+descriptor before upload and accepts only `pet_manager_p4_runtime`. Each
+chunk requires an ACK whose next sequence and byte count match that chunk.
+On timeout the client queries the same session. Exact evidence of a completed
+write advances the transfer. Confirmed unchanged counters allow a bounded
+retry. Unknown progress stops writes. The board independently validates total
+size, chunk sequence, SHA-256 and project identity before selecting the
+inactive slot.
 
 ```json
 {"topic":"firmware/begin","payload":{"transferId":"firmware-42","size":1402704,"sha256":"<64 hex chars>"}}
@@ -1429,6 +1430,36 @@ Every phase replies with the current byte and sequence counters:
 ```json
 {"topic":"firmware/ack","payload":{"transferId":"firmware-42","phase":"chunk","ok":true,"receivedBytes":4096,"expectedBytes":1402704,"nextSequence":1,"targetPartition":"ota_1"}}
 ```
+
+On a negotiated physical USB UART the device can advertise
+`firmwareUpdate.binaryChunk = "p4-bin1"`. Both the begin request and its
+successful ACK must echo `binaryChunk` before the client sends binary data.
+Other peers retain JSON with base64. Binary chunks use the following layout.
+
+```text
+~P4B1:firmware-<lowercase UUID>:<seq 8 hex>:<size 4 hex>:<CRC 8 hex>:<escaped bytes><LF>
+```
+
+The decoded size is 1–4092 bytes. CRC-32/ISO-HDLC covers the ASCII prefix
+through the colon after size followed by the unescaped bytes. Encode each
+of 00, 0a, 0d, 1b, 7b, 7d, 22, 11 and 13 (hex) as 1b followed by the byte
+XOR 40 (hex). Chunk ACKs remain JSON. On a confirmed CRC rejection with no
+write, the client falls back to JSON for the same sequence and keeps the
+conservative write schedule for the rest of this transfer. Only the first
+CRC rejection allows binary data to resume at the next sequence, after a
+direct ACK for the JSON replacement. Further faults retain JSON. An accepted
+binary sequence cannot be acknowledged again using a JSON chunk.
+
+On supported P4 SDKs the UART may also advertise
+`firmwareUpdate.eraseWindowBytes = 65536`. The client requests the same
+number with binary chunks and requires both fields in the begin ACK.
+The device checks the first image header before opening the inactive slot.
+It erases only the next required 64 KiB window, rounding the final range to
+whole sectors. Each chunk still requires a successful flash write and SHA
+update before its ACK. Only a chunk opening or crossing into a new window
+gets a 5 s ACK deadline. The usual deadline is 750 ms. The window cursor
+tracks decoded bytes even when a chunk falls back to JSON. Other peers
+keep sequential sector erasure.
 
 During a concurrent OTA operation a USB query can receive a correlated
 `firmware/status` response with `busy=true`. The device omits transfer state
@@ -1445,15 +1476,33 @@ the desktop reports success only after the same board reconnects with the
 requested version, target partition, and `imageState: valid`. If the sustained
 health window never completes within 20 seconds, the bootloader rolls back.
 An interrupted transfer is aborted after 30 seconds of inactivity and resumes
-normal rendering. The board keeps the committed runtime alive for 5 seconds
-before restart, leaving enough time for the desktop's 3-second commit timeout
-and one idempotent retry to receive the cached commit result.
+normal rendering. The desktop sends commit once. A missing USB commit ACK
+requires additional evidence of a new boot and the expected application ELF
+digest.
+
+The normal restart delay is 5 seconds. If the USB peer advertises
+`firmwareUpdate.commitReceipt = "p4-receipt1"`, the desktop may send a
+one-way `firmware/receipt` after confirming the commit ACK. Only a matching
+`transferId`, `targetPartition` and `sha256` on the original UART session
+can shorten the remaining delay to 250 ms. This receipt cannot select a
+slot or confirm a boot. A missing receipt leaves the original deadline intact.
+
+The USB client shares one 90-second deadline across reboot, reconnection,
+health checks and final validation. A live negotiated reader can accept a new
+HELLO on the same port. The old connection cannot validate the new boot.
+After reconnection, `firmware/query` can report pending self-test without
+requiring a full diagnostic snapshot on every poll. Only the final validation
+can complete the update. An optional `includeBootMemory` request provides
+timing diagnostics and falls back to ordinary diagnostics on older peers.
 
 默认组件名单由 `factory-config.json` 维护。设备完整出厂镜像和桌面安装包都包含 27 项，按同一顺序展示。消星星、今天吃点什么和成语笺的 WASM 随出厂存储镜像和桌面组件资源分发。设备 OTA 保留已安装的组件和存档。`bloomfrog_companion`（蛙蛙养成）仍可作为选装组件使用。
 中国象棋、2046 和模拟琴键的 WASM 模块随固件压缩携带，首启时由原有组件事务写入并校验；
 出厂 SPIFFS 也预置相同模块。普通组件的完整美术资源仍由出厂或桌面资源提供。
 既有目录升级时保留安装记录、用户修订和存档。OTA 不自动补装用户目录中缺失的组件，
 也不把完整资源降级成引导资源。首启中断时按目录事务重新尝试。
+R350 的内置同步标记使用迁移规则版本与完整内置数据的 SHA-256。旧标记首次升级时会重新核对。
+标记命中后，仍会检查可由固件修复的受损组件。未能加载目录时不写入同步完成标记。
+启动阶段清理空媒体时使用受保护的目录快照。扫描不完整或观察到并发访问时，恢复逐项检查。
 Component ids outside the firmware-owned list are preserved. User-created packages and their saves are retained.
 
 设备组件中心提供「全部」「小游戏」「小工具」「影音」。触屏点击标签，或长按摇杆

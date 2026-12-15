@@ -19,6 +19,7 @@ import {
   usbStatusSnapshotsEqual,
 } from "./DeviceContext.pure.js";
 import { createStatusReconciler } from "../lib/status-reconciler.js";
+import { isFirmwareUpdating, runFirmwareUpdate } from "../lib/firmware-progress.js";
 import { componentPetVoice } from "../lib/component-pet-voice.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -289,6 +290,27 @@ test("provider exposes a focused force-refresh for immediate picker use", () => 
   assert.match(source, /listAppearances\(\{\s*force\s*\}\)/);
   assert.match(source, /const\s+refreshAppearances\s*=\s*useCallback\([\s\S]*loadAppearancesData\(\{\s*force:\s*true\s*\}\)/);
   assert.match(source, /refreshAppearances,\s*\n\s*refresh,/);
+});
+
+test("USB rescan yields to OTA even when enumeration started first and resumes after release", async () => {
+  const body = source.match(/const rescanUsbDevices = useCallback\((async \(\) => \{[\s\S]*?\n  \}), \[\]\);/)[1];
+  const calls = [];
+  const invoke = async command => {
+    calls.push(command);
+    if (command === "usb_scan_devices") return [{ portName: "mock-port" }];
+    return { connected: false };
+  };
+  const scan = new Function("invoke", "isFirmwareUpdating", "normalizeUsbStatusPayload", "setUsb", `return ${body}`)(
+    invoke, isFirmwareUpdating, normalizeUsbStatusPayload, () => calls.push("setUsb"),
+  );
+  const pending = scan();
+  await runFirmwareUpdate(false, async () => {
+    assert.equal(await pending, null);
+    assert.equal(await scan(), null);
+    assert.deepEqual(calls, ["usb_scan_devices"]);
+  }, async () => {});
+  await scan();
+  assert.deepEqual(calls.slice(1), ["usb_scan_devices", "usb_connect", "usb_get_status", "setUsb"]);
 });
 
 test("provider exposes a deduplicated Agent refresh with low-frequency focus-based stale scanning", () => {

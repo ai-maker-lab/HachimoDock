@@ -115,14 +115,14 @@ pub(crate) fn ensure_ota_capacity(size: u64, image_bytes: usize) -> Result<(), S
 // A free-text rejection is not proof that the requested bytes were un-applied.
 // The current firmware emits this exact shape before esp_ota_write and before
 // advancing its progress. Missing/contradictory fields must remain Unknown.
-pub(super) fn firmware_base64_rejection_unapplied(
-    ack: &Value, request: &Value, expected_next: u64, expected_bytes: u64,
+pub(super) fn chunk_rejection_unapplied(
+    ack: &Value, request: &Value, expected_next: u64, expected_bytes: u64, binary: bool,
 ) -> bool {
     let Some(sequence) = expected_next.checked_sub(1) else { return false; };
     let Some(size) = request["decodedSize"].as_u64().filter(|v| *v > 0) else { return false; };
     let Some(offset) = expected_bytes.checked_sub(size) else { return false; };
     ack["ok"].as_bool() == Some(false)
-        && ack["error"].as_str() == Some("firmware chunk base64 mismatch")
+        && ack["error"].as_str() == Some(if binary { "firmware chunk crc mismatch" } else { "firmware chunk base64 mismatch" })
         && ack["phase"] == "chunk"
         && request["transferId"].as_str().is_some_and(|id| !id.is_empty() && ack["transferId"].as_str() == Some(id))
         && request["seq"].as_u64() == Some(sequence)
@@ -512,20 +512,20 @@ mod ack_rejection_tests {
         let request=json!({"transferId":"tx","seq":2,"decodedSize":16});
         let ack=json!({"transferId":"tx","phase":"chunk","ok":false,"error":"firmware chunk base64 mismatch",
             "seq":2,"nextSequence":2,"receivedBytes":32,"chunkBytes":0,"duplicate":false});
-        assert!(firmware_base64_rejection_unapplied(&ack,&request,3,48));
+        assert!(chunk_rejection_unapplied(&ack,&request,3,48,false));
         for (key,value) in [("ok",json!(null)),("ok",json!("false")),("seq",json!(1)),
             ("nextSequence",json!(3)),("receivedBytes",json!(48)),("chunkBytes",json!(16)),
             ("duplicate",json!(true)),("duplicate",json!(null)),("transferId",json!("other")),
             ("error",json!("prefix firmware chunk base64 mismatch")),("phase",json!("commit"))] {
             let mut bad=ack.clone();bad[key]=value;
-            assert!(!firmware_base64_rejection_unapplied(&bad,&request,3,48),"{key}: {bad}");
+            assert!(!chunk_rejection_unapplied(&bad,&request,3,48,false),"{key}: {bad}");
         }
         for key in ["ok","seq","nextSequence","receivedBytes","chunkBytes","duplicate","transferId","phase","error"] {
             let mut bad=ack.clone();bad.as_object_mut().unwrap().remove(key);
-            assert!(!firmware_base64_rejection_unapplied(&bad,&request,3,48),"missing {key}");
+            assert!(!chunk_rejection_unapplied(&bad,&request,3,48,false),"missing {key}");
         }
-        assert!(!firmware_base64_rejection_unapplied(&ack,&request,0,48));
-        assert!(!firmware_base64_rejection_unapplied(&ack,&request,3,15));
+        assert!(!chunk_rejection_unapplied(&ack,&request,0,48,false));
+        assert!(!chunk_rejection_unapplied(&ack,&request,3,15,false));
         let near=FirmwareCommandError::Rejected("prefix firmware chunk base64 mismatch".into());
         assert!(!firmware_chunk_error_is_retryable(&near));
         assert!(firmware_corruption_fallback_size(P4_FIRMWARE_FAST_CHUNK_SIZE,&near).is_none());

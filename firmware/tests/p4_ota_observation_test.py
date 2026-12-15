@@ -189,7 +189,7 @@ def test_ota_io_lending_never_inverts_state_and_ota_mutexes(tmp_path):
     text=(ROOT/'main/pet_p4_ota.c').read_text()
     functions='\n'.join(_c_function(text,name) for name in (
         'ota_buffer_reply_line','ota_lend_io_once','pet_p4_ota_io_configure',
-        'pet_p4_ota_handle_topic','pet_p4_ota_runtime_ready','pet_p4_ota_process',
+        'ota_finish_reply','pet_p4_ota_handle_topic','pet_p4_ota_runtime_ready','pet_p4_ota_process',
         'pet_p4_ota_active','pet_p4_ota_transfer_active'))
     source=tmp_path/'lock_order.c';binary=tmp_path/'lock_order'
     source.write_text(r'''
@@ -275,7 +275,8 @@ static void simulate_concurrent_main_loop_while_writing_flash(void) {
   pet_p4_ota_runtime_ready(5000);
   main_loop_checks++;
 }
-static void handle_begin(const cJSON *p,pet_p4_send_line_fn s,void *c){
+static void handle_begin(const cJSON *p,pet_p4_send_line_fn s,void *c,pet_p4_send_line_fn route,void *ctx){
+  (void)route; (void)ctx;
   (void)p; ota_lend_io_once(); g_active=true; ota_publish_state_locked(); simulate_concurrent_main_loop_while_writing_flash();
   if(s)s("{\"topic\":\"firmware/ack\",\"phase\":\"begin\"}",c);
 }

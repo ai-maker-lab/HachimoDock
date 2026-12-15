@@ -41,7 +41,7 @@ test("firmware progress survives expected USB disappearance", () => {
   assert.match(read("./shell/FirmwareUpdateNavItem.jsx"), /pending \|\| \(!showRollback && \(disposition === "update" \|\| wifiUpdate \|\| requiresBoardChoice\)\)/);
   assert.match(read("./shell/FirmwareUpdateNavItem.jsx"), /currentFirmwareCompletion\(usb, completed\)/);
   assert.match(read("./lib/firmware-version.js"), /completed\?\.boardDeviceId === usb.boardDeviceId && completed.connectionId === usb.connectionId/);
-  assert.match(read("./shell/FirmwareUpdateNavItem.jsx"), /validate:"确认版本"/);
+  assert.match(read("./shell/FirmwareUpdateNavItem.jsx"), /const pending = Boolean\(progress\)/);
 });
 
 test("cancelled native exit never stops background runtimes", () => {

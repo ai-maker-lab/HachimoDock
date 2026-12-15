@@ -1,18 +1,42 @@
 frame 0
+text 对局设置
 observe
-event 4 4 0
-event 4 4 0
-event 4 5 0
+input joystick.down
+frame 33
+pixel-changed 200 238 ff14
+observe
+input joystick.up
+frame 33
+pixel-changed 200 190 ff14
+input joystick.down
+input joystick.down
+frame 33
+observe
+input button.sw1.short_press
 frame 33
 frame 33
-changed
+appeared 双人同屏
+observe
+input knob.rotate_ccw
+frame 33
+pixel-changed 182 378 ff14
+observe
+input knob.rotate_cw
+frame 33
+pixel-changed 230 378 ff14
 observe
 event 1 38 308
 event 3 38 308
 frame 33
-changed
+pixel-changed 38 286 2b4a
 observe
 event 1 38 262
 event 3 38 262
 frame 33
-changed
+frame 33
+pixel-changed 38 240 8ae6
+appeared 黑方行棋
+observe
+input button.sw2.short_press
+frame 33
+appeared 对局设置

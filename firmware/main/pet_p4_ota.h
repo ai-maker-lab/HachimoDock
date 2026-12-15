@@ -33,6 +33,10 @@ esp_err_t pet_p4_ota_init(
   pet_p4_send_line_fn send_line,
   void *ctx
 );
+/* Physical UART route from the transport owner, never a wire-supplied value. */
+bool pet_p4_ota_uart_route(pet_p4_send_line_fn send_line, void *ctx);
+bool pet_p4_ota_uart_active(void);
+bool pet_p4_ota_handle_binary(const char *line, pet_p4_send_line_fn send_line, void *ctx);
 bool pet_p4_ota_handle_topic(
   const char *topic,
   const cJSON *payload,

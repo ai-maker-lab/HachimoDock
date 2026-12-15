@@ -97,8 +97,9 @@ static int esp_ota_set_boot_partition(const esp_partition_t *part) {
   assert(locked && part == &next); boot_switches++; return ESP_OK;
 }
 static const char *begin_transfer(const char *id, const char *sha, unsigned long long size,
-                                  bool check_revision, unsigned long long min, unsigned long long max) {
-  assert(locked && !g_active && check_revision && min == 300 && max == 399);
+                                  bool check_revision, unsigned long long min, unsigned long long max,
+                                  bool request_window) {
+  assert(!request_window && locked && !g_active && check_revision && min == 300 && max == 399);
   begins++;
   strcpy(g_transfer_id, id);
   strcpy(g_expected_sha256, sha);
@@ -176,7 +177,7 @@ int main(void) {
   strcpy(partition_descriptor.version, "0.7.103-p4-r279-pico");
   locked = true;
   assert(!begin_transfer("wired-1", "5555555555555555555555555555555555555555555555555555555555555555",
-                         sizeof(data), true, 300, 399));
+                         sizeof(data), true, 300, 399, false));
   assert(!write_chunk(0, data, sizeof(data)));
   {
     const char *wired_err = commit_transfer(false, NULL);

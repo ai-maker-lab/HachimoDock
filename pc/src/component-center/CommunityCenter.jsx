@@ -5,6 +5,8 @@ import { useExitProtection } from "../lib/exit-protection.js";
 import {
   ArrowUpRight,
   Check,
+  CircleAlert,
+  Info,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -39,6 +41,7 @@ const request = (action, fields = {}) =>
   invoke("community_request", { input: { action, ...fields } });
 const errorText = (error) =>
   typeof error === "string" ? error : error?.message || "操作未完成，请重试";
+const noticeIcons = { error: CircleAlert, info: Info, success: Check };
 function displayName() {
   try {
     return localStorage.getItem(NAME_KEY) || "";
@@ -536,7 +539,7 @@ export default function CommunityCenter({
   const tab=controlledTab??localTab,selectTab=onTabChange||setLocalTab;
   const [revision, setRevision] = useState(0),
     [publish, setPublish] = useState(null),
-    [notice, setNotice] = useState(""),
+    [notice, setNotice] = useState(null),
     [unlistTarget, setUnlistTarget] = useState(null),
     [unlistingId, setUnlistingId] = useState(""),
     [unlistError, setUnlistError] = useState("");
@@ -555,7 +558,7 @@ export default function CommunityCenter({
   function setTab(next) {
     if(next===tab)return;
     if(activity.current.busy && (!download.current || download.current.tab !== tab)){
-      setNotice("正在处理社区操作，请完成后再切换栏目。");
+      setNotice({ tone: "info", message: "正在处理社区操作，请完成后再切换栏目。" });
       return;
     }
     if(activity.current.dirty){setLeaveTab(next);return;}
@@ -566,6 +569,7 @@ export default function CommunityCenter({
   async function onDownload(fields, targetKey) {
     if (download.current) throw Error("上一次下载尚未完成");
     download.current={tab};
+    setNotice(null);
     setDownloading(true);
     try {
       const result=await request("download",fields);
@@ -575,7 +579,7 @@ export default function CommunityCenter({
       });
       changed();
     } catch (error) {
-      setNotice("下载未完成，"+errorText(error));
+      setNotice({ tone: "error", message: "下载未完成，" + errorText(error) });
       throw error;
     } finally {
       download.current=null;
@@ -601,11 +605,12 @@ export default function CommunityCenter({
     try {
       const result = await request("unlist", { id: target.id });
       setUnlistTarget(null);
-      setNotice(
-        result?.cancelledPending
+      setNotice({
+        tone: "success",
+        message: result?.cancelledPending
           ? `「${target.name}」已从社区下架，待审核更新已一并取消。如需重新上架，可提交更高版本重新审核。`
           : `「${target.name}」已从社区下架。如需重新上架，可提交更高版本重新审核。`,
-      );
+      });
       changed();
     } catch (error) {
       const text = errorText(error);
@@ -634,6 +639,7 @@ export default function CommunityCenter({
   for (const work of created.data?.items || []) owned[work.id] = work;
   const publicationItems = publicationCandidates(localItems, provenance.data, owned);
   const unpublished = publicationItems.filter(item => !Object.hasOwn(owned, item.id));
+  const NoticeIcon = notice && noticeIcons[notice.tone];
   return (
     <div className="community-center">
       <div className="community-toolbar">
@@ -662,13 +668,14 @@ export default function CommunityCenter({
         description="未发送的评论和未保存的昵称将会丢失。" confirmLabel="放弃并切换"
         onCancel={()=>setLeaveTab(null)} onConfirm={()=>openTab(leaveTab)}/>}
       {notice && (
-        <div className="community-notice" role="status">
-          <Check size={17} />
-          {notice}
+        <div className={`community-notice community-notice--${notice.tone}`}
+          role={notice.tone === "error" ? "alert" : "status"}>
+          <NoticeIcon size={17} aria-hidden="true" />
+          {notice.message}
           <Button
             variant="icon"
             size="small"
-            onClick={() => setNotice("")}
+            onClick={() => setNotice(null)}
             aria-label="关闭提示"
           >
             <X size={14} />
@@ -799,7 +806,7 @@ export default function CommunityCenter({
             variant="ghost"
             onClick={() =>
               invoke("open_external_url", { url: CONTACT_URL }).catch((e) =>
-                setNotice(errorText(e)),
+                setNotice({ tone: "error", message: errorText(e) }),
               )
             }
           >
@@ -839,7 +846,7 @@ export default function CommunityCenter({
             setPublish(null);
             setCreatedOffset(0);
             setTab("created");
-            setNotice(`「${work.name}」已提交审核，通过后会公开上架。`);
+            setNotice({ tone: "success", message: `「${work.name}」已提交审核，通过后会公开上架。` });
             changed();
           }}
         />

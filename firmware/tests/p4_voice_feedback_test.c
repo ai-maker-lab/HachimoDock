@@ -3,7 +3,130 @@
 #include <assert.h>
 #include <string.h>
 
+static void release_then_confirm(void) {
+  pet_voice_feedback_t view = {0};
+  pet_voice_feedback_release(&view, 50, 0);
+  assert(!view.released_ms && !pet_voice_feedback_latch(&view, 51, 52, 0));
+  uint32_t token = pet_voice_feedback_begin(&view, 100);
+  assert(!pet_voice_feedback_latch(&view, 150, 151, 0));
+  pet_voice_feedback_release(&view, 99, 0);
+  assert(!view.released_ms);
+  pet_voice_feedback_release(&view, 200, 0);
+  assert(view.phase == PET_VOICE_FINALIZING && !view.ended && !view.capture_id[0]);
+  assert(view.released_ms == 200 && !view.release_epoch);
+  assert(!pet_voice_feedback_latch(&view, 199, 201, 0));
+  assert(!pet_voice_feedback_latch(&view, 200, 201, 0));
+  assert(!pet_voice_feedback_latch(&view, 202, 201, 0));
+  assert(!pet_voice_feedback_latch(&view, 201, 202, 1));
+  assert(pet_voice_feedback_latch(&view, 201, 202, 0));
+  pet_voice_feedback_release(&view, 203, 1);
+  assert(view.released_ms == 200 && !view.release_epoch);
+  assert(!pet_voice_feedback_latch(&view, 204, 205, 0) && view.pending_press_ms == 201);
+  assert(!pet_voice_feedback_pending_ready(&view, 206));
+
+  pet_voice_meter_t meter = {.token = token};
+  memset(meter.capture_id, 'x', sizeof(meter.capture_id));
+  assert(!pet_voice_feedback_sync(&view, &meter, 206) && !view.capture_id[0]);
+  strcpy(meter.capture_id, "capture-first");
+  assert(!pet_voice_feedback_sync(&view, &meter, 207));
+  assert(!pet_voice_feedback_update(&view, token, meter.capture_id, 1, "partial", "临时", false, 208));
+  assert(!pet_voice_feedback_update(&view, token, meter.capture_id, 2, "draft_ready", "过早", true, 209));
+  meter.ended = true;
+  assert(pet_voice_feedback_sync(&view, &meter, 210));
+  assert(!pet_voice_feedback_pending_ready(&view, 211));
+  strcpy(meter.capture_id, "other");
+  assert(!pet_voice_feedback_sync(&view, &meter, 211) && !strcmp(view.capture_id, "capture-first"));
+  assert(!pet_voice_feedback_update(&view, token, "other", 3, "draft_ready", "错误", true, 212));
+  strcpy(meter.capture_id, "capture-first");
+  assert(pet_voice_feedback_update(&view, token, meter.capture_id, 3, "draft_ready", "草稿", true, 213));
+  assert(!pet_voice_feedback_pending_ready(&view, 214));
+  view.presented_ms = 220;
+  assert(!pet_voice_feedback_pending_ready(&view, 219));
+  assert(pet_voice_feedback_pending_ready(&view, 220));
+  assert(!pet_voice_feedback_can_confirm(&view, 201, 221));
+  assert(pet_voice_feedback_pending_ready(&view, 222) && view.pending_press_ms == 201);
+  pet_voice_feedback_confirmed(&view, 223);
+  assert(!view.pending_press_ms && !pet_voice_feedback_pending_ready(&view, 224));
+  assert(!pet_voice_feedback_latch(&view, 225, 226, 0));
+}
+
+static void delayed_press_and_separate_deadlines(void) {
+  pet_voice_feedback_t view = {0};
+  uint32_t token = pet_voice_feedback_begin(&view, 10);
+  pet_voice_meter_t meter = {.token = token, .capture_id = "long-asr"};
+  assert(!pet_voice_feedback_sync(&view, &meter, 20));
+  /* The partial arrived while the physical release was queued. */
+  assert(pet_voice_feedback_update(&view, token, meter.capture_id, 1, "partial", "临时", false, 105));
+  pet_voice_feedback_release(&view, 9, 7);
+  assert(!view.released_ms);
+  pet_voice_feedback_release(&view, 100, 7);
+  assert(view.phase == PET_VOICE_FINALIZING && view.released_ms == 100);
+  meter.ended = true;
+  assert(pet_voice_feedback_sync(&view, &meter, 120));
+  assert(pet_voice_feedback_update(&view, token, meter.capture_id, 2, "draft_ready", "草稿", false, 200));
+  pet_voice_feedback_t rendering = view;
+  assert(pet_voice_feedback_latch(&rendering, 205, 206, 7));
+  assert(!pet_voice_feedback_pending_ready(&rendering, 209));
+  rendering.presented_ms = 210;
+  assert(pet_voice_feedback_pending_ready(&rendering, 210));
+  meter.failed = true;
+  assert(pet_voice_feedback_sync(&rendering, &meter, 211));
+  assert(rendering.phase == PET_VOICE_ERROR && !rendering.pending_press_ms);
+  meter.failed = false;
+  view.presented_ms = 210;
+  pet_voice_feedback_t visible = view;
+  assert(pet_voice_feedback_latch(&visible, 211, 212, 7));
+  assert(pet_voice_feedback_pending_ready(&visible, 212));
+  assert(pet_voice_feedback_can_confirm(&view, 211, 212));
+  assert(pet_voice_feedback_latch(&view, 150, 430, 7)); /* Delayed double-click arbitration. */
+  assert(pet_voice_feedback_pending_ready(&view, 12209));
+  assert(!pet_voice_feedback_pending_ready(&view, 12210));
+  assert(!pet_voice_feedback_sync(&view, &meter, 12210) && !view.pending_press_ms);
+
+  token = pet_voice_feedback_begin(&view, 20000);
+  pet_voice_feedback_release(&view, 20100, 7);
+  assert(pet_voice_feedback_latch(&view, 20200, 20200, 7));
+  assert(!pet_voice_feedback_sync(&view, &meter, 20099) && view.pending_press_ms == 20200);
+  meter.token = token;
+  assert(pet_voice_feedback_sync(&view, &meter, 32100) && view.pending_press_ms == 20200);
+  pet_voice_feedback_t timed_out = view;
+  assert(!pet_voice_feedback_sync(&timed_out, &meter, 40100) && !timed_out.token && !timed_out.pending_press_ms);
+  assert(!pet_voice_feedback_update(&timed_out, token, meter.capture_id, 1, "draft_ready", "迟到", false, 40101));
+  assert(pet_voice_feedback_update(&view, token, meter.capture_id, 1, "draft_ready", "完整", false, 32200));
+  view.presented_ms = 32220;
+  assert(pet_voice_feedback_pending_ready(&view, 32230));
+}
+
+static void pending_press_is_capture_scoped(void) {
+  pet_voice_feedback_t view = {0};
+  for (int i = 0; i < 5; ++i) {
+    uint32_t token = pet_voice_feedback_begin(&view, 10);
+    assert(!view.pending_press_ms && !view.released_ms && !view.release_epoch);
+    pet_voice_feedback_release(&view, 100, 3);
+    assert(pet_voice_feedback_latch(&view, 101, 102, 3));
+    pet_voice_meter_t meter = {.token = token, .capture_id = "capture", .ended = true};
+    if (i == 0) continue; /* New recording supersedes the pending one. */
+    if (i == 1) {
+      pet_voice_feedback_clear(&view); /* USB disconnect, rebind, or page exit. */
+    } else if (i == 2) {
+      meter.failed = true;
+      assert(pet_voice_feedback_sync(&view, &meter, 110) && view.phase == PET_VOICE_ERROR);
+      assert(!pet_voice_feedback_sync(&view, &meter, 111) && view.since_ms == 110);
+    } else {
+      assert(pet_voice_feedback_sync(&view, &meter, 110));
+      assert(pet_voice_feedback_update(&view, token, meter.capture_id, 1,
+          i == 3 ? "error" : "cancelled", "", false, 120));
+    }
+    assert(!view.pending_press_ms && !pet_voice_feedback_pending_ready(&view, 121));
+    assert(!pet_voice_feedback_latch(&view, 122, 123, 3));
+    assert(!pet_voice_feedback_update(&view, token, meter.capture_id, 2, "draft_ready", "旧稿", true, 130));
+  }
+}
+
 int main(void) {
+  release_then_confirm();
+  delayed_press_and_separate_deadlines();
+  pending_press_is_capture_scoped();
   uint8_t silence[640] = {0}, voice[640] = {0}, original[640];
   for (size_t i = 0; i < sizeof(voice); i += 2) voice[i + 1] = 0xe0;
   memcpy(original, voice, sizeof(voice));

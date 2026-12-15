@@ -2,11 +2,30 @@ frame 0
 observe
 event 1 48 280
 frame 0
-changed
+pixel-changed 304 130 f611
+observe
 event 2 136 280
+frame 16
+pixel-changed 318 130 f611
 event 3 136 280
-event 4 1 0
-event 4 2 0
-event 4 5 0
-event 4 6 0
+observe
+input knob.rotate_ccw
+frame 16
+pixel-changed 54 438 dd4f
+observe
+input knob.rotate_cw
+frame 16
+pixel-changed 126 438 dd4f
+frame 50
+frame 50
+frame 50
+frame 50
+frame 50
+observe
+input button.sw1.short_press
+frame 16
+pixel-changed 318 130 f611
+observe
+input button.sw2.short_press
+frame 16
 slot-changed 0 1

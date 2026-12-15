@@ -63,6 +63,9 @@
 #include "pet_p4_transport_config.h"
 #include "pet_p4_control_integrity.h"
 #include "pet_p4_control_session.h"
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+#include "pet_p4_ota_binary.h"
+#endif
 #include "pet_p4_native_work_window.h"
 #include "pet_p4_transport_audit.h"
 #include "pet_p4_uart_pacing.h"
@@ -749,7 +752,26 @@ static void transport_send_line_impl(const char *line, void *ctx, bool drain) {
           (guarded&&transport_control_prefix(control_prefix,false))){
 #endif
       pet_transport_write_observation_t body, newline;
-      uart_write_all(line, observing ? audited_bytes : strlen(line), observing ? &body : NULL);
+      const size_t body_bytes = observing ? audited_bytes : strlen(line);
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED && PET_P4_UART_CONTROL_PACING
+      /* The protected chunk ACK spans two bursts. Keep the first drain and
+       * pause, but drain the short tail together with LF. The same bounded
+       * staged writes, transport mutex and final pause still separate frames.
+       * Retain independent body/LF observations for transport audits. */
+      static const char ack[] = "{\"topic\":\"firmware/ack\",\"payload\":{";
+      const size_t first = PET_P4_UART_TX_BURST_BYTES - PET_CONTROL_PREFIX_BYTES;
+      if (!observing && uart_framed && ctx == &g_uart_route
+          && body_bytes > first && body_bytes - first < PET_P4_UART_TX_BURST_BYTES
+          && pet_p4_ota_uart_active() && !strncmp(line, ack, sizeof(ack) - 1)
+          && strstr(line, "\"phase\":\"chunk\",\"ok\":true,")) {
+        uart_write_all(line, first, &body);
+        if (body.accepted == first && !body.invalid_return && body.drain == ESP_OK)
+          uart_control_queue_all(line + first, body_bytes - first, NULL);
+      } else
+#endif
+      {
+        uart_write_all(line, body_bytes, observing ? &body : NULL);
+      }
       uart_write_all("\n", 1, observing ? &newline : NULL);
       if (observing) transport_audit_observe(audit,line, PET_TRANSPORT_AUDIT_UART, audited_bytes,
         fingerprint, hash_available, &body, &newline);
@@ -1718,6 +1740,10 @@ bool pet_p4_lan_trust_wired(pet_p4_send_line_fn send, void *route) {
   return send == transport_send_line && (route == &g_usb_serial_jtag_route || route == &g_uart_route);
 }
 
+bool pet_p4_ota_uart_route(pet_p4_send_line_fn send, void *ctx) {
+  return send == transport_send_line && ctx == &g_uart_route;
+}
+
 #if PET_P4_SYSTEM_WIFI
 bool pet_p4_lan_schedule_control(uint32_t token) {
   const pet_p4_protocol_request_t request = {.lan_control = token};
@@ -2100,6 +2126,15 @@ static void consume_transport_bytes(
   void *reply_ctx
 ) {
   size_t offset = 0;bool check_mode=true;
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+  /* A serial appearance transfer cannot start during OTA. Once a binary
+   * line has passed its initial raw-owner check, its UART fragments need
+   * no further model lock. Recheck at every boundary and after OTA ends. */
+  const size_t prefix = sizeof(PET_OTA_BINARY_PREFIX) - 1;
+  if (reply_ctx == &g_uart_route && !*raw_mode && *line_used >= prefix
+      && *line_used < line_capacity && pet_p4_ota_uart_active()
+      && !memcmp(line_buffer, PET_OTA_BINARY_PREFIX, prefix)) check_mode = false;
+#endif
   while (offset < len) {
     if(check_mode){
       xSemaphoreTake(g_state_mutex,portMAX_DELAY);
@@ -2212,6 +2247,22 @@ static void usb_rx_task(void *arg) {
   }
 }
 
+static int uart_read_protocol(uint8_t *buf, size_t capacity, bool raw_mode) {
+  const TickType_t wait = pdMS_TO_TICKS(20);
+  if (capacity < 2 || raw_mode || !pet_p4_ota_uart_active()) {
+    return uart_read_bytes(PET_P4_UART_NUM, buf, capacity, wait);
+  }
+  /* The driver waits for the requested count even after receiving the LF.
+   * During OTA the sender is waiting for our ACK. Block only for the first
+   * byte, then take up to one buffer of immediately available bytes. Keep
+   * the first byte even if the second read races a driver error. */
+  int first = uart_read_bytes(PET_P4_UART_NUM, buf, 1, wait);
+  if (first < 0) vTaskDelay(1);
+  if (first <= 0) return first;
+  int extra = uart_read_bytes(PET_P4_UART_NUM, buf + 1, capacity - 1, 0);
+  return extra > 0 ? first + extra : first;
+}
+
 static void uart_rx_task(void *arg) {
   (void) arg;
 #if PET_P4_RESET_PHASE_TRACE
@@ -2224,7 +2275,7 @@ static void uart_rx_task(void *arg) {
 #if PET_P4_RESET_PHASE_TRACE
     PET_RESET_PHASE_SCOPE(rx_phase,PET_PHASE_RX_WAIT);
 #endif
-    int len = uart_read_bytes(PET_P4_UART_NUM, buf, sizeof(buf), pdMS_TO_TICKS(20));
+    int len = uart_read_protocol(buf, sizeof(buf), raw_mode);
     if (len >= 0) mark_rx_healthy(false);
     if (len > 0) {
 #if PET_P4_RESET_PHASE_TRACE
@@ -2255,6 +2306,11 @@ static void boot_catalog_initialize(void) {
   if (miniapp_err != ESP_OK && miniapp_err != ESP_ERR_INVALID_STATE) {
     ESP_LOGW(TAG, "mini-app init failed: %s", esp_err_to_name(miniapp_err));
   }
+  /* Package writes are still serialized here, before RX. Independent asset,
+   * cue and save I/O already participates in the activity epoch, including
+   * work started before this opt-in. Enable the guarded directory scans for
+   * migration too. An unobserved actor would require disabling this shortcut. */
+  pet_fs_activity_enable_observation();
   esp_err_t builtin_sync_err = pet_p4_miniapp_sync_builtins();
   (void)pet_boot_trace_mark(PET_BOOT_BUILTINS_DONE);
   pet_p4_boot_memory_checkpoint(PET_MEMORY_BOOT_BUILTINS);
@@ -2568,11 +2624,6 @@ void app_main(void) {
     pet_p4_ota_runtime_failed((unsigned long long) (esp_timer_get_time() / 1000ULL));
   }
 
-  /* All independent SPIFFS actors (asset preparation, file-cue playback and
-   * app saves) now participate in the non-blocking activity observer. Package
-   * mutation still uses the existing state lane. Adding an unobserved actor
-   * requires disabling this optional snapshot optimization until audited. */
-  pet_fs_activity_enable_observation();
 #if PET_P4_HELLO_ASYNC
   /* AEC and original readiness initialization already completed. Do not emit
    * an early capability snapshot that falsely reports AEC as unavailable. */

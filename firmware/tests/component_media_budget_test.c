@@ -41,20 +41,28 @@ static int missing_unlink(const char *path){(void)path;unlink_calls++;errno=ENOE
 #undef unlink
 int main(void){
  pet_cext_runtime_t empty={0};
+ assert(disk_budget_ok()&&stat_calls==0&&scan_opens==0);
  assert(pet_cmedia_persist(3,0,&empty));
- printf("ordinary component: stat=%u cleanup=%u\n",stat_calls,unlink_calls);
- assert(stat_calls==0&&scan_opens==0);
- assert(unlink_calls==2*(PET_SAMPLE_MAX_SLOTS+PET_CEXT_CLIP_MAX+PET_CEXT_BIG_MAX));
+ printf("ordinary component: stat=%u cleanup_scans=%u cleanup=%u\n",stat_calls,scan_opens,unlink_calls);
+ assert(stat_calls==0&&scan_opens==1&&unlink_calls==0);
+ /* A real hit in this generation only. Every install uses a fresh snapshot. */
+ assert(pet_cmedia_persist(0,0,&empty)&&unlink_calls==1&&scan_opens==2);
+ assert(pet_cmedia_persist(0,1,&empty)&&unlink_calls==1&&scan_opens==3);
+ /* Both directory reads failed. No absence is trusted. */
+ read_error=true;
+ assert(pet_cmedia_persist(3,0,&empty)&&scan_opens==5&&stat_calls==0);
+ assert(unlink_calls==1+2*(PET_SAMPLE_MAX_SLOTS+PET_CEXT_CLIP_MAX+PET_CEXT_BIG_MAX));
+ read_error=false;
  /* Outstanding publication still rejects even a zero-media install. */
  g_pending.serial=1;unsigned prior=unlink_calls;
  assert(!pet_cmedia_persist(3,0,&empty)&&unlink_calls==prior);g_pending.serial=0;
  assert(!pet_cmedia_persist(PET_CEV_COMPONENTS,0,&empty));
- assert(!pet_cmedia_persist(3,2,&empty));
+ assert(!pet_cmedia_persist(3,2,&empty)&&scan_opens==5);
  /* A real sample must retain the existing full on-disk budget check. */
  uint8_t sample[]={'P','4','A','1',1,0,0,0,0,0};
  assert(pet_cmedia_stage_chunk(PET_CEXT_MEDIA_SAMPLE,"tone",0,sample,sizeof(sample),NULL,0));
  empty.sample_count=1;strcpy(empty.sample[0].id,"tone");
- stat_calls=0;
+ stat_calls=scan_opens=0;
  assert(disk_budget_ok()&&stat_calls==2&&scan_opens==1);
  first_file_size=PET_CMEDIA_DEVICE_BUDGET_BYTES;assert(!disk_budget_ok());first_file_size=10;
  read_error=true;stat_calls=0;assert(!disk_budget_ok()&&!stat_calls);read_error=false;

@@ -36,6 +36,7 @@ import { subscribeAsrCredentialUpdates } from "./dashboard/voice-credential-even
 import { useP4SessionSync } from "./dashboard/useP4SessionSync.js";
 import DashboardActionsMenu from "./dashboard/DashboardActionsMenu.jsx";
 import FirmwareUpdateModal from "./dashboard/FirmwareUpdateModal.jsx";
+import { useFirmwareUpdating } from "./lib/firmware-progress.js";
 import DeviceDiagnosticsModal from "./dashboard/DeviceDiagnosticsModal.jsx";
 import { wifiDeviceControl, wifiDeviceControlReady } from "./lib/wifi-device-control.js";
 import { sendTestMessage, testMessageTarget } from "./lib/device-test-message.js";
@@ -1088,18 +1089,21 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     usb.bootId,
   ]);
 
+  const firmwareUpdating = useFirmwareUpdating();
   useEffect(() => {
     if (!usb.connected || !hasKnownRuntime || !buttonConfigTargetBoardDeviceId) {
       buttonConfigQueryTokenRef.current += 1;
       setButtonConfigHydratedFor("");
       return undefined;
     }
+    if (firmwareUpdating) return undefined;
     setButtonConfigHydratedFor("");
     refreshButtonConfigFromBoard();
     return () => {
       buttonConfigQueryTokenRef.current += 1;
     };
   }, [
+    firmwareUpdating,
     buttonConfigTargetBoardDeviceId,
     hasKnownRuntime,
     refreshButtonConfigFromBoard,

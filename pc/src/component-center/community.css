@@ -494,11 +494,25 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  background: var(--success-soft);
-  color: var(--success);
+  overflow-wrap: anywhere;
   border-radius: var(--radius-lg);
   font-size: 13px;
   margin-bottom: 20px;
+}
+.community-notice--success {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.community-notice--error {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.community-notice--info {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.community-notice > svg {
+  flex-shrink: 0;
 }
 .community-notice > .button {
   margin-left: auto;

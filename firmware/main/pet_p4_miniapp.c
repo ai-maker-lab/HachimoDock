@@ -3376,6 +3376,7 @@ static bool __attribute__((optimize("Oz"))) parse_runtime_impl(
   const char *buttons_json,
   const pet_p4_miniapp_sprite_pack_t *sprites,
   bool private_scratch,
+  cJSON *loaded_root,
   char *error,
   size_t error_size
 ) {
@@ -3411,13 +3412,18 @@ static bool __attribute__((optimize("Oz"))) parse_runtime_impl(
   const char *initial_page;
   miniapp_runtime_t *parsed;
   if (!safe_widget_id(widget_id)) {
+    cJSON_Delete(loaded_root);
     set_error(error, error_size, "widgetId must be a bounded ASCII id");
     return false;
   }
   if(!pet_json_source_bounded_text(widget_json)||!pet_json_source_bounded_text(buttons_json?buttons_json:"[]")){
+    cJSON_Delete(loaded_root);
     set_error(error,error_size,"device JSON text is invalid or exceeds the container depth limit");return false;
   }
-  root = cJSON_ParseWithOpts(widget_json,NULL,true);
+  /* Catalog loads transfer ownership of the exact tree used to resolve
+   * sprites. Direct installs and legacy imports still parse their own bytes. */
+  root = loaded_root;
+  if (!root) root = cJSON_ParseWithOpts(widget_json,NULL,true);
   if (!cJSON_IsObject(root) || !object_keys_allowed(root, allowed, sizeof(allowed) / sizeof(allowed[0]))) {
     cJSON_Delete(root);
     set_error(error, error_size, "widget.json is invalid or contains unsupported fields");
@@ -4078,7 +4084,7 @@ static bool parse_runtime(
   size_t error_size
 ) {
   return parse_runtime_impl(runtime, widget_id, widget_json, buttons_json, sprites,
-    false, error, error_size);
+    false, NULL, error, error_size);
 }
 
 /* Invalidates immediately, including a scroll-away-and-back before the next
@@ -6324,6 +6330,7 @@ static bool load_sprite_pack(
   size_t slot,
   uint8_t package_generation,
   pet_p4_miniapp_sprite_pack_t *pack,
+  cJSON **loaded_root,
   char *error,
   size_t error_size
 ) {
@@ -6332,9 +6339,14 @@ static bool load_sprite_pack(
   const cJSON *sprites;
   uint8_t *file_data = NULL;
   bool ok = false;
-  if (!pet_json_source_bounded_text(widget_json) || !pack) return false;
-  memset(pack, 0, sizeof(*pack));
+  /* The sole caller supplies either a freshly zeroed pack or a cleared
+   * private runtime. Avoid clearing the entire PSRAM pixel arena twice. */
+  if (!pet_json_source_bounded_text(widget_json) || !pack || !loaded_root) return false;
   root = cJSON_ParseWithOpts(widget_json,NULL,true);
+  if (!root) {
+    set_error(error, error_size, "component widget JSON is invalid");
+    return false;
+  }
   sprites = root
     ? cJSON_GetObjectItemCaseSensitive(
         cJSON_GetObjectItemCaseSensitive(root, "scene"),
@@ -6401,7 +6413,8 @@ load_wasm:
 
 done:
   free(file_data);
-  cJSON_Delete(root);
+  if (ok) *loaded_root = root;
+  else cJSON_Delete(root);
   return ok;
 }
 
@@ -6532,6 +6545,11 @@ static bool persist_sprite_pack(
       /* Preserve best-effort cleanup of unused sprite slots and its order. */
       (void)pet_file_cleanup_remove_at(&cleanup,(index-pack->count)*2);
       (void)pet_file_cleanup_remove_at(&cleanup,(index-pack->count)*2+1);
+#ifdef ESP_PLATFORM
+      /* A busy or unreliable scan falls back to two full SPIFFS lookups per
+       * sprite. Let idle run between pairs, after both VFS calls returned. */
+      if (g_builtin_sync_in_progress && !cleanup.snapshot_used) vTaskDelay(1);
+#endif
       continue;
     }
     const pet_p4_miniapp_sprite_t *sprite = &pack->items[index];
@@ -6783,6 +6801,7 @@ static bool load_catalog_runtime_item_impl(
   uint32_t buttons_checksum;
   uint32_t sprites_checksum;
   pet_p4_miniapp_sprite_pack_t *sprites = NULL;
+  cJSON *loaded_root = NULL;
   bool ok = false;
   if (!item || !runtime || item->slot >= PET_P4_MINIAPP_CATALOG_MAX
       || item->package_generation >= MINIAPP_PACKAGE_GENERATION_COUNT) {
@@ -6832,6 +6851,7 @@ static bool load_catalog_runtime_item_impl(
         item->slot,
         item->package_generation,
         sprites,
+        &loaded_root,
         error,
         error_size
       )) {
@@ -6857,9 +6877,11 @@ static bool load_catalog_runtime_item_impl(
     buttons_json,
     sprites,
     private_scratch,
+    loaded_root,
     error,
     error_size
   );
+  loaded_root = NULL; /* parse_runtime_impl consumes the tree on every exit */
 #if PET_P4_WASM_AUDIO
   if (ok && runtime->cext.speech_sha256[0] &&
       !pet_cmedia_speech_verify_file(item->slot, item->package_generation, runtime->cext.speech_sha256)) {
@@ -6874,6 +6896,7 @@ static bool load_catalog_runtime_item_impl(
   }
 
 done:
+  cJSON_Delete(loaded_root);
   free(widget_json);
   free(buttons_json);
   if (!private_scratch) free(sprites);
@@ -6923,6 +6946,9 @@ static bool __attribute__((optimize("Oz"))) validate_catalog_snapshot(miniapp_ca
 #if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED
       pet_storage_cache_work_t boot_cache __attribute__((cleanup(pet_storage_cache_work_finish)))={0};
       (void)pet_storage_cache_work_step(&boot_cache);
+#if PET_P4_STORAGE_PAGE_CACHE_APPLY
+      pet_storage_io_catalog_stream(boot_cache.cache.generation);
+#endif
 #elif PET_P4_STORAGE_BOOT_CACHE_SCOPE_ENABLED
       /* A fresh finite epoch per physical package, never a filename/existence
        * result or an extension of an earlier epoch. No changed recovery rules.
@@ -8535,6 +8561,8 @@ static miniapp_catalog_snapshot_t *catalog_latest_snapshot(miniapp_catalog_snaps
 
 __attribute__((optimize("Oz")))
 esp_err_t pet_p4_miniapp_init(void) {
+  /* A prerequisite failure must not let sync seal an unread catalog. */
+  g_catalog_recovery_blocked = true;
   if(!miniapp_runtime_lock_init())return ESP_ERR_NO_MEM;
   pet_p4_media_init();
   if(!pet_app_store_init())return ESP_ERR_NO_MEM;
@@ -10364,44 +10392,29 @@ static bool reorder_catalog_for_builtin_bundle(const cJSON *components) {
 static void builtin_raw_free(char **raw) { free(*raw); }
 static void builtin_package_free(cJSON **package) { cJSON_Delete(*package); }
 
-__attribute__((optimize("Oz")))
-esp_err_t pet_p4_miniapp_sync_builtins(void) {
-  if (g_catalog_recovery_blocked) return ESP_ERR_INVALID_STATE;
-  char marker[128] = {0};
-  char expected_marker[128] = {0};
-  char restore_widget_id[PET_P4_MINIAPP_WIDGET_ID_MAX] = {0};
-  char restore_selected_id[PET_P4_MINIAPP_WIDGET_ID_MAX] = {0};
-  const bool seed_missing=g_catalog_seed_pending;
-  char error[160] = {0};
-  cJSON *bundle = NULL;
-  const cJSON *bundle_version;
-  const cJSON *components;
-  bool catalog_changed = false;
-  size_t updated = 0;
-  size_t failed = 0;
+/* Preserve newer, healthy desktop installs. Only canonical numeric triples
+ * are comparable. Unknown metadata keeps the existing checksum policy. */
+static bool builtin_installed_newer(const char *local, const char *bundled) {
+  int order = 0;
+  for (int i = 0; i < 3; ++i) {
+    size_t a = strspn(local, "0123456789"), b = strspn(bundled, "0123456789");
+    if (!a || !b || (a > 1 && *local == '0') || (b > 1 && *bundled == '0')) return false;
+    if (!order) order = a == b ? memcmp(local, bundled, a) : (a > b ? 1 : -1);
+    local += a;
+    bundled += b;
+    if (i == 2) return !*local && !*bundled && order > 0;
+    if (*local++ != '.' || *bundled++ != '.') return false;
+  }
+  return false;
+}
 
-  bool repair_embedded_wasm = false;
-  for (size_t i = 0; i < g_catalog_count; ++i) {
-    size_t z = 0, d = 0;
-    if (g_catalog[i].resource_state != 1
-        && pet_p4_builtin_wasm(g_catalog[i].widget_id, &z, &d) != NULL) {
-      repair_embedded_wasm = true;
-      break;
-    }
-  }
-  /* Dirty builds may share an identity while their bundled components change. */
-  snprintf(expected_marker, sizeof(expected_marker), "%s:%08lx", PET_P4_BUILD_ID,
-    (unsigned long) miniapp_checksum((const char *) pet_p4_builtin_components_zlib,
-      pet_p4_builtin_components_zlib_size));
-  if (read_file(MINIAPP_BUILTIN_MARKER_PATH, marker, sizeof(marker))
-      && strcmp(marker, expected_marker) == 0 && !seed_missing && !repair_embedded_wasm) {
-    return ESP_OK;
-  }
+/* The caller owns *out on both success and failure. */
+static esp_err_t inflate_builtin_packages(char **out) {
   /* Build-owned, bounded data only. Allocate once on migration, release before
    * parsing each package; raw JSON stays in PSRAM until sync completes. */
   if (!pet_p4_builtin_components_json_size || pet_p4_builtin_components_json_size > 160*1024)
     return ESP_ERR_INVALID_SIZE;
-  char *json __attribute__((cleanup(builtin_raw_free))) = heap_caps_malloc(
+  char *json = *out = heap_caps_malloc(
     pet_p4_builtin_components_json_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!json) return ESP_ERR_NO_MEM;
   /* The ROM convenience wrapper puts ~11 KiB of Huffman state on stack.
@@ -10419,6 +10432,44 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
   if (inflated != TINFL_STATUS_DONE || consumed != pet_p4_builtin_components_zlib_size
       || decoded != pet_p4_builtin_components_json_size || json[decoded-1] != '\0') {
     return ESP_ERR_INVALID_RESPONSE;
+  }
+  return ESP_OK;
+}
+
+__attribute__((optimize("Oz")))
+esp_err_t pet_p4_miniapp_sync_builtins(void) {
+  if (g_catalog_recovery_blocked) return ESP_ERR_INVALID_STATE;
+  char marker[128] = {0};
+  char expected_marker[128] = {0};
+  char restore_widget_id[PET_P4_MINIAPP_WIDGET_ID_MAX] = {0};
+  char restore_selected_id[PET_P4_MINIAPP_WIDGET_ID_MAX] = {0};
+  const bool seed_missing=g_catalog_seed_pending;
+  char error[160] = {0};
+  cJSON *bundle = NULL;
+  const cJSON *bundle_version;
+  const cJSON *components;
+  bool catalog_changed = false;
+  size_t updated = 0;
+  size_t failed = 0;
+
+  /* Only the bundle (including separate WASM modules) and migration rules
+   * determine whether reconciliation is needed. Bump v2 if these rules change.
+   * Legacy markers are never trusted as evidence of a completed v2 pass. */
+  _Static_assert(sizeof(PET_P4_BUILTIN_DIGEST) == 65, "expected SHA-256 hex digest");
+  snprintf(expected_marker, sizeof(expected_marker), "v2:%s", PET_P4_BUILTIN_DIGEST);
+  const bool repair_only = !seed_missing
+    && read_file(MINIAPP_BUILTIN_MARKER_PATH, marker, sizeof(marker))
+    && strcmp(marker, expected_marker) == 0;
+  if (repair_only) {
+    size_t i = 0;
+    while (i < g_catalog_count && g_catalog[i].resource_state == 1) ++i;
+    if (i == g_catalog_count) return ESP_OK;
+  }
+  char *json __attribute__((cleanup(builtin_raw_free))) = NULL;
+  /* Validate the payload before any first-seed retirement. */
+  if (seed_missing) {
+    esp_err_t err = inflate_builtin_packages(&json);
+    if (err != ESP_OK) return err;
   }
   bundle = cJSON_Parse(pet_p4_builtin_index_json);
   bundle_version = cJSON_GetObjectItemCaseSensitive(bundle, "version");
@@ -10466,6 +10517,11 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
     /* Missing membership is the durable uninstall tombstone, independent of
      * firmware build/bundle markers. Explicit PC/factory install can add it. */
     if(existing<0&&!seed_missing)continue;
+    if (repair_only && existing >= 0 && g_catalog[existing].resource_state == 1) continue;
+#if PET_P4_SYSTEM_WIFI
+    /* A verified community revision can share an ID with a built-in. */
+    if (existing >= 0 && g_catalog[existing].community_save[0]) continue;
+#endif
     size_t embedded_wasm_z = 0, embedded_wasm_raw = 0;
     const bool has_embedded_wasm =
       pet_p4_builtin_wasm(widget_id, &embedded_wasm_z, &embedded_wasm_raw) != NULL;
@@ -10475,6 +10531,16 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
      * cleanly when the OTA image carries a newer module/metadata checksum. */
     if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(indexed, "resourcePackage"))
         && existing >= 0 && !has_embedded_wasm) continue;
+    /* A damaged user package or an external resource should not trigger
+     * decompression or a rewrite of unrelated healthy packages. */
+    if (!json) {
+      esp_err_t err = inflate_builtin_packages(&json);
+      if (err != ESP_OK) {
+        g_builtin_sync_in_progress = false;
+        cJSON_Delete(bundle);
+        return err;
+      }
+    }
     cJSON *package __attribute__((cleanup(builtin_package_free))) = pet_builtin_parse_slice(
       json, pet_p4_builtin_components_json_size, &pet_p4_builtin_slices[slice_index]);
     if (!package || strcmp(json_string(package, "id"), widget_id) != 0) {
@@ -10482,6 +10548,9 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
       failed += 1;
       continue;
     }
+    if (existing >= 0 && g_catalog[existing].resource_state == 1
+        && builtin_installed_newer(g_catalog[existing].package_metadata.version,
+                                   json_string(package, "version"))) continue;
     const cJSON *widget = cJSON_GetObjectItemCaseSensitive(package, "widget");
     const cJSON *buttons = cJSON_GetObjectItemCaseSensitive(package, "buttons");
     const cJSON *sprite_files = cJSON_GetObjectItemCaseSensitive(package, "spriteFiles");
@@ -10507,8 +10576,11 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
     const bool current = existing >= 0
       && g_catalog[existing].resource_state == 1
       && g_catalog[existing].widget_checksum == widget_checksum
-      && g_catalog[existing].buttons_checksum == buttons_checksum
-      && g_catalog[existing].sprites_checksum == sprites_checksum;
+      && g_catalog[existing].sprites_checksum == sprites_checksum
+      /* A same-version package may have locally customized buttons. */
+      && (g_catalog[existing].buttons_checksum == buttons_checksum
+          || (g_catalog[existing].package_metadata.version[0]
+              && !strcmp(g_catalog[existing].package_metadata.version, json_string(package, "version"))));
     if (!current) {
       error[0] = '\0';
       copy_utf8(g_builtin_sync_version, sizeof(g_builtin_sync_version), json_string(package, "version"));
@@ -10569,6 +10641,10 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
         g_runtime.active?g_runtime.widget_id:NULL)){
       g_catalog_seed_pending=true;cJSON_Delete(bundle);return ESP_FAIL;
     }
+  }
+  if (repair_only) {
+    cJSON_Delete(bundle);
+    return ESP_OK;
   }
   if (!write_file_atomic(
         MINIAPP_BUILTIN_MARKER_TMP_PATH,

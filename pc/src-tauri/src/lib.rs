@@ -353,6 +353,7 @@ fn reconnect_usb_serial_for_command(
     app_handle: &tauri::AppHandle,
     usb_manager: &usb_serial::UsbSerialManager,
 ) -> Result<usb_serial::UsbConnectionStatus, String> {
+    let _ownership = usb_manager.try_firmware_connection_guard()?;
     usb_manager.disconnect();
     thread::sleep(Duration::from_millis(250));
     let devices = usb_manager.scan_devices();
@@ -387,14 +388,22 @@ fn reconnect_usb_serial_to_expected_board(
     app_handle: &tauri::AppHandle,
     usb_manager: &usb_serial::UsbSerialManager,
     expected_board_device_id: &str,
+    deadline: std::time::Instant,
 ) -> Result<(), String> {
     let expected_board_device_id = expected_board_device_id.trim();
     if expected_board_device_id.is_empty() {
         return Err("expectedBoardDeviceId is required".to_string());
     }
 
+    // Opening the bridge can reset it. Never start a probe after validation expires.
+    if deadline.saturating_duration_since(std::time::Instant::now()) <= Duration::from_millis(250) {
+        return Err("固件验证剩余时间不足，未重新打开串口".into());
+    }
     usb_manager.disconnect();
     thread::sleep(Duration::from_millis(250));
+    if std::time::Instant::now() >= deadline {
+        return Err("固件验证等待超时".into());
+    }
     let devices = usb_manager.scan_devices();
     if devices.is_empty() {
         return Err(format!(
@@ -404,15 +413,18 @@ fn reconnect_usb_serial_to_expected_board(
 
     let mut last_error = String::new();
     for device in devices {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
         let emitter = app_handle.clone();
-        if let Err(error) = usb_manager.connect(&device.port_name, move |topic, payload| {
+        if let Err(error) = usb_manager.connect_for_ota(&device.port_name, deadline, move |topic, payload| {
             handle_incoming_usb_message(&emitter, topic, payload);
         }) {
             last_error = format!("{}: {error}", device.port_name);
             continue;
         }
 
-        let hello_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let hello_deadline = deadline.min(std::time::Instant::now() + Duration::from_secs(3));
         while std::time::Instant::now() < hello_deadline {
             let status = usb_manager.status();
             if !status.connected {
@@ -428,7 +440,9 @@ fn reconnect_usb_serial_to_expected_board(
                 );
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100).min(
+                hello_deadline.saturating_duration_since(std::time::Instant::now()),
+            ));
         }
         usb_manager.disconnect();
     }
@@ -8723,6 +8737,7 @@ async fn usb_connect(
 ) -> Result<usb_serial::UsbConnectionStatus, String> {
     let manager = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _ownership = manager.try_firmware_connection_guard()?;
         let emitter = app_handle.clone();
         manager.connect(&port_name, move |topic, payload| {
             handle_incoming_usb_message(&emitter, topic, payload);
@@ -8750,6 +8765,7 @@ async fn usb_recover_appearance_serial(
 ) -> Result<usb_serial::UsbConnectionStatus, String> {
     let manager = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _ownership = manager.try_firmware_connection_guard()?;
         manager.recover_appearance_serial(&expected_board_device_id, move |topic, payload| {
             handle_incoming_usb_message(&app_handle, topic, payload);
         })?;
@@ -8763,10 +8779,12 @@ async fn usb_disconnect(
 ) -> Result<(), String> {
     let manager = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _ownership = manager.try_firmware_connection_guard()?;
         manager.disconnect();
+        Ok(())
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -9801,11 +9819,12 @@ async fn run_usb_firmware_update(
                     }),
                 );
             },
-            || {
+            |deadline| {
                 reconnect_usb_serial_to_expected_board(
                     &reconnect_app,
                     &reconnect_manager,
                     &reconnect_board_device_id,
+                    deadline,
                 )
             },
         )?;

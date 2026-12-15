@@ -415,6 +415,7 @@ fn allowed_file(name: &str) -> bool {
         "share.json",
         "pc/extension.json",
         "pc/application.json",
+        crate::wasm_config::PATH,
         crate::component_python::PATH,
         "assets/.keep",
         "LICENSE.txt",
@@ -1386,6 +1387,9 @@ mod tests {
         assert!(allowed_file("LICENSE.txt"));
         assert!(allowed_file("licenses/font-LICENSE.txt"));
         assert!(allowed_file("pc/application.json"));
+        assert!(allowed_file("pc/wasm-config.json"));
+        assert!(!allowed_file("pc/wasm-config.json.bak"));
+        assert!(!allowed_file("pc/other-config.json"));
         assert!(!allowed_file("pc/player.json"));
         assert!(!allowed_file("assets/a.js"));
     }
@@ -1447,10 +1451,11 @@ mod tests {
             ["component.json", "hachiapp.json", "pc/cover.png", "runtime/widget.json"]);
         assert_eq!(total, 11);
         fs::write(root.path().join(WASM_MODULE), b"wasm").unwrap();
+        fs::write(root.path().join(crate::wasm_config::PATH), b"{}").unwrap();
         files.clear();
         collect(root.path(), root.path(), true, FileUse::Verify { catalog: false }, &mut files, &mut 0).unwrap();
         assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["component.json", "hachiapp.json", "pc/cover.png", WASM_MODULE, "runtime/widget.json"]);
+            ["component.json", "hachiapp.json", "pc/cover.png", "pc/wasm-config.json", WASM_MODULE, "runtime/widget.json"]);
         assert!(!allowed_file("runtime/extra.wasm"));
         fs::write(root.path().join(WASM_MODULE), vec![0; file_limit(WASM_MODULE) as usize + 1]).unwrap();
         assert!(collect(root.path(), root.path(), true, FileUse::Verify { catalog: false }, &mut BTreeMap::new(), &mut 0).is_err());
@@ -1755,6 +1760,10 @@ mod tests {
             assert!(entry.valid, "{id}: {:?}", entry.validation_errors);
             assert_eq!(Some(entry.version_hash.as_str()), work["contentHash"].as_str().map(|v| &v[..16]), "{id}");
             assert_eq!(work["version"], entry.version, "{id}");
+            let installed = Path::new(&entry.path);
+            let embedded_cover = installed.join(crate::clawpkg::HACHI_COVER_PATH).is_file();
+            assert_eq!(public_content_hash(installed, embedded_cover).unwrap(), work["contentHash"], "{id}");
+            assert_eq!(entry.wasm_config.is_some(), installed.join(crate::wasm_config::PATH).is_file(), "{id}");
             println!("PASS: {id} verified and imported into isolated library");
         }
     }

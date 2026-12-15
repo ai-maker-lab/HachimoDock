@@ -50,6 +50,41 @@ pub fn record(scope: &str, event: &str, details: Value) {
     }
 }
 
+// Boot checkpoints are not in chronological order on the wire. Copy only
+// known counters. Neither the full diagnostic nor the board identity is logged.
+fn ota_boot_details(diagnostics: &Value, baseline: u64, elapsed: std::time::Duration) -> Value {
+    let mut details = serde_json::json!({
+        "elapsedMs": elapsed.as_millis(),
+        "bootCountDelta": diagnostics["bootCount"].as_u64().and_then(|n| n.checked_sub(baseline)),
+        "resetReasonCode": diagnostics["lastResetReasonCode"].as_u64().filter(|n| *n <= 255),
+    });
+    let stages = diagnostics["bootMemory"].as_array().map_or(&[][..], Vec::as_slice);
+    for (stage, field) in [
+        ("storage", "bootStorageMs"), ("first_frame", "bootFirstFrameMs"),
+        ("catalog", "bootCatalogMs"), ("builtins", "bootBuiltinsMs"),
+        ("rx_tasks", "bootRxMs"), ("ready", "bootReadyMs"),
+    ] {
+        let mut matches = stages.iter().filter(|entry| entry["stage"].as_str() == Some(stage));
+        if let Some(ms) = matches.next().and_then(|entry| entry["uptimeMs"].as_u64()) {
+            if ms <= u32::MAX as u64 && matches.next().is_none() {
+                details[field] = Value::from(ms);
+            }
+        }
+    }
+    // These totals cover all file lookups since boot, not just migration.
+    let lookup = &diagnostics["storage"]["lookupHint"];
+    for (key, field) in [("negativeWallUs", "lookupMissUs"), ("negatives", "lookupMissCount")] {
+        if let Some(n) = lookup[key].as_u64() {
+            details[field] = Value::from(n);
+        }
+    }
+    details
+}
+
+pub(super) fn record_ota_boot(diagnostics: &Value, baseline: u64, elapsed: std::time::Duration) {
+    record("firmware", "validation_verified", ota_boot_details(diagnostics, baseline, elapsed));
+}
+
 fn encode_record_line(scope: &str, event: &str, details: Value) -> Result<Vec<u8>, String> {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -127,7 +162,11 @@ fn diagnostic_details(details: &Value, depth: usize) -> Value {
             "expectedBytes" | "actualBytes" | "occurrences" | "totalLines" |
             "decodedBytes" | "decodedSize" | "fileIndex" | "chunkIndex" | "nulChars" | "replacementChars" | "core" |
             "lastAckNextSequence" | "lastAckReceivedBytes" | "protocolSchema" |
-            "bootCountDelta" | "resetReasonCode" | "writtenBytes" | "retries" | "osError");
+            "bootCountDelta" | "resetReasonCode" | "writtenBytes" | "retries" | "osError" |
+            "bootStorageMs" | "bootFirstFrameMs" | "bootCatalogMs" | "bootBuiltinsMs" |
+            "bootRxMs" | "bootReadyMs" | "lookupMissCount" | "lookupMissUs" |
+            "binaryFrames" | "jsonFrames" | "writeMs" | "ackWaitMs" | "maxSliceBytes" |
+            "eraseWindowAttempts" | "eraseWindowAckMs");
         let permitted_bool = matches!(key.as_str(),
             "ok" | "authenticated" | "resetProven" | "framed" | "rawBoundaryProven" |
             "rawBodyWritten" | "intentPersisted" | "automaticCleanup" | "automaticRetry" |
@@ -150,14 +189,16 @@ fn diagnostic_details(details: &Value, depth: usize) -> Value {
 fn safe_label(label: &str) -> &str {
     match label {
         "logger" | "connection" | "appearance" | "firmware" | "widget" |
-        "configured" | "probe" | "failed" | "verified" | "stage" |
+        "upload_timing" | "commit_receipt" | "configured" | "probe" | "failed" | "verified" | "stage" |
         "failure_metadata" | "transaction_started" | "transaction_failed" |
         "transaction_committed" | "native_transaction_started" | "native_transaction_committed" |
         "native_file_started" | "file_started" | "file_committed" | "builtin_activated" |
         "begin_acknowledged" | "commit_acknowledged" | "chunk_attempt" | "chunk_attempt_failed" | "chunk_timeout_status_applied" | "chunk_timeout_status_retry" |
         "validation_reconnected" | "validation_reconnect_started" | "validation_same_port_rebound" | "validation_timeout" | "validation_failed" |
         "validation_reconnect_failed" | "validation_query_failed" | "validation_pending" |
-        "validation_rejected" | "validate" | "validate_boot" |
+        "validation_rejected" | "validation_verified" | "validate" | "validate_boot" |
+        "task_watchdog" | "interrupt_watchdog" | "panic" | "stack_guard" | "boot_reset" |
+        "nul" | "lossy_text" | "invalid_json" | "other_text" | "connected" |
         "ota_boot_count_missing" | "ota_runtime_missing" | "ota_rollback" |
         "ota_version_mismatch" | "ota_partition_mismatch" |
         "ota_image_state_missing" | "ota_image_state_invalid" |
@@ -217,6 +258,36 @@ fn rotate_if_needed(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_timing_is_numeric_and_stage_scoped() {
+        let d = serde_json::json!({
+            "boardDeviceId":"private-value", "bootCount":11, "lastResetReasonCode":3,
+            "bootMemory":[
+                {"stage":"builtins","uptimeMs":60423,"debug":"private-value"},
+                {"stage":"catalog","uptimeMs":9530},
+                {"stage":"storage","uptimeMs":"private-value"},
+                {"stage":"ready","uptimeMs":1},{"stage":"ready","uptimeMs":2},
+                {"stage":"private-value","uptimeMs":888}
+            ],
+            "storage":{"lookupHint":{"negatives":213,"negativeWallUs":46529425}}
+        });
+        let details = ota_boot_details(&d, 10, std::time::Duration::from_secs(76));
+        let entry: Value = serde_json::from_slice(
+            &encode_record_line("firmware", "validation_verified", details).unwrap()
+        ).unwrap();
+        assert_eq!(entry["event"], "validation_verified");
+        assert_eq!(entry["details"], serde_json::json!({
+            "bootCountDelta":1,"resetReasonCode":3,"elapsedMs":76000,
+            "bootBuiltinsMs":60423,"bootCatalogMs":9530,"lookupMissCount":213,"lookupMissUs":46529425
+        }));
+        let legacy = ota_boot_details(&Value::Null, 10, std::time::Duration::ZERO);
+        assert_eq!(diagnostic_details(&legacy, 0), serde_json::json!({"elapsedMs":0}));
+        for label in ["task_watchdog","interrupt_watchdog","boot_reset","panic","stack_guard","abort"] {
+            assert_eq!(safe_label(label), label);
+        }
+        assert_eq!(safe_label("task_watchdog: private-value"), "other");
+    }
 
     #[test]
     fn appends_structured_jsonl_record() {

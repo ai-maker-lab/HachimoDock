@@ -23,6 +23,7 @@ export function firmwareUpdateFailureMessage(error, { wireless = false } = {}) {
   if(text==='无线固件升级正在进行。' || text==='another firmware transfer is active') return '已有固件升级正在进行，请等待设备重启并校验。';
   if(/授权无线控制|尚未授权/.test(text)) return '请将同一台设备通过 USB 连接一次，授权无线控制后可直接更新。';
   if(/身份已改变|配对已变更/.test(text)) return '目标设备或配对已变化，请先检查当前连接和固件版本。';
+  if(/尚未验证目标镜像已成功启动/.test(text)) return '等待设备启动验证超时，升级结果尚未确认。请恢复 Wi-Fi 连接，先核对当前固件版本，不要重复升级。';
   if(/启动状态尚未确认|升级结果未确认/.test(text)) return '无线升级结果尚未确认，请先查看设备当前固件版本。';
   if(/固件校验失败|板型标记不匹配/.test(text)) return '内置固件校验未通过，请核对设备型号和客户端版本。';
   return '无线升级未完成，请检查设备是否在线并核对当前版本。';
@@ -36,7 +37,7 @@ export function firmwareUpdateFailureMessage(error, { wireless = false } = {}) {
  if(text==='ota_boot_count_missing'||text==='ota_runtime_missing'||text==='ota_image_state_missing')
   return '固件已提交，但设备返回的启动状态不完整。请先查看设备当前版本。';
  if(/timed out waiting for board[^\n]*imageState=valid/i.test(text))
-  return '固件已提交，但设备重启后的版本尚未确认。请保持 USB 连接，先查看设备当前版本。';
+  return '固件已提交，等待设备启动验证超时，当前版本尚未确认。请保持 USB 连接和设备供电，先核对当前固件版本，不要重复升级。';
  if(/firmware status query timed out|device response timed out for diagnostics\/query/i.test(text))
   return '未收到设备状态。请保持 USB 连接，确认设备已启动后再试。';
  if(/无法确认设备实际 OTA 分区容量|设备未提供独立的 OTA 更新槽/i.test(text))

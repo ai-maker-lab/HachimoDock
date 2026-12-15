@@ -1741,10 +1741,10 @@ mod tests {
                         println!("OTA {stage}: {done}/{total}");
                     }
                 },
-                || {
+                |deadline| {
                     usb.disconnect();
                     std::thread::sleep(Duration::from_secs(1));
-                    usb.connect(&port, |topic, payload| {
+                    usb.connect_for_ota(&port, deadline, |topic, payload| {
                         if topic == "debug/lcd" {
                             println!("boot display: {payload}");
                         }

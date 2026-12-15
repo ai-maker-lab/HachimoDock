@@ -267,11 +267,13 @@ test('my creations unlist requires in-app confirmation, stays off public web bri
   assert.equal(ok.state().closed, 1);
   assert.equal(ok.state().reloaded, 1);
   assert.equal(ok.state().busy, false);
-  assert.match(ok.notices[0], /已从社区下架.*提交更高版本重新审核/);
+  assert.equal(ok.notices[0].tone, 'success');
+  assert.match(ok.notices[0].message, /已从社区下架.*提交更高版本重新审核/);
 
   const withPending = harness({ target: { ...live, status: 'pending' }, reply: { id: 'my-work', available: false, cancelledPending: true } });
   await withPending.confirmUnlist();
-  assert.match(withPending.notices[0], /待审核更新已一并取消/);
+  assert.equal(withPending.notices[0].tone, 'success');
+  assert.match(withPending.notices[0].message, /待审核更新已一并取消/);
 
   const conflict = harness({ target: live, rejectWith: new Error('作品已下架') });
   await conflict.confirmUnlist();

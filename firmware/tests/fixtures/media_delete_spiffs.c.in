@@ -19,7 +19,7 @@ static size_t copy_mount_path(char *dst, const char *src, size_t size) {
 
 enum {CMEDIA_BUDGET_SCAN_US = 5000000};
 static bool held, idle;
-static unsigned scans, unlinks, misses, stop_after;
+static unsigned scans, unlinks, misses, stop_after, yields;
 static uint64_t epoch;
 static int64_t now;
 static enum { NORMAL, EPOCH_CHANGE, DEADLINE, BAD_CLOSE } fault;
@@ -27,7 +27,7 @@ static struct {unsigned serial;} g_pending;
 static void lock(void) { assert(!held); held = true; }
 static void unlock(void) { assert(held); held = false; }
 static int64_t esp_timer_get_time(void) { return now; }
-static void vTaskDelay(unsigned ticks) { assert(ticks == 1); }
+static void vTaskDelay(unsigned ticks) { assert(ticks == 1 && !depth); ++yields; }
 static bool pet_fs_activity_idle_epoch(uint64_t *out) { *out = epoch; return idle; }
 static DIR *open_dir(const char *p) {
   assert(held && !strcmp(p, "/spiffs")); ++scans;
@@ -39,7 +39,7 @@ static int close_dir(DIR *dir) {
   if (fault == DEADLINE) now += CMEDIA_BUDGET_SCAN_US;
   return fault == BAD_CLOSE ? -1 : rc;
 }
-static int remove_file(const char *p) {
+static int fixture_unlink(const char *p) {
   assert(held && !strncmp(p, "/spiffs/", 8)); ++unlinks;
   if (stop_after && unlinks > stop_after) { errno = EIO; return -1; }
   int rc = vfs_spiffs_unlink(&ctx, p + 7);
@@ -49,8 +49,50 @@ static int remove_file(const char *p) {
 #define opendir open_dir
 #define closedir close_dir
 #define readdir(d) vfs_spiffs_readdir(&ctx, d)
-#define unlink remove_file
+#define unlink fixture_unlink
+#define remove fixture_unlink
+#include "esp_log.h"
+/* No payload writes in this case. Keep the real install loops and VFS calls. */
+typedef struct {unsigned offset, size;} cmedia_file_t;
+static struct {unsigned count;} g_stage;
+#if PET_P4_WASM_AUDIO
+static struct {unsigned size;} g_speech_stage;
+#define speech_write(...) (abort(), false)
+#endif
+static const cmedia_file_t *staged(pet_cext_media_kind_t kind, const char *id) {
+  (void)kind; (void)id; abort();
+}
+#define write_atomic(...) (abort(), false)
+#define pet_cmedia_stage_matches(r, ...) (!(r)->sample_count && !(r)->clip_count && !(r)->big_count)
+#define disk_budget_ok() true
 /* DEVICE_SWEEP */
+
+/* Compile the portable plan with logging off. The caller uses device scheduling. */
+#undef ESP_PLATFORM
+#include "pet_p4_file_cleanup.c"
+#define ESP_PLATFORM 1
+#define PET_P4_COMMIT_LEAN_IO 1
+#define MINIAPP_PACKAGE_GENERATION_COUNT 2
+#define PET_P4_MINIAPP_SPRITE_MAX 11
+#define MINIAPP_SPRITE_FILE_HEADER_SIZE 8
+#define MINIAPP_SPRITE_FILE_MAX 256
+#define HACHI_WASM_FILE_INDEX 254u
+typedef struct {uint8_t fps, frame_width, frame_height, frames; size_t data_offset, data_length;} pet_p4_miniapp_sprite_t;
+typedef struct {
+  uint8_t count;
+  size_t data_length, wasm_size;
+  pet_p4_miniapp_sprite_t items[PET_P4_MINIAPP_SPRITE_MAX];
+  uint8_t pixels[128];
+} pet_p4_miniapp_sprite_pack_t;
+static uint32_t g_catalog_sequence = 4;
+static uint8_t g_sprite_count_seen[PET_P4_MINIAPP_CATALOG_MAX][MINIAPP_PACKAGE_GENERATION_COUNT];
+static char g_storage_failure[160];
+static const bool g_builtin_sync_in_progress = true;
+static struct {bool occupied;} g_storage_lane;
+#define storage_work_current() (held)
+#define write_spare_sprite(...) (abort(), false)
+#define write_file_atomic(...) (abort(), false)
+/* DEVICE_SPRITES */
 
 static void put(const char *path) {
   int fd = SPIFFS_open(ctx.fs, path, SPIFFS_CREAT | SPIFFS_WRONLY, 0);
@@ -71,6 +113,19 @@ static void delete_slot(void) {
   scans = unlinks = misses = 0;
   pet_cmedia_remove(7);
   assert(!held);
+}
+static bool install_without_media(void) {
+  pet_p4_miniapp_sprite_pack_t sprites = {0};
+  pet_cext_runtime_t runtime = {0};
+  /* Each comparison models a cold boot, before this generation was touched. */
+  memset(g_sprite_count_seen, 0, sizeof(g_sprite_count_seen));
+  scans = unlinks = misses = yields = 0;
+  lock();
+  assert(persist_sprite_pack(7, 1, &sprites));
+  unlock();
+  bool ok = pet_cmedia_persist(7, 1, &runtime);
+  assert(!held);
+  return ok;
 }
 int main(void) {
   enum { candidates = 48 + 4 * PET_P4_WASM_AUDIO };
@@ -112,6 +167,44 @@ int main(void) {
   check_file("/p4m08-1-c3.tmp",true);
   check_file("/p4m07-0-a1.bin",true);
   check_file("/private-save",true);
+  /* Same installation, observer disabled vs enabled. NOR counts include
+   * directory scans. A missed path is not an in-memory mock here. */
+  enum { inactive = 2 * (PET_P4_MINIAPP_SPRITE_MAX + PET_SAMPLE_MAX_SLOTS +
+                         PET_CEXT_CLIP_MAX + PET_CEXT_BIG_MAX + PET_P4_WASM_AUDIO) };
+  idle = false; reads = 0;
+  assert(install_without_media());
+  baseline = reads;
+  assert(scans == 0 && unlinks == inactive && misses == inactive);
+  assert(yields == inactive - PET_P4_MINIAPP_SPRITE_MAX);
+  idle = true; reads = 0;
+  assert(install_without_media());
+  assert(scans >= 2 && scans <= 4 && !unlinks && !misses && reads < baseline);
+  printf("empty install: fallback %u misses, %" PRIu64 " NOR reads; guarded 0 misses, %" PRIu64 " NOR reads\n",
+         inactive, baseline, reads);
+  for (fault=EPOCH_CHANGE; fault<=BAD_CLOSE; ++fault) {
+    put("/p4m07-1-b1.tmp"); put("/p4s07-1-10.bin");
+    assert(install_without_media());
+    /* Only media uses a deadline, so a time jump need not invalidate sprites. */
+    const unsigned expected = fault == DEADLINE ? inactive - 2*PET_P4_MINIAPP_SPRITE_MAX + 1 : inactive;
+    assert(unlinks == expected);
+    check_file("/p4m07-1-b1.tmp",false); check_file("/p4s07-1-10.bin",false);
+  }
+  fault = NORMAL;
+  put("/p4m07-1-c0.tmp"); put("/p4m07-0-c0.tmp"); put("/p4s07-1-10.tmp"); put("/p4s07-0-10.tmp");
+  assert(install_without_media() && !misses && unlinks == 2);
+#if PET_P4_WASM_AUDIO
+  put("/p4m07-1-a0.bin"); put("/p4m07-1-s1.bin");
+  stop_after = 1;
+  assert(!install_without_media() && unlinks == 2);
+  check_file("/p4m07-1-a0.bin",true);
+  stop_after = 0;
+  assert(install_without_media() && unlinks == 1);
+  check_file("/p4m07-1-a0.bin",false);
+#endif
+  SPIFFS_unmount(&fs); mount_new(&fs, &cfg);
+  check_file("/p4m07-1-c0.tmp",false); check_file("/p4m07-0-c0.tmp",true);
+  check_file("/p4s07-1-10.tmp",false); check_file("/p4s07-0-10.tmp",true);
+  check_file("/p4m08-1-c3.tmp",true); check_file("/private-save",true);
   SPIFFS_unmount(&fs);
   return 0;
 }

@@ -2,15 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 
-test("OTA validation preserves a working serial handle and bounds reopen after boot grace", () => {
+test("OTA validation uses the generation-aware policy and shares a deadline across reconnect and queries", () => {
   const source=readFileSync(new URL("../../src-tauri/src/usb_serial.rs",import.meta.url),"utf8");
-  const body=source.slice(source.indexOf("fn wait_for_firmware_validation"),source.indexOf("fn best_effort_firmware_abort"));
-  assert.match(body,/let mut force_reconnect = false;/);
-  assert.match(body,/started\.elapsed\(\) < Duration::from_secs\(20\)/);
-  assert.ok(body.indexOf("Duration::from_secs(20)") < body.indexOf("reconnect()"));
-  assert.ok(body.indexOf("Duration::from_secs(20)") < body.indexOf("self.query_diagnostics"));
-  assert.match(body,/validation_query_failed[\s\S]*force_reconnect = query_failed_on_connection == Some\(connection_id\);\s*query_failed_on_connection = Some\(connection_id\);/);
-  assert.match(body,/evaluate_firmware_validation/);
+  // The policy's timing and generation transitions are exercised in usb_serial/firmware_validation.rs.
+  const step = source.slice(source.indexOf("fn firmware_validation_step"), source.indexOf("fn wait_for_firmware_validation"));
+  assert.match(step, /policy\.next\(started\.elapsed\(\), link\)/);
+  assert.match(step, /if step == Step::Reconnect[\s\S]*inbound_owner\.retire/);
+  const body = source.slice(source.indexOf("fn wait_for_firmware_validation"), source.indexOf("fn begin_firmware_transfer("));
+  assert.match(body, /self\.firmware_validation_step\(/);
+  assert.match(body, /Step::Reconnect =>[\s\S]*?reconnect\(deadline\)/);
+  assert.match(body, /Step::Health\(id\)[\s\S]*?self\.query_firmware_status_until\([^;]+Some\(deadline\)/);
+  assert.match(body, /self\.send_device_payload_and_wait_until\([^;]+"diagnostics\/query"[^;]+Some\(deadline\)/);
+  assert.match(body, /evaluate_firmware_validation\([\s\S]*?inbound_owner\.is_current\(connection_id\)[\s\S]*?return Ok\(\(verified, connection_id\)\)/);
+  for (const stage of ["reboot", "recover", "health", "validate"]) {
+    assert.ok(body.includes(`on_progress(total_bytes, total_bytes, "${stage}")`));
+  }
 });
 
 test("serial reader updates hello identity without unbounded acknowledgement echoes", () => {

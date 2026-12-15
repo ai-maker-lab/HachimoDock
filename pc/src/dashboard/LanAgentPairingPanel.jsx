@@ -8,6 +8,7 @@ import "./wifi-pairing.css";
 import { boundedLanRead, matchesUsbPeer, publishLanAgentPairing } from "./lanAgentPairing.js";
 import { useExitProtection } from "../lib/exit-protection.js";
 import { firmwareUpdateDisposition } from "../lib/firmware-version.js";
+import { runFirmwareUpdate, useFirmwareProgress, useFirmwareUpdating } from "../lib/firmware-progress.js";
 import { firmwareAlreadyLatest, firmwareRollback, firmwareUpdateFailureMessage } from "../lib/firmware-update-error.js";
 
 const SCAN_VALID_MS = 150_000; // Native discovery entries expire after 180 seconds.
@@ -16,7 +17,10 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
   const { wifiPairing, pairedStatus, wifiReadError, readWifiStatus, setWifiSettingsOpen } = useDeviceContext();
   const address = typeof wifiPairing === "string" ? wifiPairing : null;
   const [devices, setDevices] = useState([]), [selected, setSelected] = useState(null);
-  const [busy, setBusy] = useState(""), [error, setError] = useState("");
+  const [action, setBusy] = useState(""), [error, setError] = useState("");
+  const firmwareUpdating = useFirmwareUpdating();
+  const progress = useFirmwareProgress(action === "ota");
+  const busy = action || (firmwareUpdating ? "otherOta" : "");
   const [scanState, setScanState] = useState(""), [scanError, setScanError] = useState("");
   const [trustError, setTrustError] = useState("");
   const usbConnected = Boolean(usb?.connected);
@@ -101,12 +105,12 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
     }
   }, []);
   useEffect(() => {
-    if (active) void scan();
+    if (active && !firmwareUpdating) void scan();
     return () => {
       scanGeneration.current += 1;
       clearTimeout(scanExpiry.current);
     };
-  }, [active, address, feedbackBoard, usb?.connectionId, usb?.boardDeviceId, scan]);
+  }, [active, firmwareUpdating, address, feedbackBoard, usb?.connectionId, usb?.boardDeviceId, scan]);
 
   const authorize = useCallback(async () => {
     if (!needsTrust) return;
@@ -214,7 +218,8 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
     setError("");
     setOtaMessage("");
     try {
-      const { version, fontSyncPending } = await invoke("lan_update_bundled_firmware", {expectedBoardDeviceId, expectedBootId, updateId: crypto.randomUUID()});
+      const { version, fontSyncPending } = await runFirmwareUpdate(true, updateId =>
+        invoke("lan_update_bundled_firmware", { expectedBoardDeviceId, expectedBootId, updateId }));
       if (owner === feedbackGeneration.current) setOtaMessage(`已通过 Wi-Fi 升级至 ${version}。${fontSyncPending ? "气泡字库仍待同步。" : ""}`);
     } catch (e) {
       if (owner !== feedbackGeneration.current) return;
@@ -343,6 +348,7 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
       </details>}
       </div>
       {rebootMessage && <p role="status">{rebootMessage}</p>}
+      {progress && <p role="status">{progress.label} <span aria-hidden="true">{progress.elapsed}</span>。{progress.hint}</p>}
       {otaMessage && <p role="status">{otaMessage}</p>}
       {deliveryMessage && <p role="status">{deliveryMessage}</p>}
       {needsTrust && trustError && <p className="api-settings__result is-error" role="alert">{trustError}</p>}

@@ -4733,8 +4733,12 @@ static void draw_standalone_voice_overlay(const pet_voice_feedback_t *voice) {
   switch (voice->phase) {
     case PET_VOICE_LISTENING:
     case PET_VOICE_PARTIAL: label = "录音中"; break;
-    case PET_VOICE_FINALIZING: label = "识别中"; break;
-    case PET_VOICE_DRAFT: label = voice->inserted ? "已写入 待发送" : "待发送"; break;
+    case PET_VOICE_FINALIZING:
+      label = voice->pending_press_ms ? "发送中" : (voice->released_ms ? "待发送" : "录音结束");
+      break;
+    case PET_VOICE_DRAFT:
+      label = voice->pending_press_ms ? "发送中" : (voice->inserted ? "已写入 待发送" : "待发送");
+      break;
     case PET_VOICE_SUBMITTING: label = "发送中"; break;
     case PET_VOICE_SUBMITTED: label = "已提交"; break;
     case PET_VOICE_QUEUED: label = "已排队"; break;
@@ -4748,9 +4752,10 @@ static void draw_standalone_voice_overlay(const pet_voice_feedback_t *voice) {
       int bar_height = 3 + voice->bars[i] * 20 / 100;
       fill_round_rect(x + 160 + (int)i * 18, y + 21 - bar_height / 2, 5, bar_height, 2, accent);
     }
-  } else if (voice->phase == PET_VOICE_DRAFT) {
-    draw_text_line_vcenter("按确认键发送", x + 330, y + 6, 30, 200, accent, 1, true);
-    g_voice_draft_drawn = true;
+  } else if (voice->phase == PET_VOICE_DRAFT || (voice->phase == PET_VOICE_FINALIZING && voice->released_ms)) {
+    if (!voice->pending_press_ms)
+      draw_text_line_vcenter(voice->released_ms ? "按 1 发送" : "按确认键发送", x + 330, y + 6, 30, 200, accent, 1, true);
+    if (voice->phase == PET_VOICE_DRAFT) g_voice_draft_drawn = true;
   }
   draw_text_line_medium_vcenter(voice->text, x + 25, y + 39, 30, 500,
     dark_glass ? rgb565(238, 244, 252) : rgb565(28, 31, 31), true);
@@ -8329,7 +8334,10 @@ static void draw_approval_button(
  * normal page rendering; it is the last paint before rotation so it covers the
  * home page, component center and mini-app frames identically. */
 bool pet_p4_envelope_allowed(const pet_p4_runtime_state_t *s, uint64_t now) {
+  /* An envelope quick reply also consumes SW1. Keep the key and its on-screen
+   * hint with the voice round until the submission leaves the active phases. */
   if (!s || s->approval_active || s->session_voice_active || pet_p4_conversation_active(s) ||
+      (s->voice_feedback.phase >= PET_VOICE_LISTENING && s->voice_feedback.phase <= PET_VOICE_SUBMITTING) ||
       s->asset_transfer_active || pet_p4_ota_transfer_active()) return false;
 #if PET_P4_HAS_BLE
   if (voice_usb_notice_active(now)) return false;

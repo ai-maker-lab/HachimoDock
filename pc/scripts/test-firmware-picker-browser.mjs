@@ -121,21 +121,42 @@ try {
   await dialog.getByText("24%").waitFor();
   await progress("other-operation","upload",99);
   assert.equal(await dialog.getByText("99%").count(),0);
+  // The desktop can see the paired network link before USB finishes rebooting.
+  await page.evaluate(boardDeviceId => {
+    fixture.pairing = { address:"fixture", status:{address:"fixture", boardDeviceId,
+      bootId:"4444444444444444", wifiConnected:true, controlTrusted:true} };
+  }, args.expectedBoardDeviceId);
   await plug();
   await dialog.locator(".firmware-update-modal__subtitle").getByText("未知",{exact:true}).waitFor();
   await progress(args.updateId,"reboot",100);
-  await dialog.getByText(/正在等待设备重启/).waitFor();
+  const sidebar = page.locator(".sidebar-firmware-update__action");
+  await page.locator(".dashboard-status-bar__chip").filter({hasText:"Wi-Fi 已连接"}).waitFor();
+  assert.equal(await page.locator(".dashboard-status-bar__scan-btn").filter({hasText:"USB 升级中"}).isDisabled(),true);
+  await dialog.getByText(/USB · 正在等待设备重启/).waitFor();
+  await sidebar.filter({hasText:/USB · 等待启动 [1-9]\d* 秒/}).waitFor();
+  await progress(args.updateId,"recover",100);
+  await sidebar.filter({hasText:/USB · 正在重连 [1-9]\d* 秒/}).waitFor();
+  await dialog.getByText(/USB · 正在重新连接设备/).waitFor();
+  await dialog.getByText(/已等待 [1-9]\d* 秒/).waitFor();
   await choose.getByText("new.bin",{exact:true}).waitFor();
   assert.ok(await page.evaluate(()=>fixture.permissions.some(reason=>reason.includes("固件升级中"))));
   await plug(args.expectedBoardDeviceId,"14","4444444444444444");
   await dialog.locator(".firmware-update-modal__subtitle").getByText("1.0.0",{exact:true}).waitFor();
+  await page.evaluate(() => { fixture.pairing = null; });
+  await progress(args.updateId,"health",100);
+  await sidebar.filter({hasText:/USB · 等待自检 [1-9]\d* 秒/}).waitFor();
+  await dialog.getByText(/设备完成启动健康检查/).waitFor();
   await progress(args.updateId,"validate",100);
+  await sidebar.filter({hasText:/USB · 核对版本 [1-9]\d* 秒/}).waitFor();
   await dialog.getByText(/正在确认新版本有效/).waitFor();
+  assert.equal(await dialog.getByText(/已重连|已确认有效/).count(),0);
   assert.equal(await dialog.getByRole("button",{name:"关闭"}).isDisabled(),true);
   assert.equal(await page.evaluate(()=>fixture.updates.length),1);
+  console.log("PASS USB OTA keeps transport and elapsed time across Wi-Fi fallback, reboot, recovery, health and validation");
   await page.evaluate(()=>fixture.updates[0].resolve({version:"2.0.0",targetPartition:"ota_1",imageState:"valid"}));
   await dialog.getByText("新固件已在设备上确认有效").waitFor();
   await dialog.getByRole("button",{name:"完成"}).click();
+  assert.equal(await page.getByRole("button",{name:"重新扫描串口"}).isEnabled(),true);
   await page.waitForFunction(()=>!fixture.permissions.some(reason=>reason.includes("固件升级中")));
   console.log("PASS same-board OTA reboot/reconnect preserves one native update through verified receipt");
 

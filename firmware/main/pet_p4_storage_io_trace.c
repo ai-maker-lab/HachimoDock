@@ -132,6 +132,15 @@ static DRAM_ATTR uint32_t page_disabled_generation,page_owner_generation;
 static DRAM_ATTR spiffs *page_owner;
 _Static_assert(sizeof(page_entries)+sizeof(page_replace)==17408,"private full-page metadata budget");
 #endif
+#if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
+/* SPIFFS owns the filesystem lock during each HAL operation. A single
+ * registered boot reader may combine consecutive 512-byte data page reads
+ * up to the end of the current erase block. Only the existing generation-
+ * and mutation-checked page cache can retain those bytes. */
+enum { CATALOG_BLOCK_BYTES = 4096 };
+static EXT_RAM_BSS_ATTR uint8_t catalog_run[CATALOG_BLOCK_BYTES-PAGE_CACHE_BYTES];
+static uint32_t catalog_generation, catalog_next;
+#endif
 static bool overlaps(const void *a,size_t an,const void *b,size_t bn){uintptr_t x=(uintptr_t)a,y=(uintptr_t)b;return x<=y?y-x<an:x-y<bn;}
 static bool output_external(const void *out,size_t n){
   return out&&!overlaps(out,n,&io_status,sizeof(io_status))&&!overlaps(out,n,counters,sizeof(counters))
@@ -152,6 +161,11 @@ static bool output_external(const void *out,size_t n){
     &&!overlaps(out,n,page_bytes,sizeof(page_bytes))&&!overlaps(out,n,&page_mutation,sizeof(page_mutation))
     &&!overlaps(out,n,&page_disabled_generation,sizeof(page_disabled_generation))&&!overlaps(out,n,&page_owner_generation,sizeof(page_owner_generation))
     &&!overlaps(out,n,&page_owner,sizeof(page_owner))
+#endif
+#if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
+    &&!overlaps(out,n,catalog_run,sizeof(catalog_run))
+    &&!overlaps(out,n,&catalog_generation,sizeof(catalog_generation))
+    &&!overlaps(out,n,&catalog_next,sizeof(catalog_next))
 #endif
     ;
 }
@@ -176,6 +190,39 @@ static void expire_locked(int64_t now){
 #endif
 #if PET_P4_STORAGE_PAGE_CACHE_ENABLE
 #include "pet_p4_storage_page_cache.inc"
+#endif
+#if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
+void pet_storage_io_catalog_stream(uint32_t generation){
+  if(!generation)return;
+  void *task=xTaskGetCurrentTaskHandle();
+  portENTER_CRITICAL(&io_mux);
+  if(io_status.active && io_status.generation==generation
+      && io_status.owner_actor==PET_STORAGE_IO_MAIN && tasks[PET_STORAGE_IO_MAIN-1]==task){
+    catalog_generation=generation;
+    catalog_next=0;
+  }
+  portEXIT_CRITICAL(&io_mux);
+}
+
+static uint32_t catalog_read_size(io_ticket_t t,spiffs *fs,uint32_t address,uint32_t size,uint8_t *buffer){
+  if(t.actor!=PET_STORAGE_IO_MAIN-1 || !page_eligible(t,fs,address,size,buffer)
+      || fs->cfg.log_page_size!=PAGE_CACHE_BYTES || fs->cfg.log_block_size!=CATALOG_BLOCK_BYTES
+      || fs->cfg.phys_addr!=0 || fs->cfg.phys_size<CATALOG_BLOCK_BYTES
+      || address>fs->cfg.phys_size-PAGE_CACHE_BYTES)return size;
+  uint32_t offset=address%(uint32_t)CATALOG_BLOCK_BYTES;
+  if(!offset)return size; /* Lookup pages are often visited at a 4 KiB stride. */
+  uint32_t bytes=size;
+  portENTER_CRITICAL(&io_mux);
+  if(catalog_generation==t.generation && page_current_locked(t,fs) && t.mutation==page_mutation){
+    if(address==catalog_next && CATALOG_BLOCK_BYTES-offset<=fs->cfg.phys_size-address)
+      bytes=CATALOG_BLOCK_BYTES-offset;
+    catalog_next=address+bytes;
+    if(catalog_next%CATALOG_BLOCK_BYTES==0 && catalog_next<=UINT32_MAX-PAGE_CACHE_BYTES)
+      catalog_next+=PAGE_CACHE_BYTES;
+  }
+  portEXIT_CRITICAL(&io_mux);
+  return bytes;
+}
 #endif
 bool pet_storage_io_register(pet_storage_io_actor_t actor,void *task){
   if(actor<PET_STORAGE_IO_MAIN||actor>PET_STORAGE_IO_PROTOCOL||!task)return false;
@@ -315,7 +362,30 @@ s32_t __wrap_spiffs_api_read(spiffs *fs,uint32_t address,uint32_t size,uint8_t *
 #if PET_P4_RESET_PHASE_TRACE
   pet_reset_phase_set(PET_PHASE_HAL_READ_NATIVE);
 #endif
-  errno=saved;s32_t result=__real_spiffs_api_read(fs,address,size,buffer);saved=errno;
+  uint32_t bytes=size;
+  uint8_t *destination=buffer;
+#if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
+  bytes=catalog_read_size(t,fs,address,size,buffer);
+  if(bytes>size)destination=catalog_run;
+#endif
+  errno=saved;s32_t result=__real_spiffs_api_read(fs,address,bytes,destination);
+#if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
+  if(bytes>size && result!=0){
+    /* The extra range may have failed independently. Discard all speculative
+     * bytes and let the exact requested read decide. Never retry writes or
+     * hide a failure on the actual request. Disable combining for this lease. */
+    portENTER_CRITICAL(&io_mux);
+    if(catalog_generation==t.generation)catalog_generation=0;
+    portEXIT_CRITICAL(&io_mux);
+    t.size=bytes;
+    observe_end(t,result,false);
+    bytes=size;
+    t=observe_begin(PET_STORAGE_IO_READ,size);
+    errno=saved;
+    result=__real_spiffs_api_read(fs,address,size,buffer);
+  }
+#endif
+  saved=errno;
 #if PET_P4_RESET_PHASE_TRACE
   pet_reset_phase_set(PET_PHASE_HAL_READ_META);
 #endif
@@ -323,6 +393,16 @@ s32_t __wrap_spiffs_api_read(spiffs *fs,uint32_t address,uint32_t size,uint8_t *
   if(result==0)uniform_fill(t,fs,address,size,buffer);
 #endif
 #if PET_P4_STORAGE_PAGE_CACHE_ENABLE
+#if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
+  if(bytes>size){
+    t.size=bytes; /* The entire run fits the same <=4096 counter bucket. */
+    if(result==0){
+      memcpy(buffer,catalog_run,size);
+      for(uint32_t at=size;at<bytes;at+=PAGE_CACHE_BYTES)
+        page_fill(t,fs,address+at,PAGE_CACHE_BYTES,catalog_run+at);
+    }
+  }
+#endif
   if(result==0)page_fill(t,fs,address,size,buffer);
 #endif
   observe_end(t,result,false);protocol_io_cooperate();errno=saved;return result;

@@ -97,6 +97,13 @@ int main(void){
 
 
 def test_all_independent_spiffs_entrypoints_are_observed():
+    main=(ROOT/"main/pet_p4_main.c").read_text()
+    initialize=function(main,"boot_catalog_initialize")
+    assert initialize.index("pet_p4_miniapp_init()") < initialize.index("pet_fs_activity_enable_observation()") < initialize.index("pet_p4_miniapp_sync_builtins()")
+    assert "boot_catalog_initialize();" in function(main,"boot_catalog_task")
+    assert "boot_catalog_initialize();" in function(main,"boot_catalog_with_animation")
+    startup=function(main,"app_main")
+    assert startup.index("boot_catalog_with_animation(") < startup.index("pet_p4_ota_init(") < startup.index("uart_rx_task,")
     renderer=(ROOT/"main/pet_p4_renderer.c").read_text()
     prepare=function(renderer,"prepare_asset_entry")
     assert prepare.index("if (ok && !job.raw_source)") < prepare.index("file_activity=pet_fs_activity_begin()") < prepare.index("fopen(")

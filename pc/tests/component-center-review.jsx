@@ -38,7 +38,10 @@ window.__TAURI_INTERNALS__={transformCallback:()=>1,unregisterCallback:()=>{},co
       if(a==='mine')return {items:[]};
       if(a==='detail')return {id:'review-community',name:'社区回归样例',version:'1.0.0',summary:'隔离环境的组件',author:'测试',covers:[],available:true,updatedAt:1792600000,description:'测试说明',releaseNotes:'测试更新',license:'测试授权',commentCount:commentRecords.length,likes:0,downloads:0};
       if(a==='comments')return {items:[...commentRecords],total:commentRecords.length};
-      if(a==='download')return {entry:{...demo,id:'review-community',name:'社区回归样例'}};
+      if(a==='download'){
+        if(window.__failDownloadOnce){window.__failDownloadOnce=false;throw Error('组件包读取失败');}
+        return {entry:{...demo,id:'review-community',name:'社区回归样例'}};
+      }
       if(a==='like')return {ok:true};
       if(a==='comment'){
         const input=args.input;

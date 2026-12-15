@@ -23,13 +23,14 @@ def function(code, name):
         return code[start:end] + '\n'
     raise AssertionError(name)
 
-@pytest.fixture(scope='module', params=[0, 1], ids=['atomic-rename', 'sealed-inplace'])
+@pytest.fixture(scope='module', params=[(0, True), (1, True), (1, False)], ids=['atomic-rename', 'sealed-inplace', 'native-repair'])
 def binary(request, tmp_path_factory):
+    lean, wasm = request.param
     code = SOURCE.read_text().replace('__attribute__((optimize("Oz"))) ', '')
     out = tmp_path_factory.mktemp('catalog-host')
     record = code[code.index('typedef struct {\n  char widget_id[PET_P4_MINIAPP_WIDGET_ID_MAX];\n  char title[64];'):code.index('static const char *TAG =', code.index('} miniapp_catalog_item_t;'))]
     cursor = code[code.index('typedef struct {uint32_t magic,sequence;char id[48];} catalog_cursor_t;'):code.index('static bool write_catalog_snapshot_at(')]
-    bundle = json.dumps({'version': 1, 'components': [{'id': 'seed-one', 'resourcePackage': True, 'widget': {}, 'buttons': [], 'spriteFiles': [], 'spritesChecksum': '00000000'}, {'id': 'seed-two', 'resourcePackage': True, 'widget': {}, 'buttons': [], 'spriteFiles': [], 'spritesChecksum': '00000000'}]}, separators=(',', ':')).encode() + b'\0'
+    bundle = json.dumps({'version': 1, 'components': [{'id': 'seed-one', 'resourcePackage': True, 'widget': {}, 'buttons': [], 'spriteFiles': [], 'spritesChecksum': '00000000'}, {'id': 'seed-two', 'version': '1.2.3', 'resourcePackage': wasm, 'widget': {}, 'buttons': [], 'spriteFiles': [], 'spritesChecksum': '00000000'}]}, separators=(',', ':')).encode() + b'\0'
     compressed = zlib.compress(bundle)
     prelude = r'''
 #include <assert.h>
@@ -68,6 +69,7 @@ static size_t pet_p4_miniapp_background_list(pet_p4_miniapp_background_status_t 
 #define MINIAPP_WIDGET_JSON_MAX 20000
 #define MINIAPP_BUTTONS_JSON_MAX 4000
 #define PET_P4_BUILD_ID "host-next-build"
+#define PET_P4_BUILTIN_DIGEST "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 #define MINIAPP_BUILTIN_MARKER_PATH "marker"
 #define MINIAPP_BUILTIN_MARKER_TMP_PATH "marker.tmp"
 #define MINIAPP_LAST_ID_PATH "legacy-active"
@@ -114,9 +116,10 @@ static size_t g_catalog_count,g_catalog_selected;
 static int g_catalog_file_generation=-1;static uint32_t g_catalog_sequence;
 static bool g_catalog_seed_pending,g_catalog_recovery_blocked,g_builtin_sync_in_progress;
 static char g_builtin_sync_version[48];
+static bool simulate_native = !TEST_EMBEDDED_WASM;
 static const uint8_t fake_wasm_blob[]={0x78,0x9c};
 static const uint8_t *pet_p4_builtin_wasm(const char *id,size_t *size,size_t *decoded){
- if(id&&!strcmp(id,"seed-two")){if(size)*size=sizeof(fake_wasm_blob);if(decoded)*decoded=8;return fake_wasm_blob;}
+ if(!simulate_native&&id&&!strcmp(id,"seed-two")){if(size)*size=sizeof(fake_wasm_blob);if(decoded)*decoded=8;return fake_wasm_blob;}
  return NULL;
 }
 static char g_storage_failure[128];
@@ -231,7 +234,8 @@ typedef unsigned char mz_uint8;typedef int tinfl_decompressor;typedef int tinfl_
 #define TINFL_FLAG_PARSE_ZLIB_HEADER 1
 #define TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF 2
 #define tinfl_init(p) (*(p)=0)
-static int tinfl_decompress(tinfl_decompressor *d,const void *in,size_t *n,void *base,void *out,size_t *len,int flags){(void)d;(void)base;(void)flags;uLongf size=*len;int r=uncompress(out,&size,in,*n);*len=size;return r;}
+static unsigned inflations;
+static int tinfl_decompress(tinfl_decompressor *d,const void *in,size_t *n,void *base,void *out,size_t *len,int flags){++inflations;(void)d;(void)base;(void)flags;uLongf size=*len;int r=uncompress(out,&size,in,*n);*len=size;return r;}
 static const char *const g_retired_builtin_ids[]={"old-retired"};
 static bool pet_p4_miniapp_active_id(char *out,size_t n){copy_utf8(out,n,g_runtime.active?g_runtime.widget_id:"");return g_runtime.active;}
 static bool pet_p4_miniapp_remove_preserving_save(const char *id,char *err,size_t n){(void)id;(void)err;(void)n;abort();}
@@ -256,6 +260,8 @@ static bool commit_builtin_package(const char *id,const char *widget,const char 
     generated = render_data_source(bundle[:-1].decode())
     body += generated[generated.index('const char pet_p4_builtin_index_json'):generated.index('const uint8_t *pet_p4_builtin_wasm')]
     body += function(code, 'builtin_raw_free') + function(code, 'builtin_package_free')
+    body += function(code, 'builtin_installed_newer')
+    body += function(code, 'inflate_builtin_packages')
     body += function(code, 'pet_p4_miniapp_sync_builtins')
     tail = r'''
 static cJSON *plan(const char *remove,const char *order){
@@ -468,25 +474,67 @@ int main(int argc,char **argv){
   g_catalog_count=0;g_catalog_selected=0;g_runtime.active=false;g_catalog_seed_pending=true;
   assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==2&&g_catalog_count==2&&!g_catalog_seed_pending);
   miniapp_catalog_snapshot_t s;readback(&s);assert(!s.seed_pending&&s.count==2);
-  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==2);
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==2&&inflations==1);
+  char marker[128];
+  assert(read_file(MINIAPP_BUILTIN_MARKER_PATH,marker,sizeof(marker)));
+  assert(!strcmp(marker,"v2:" PET_P4_BUILTIN_DIGEST));
+  /* Other builds with identical packages reuse the marker. A changed bundle
+   * or old marker must pass through reconciliation even on a healthy catalog. */
+  marker[3]='f';
+  assert(write_bytes(MINIAPP_BUILTIN_MARKER_PATH,marker,strlen(marker)));
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&inflations==2);
+  assert(write_bytes(MINIAPP_BUILTIN_MARKER_PATH,"legacy:12345678",15));
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&inflations==3);
  }else if(!strcmp(test,"repair-damaged-wasm")){
   g_catalog_count=2;g_catalog_selected=0;g_catalog_seed_pending=false;g_runtime.active=false;
   copy_utf8(g_catalog[0].widget_id,48,"seed-one");g_catalog[0].slot=0;g_catalog[0].resource_state=3;
   copy_utf8(g_catalog[1].widget_id,48,"seed-two");g_catalog[1].slot=1;g_catalog[1].resource_state=3;
   assert(persist_catalog_snapshot(g_catalog,2,NULL));
   /* Even if the build marker already exists, damaged embedded-WASM built-in repairs while artwork resourcePackage stays untouched. */
-  char marker[128];snprintf(marker,sizeof(marker),"%s:%08lx",PET_P4_BUILD_ID,(unsigned long)miniapp_checksum((const char*)pet_p4_builtin_components_zlib,pet_p4_builtin_components_zlib_size));
+  const char marker[]="v2:" PET_P4_BUILTIN_DIGEST;
   assert(write_bytes(MINIAPP_BUILTIN_MARKER_PATH,marker,strlen(marker)));
   assert(pet_p4_miniapp_sync_builtins()==ESP_OK);
   assert(materialized==1&&g_catalog[0].resource_state==3&&g_catalog[1].resource_state==1);
+  assert(inflations==1);
   /* Healthy embedded-WASM built-in is not overwritten again. */
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==1&&inflations==1);
+  /* Only button mappings differ on an otherwise intact same-version package. */
+  strcpy(g_catalog[1].package_metadata.version,"1.2.3");
+  g_catalog[1].buttons_checksum=12345;
+  assert(write_bytes("marker","legacy",6));
   assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==1);
+  assert(g_catalog[1].buttons_checksum==12345);
+  assert(builtin_installed_newer("1.10.0","1.2.3"));
+  assert(!builtin_installed_newer("1.10.0-dev","1.2.3"));
+  assert(!builtin_installed_newer("2.3","1.2.3"));
+  assert(!builtin_installed_newer("1.2.3","1.2.4"));
+  strcpy(g_catalog[1].package_metadata.version,"1.10.0");
+  g_catalog[1].widget_checksum=4321;
+  assert(write_bytes("marker","legacy",6));
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==1);
+  assert(g_catalog[1].widget_checksum==4321);
+#if PET_P4_SYSTEM_WIFI
+  strcpy(g_catalog[1].package_metadata.version,"1.0.0");
+  memset(g_catalog[1].community_save,'d',64);
+  assert(write_bytes("marker","legacy",6));
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==1);
+  assert(g_catalog[1].widget_checksum==4321&&g_catalog[1].community_save[0]);
+  g_catalog[1].community_save[0]=0;
+#endif
+  /* With no embedded WASM only the self-contained native fixture can repair. */
+  simulate_native=true;
+  g_catalog[1].resource_state=3;
+  unsigned previous=inflations;
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK);
+  assert(materialized==(TEST_EMBEDDED_WASM?1:2));
+  assert(g_catalog[1].resource_state==(TEST_EMBEDDED_WASM?3:1));
+  assert(inflations==previous+!TEST_EMBEDDED_WASM);
  }else abort();
  return 0;
 }
 '''
     src=out/'catalog.c';exe=out/'catalog'
-    src.write_text(prelude + f'\n#define PET_P4_COMMIT_LEAN_IO {request.param}\n#define PET_P4_SYSTEM_WIFI {request.param}\n' + body + tail)
+    src.write_text(prelude + f'\n#define TEST_EMBEDDED_WASM {int(wasm)}\n#define PET_P4_COMMIT_LEAN_IO {lean}\n#define PET_P4_SYSTEM_WIFI {lean}\n' + body + tail)
     vendor=ROOT/'tests/vendor/cjson'
     subprocess.run(['cc','-std=c11', "-include", "pet_p4_text_copy.h",'-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-error=deprecated-declarations','-fsanitize=address,undefined','-I',str(vendor),'-I',str(ROOT/'main'),str(src),str(vendor/'cJSON.c'),str(ROOT/'main/pet_p4_storage_lane.c'),'-lz','-o',str(exe)],check=True,capture_output=True,text=True)
     return exe

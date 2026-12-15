@@ -1,9 +1,9 @@
 
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { isFirmwareUpdating, runFirmwareUpdate, useFirmwareProgress } from "../lib/firmware-progress.js";
 import { Download, LoaderCircle } from "lucide-react";
 import { parseFirmwareRevision, currentFirmwareCompletion, firmwareUpdateDisposition } from "../lib/firmware-version.js";
 import { useToast } from "./ToastStack.jsx";
@@ -68,10 +68,8 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
   const [completed, setCompleted] = useState(null);
   const [rollbackBoardId, setRollbackBoardId] = useState(null);
   const [wifiCompleted, setWifiCompleted] = useState(null);
-  const [pending, setPending] = useState(false);
-  const updateInFlight = useRef(false);
-  const [percent, setPercent] = useState(0);
-  const [stage, setStage] = useState("");
+  const progress = useFirmwareProgress();
+  const pending = Boolean(progress);
   const { boardDeviceId, connectionId, firmware } = usb;
   const reportedBoard = usb.capabilities?.firmwareUpdate?.hardwareBoardModel;
   const chipRevision = usb.capabilities?.firmwareUpdate?.chipRevision;
@@ -93,7 +91,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
 
   useEffect(() => {
     setChoosingBoard(null);
-    if (!connectedP4) return;
+    if (pending || !connectedP4) return;
     if (awaitingBoardProbe) {
       const timer = setTimeout(() => setExpiredProbe(probeKey), 2500);
       return () => clearTimeout(timer);
@@ -110,10 +108,9 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
     return () => {
       cancelled = true;
     };
-  }, [connectedP4, probeKey, boardDeviceId, connectionId, awaitingBoardProbe, probeRefresh]);
+  }, [pending, connectedP4, probeKey, boardDeviceId, connectionId, awaitingBoardProbe, probeRefresh]);
 
   const currentVersion = currentCompletion?.version || String(bundledFirmware?.currentVersion || firmware || "");
-  const stageLabel = ({begin:"准备升级",upload:"写入中",recover:"恢复连接",verify:"校验中",reboot:"等待重启",validate:"确认版本",font:"同步气泡字库"})[stage] || "准备升级";
   const disposition = connectedP4
     ? firmwareUpdateDisposition(currentVersion, bundledFirmware?.version || currentCompletion?.version)
     : "unknown";
@@ -158,7 +155,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
   const fontState = needsFontCheck && fontBoard && fontCheck?.key === fontKey ? fontCheck.state : null;
 
   const startUpdate = async (confirmedBoardModel) => {
-    if (updateInFlight.current || showRollback) return;
+    if (isFirmwareUpdating() || showRollback) return;
     if (wifiUpdate) {
       if (!wifi.controlTrusted) {
         push({
@@ -176,33 +173,21 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
       return;
     }
 
-    updateInFlight.current = true;
     setChoosingBoard(null);
-    setPending(true);
-    setPercent(0);
-    setStage("begin");
-    let stop;
     const wifiScope = wifiUpdate ? { boardDeviceId: wifi.boardDeviceId, previousBootId: wifi.bootId } : null;
     try {
-      const updateId = crypto.randomUUID();
-      const progressEvent = wifiUpdate ? "lan-firmware-update-progress" : "usb-firmware-update-progress";
-      stop = await listen(progressEvent, ({ payload }) => {
-        if (payload?.updateId !== updateId) return;
-        setPercent(Math.max(0, Math.min(100, Number(payload?.percent) || 0)));
-        setStage(String(payload?.stage || ""));
-      }).catch((error) => console.warn("[firmware-nav] progress unavailable", error));
-      const result = wifiUpdate
-        ? await invoke("lan_update_bundled_firmware", {
+      const result = await runFirmwareUpdate(wifiUpdate, updateId => wifiUpdate
+        ? invoke("lan_update_bundled_firmware", {
             expectedBoardDeviceId: wifiScope.boardDeviceId,
             expectedBootId: wifiScope.previousBootId,
             updateId,
           })
-        : await invoke("usb_update_bundled_firmware", {
+        : invoke("usb_update_bundled_firmware", {
             expectedBoardDeviceId: boardDeviceId,
             expectedConnectionId: connectionId,
             updateId,
             ...(confirmedBoardModel ? { confirmedBoardModel } : {}),
-          });
+          }));
       const version = String(result?.version || bundledFirmware?.version || "");
       if (wifiUpdate) {
         setWifiCompleted({ ...wifiScope, bootId: result.bootId, version });
@@ -238,10 +223,6 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
         title: "固件升级未完成",
         message: firmwareUpdateFailureMessage(error, { wireless: wifiUpdate }),
       });
-    } finally {
-      try { stop?.(); } catch { /* Keep the update result. */ }
-      updateInFlight.current = false;
-      setPending(false);
     }
   };
 
@@ -258,7 +239,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
     <div
       className="sidebar-nav__item sidebar-firmware-update"
       aria-label="固件升级"
-      title={firmwareDetails || "固件升级"}
+      title={pending ? `${progress.detail}。${progress.hint}` : firmwareDetails || "固件升级"}
     >
       {pending ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}
       <span className="sidebar-nav-label">固件升级</span>
@@ -288,7 +269,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
           disabled={pending}
           aria-live="polite"
         >
-          {pending ? `${stageLabel}${stage === "upload" ? ` ${percent}%` : "…"}` : "更新"}
+          {pending ? <>{progress.label}<span aria-hidden="true">{progress.elapsed && ` ${progress.elapsed}`}</span></> : "更新"}
         </button>
       )}
       {boardDialogOpen && (

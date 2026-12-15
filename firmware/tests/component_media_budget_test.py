@@ -1,4 +1,4 @@
-"""Production media persistence: empty stages cannot trigger device-wide scans."""
+"""Empty stages skip budget accounting and use only one guarded cleanup scan."""
 from pathlib import Path
 import subprocess
 

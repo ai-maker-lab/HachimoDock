@@ -1,6 +1,10 @@
 //! Community-only transport. Respect OS proxy/TLS; retry bounded reads, never writes.
 use super::CommunityError;
 mod route;
+#[cfg(test)]
+mod proxy_roundtrip;
+#[cfg(test)]
+mod proxy_challenge;
 use reqwest::{blocking::{Client,Response},header::HeaderMap};
 use serde_json::{json,Value};
 use std::{error::Error,fs,io::Write,path::Path,sync::Mutex,time::Duration};
@@ -13,7 +17,7 @@ impl Kind{
     fn retryable(self)->bool{matches!(self,Self::Proxy|Self::Timeout|Self::Tls|Self::Connect|Self::Interrupted)}
     fn message(self)->&'static str{match self{
         Self::Certificate=>"社区 HTTPS 证书校验失败，请核对系统时间或代理证书；不是普通断网，未跳过安全校验。",
-        Self::ProxyAuth=>"系统代理要求认证，请检查代理客户端；社区请求尚未确认成功。",
+        Self::ProxyAuth=>"代理需要身份验证，请检查代理的登录状态或账号配置后重试。",
         Self::Proxy=>"社区网络连接暂时不可用，请稍后刷新或检查系统代理设置。本地内容仍可使用。",
         Self::Timeout=>"社区请求超时；可能是服务响应慢或连接短暂不稳定，本地组件仍可使用。",
         Self::Tls=>"社区 HTTPS 连接建立中断；可能与代理或连接抖动有关，请稍后重试。",
@@ -25,7 +29,9 @@ impl Kind{
 fn classify(text:&str,timeout:bool,connect:bool)->Kind{
     let text=text.to_ascii_lowercase();
     if ["certificate","cert verify","unknown issuer","trust failure"].iter().any(|s|text.contains(s)){Kind::Certificate}
-    else if text.contains("407")||text.contains("proxy authentication")||text.contains("proxy authorization required"){Kind::ProxyAuth}
+    else if ["proxy authentication", "proxy authorization required", "credentials not accepted",
+        "server does not support user/pass authentication", "server implements authentication incorrectly",
+        "http/1.1 407 ", "http/1.0 407 "].iter().any(|s|text.contains(s)){Kind::ProxyAuth}
     else if timeout{Kind::Timeout}
     else if text.contains("proxy")||text.contains("tunnel"){Kind::Proxy}
     else if text.contains("tls")||text.contains("ssl"){Kind::Tls}
@@ -58,21 +64,27 @@ fn send_with(home:&Path,url:&str,body:Option<Value>,headers:HeaderMap,mut get_cl
         let c=get_client(attempt>1)?;
         let request=if let Some(body)=&body{c.post(url).json(body)}else{c.get(url)}
             .headers(headers.clone()).timeout(Duration::from_secs(if read&&!binary{15}else{100}));
-        match request.send(){
+        // CONNECT failures surface as transport errors. A forward proxy can
+        // instead return an HTTP response. Never parse its challenge as API data.
+        let kind = match request.send(){
+            Ok(response) if response.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED => Kind::ProxyAuth,
             Ok(response)=>{
                 if read&&attempt==1&&retry_status(&response){record(home,read,attempt,&format!("http-{}",response.status().as_u16()),true);drop(response);std::thread::sleep(delay);continue;}
                 if attempt>1{record(home,read,attempt,if response.status().is_success(){"recovered"}else{"http-error-after-retry"},false);}return Ok(response);
             }
-            Err(error)=>{
-                let kind=kind(error);let retry=read&&attempt==1&&kind.retryable();record(home,read,attempt,kind.code(),retry);
-                if retry{std::thread::sleep(delay);continue;}
-                if read && kind.retryable() {
-                    return Err(CommunityError::Transient { message: kind.message(), retryable: true });
-                }
-                let warning = if read { "" } else { " 若刚提交发布或评论，请先刷新核对结果，避免重复提交；未自动重发。" };
-                return Err(format!("{}{warning}", kind.message()).into());
-            }
+            Err(error) => kind(error),
+        };
+        let retry = read && attempt == 1 && kind.retryable();
+        record(home, read, attempt, kind.code(), retry);
+        if retry {
+            std::thread::sleep(delay);
+            continue;
         }
+        if read && kind.retryable() {
+            return Err(CommunityError::Transient { message: kind.message(), retryable: true });
+        }
+        let warning = if read { "" } else { " 若刚提交发布或评论，请先刷新核对结果，避免重复提交；未自动重发。" };
+        return Err(format!("{}{warning}", kind.message()).into());
     }unreachable!("two bounded attempts")
 }
 pub(super) fn send(home:&Path,url:&str,body:Option<Value>,headers:HeaderMap)->Result<Response,CommunityError>{

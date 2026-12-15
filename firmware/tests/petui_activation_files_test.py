@@ -63,13 +63,18 @@ static uint32_t sprite_pack_checksum(const pet_p4_miniapp_sprite_pack_t *p){retu
 static void catalog_slot_path(size_t slot,uint8_t generation,bool buttons,bool tmp,char *out,size_t n){
  (void)slot;(void)generation;(void)tmp;snprintf(out,n,"%s",buttons?"buttons.json":"widget.json");
 }
-static bool load_sprite_pack(const char *json,size_t slot,uint8_t generation,pet_p4_miniapp_sprite_pack_t *out,char *error,size_t n){
+typedef struct {unsigned valid;} cJSON;
+static cJSON tree;
+static void cJSON_Delete(cJSON *root){if(root){assert(root==&tree&&tree.valid);tree.valid=0;}}
+static bool load_sprite_pack(const char *json,size_t slot,uint8_t generation,pet_p4_miniapp_sprite_pack_t *out,cJSON **loaded_root,char *error,size_t n){
  (void)json;(void)slot;(void)generation;(void)error;(void)n;
  if(!read_binary_file("sprite.bin",out->bytes,sizeof(out->bytes),&out->size))return false;
+ assert(!tree.valid&&!*loaded_root);tree.valid=1;*loaded_root=&tree;
  out->count=1;return true;
 }
 static bool parse_runtime_impl(miniapp_runtime_t *out,const char *id,const char *widget,const char *buttons,
- const pet_p4_miniapp_sprite_pack_t *sprites,bool private_scratch,char *error,size_t n){
+ const pet_p4_miniapp_sprite_pack_t *sprites,bool private_scratch,cJSON *loaded_root,char *error,size_t n){
+ assert(loaded_root==&tree);cJSON_Delete(loaded_root);
  assert(private_scratch==(sprites==&out->sprites));
  (void)error;(void)n;if(parse_fail)return false;
  assert(!strcmp(widget,"WIDGET")&&!strcmp(buttons,"BUTTONS")&&sprites->size==5);
@@ -83,7 +88,7 @@ static bool pet_p4_builtin_is_bootstrap(const char *id,uint32_t sum){(void)id;(v
 #undef calloc
 #undef free
 static void put(const char *path,const char *text){FILE *f=fopen(path,"wb");assert(f);assert(fputs(text,f)>=0);assert(!fclose(f));}
-static void reset(void){assert(!alloc_live);opens=reads_count=closes=alloc_count=fail_alloc=0;current=true;error_read=parse_fail=false;fault_file=fault_kind=0;}
+static void reset(void){assert(!tree.valid&&!alloc_live);opens=reads_count=closes=alloc_count=fail_alloc=0;current=true;error_read=parse_fail=false;fault_file=fault_kind=0;}
 int main(void){
  put("widget.json","WIDGET");put("buttons.json","BUTTONS");put("sprite.bin","ASSET");
  miniapp_catalog_item_t item={.widget_id="fixture",.slot=0,.package_generation=1,.resource_state=1,.image_count=1,

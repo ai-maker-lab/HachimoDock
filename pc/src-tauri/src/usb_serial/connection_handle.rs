@@ -6,7 +6,7 @@ use std::io::{BufReader, Read, Write};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) struct ProbedSerialPort<W = Box<dyn serialport::SerialPort>, R = Box<dyn serialport::SerialPort>> {
     pub(super) writer: W,
@@ -83,7 +83,7 @@ fn clear_serial_handle_inheritance(port: &impl std::os::windows::io::AsRawHandle
 }
 
 #[cfg(windows)]
-fn open_serial_pair(port_name: &str, baud: u32) -> SerialPortPairResult {
+fn open_serial_pair(port_name: &str, baud: u32, _timeout: Duration) -> SerialPortPairResult {
     let port = super::windows_serial::WindowsSerialPort::open(port_name, baud, SERIAL_IO_TIMEOUT)
         .map_err(|error| error.to_string())?;
     clear_serial_handle_inheritance(&port)?;
@@ -98,7 +98,7 @@ fn open_serial_pair(port_name: &str, baud: u32) -> SerialPortPairResult {
 const SERIAL_OPEN_DEADLINE: Duration = Duration::from_secs(5);
 
 #[cfg(not(windows))]
-fn open_serial_pair(port_name: &str, baud: u32) -> SerialPortPairResult {
+fn open_serial_pair(port_name: &str, baud: u32, timeout: Duration) -> SerialPortPairResult {
     // A wedged USB-serial adapter (e.g. a CH340 hung inside the driver) can
     // block open(2) indefinitely, pinning the caller in kernel U state. Run
     // the blocking open on a helper thread with a bounded deadline so the
@@ -143,11 +143,11 @@ fn open_serial_pair(port_name: &str, baud: u32) -> SerialPortPairResult {
         // dropped here, releasing the fd.
         let _ = tx.send(result);
     }).map_err(|_| "could not start serial open helper")?;
-    match rx.recv_timeout(SERIAL_OPEN_DEADLINE) {
+    match rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
             "open of {port_name_for_msg} timed out after {}s (device may be wedged, re-plug USB)",
-            SERIAL_OPEN_DEADLINE.as_secs()
+            timeout.as_secs()
         )),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Err("serial open helper failed".to_string())
@@ -156,9 +156,16 @@ fn open_serial_pair(port_name: &str, baud: u32) -> SerialPortPairResult {
 }
 
 pub(super) fn open_serial_pair_with_retry(port_name: &str, baud: u32) -> SerialPortPairResult {
+    open_serial_pair_until(port_name, baud, None)
+}
+
+pub(super) fn open_serial_pair_until(port_name: &str, baud: u32, deadline: Option<Instant>) -> SerialPortPairResult {
     let mut last_open_error = String::new();
     for attempt in 0..6 {
-        match open_serial_pair(port_name, baud) {
+        let timeout = deadline.map_or(SERIAL_OPEN_DEADLINE, |end|
+            SERIAL_OPEN_DEADLINE.min(end.saturating_duration_since(Instant::now())));
+        if timeout.is_zero() { return Err("serial open deadline expired".into()); }
+        match open_serial_pair(port_name, baud, timeout) {
             Ok(ports) => return Ok(ports),
             Err(error) => {
                 last_open_error = error;
@@ -167,7 +174,9 @@ pub(super) fn open_serial_pair_with_retry(port_name: &str, baud: u32) -> SerialP
                 // burning the full retry budget on repeated 5s deadlines.
                 let wedged = last_open_error.contains("timed out after");
                 if !wedged && serial_open_error_is_transient(&last_open_error) && attempt < 5 {
-                    thread::sleep(Duration::from_millis(220));
+                    let retry = Duration::from_millis(220);
+                    if deadline.is_some_and(|end| Instant::now() + retry >= end) { break; }
+                    thread::sleep(retry);
                     continue;
                 }
                 break;

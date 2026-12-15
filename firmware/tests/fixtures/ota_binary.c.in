@@ -1,0 +1,380 @@
+/* No serial device, flash or reboot. Only the external hardware interfaces are fake. */
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cJSON.h"
+#include "pet_p4_control_session.h"
+#include "pet_p4_ota_binary.h"
+#include "pet_p4_wireless_ota.h"
+#include "pet_p4_image_compat.h"
+
+typedef void (*pet_p4_send_line_fn)(const char *, void *);
+typedef bool (*pet_p4_ota_io_begin_fn)(void *);
+typedef void (*pet_p4_ota_io_end_fn)(void *);
+typedef int esp_err_t, esp_ota_handle_t, SemaphoreHandle_t;
+typedef struct { bool asset_transfer_active; } pet_p4_runtime_state_t;
+typedef struct { char version[32], project_name[32]; } esp_app_desc_t;
+typedef struct { unsigned size; char label[17]; unsigned address, erase_size, type; } esp_partition_t;
+typedef struct { unsigned revision; } esp_chip_info_t;
+typedef struct { unsigned count; } mbedtls_sha256_context;
+enum {pdTRUE=1, ESP_OK=0, ESP_PARTITION_TYPE_APP=0, ESP_ERR_INVALID_STATE=1, ESP_ERR_INVALID_SIZE=2};
+#define OTA_WITH_SEQUENTIAL_WRITES 0xfffffffeU
+
+static esp_partition_t slot = {0x300000, "ota_1", 0x310000, 4096, ESP_PARTITION_TYPE_APP};
+#if PET_P4_SYSTEM_WIFI
+static const esp_app_desc_t app = {"fixture-wifi6", "fixture"};
+#else
+static const esp_app_desc_t app = {"fixture-pico", "fixture"};
+#endif
+static int uart, jtag;
+static bool locked, state_held = true, frozen, corrupt_hash, can_checkpoint = true, busy;
+static uint64_t now = 1000000;
+static unsigned writes, begins, aborts, selections, replies, saved, ranges;
+static uint8_t flash[0x300000];
+static size_t used, erased, fail_erase_at=SIZE_MAX;
+static cJSON *ack;
+
+static void tx(const char *line, void *ctx) {
+  assert(!locked && state_held && ctx);
+  ++replies;
+  cJSON_Delete(ack);
+  cJSON *reply = cJSON_Parse(line);
+  assert(reply);
+  ack = cJSON_DetachItemFromObjectCaseSensitive(reply, "payload");
+  cJSON_Delete(reply);
+  assert(ack);
+}
+static bool pet_p4_ota_uart_route(pet_p4_send_line_fn s, void *ctx) {return s == tx && ctx == &uart;}
+static bool pet_restart_frozen(void) {return frozen;}
+static int xSemaphoreTake(int sem, int ticks) {
+  assert(sem && !ticks && !locked);
+  if (busy) return 0;
+  locked = true;
+  return pdTRUE;
+}
+static void xSemaphoreGive(int sem) {assert(sem && locked); locked = false;}
+static bool lend(void *ctx) {assert(!ctx && locked && state_held); state_held=false; return true;}
+static void resume(void *ctx) {assert(!ctx && !locked && !state_held); state_held=true;}
+static const esp_partition_t *esp_ota_get_next_update_partition(void *p) {assert(!p); return &slot;}
+static int esp_partition_erase_range(const esp_partition_t *part, size_t at, size_t n) {
+  assert(locked && !state_held && part==&slot && at==erased && at>=used);
+  assert(n && n<=65536 && !(at%4096) && !(n%4096) && n<=part->size-at);
+  if (at==fail_erase_at) return ESP_ERR_INVALID_STATE;
+  memset(flash+at,0xff,n);
+  ++ranges; erased+=n; return ESP_OK;
+}
+static int esp_partition_write(const esp_partition_t *part, size_t at, const uint8_t *p, size_t n) {
+  assert(locked && !state_held && part==&slot && at==used && n && used+n<=erased);
+  for (size_t i=0;i<n;i++) assert(flash[used+i]==0xff);
+  memcpy(flash+used,p,n); used+=n; ++writes; return ESP_OK;
+}
+#ifdef TEST_IDF_OPS
+#include "ota_sdk.h"
+#else
+static bool sequential;
+static int esp_ota_begin(const esp_partition_t *part, size_t mode, int *handle) {
+  assert(locked && !state_held && part==&slot);
+  ++begins; used=erased=0; *handle=5;
+  sequential=mode==OTA_WITH_SEQUENTIAL_WRITES;
+  return sequential ? ESP_OK : esp_partition_erase_range(part,0,mode);
+}
+static int esp_ota_write(int h, const uint8_t *p, size_t n) {
+  assert(h==5);
+  if (sequential && used+n>erased) {
+    int e=esp_partition_erase_range(&slot,erased,((used+n-erased+4095)/4096)*4096);
+    if (e) return e;
+  }
+  return esp_partition_write(&slot,used,p,n);
+}
+#endif
+static void esp_ota_abort(int h) {assert(h==5); ++aborts;}
+static int esp_ota_end(int h) {assert(h==5 && locked && !state_held); return ESP_OK;}
+static int esp_ota_get_partition_description(const esp_partition_t *p, esp_app_desc_t *out) {
+  assert(p==&slot); *out=app; return ESP_OK;
+}
+static int esp_ota_set_boot_partition(const esp_partition_t *p) {
+  assert(locked && !state_held && frozen && p==&slot); ++selections; return ESP_OK;
+}
+static bool pet_restart_prepare_ota(void) {
+  assert(locked && !state_held); ++saved; frozen=can_checkpoint; return can_checkpoint;
+}
+static void pet_restart_cancel_ota(void) {frozen=false;}
+static void send_status_locked(const cJSON *p, pet_p4_send_line_fn s, void *ctx) {
+  (void)p; (void)s; (void)ctx; abort();
+}
+static int mbedtls_sha256_update(mbedtls_sha256_context *s,const uint8_t *b,size_t n) {
+  assert(!state_held && s->count+n==used && !memcmp(flash+s->count,b,n));
+  s->count+=n; return 0;
+}
+static int mbedtls_sha256_finish(mbedtls_sha256_context *s,uint8_t *out) {
+  assert(s->count==used); memset(out,corrupt_hash?1:0,32); return 0;
+}
+static int mbedtls_base64_decode(uint8_t *d,size_t n,size_t *actual,const unsigned char *src,size_t len) {
+  if(n==24) {
+    assert(len==32 && !memcmp(src,"6QAAAAAAAAAAAAAAEgAAAQDHAAAAAAAA",32));
+    memset(d,0,n); d[0]=0xe9; d[12]=18; d[15]=1; d[17]=199;
+    *actual=n; return 0;
+  }
+  assert(len==4 && n==3 && !memcmp(src,"QUJD",4));
+  *actual=3; memcpy(d,"ABC",3); return 0;
+}
+#define esp_chip_info(p) ((p)->revision=103)
+#define esp_app_get_description() (&app)
+#define esp_partition_get_sha256(p,out) (-1)
+#define esp_err_to_name(n) "error"
+#define ESP_LOGI(...) ((void)0)
+#define esp_timer_get_time() now
+#define mbedtls_sha256_init(p) ((p)->count=0)
+#define mbedtls_sha256_starts(p,mode) 0
+#define mbedtls_sha256_free(p) ((void)0)
+#define pet_p4_diagnostics_reboot_pending() false
+
+/* OTA_PRODUCTION */
+
+#define ID "firmware-12345678-9abc-4def-8123-456789abcdef"
+#define SHA "0000000000000000000000000000000000000000000000000000000000000000"
+#define COMMIT "{\"transferId\":\"" ID "\"}"
+#define RECEIPT "{\"transferId\":\"" ID "\",\"sha256\":\"" SHA "\",\"targetPartition\":\"ota_1\"}"
+#define JSON_TAIL "{\"transferId\":\"" ID "\",\"seq\":1,\"decodedSize\":3,\"data\":\"QUJD\"}"
+static bool ok(void) {return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ack,"ok"));}
+static void command(const char *name, const char *message, void *ctx) {
+  cJSON *request=cJSON_Parse(message);
+  assert(request && pet_p4_ota_handle_topic(name,request,tx,ctx));
+  cJSON_Delete(request);
+  assert(state_held && !locked);
+}
+static void begin(void) {
+  command("firmware/begin", "{\"transferId\":\"" ID "\",\"sha256\":\"" SHA "\",\"size\":4095,"
+    "\"chipRevisionMin\":1,\"chipRevisionMax\":199,\"binaryChunk\":\"p4-bin1\"}", &uart);
+  assert(ok() && pet_p4_ota_uart_active() && !g_next_sequence && !g_received_size);
+}
+static void frame(char *out, unsigned seq, uint8_t *payload, unsigned n) {
+  assert(snprintf(out,100,"~P4B1:" ID ":%08x:%04x:",seq,n)==66);
+  uint32_t crc=crc32(crc32(0,(const uint8_t*)out,66),payload,n);
+  assert(snprintf(out+66,20,"%08x:",crc)==9);
+  unsigned at=75;
+  for(unsigned i=0;i<n;i++) {
+    uint8_t byte=payload[i];
+    if(byte==0 || byte==10 || byte==13 || byte==27 || byte==123 || byte==125
+        || byte==34 || byte==17 || byte==19) {out[at++]=27; byte^=64;}
+    out[at++]=(char)byte;
+  }
+  out[at]=0;
+}
+
+static void codec(void) {
+  /* Independent Rust and zlib vector. */
+  const char *wire="~P4B1:" ID ":00000123:000c:32111b76:"
+    "\x1b\x40\x1b\x4a\x1b\x4d\x1b\x5b\x1b\x3b\x1b\x3d\x1b\x62\x1b\x51\x1b\x53\x41\x80\xff";
+  uint8_t out[4092], expected[]={0,10,13,27,123,125,34,17,19,65,128,255};
+  pet_ota_binary_frame_t f;
+  size_t len=strlen(wire);
+  assert(len==96 && pet_ota_binary_header(wire,len,&f));
+  assert(f.seq==0x123 && f.size==sizeof(expected) && pet_ota_binary_decode(wire,len,&f,out));
+  assert(!memcmp(out,expected,sizeof(expected)));
+  for(size_t i=0;i<len;i++) {
+    assert(!pet_ota_binary_header(wire,i,&f) || !pet_ota_binary_decode(wire,i,&f,out));
+    for(unsigned bit=1;bit<=128;bit*=2) {
+      char broken[128]; strcpy(broken,wire); broken[i]^=bit;
+      assert(!pet_ota_binary_header(broken,len,&f) || !pet_ota_binary_decode(broken,len,&f,out));
+    }
+  }
+  char max[9000]; memset(out,0,4092); frame(max,0,out,4092);
+  assert(strlen(max)==8259 && pet_ota_binary_header(max,8259,&f) && pet_ota_binary_decode(max,8259,&f,out));
+  memcpy(max+61,"0ffd",4);
+  assert(!pet_ota_binary_header(max,8259,&f));
+  memcpy(max+61,"0000",4);
+  assert(!pet_ota_binary_header(max,8259,&f));
+}
+
+static void request_window(size_t bytes, const char *window, bool binary, void *ctx, bool accepted) {
+  char m[320];
+  unsigned old=begins;
+  snprintf(m,sizeof(m),"{\"transferId\":\"" ID "\",\"sha256\":\"" SHA "\",\"size\":%zu,"
+    "\"chipRevisionMin\":1,\"chipRevisionMax\":199,\"eraseWindowBytes\":%s%s}",
+    bytes, window, binary ? ",\"binaryChunk\":\"p4-bin1\"" : "");
+  command("firmware/begin",m,ctx);
+  assert(ok() && g_active && g_windowed_erase==accepted && !g_erased_until);
+  assert(!strcmp(json_string(ack,"targetPartition"),"ota_1"));
+  if (accepted) {
+    assert(json_u64(ack,"eraseWindowBytes",0)==65536 && g_binary_buffer);
+    assert(!g_ota_handle && old==begins && g_uart_epoch);
+  } else {
+    assert(!cJSON_GetObjectItemCaseSensitive(ack,"eraseWindowBytes"));
+    assert(g_ota_handle && begins==old+1);
+    command("firmware/abort",COMMIT,ctx);
+    assert(!g_active);
+  }
+}
+
+static void windows(uint8_t *body) {
+  /* New session after the receipt tests. These calls have no timeouts,
+   * devices or persistent state outside this process. */
+  g_restart_at_ms=0; g_commit_result.valid=false; frozen=false;
+  request_window(4092,"65536",false,&uart,false);
+  request_window(4092,"65536",true,&jtag,false);
+  request_window(4092,"\"65536\"",true,&uart,false);
+  request_window(4092,"16384",true,&uart,false);
+  slot.address+=4096; request_window(4092,"65536",true,&uart,false); slot.address-=4096;
+  slot.erase_size=8192; request_window(4092,"65536",true,&uart,false); slot.erase_size=4096;
+  char msg[9000];
+  unsigned old=begins, count=writes, aborted=aborts;
+  request_window(4092,"65536",true,&uart,true);
+  frame(msg,0,body,4092); msg[76]^=1;
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !ok() && g_active);
+  body[12]=0; frame(msg,0,body,4092); body[12]=18;
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !ok() && !g_active);
+  request_window(4092,"65536",true,&uart,true);
+  command("firmware/chunk","{\"transferId\":\"" ID "\",\"seq\":0,\"decodedSize\":3,\"data\":\"QUJD\"}",&uart);
+  assert(!ok() && !g_active && old==begins && count==writes && aborted==aborts);
+  request_window(4092,"65536",true,&uart,true);
+  fail_erase_at=0;
+  frame(msg,0,body,4092);
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !ok() && !g_active);
+  assert(begins==old+1 && count==writes && aborts==aborted+1 && !g_ota_handle);
+  fail_erase_at=SIZE_MAX;
+  request_window(4092,"65536",true,&uart,true);
+  command("firmware/chunk","{\"transferId\":\"" ID "\",\"seq\":0,\"decodedSize\":24,"
+      "\"data\":\"6QAAAAAAAAAAAAAAEgAAAQDHAAAAAAAA\"}",&uart);
+  assert(ok() && used==24 && erased==4096 && g_erased_until==4096);
+  command("firmware/abort",COMMIT,&uart);
+  for(unsigned fail=0;fail<2;fail++) {
+    request_window(65539,"65536",true,&uart,true);
+    for(unsigned s=0;s<17;s++) {
+      frame(msg,s,body,s==16?63:4092);
+      assert(pet_p4_ota_handle_binary(msg,tx,&uart) && ok());
+    }
+    assert(used==65535 && erased==65536 && g_erased_until==65536);
+    count=writes; aborted=aborts;
+    if(fail) fail_erase_at=65536;
+    const char *cross="{\"transferId\":\"" ID "\",\"seq\":17,\"decodedSize\":3,\"data\":\"QUJD\"}";
+    command("firmware/chunk",cross,&uart);
+    if(fail) {
+      assert(!ok() && !g_active && !g_windowed_erase && !g_erased_until);
+      assert(aborts==aborted+1 && !g_ota_handle && count==writes && used==65535);
+      command("firmware/chunk",cross,&uart);
+      assert(!ok() && count==writes && used==65535);
+      fail_erase_at=SIZE_MAX;
+    } else {
+      assert(ok() && used==65538 && erased==65536+4096 && !memcmp(flash+65535,"ABC",3));
+      command("firmware/chunk",cross,&uart);
+      assert(ok() && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ack,"duplicate")));
+      assert(writes==count+1 && used==65538 && erased==65536+4096);
+      command("firmware/abort",COMMIT,&uart);
+    }
+  }
+  assert(selections==1);
+  const size_t images[]={65536,65537,65536+15*4096-1,2963984};
+  for (size_t i=0;i<sizeof(images)/sizeof(images[0]);i++) {
+    size_t bytes=images[i];
+    request_window(bytes,"65536",true,&uart,true);
+    unsigned before=ranges;
+    for(size_t at=0,seq=0;at<bytes;seq++) {
+      unsigned n=bytes-at<4092?(unsigned)(bytes-at):4092;
+      frame(msg,(unsigned)seq,body,n);
+      assert(pet_p4_ota_handle_binary(msg,tx,&uart) && ok());
+      assert(json_u64(ack,"expectedBytes",0)==bytes && !strcmp(json_string(ack,"targetPartition"),"ota_1"));
+      assert(pet_p4_ota_handle_binary(msg,tx,&uart) && ok());
+      assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ack,"duplicate")));
+      assert(!memcmp(flash+at,body,n));
+      at+=n;
+      assert(used==at && ranges-before==(at+65535)/65536);
+    }
+    assert(erased==(bytes+4095)/4096*4096 && g_erased_until==erased);
+    if(i+1<sizeof(images)/sizeof(images[0])) command("firmware/abort",COMMIT,&uart);
+    else command("firmware/commit",COMMIT,&uart);
+    assert(ok() && !g_active && !g_erased_until && !g_windowed_erase);
+  }
+  assert(selections==2 && frozen && g_restart_at_ms);
+}
+
+int main(void) {
+  codec();
+  char msg[9000];
+  uint8_t body[4092];
+  for(unsigned i=0;i<4092;i++)body[i]=(uint8_t)i;
+  body[0]=0xe9; body[12]=18; body[13]=0; body[15]=1; body[16]=0; body[17]=199; body[18]=0;
+  frame(msg,0,body,4092);
+  g_ota_mutex=1; g_initialized=true;
+  assert(pet_p4_ota_io_configure(lend,resume,NULL));
+  assert(pet_control_sessions_init(&uart,&jtag));
+  begin(); /* No framing negotiation, therefore JSON only. */
+  assert(!g_binary_buffer && !json_string(ack,"binaryChunk")[0]);
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !writes);
+  command("firmware/abort",COMMIT,&uart);
+  assert(!pet_p4_ota_uart_active() && !g_binary_buffer);
+  assert(pet_control_session_negotiate(&uart,true,PET_CONTROL_INTEGRITY_ENGINE,"0123456789abcdef0123456789abcdef"));
+  begin();
+  assert(g_binary_buffer && !strcmp(json_string(ack,"binaryChunk"),"p4-bin1"));
+  unsigned prior=replies;
+  assert(!pet_p4_ota_handle_binary(msg,tx,&jtag));
+  assert(!pet_p4_ota_handle_binary(msg,NULL,&uart));
+  frozen=true; assert(!pet_p4_ota_handle_binary(msg,tx,&uart)); frozen=false;
+  busy=true; assert(!pet_p4_ota_handle_binary(msg,tx,&uart)); busy=false;
+#if PET_P4_SYSTEM_WIFI
+  g_wireless_owner[0]=1;
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart)); g_wireless_owner[0]=0;
+#endif
+  msg[16]='a'; assert(!pet_p4_ota_handle_binary(msg,tx,&uart)); msg[16]='2';
+  command("firmware/abort",COMMIT,&jtag);
+  assert(!writes && replies==prior && g_active);
+  msg[76]^=1;
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !ok());
+  assert(!strcmp(json_string(ack,"error"),"firmware chunk crc mismatch"));
+  assert(!writes && !g_received_size && !g_next_sequence);
+  msg[76]^=1;
+  frame(msg,1,body,4092);
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !writes);
+  body[0]=0; frame(msg,0,body,4092);
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !writes && !g_active);
+  body[0]=0xe9; frame(msg,0,body,4092);
+  begin();
+  assert(pet_control_session_negotiate(&uart,true,PET_CONTROL_INTEGRITY_ENGINE,"1123456789abcdef0123456789abcdef"));
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !writes);
+  clear_transfer(true); /* Model the normal inactivity timeout. */
+  for (unsigned trial=0;trial<3;trial++) {
+    begin(); frame(msg,0,body,4092);
+    assert(pet_p4_ota_handle_binary(msg,tx,&uart) && ok());
+    assert(pet_p4_ota_handle_binary(msg,tx,&uart) && ok());
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ack,"duplicate")));
+    command("firmware/chunk","{\"transferId\":\"" ID "\",\"seq\":0,\"decodedSize\":4092,\"data\":\"QUJD\"}",&uart);
+    assert(!ok() && !strcmp(json_string(ack,"error"),"duplicate firmware chunk encoding mismatch"));
+    assert(used==4092 && g_next_sequence==1);
+    body[80]^=1; frame(msg,0,body,4092); body[80]^=1;
+    assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !ok());
+    frame(msg,1,body,4092);
+    assert(!pet_p4_ota_handle_binary(msg,tx,&uart) && !ok());
+    assert(used==4092 && g_next_sequence==1 && !memcmp(flash,body,used));
+    command("firmware/chunk",JSON_TAIL,&uart);
+    assert(ok() && !memcmp(flash+4092,"ABC",3) && writes==2*(trial+1));
+    corrupt_hash=trial==0; can_checkpoint=trial!=1;
+    command("firmware/commit",COMMIT,&uart);
+    assert(!g_active && !pet_p4_ota_uart_active() && !g_binary_buffer);
+    if(trial<2)assert(!selections && !g_restart_at_ms && !ok());
+  }
+  assert(selections==1 && saved==2 && begins==6 && aborts==4);
+  assert(ok() && frozen && g_restart_at_ms==6000);
+  prior=replies;
+  command("firmware/receipt",RECEIPT,&jtag);
+  char bad[]=RECEIPT; bad[20]='x';
+  command("firmware/receipt",bad,&uart);
+  strcpy(bad,RECEIPT); bad[75]='a'; command("firmware/receipt",bad,&uart);
+  strcpy(bad,RECEIPT); bad[sizeof(bad)-4]='0'; command("firmware/receipt",bad,&uart);
+  assert(!pet_p4_ota_handle_binary(msg,tx,&uart));
+  assert(selections==1 && g_restart_at_ms==6000 && replies==prior);
+  command("firmware/receipt",RECEIPT,&uart);
+  assert(g_restart_at_ms==1250 && replies==prior && selections==1);
+  now+=100000; command("firmware/receipt",RECEIPT,&uart);
+  assert(g_restart_at_ms==1250);
+  g_restart_at_ms=6000;
+  assert(pet_control_session_negotiate(&uart,true,PET_CONTROL_INTEGRITY_ENGINE,"2123456789abcdef0123456789abcdef"));
+  command("firmware/receipt",RECEIPT,&uart);
+  assert(g_restart_at_ms==6000 && replies==prior && selections==1);
+  windows(body);
+  cJSON_Delete(ack);
+  return 0;
+}

@@ -1,0 +1,43 @@
+/* The test runner injects esp_ota_begin and esp_ota_write from the selected
+ * installed SDK. Stub the linked list and chip platform, retain all erase,
+ * bounds, first-byte, handle and sequential/non-sequential decisions. */
+enum {
+  ESP_ERR_INVALID_ARG=3, ESP_ERR_NOT_FOUND, ESP_ERR_OTA_PARTITION_CONFLICT,
+  ESP_ERR_NO_MEM, ESP_ERR_OTA_VALIDATE_FAILED, ESP_ERR_OTA_ROLLBACK_INVALID_STATE,
+  ESP_PARTITION_TYPE_BOOTLOADER, ESP_PARTITION_TYPE_PARTITION_TABLE,
+  ESP_OTA_IMG_PENDING_VERIFY, ESP_IMAGE_HEADER_MAGIC=0xe9, ESP_PARTITION_MAGIC=0x50aa
+};
+#define OTA_SIZE_UNKNOWN 0xffffffffU
+#define CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE 1
+#define ESP_LOGE(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
+#define ALIGN_UP(n,m) (((n)+(m)-1)/(m)*(m))
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define LIST_FIRST(h) (&entry)
+#define LIST_NEXT(it,member) NULL
+#define esp_partition_verify(p) (p)
+#define is_ota_partition(p) ((p)==&slot)
+#define esp_ota_get_running_partition() (&running)
+#define esp_ota_get_state_partition(p,s) (*(s)=0, ESP_OK)
+#define esp_ota_invalidate_inactive_ota_data_slot() ((void)0)
+#define esp_image_bootloader_offset_set(a) abort()
+#define esp_flash_set_dangerous_write_protection(c,b) abort()
+#define esp_flash_encryption_enabled() false
+typedef int esp_ota_img_states_t;
+typedef struct {
+  int handle;
+  struct { const esp_partition_t *staging,*final; } partition;
+  bool need_erase;
+  uint32_t wrote_size;
+  uint8_t partial_bytes, partial_data[16];
+} ota_ops_entry_t;
+static const esp_partition_t running = {0x300000, "ota_0", 0x10000, 4096, ESP_PARTITION_TYPE_APP};
+static ota_ops_entry_t entry;
+static ota_ops_entry_t *esp_ota_init_entry(const esp_partition_t *p) {
+  assert(locked && !state_held && p==&slot);
+  ++begins; used=erased=0;
+  entry=(ota_ops_entry_t){.handle=5, .partition={p,p}};
+  return &entry;
+}
+
+/* SDK_OPS */

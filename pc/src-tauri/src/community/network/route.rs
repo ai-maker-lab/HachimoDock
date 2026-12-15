@@ -1,5 +1,6 @@
 //! Select a route before sending a request, including a non-replayable POST.
 //! Only the fixed community origin may recover from a stopped local proxy.
+mod platform;
 use super::super::ORIGIN;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::blocking::Client;
@@ -11,10 +12,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Keep the exact configuration selected for a pool, including credentials.
+// Never re-read proxy settings during client construction or format them.
+#[derive(Clone)]
+struct ManagedProxy {
+    key: u64,
+    proxy: reqwest::Proxy,
+}
+impl PartialEq for ManagedProxy {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+impl Eq for ManagedProxy {}
+impl std::fmt::Debug for ManagedProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManagedProxy")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Route {
     System,
-    Managed(u64),
+    Managed(ManagedProxy),
+    Invalid,
     Local(SocketAddr),
     Stopped(SocketAddr),
 }
@@ -49,14 +70,66 @@ fn configured(matcher: &Matcher, explicit: bool) -> Route {
     }
     // Partition pools on proxy changes without logging addresses or credentials.
     static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    Route::Managed(KEY.hash_one((proxy.uri(), proxy.basic_auth(), proxy.raw_auth())))
+    let key = KEY.hash_one((proxy.uri(), proxy.basic_auth(), proxy.raw_auth()));
+    let Ok(mut bound) = reqwest::Proxy::https(proxy.uri().to_string()) else {
+        return Route::Invalid;
+    };
+    if let Some(header) = proxy.basic_auth() {
+        bound = bound.custom_http_auth(header.clone());
+    } else if let Some((username, password)) = proxy.raw_auth() {
+        bound = bound.basic_auth(username, password);
+    }
+    Route::Managed(ManagedProxy { key, proxy: bound })
+}
+
+fn resolve(proxy: &str, bypass: &str, explicit: bool) -> Route {
+    // Matcher checks IP destinations against CIDRs only. "*" applies to
+    // numeric origins too, including when accompanied by other entries.
+    if bypass.split(',').any(|value| value.trim() == "*") {
+        return Route::System;
+    }
+    let selected = configured(
+        &Matcher::builder().https(proxy).no(bypass).build(),
+        explicit,
+    );
+    if selected == Route::System
+        && Matcher::builder()
+            .https(proxy)
+            .build()
+            .intercept(&ORIGIN.parse().expect("fixed community URI"))
+            .is_none()
+    {
+        return Route::Invalid;
+    }
+    selected
+}
+
+#[cfg(test)]
+pub(super) fn fixture_proxy(url: &str) -> reqwest::Proxy {
+    let Route::Managed(selected) = resolve(url, "", true) else {
+        panic!("expected an explicit proxy")
+    };
+    selected.proxy
 }
 
 fn system_route() -> Route {
-    let explicit = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    configured(&Matcher::from_system(), explicit)
+    let env = |names: &[&str]| {
+        names
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|value| !value.trim().is_empty())
+    };
+    let bypass = env(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+    if let Some(proxy) = env(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]) {
+        return resolve(proxy.trim(), &bypass, true);
+    }
+    if let Some((proxy, exceptions)) = platform::system_proxy() {
+        return resolve(&proxy, &format!("{bypass},{exceptions}"), false);
+    }
+    if bypass.split(',').any(|value| value.trim() == "*") {
+        return Route::System;
+    }
+    configured(&Matcher::from_system(), false)
 }
 
 fn check_listener(addr: SocketAddr) -> io::Result<()> {
@@ -117,12 +190,13 @@ fn build(route: Route) -> Result<Client, String> {
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("HachimoDock/", env!("CARGO_PKG_VERSION")));
     builder = match route {
-        Route::System | Route::Managed(_) => builder,
+        Route::Managed(selected) => builder.proxy(selected.proxy),
+        Route::Invalid => return Err("社区代理配置无效，请检查代理地址和协议。".into()),
         // Bind to the exact authority selected for this pool.
         Route::Local(addr) => builder.proxy(
             reqwest::Proxy::https(format!("http://{addr}")).map_err(|_| "系统代理配置无效")?,
         ),
-        Route::Stopped(_) => builder.no_proxy(),
+        Route::System | Route::Stopped(_) => builder.no_proxy(),
     };
     builder.build().map_err(|_| "无法初始化社区连接".into())
 }
@@ -153,7 +227,7 @@ fn pooled_client(
     if let Some(p) = pool.as_ref().filter(|p| fresh(p) && p.route == route) {
         return Ok(p.client.clone());
     }
-    let client = build(route)?;
+    let client = build(route.clone())?;
     *pool = Some(Pool {
         route,
         created: Instant::now(),
@@ -219,6 +293,25 @@ mod tests {
     }
 
     #[test]
+    fn bypass_and_explicit_settings_are_applied_to_the_fixed_origin() {
+        let endpoint = reqwest::Url::parse(ORIGIN).unwrap();
+        let host = endpoint.host_str().unwrap();
+        for bypass in ["*", "localhost, *", host, &format!("{host}/32")] {
+            assert_eq!(resolve("127.0.0.1:7890", bypass, true), Route::System);
+        }
+        assert!(matches!(
+            resolve("127.0.0.1:7890", "localhost", true),
+            Route::Managed(_)
+        ));
+        assert_eq!(resolve("invalid://bad", "", true), Route::Invalid);
+        let proxy = |value: &str| resolve(&format!("socks5h://test:{value}@localhost:8080"), "", true);
+        let socks = proxy("private");
+        assert_ne!(socks, proxy("other"));
+        assert!(!format!("{socks:?}").contains("private"));
+        assert!(build(socks).is_ok());
+    }
+
+    #[test]
     fn only_refusal_of_unchanged_local_listener_allows_direct() {
         let addr = "127.0.0.1:1234".parse().unwrap();
         let lookup = || Route::Local(addr);
@@ -241,8 +334,8 @@ mod tests {
         }
         let previous = Cell::new(Route::Local(addr));
         assert_eq!(
-            select(|| previous.replace(Route::Managed(1)), None, refused),
-            Route::Managed(1)
+            select(|| previous.replace(Route::System), None, refused),
+            Route::System
         );
     }
 

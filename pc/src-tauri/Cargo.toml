@@ -1,6 +1,6 @@
 [package]
 name = "pet-manager-tauri"
-version = "0.1.305"
+version = "0.1.308"
 description = "pet-manager Tauri client"
 authors = ["pet-manager contributors"]
 license-file = "../../LICENSE"
@@ -37,9 +37,9 @@ encoding_rs = "0.8"
 sysinfo = { version = "0.39", default-features = false, features = ["system", "network"] }
 chrono = "0.4"
 chrono-tz = "0.10"
-reqwest = { version = "0.12", features = ["blocking", "json", "stream", "native-tls", "system-proxy", "gzip", "multipart"] }
+reqwest = { version = "0.12", features = ["blocking", "json", "stream", "native-tls", "system-proxy", "socks", "gzip", "multipart"] }
 # Use reqwest's own proxy selection rules for the fixed community origin.
-hyper-util = { version = "0.1.20", features = ["client-proxy", "client-proxy-system"] }
+hyper-util = { version = "0.1.22", features = ["client-proxy", "client-proxy-system"] }
 uuid = { version = "1", features = ["v4"] }
 flate2 = "1"
 futures-util = "0.3"
@@ -80,6 +80,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"
+system-configuration = "0.8"
 accessibility = "0.2"
 accessibility-sys = "0.2"
 core-foundation = "0.10"

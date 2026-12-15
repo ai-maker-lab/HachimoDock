@@ -25,7 +25,23 @@ try{
  await form.screenshot({path:join(output,'server-comment-nickname.png')});await page.screenshot({path:join(output,'client-server-detail.png'),fullPage:true});
  await frame.getByRole('button',{name:'收藏',exact:true}).click();await frame.getByRole('button',{name:'已收藏',exact:true}).waitFor();
  await frame.getByRole('button',{name:'下载到我的组件',exact:true}).click();await page.getByRole('alertdialog',{name:'下载社区组件'}).waitFor();assert.equal((await calls()).filter(x=>x.action==='download').length,0);await page.getByRole('alertdialog',{name:'下载社区组件'}).getByRole('button',{name:'取消',exact:true}).click();
- await frame.getByRole('button',{name:'下载到我的组件',exact:true}).click();await page.getByRole('alertdialog',{name:'下载社区组件'}).waitFor();await page.getByRole('alertdialog',{name:'下载社区组件'}).getByRole('button',{name:/^(确认下载|仅下载)$/}).click();await page.getByRole('tab',{name:'我的组件',selected:true}).waitFor();assert.equal((await calls()).filter(x=>x.action==='download').length,1);
+ async function confirmDownload() {
+   await frame.getByRole('button',{name:'下载到我的组件',exact:true}).click();
+   const dialog=page.getByRole('alertdialog',{name:'下载社区组件'});
+   await dialog.getByRole('button',{name:/^(确认下载|仅下载)$/}).click();
+ }
+ await page.evaluate(()=>window.__failDownloadOnce=true);
+ await confirmDownload();
+ const failure=page.locator('.community-notice[role="alert"]');
+ await failure.filter({hasText:'下载未完成，组件包读取失败'}).waitFor();
+ assert.equal(await failure.locator('.lucide-circle-alert').count(),1);
+ assert.equal(await failure.locator('.lucide-check').count(),0);
+ assert.equal((await calls()).filter(x=>x.action==='download').length,1);
+ await failure.screenshot({path:join(output,'download-error.png')});
+ await confirmDownload();
+ await page.getByRole('tab',{name:'我的组件',selected:true}).waitFor();
+ assert.equal(await page.locator('.community-notice').count(),0);
+ assert.equal((await calls()).filter(x=>x.action==='download').length,2);
 
  await page.reload();frame=await detail();assert.equal(await frame.getByLabel('评论身份').innerText(),'橘子汽水');
  await page.getByRole('tab',{name:'我的收藏',exact:true}).click();await page.frameLocator('iframe').getByRole('button',{name:/社区回归样例/}).first().waitFor();

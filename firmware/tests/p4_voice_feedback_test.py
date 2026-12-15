@@ -18,7 +18,7 @@ def test_voice_capture_and_confirmation_lifecycle(tmp_path):
 
 def test_physical_confirmation_writes_the_existing_input_event_once(tmp_path):
     source = (ROOT / "main/pet_p4_input.c").read_text()
-    start = source.index("static void send_input_event(")
+    start = source.index("static bool usb_voice_confirm_allowed(")
     emit = source[start:source.index("/* R5 DSH approval", start)]
     harness = tmp_path / "voice-input.c"
     harness.write_text(r'''
@@ -31,7 +31,10 @@ def test_physical_confirmation_writes_the_existing_input_event_once(tmp_path):
 #define PET_P4_INPUT_CONFIG_VERSION 1
 typedef struct { unsigned control; int delta; uint64_t ts_ms; } pet_p4_input_event_t;
 typedef struct { char action[20], value[20]; } pet_p4_input_binding_t;
-static unsigned g_event_sequence, allowed, refused;
+#define PET_P4_INPUT_CONTROL_SW1 0
+static unsigned g_event_sequence, g_input_config_epoch, allowed, refused;
+static bool online = true;
+static uint64_t submitted_at;
 static atomic_uint g_dropped_events;
 static bool queue_full;
 static bool pet_p4_input_try_decision(pet_p4_send_line_fn send,void *ctx,const char *line){
@@ -46,7 +49,7 @@ static bool pet_p4_ota_transfer_active(void) { return false; }
 static bool pet_p4_audio_conversation_active(void) { return false; }
 static bool pet_p4_conversation_active(const pet_p4_runtime_state_t *s) { (void)s; return false; }
 bool pet_p4_state_usb_client_connected(const pet_p4_runtime_state_t *s, unsigned long long t) {
-  return s && t;
+  return online && s && t;
 }
 
 static void inspect(const char *line, void *ctx) {
@@ -61,6 +64,7 @@ static void inspect(const char *line, void *ctx) {
   if (cJSON_IsTrue(visible)) {
     assert(capture && !strcmp(capture->valuestring, "p4-audio-123-4"));
     assert(cJSON_IsNumber(token) && token->valueint == 1);
+    submitted_at = (uint64_t)cJSON_GetObjectItem(payload, "tsMs")->valuedouble;
     ++allowed;
   } else {
     assert(!capture && !token);
@@ -71,7 +75,8 @@ static void inspect(const char *line, void *ctx) {
 ''' + emit + r'''
 static void press(pet_p4_runtime_state_t *state, unsigned control, uint64_t timestamp) {
   pet_p4_input_event_t event = {.control=control, .ts_ms=timestamp};
-  send_input_event(state, inspect, NULL, &event, "short_press", "short_press", NULL, "page_enter", false);
+  send_input_event(state, inspect, NULL, &event, control ? "knob.short_press" : "button.sw1.short_press",
+                   "short_press", NULL, "page_enter", false);
 }
 
 int main(void) {
@@ -95,6 +100,70 @@ int main(void) {
   now = 12030;
   press(&expired, 0, 12029);
   assert(allowed == 1 && refused == 4);
+
+  /* Physical click arrives while the recorder is still draining PCM. */
+  state = (pet_p4_runtime_state_t){.screen_page="main", .board_device_id="test"};
+  pet_voice_feedback_t *voice = &state.voice_feedback;
+  token = pet_voice_feedback_begin(voice, 100);
+  pet_voice_feedback_release(voice, 400, g_input_config_epoch);
+  now = 500;
+  press(&state, 1, 450); /* encoder still requires a visible draft */
+  press(&state, 0, 399); /* queued before release */
+  assert(!voice->pending_press_ms && refused == 6);
+  press(&state, 0, 470);
+  press(&state, 0, 480);
+  assert(voice->pending_press_ms == 470 && !voice->ended && !voice->capture_id[0]);
+  finish_pending_voice_press(&state, inspect, NULL, now);
+  assert(allowed == 1 && refused == 6);
+  assert(pet_voice_feedback_sync(voice, &meter, 550));
+  assert(pet_voice_feedback_update(voice, token, meter.capture_id, 2, "finalizing", "tail", false, 600));
+  now = 1600;
+  finish_pending_voice_press(&state, inspect, NULL, now);
+  assert(allowed == 1 && refused == 6);
+  assert(pet_voice_feedback_update(voice, token, meter.capture_id, 3, "draft_ready", "whole", true, 1700));
+  now = 1800;
+  finish_pending_voice_press(&state, inspect, NULL, now);
+  assert(allowed == 1 && refused == 6);
+  voice->presented_ms = 1800;
+  pet_p4_runtime_state_t saved = state;
+  queue_full = true;
+  finish_pending_voice_press(&state, inspect, NULL, now);
+  assert(allowed == 1 && voice->pending_press_ms == 470 && !voice->confirmed);
+  queue_full = false;
+  now = 1900;
+  finish_pending_voice_press(&state, inspect, NULL, now);
+  finish_pending_voice_press(&state, inspect, NULL, now);
+  assert(allowed == 2 && refused == 6 && submitted_at == 470 && voice->confirmed);
+  assert(!voice->pending_press_ms && voice->phase == PET_VOICE_SUBMITTING);
+  for (unsigned i = 0; i < 6; ++i) {
+    state = saved;
+    if (i == 0) state.approval_active = true;
+    if (i == 1) strcpy(state.screen_page, "app");
+    if (i == 2) state.asset_transfer_active = true;
+    if (i == 3) online = false;
+    if (i == 4) ++g_input_config_epoch;
+    if (i == 5) pet_voice_feedback_begin(voice, now);
+    finish_pending_voice_press(&state, inspect, NULL, now);
+    assert(!voice->pending_press_ms && !voice->confirmed);
+    online = true;
+    g_input_config_epoch = 0;
+  }
+  assert(allowed == 2 && refused == 6);
+  /* A click awaiting double-click disambiguation can straddle presentation. */
+  state = saved;
+  voice->pending_press_ms = 0;
+  press(&state, 0, 1750);
+  finish_pending_voice_press(&state, inspect, NULL, now);
+  assert(allowed == 3 && submitted_at == 1750 && !voice->pending_press_ms);
+  /* Queue pressure also cannot lose a tap made after the draft is visible. */
+  state = saved;
+  voice->pending_press_ms = 0;
+  queue_full = true;
+  press(&state, 0, 1850);
+  assert(voice->pending_press_ms == 1850 && !voice->confirmed);
+  queue_full = false;
+  finish_pending_voice_press(&state, inspect, NULL, now);
+  assert(allowed == 4 && submitted_at == 1850 && voice->confirmed);
 }
 ''')
     executable = tmp_path / "voice-input"

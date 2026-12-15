@@ -1033,9 +1033,17 @@ esp_err_t pet_p4_input_reset_config(void) {
   esp_err_t err = persist_config(&defaults);
   if (err == ESP_OK) {
     g_config = defaults;
+    ++g_input_config_epoch;
     atomic_store(&g_recalibrate_joystick, true);
   }
   return err;
+}
+
+static bool usb_voice_confirm_allowed(const pet_p4_runtime_state_t *state, uint64_t now) {
+  return !strcmp(state->screen_page, "main") && !state->session_voice_active
+    && !state->approval_active && !state->asset_transfer_active && !pet_p4_ota_transfer_active()
+    && !pet_p4_conversation_active(state) && !pet_p4_audio_conversation_active()
+    && pet_p4_state_usb_client_connected(state, now);
 }
 
 static void send_input_event(
@@ -1071,6 +1079,24 @@ static void send_input_event(
     return;
   }
 #endif
+  pet_voice_feedback_t *const voice = state ? &state->voice_feedback : NULL;
+  const bool scoped = voice && (voice->token || voice->blocks_unscoped_confirm)
+    && !handled_locally && !strcmp(resolved_action, "page_enter");
+  const uint64_t now = scoped ? (uint64_t)esp_timer_get_time() / 1000 : 0;
+  bool confirm_voice = false;
+  if (scoped && gesture && !strcmp(gesture, "short_press") && usb_voice_confirm_allowed(state, now)) {
+    const bool sw1 = event_name && !strcmp(event_name, "button.sw1.short_press");
+    /* Keep an early click on this board. Never send an unscoped Enter or
+     * advertise a visible draft while the audio tail is still in flight. */
+    if (sw1) pet_voice_feedback_latch(voice, event->ts_ms, now, g_input_config_epoch);
+    if (voice->pending_press_ms) {
+      if (!sw1 || event->ts_ms != voice->pending_press_ms || voice->release_epoch != g_input_config_epoch
+          || !pet_voice_feedback_pending_ready(voice, now)) return;
+      confirm_voice = true;
+    } else {
+      confirm_voice = pet_voice_feedback_can_confirm(voice, event->ts_ms, now);
+    }
+  }
   cJSON *root = cJSON_CreateObject();
   cJSON *payload = cJSON_CreateObject();
   if (!root || !payload) {
@@ -1092,18 +1118,7 @@ static void send_input_event(
     cJSON_Delete(root);
     return;
   }
-  bool confirm_voice = false;
-  uint64_t now = 0;
-  pet_voice_feedback_t *const voice = state ? &state->voice_feedback : NULL;
-  if (voice && (voice->token || voice->blocks_unscoped_confirm)
-      && !handled_locally && !strcmp(resolved_action, "page_enter")) {
-    now = (uint64_t)esp_timer_get_time() / 1000;
-    confirm_voice = gesture && !strcmp(gesture, "short_press")
-      && !strcmp(state->screen_page, "main") && !state->session_voice_active
-      && !state->approval_active && !state->asset_transfer_active && !pet_p4_ota_transfer_active()
-      && !pet_p4_conversation_active(state) && !pet_p4_audio_conversation_active()
-      && pet_p4_state_usb_client_connected(state, now)
-      && pet_voice_feedback_can_confirm(voice, event->ts_ms, now);
+  if (scoped) {
     if (!cJSON_AddBoolToObject(payload, "voiceDraftVisible", confirm_voice)
         || (confirm_voice && (!cJSON_AddStringToObject(payload, "voiceUtteranceId", voice->capture_id)
           || !cJSON_AddNumberToObject(payload, "voiceFeedbackToken", voice->token)))) {
@@ -1146,6 +1161,25 @@ static void send_input_event(
   }
   cJSON_free(line);
   cJSON_Delete(root);
+}
+
+/* Run after the input queue: navigation, approval and a new recording take
+ * precedence. A full decision queue leaves this same press pending. */
+static void finish_pending_voice_press(pet_p4_runtime_state_t *state, pet_p4_send_line_fn send_line,
+                                       void *ctx, uint64_t now) {
+  if (!state || !state->voice_feedback.released_ms) return;
+  pet_voice_feedback_t *voice = &state->voice_feedback;
+  if (voice->release_epoch != g_input_config_epoch || !usb_voice_confirm_allowed(state, now)) {
+    voice->released_ms = 0;
+    voice->pending_press_ms = 0;
+    return;
+  }
+  if (!pet_voice_feedback_pending_ready(voice, now)) return;
+  const pet_p4_input_event_t press = {
+    .control = PET_P4_INPUT_CONTROL_SW1, .ts_ms = voice->pending_press_ms
+  };
+  send_input_event(state, send_line, ctx, &press, "button.sw1.short_press",
+                   "short_press", NULL, "page_enter", false);
 }
 
 /* R5 DSH approval: exactly one decision per pending request, then clear. */
@@ -1696,8 +1730,15 @@ static void dispatch_binding_event(
 #endif
   if (binding && strcmp(binding->action, "voice_ptt") == 0) {
     if (strcmp(gesture, "hold_end") == 0) {
-      if (state) state->session_voice_active = false;
       handled_locally = pet_p4_audio_capture_stop() == ESP_OK;
+      if (state) {
+        if (handled_locally && state->session_voice_active && event->control == PET_P4_INPUT_CONTROL_SW1) {
+          const pet_p4_input_binding_t *tap = active_binding("button.sw1.short_press");
+          if (tap && !strcmp(tap->action, "page_enter"))
+            pet_voice_feedback_release(&state->voice_feedback, event->ts_ms, g_input_config_epoch);
+        }
+        state->session_voice_active = false;
+      }
     } else if (!handled_locally && strcmp(gesture, "hold_start") == 0) {
       uint64_t now = (uint64_t)esp_timer_get_time() / 1000;
       uint32_t token = 0;
@@ -1766,8 +1807,8 @@ static void finish_pending_clicks(pet_p4_runtime_state_t *state, pet_p4_send_lin
       char event_name[PET_P4_INPUT_EVENT_MAX];
       snprintf(event_name, sizeof(event_name), "%s.short_press", button_event_prefix(click->event.control));
       click->waiting = false;
-      /* A deferred click must still predate any draft displayed after the press. */
-      if (state->voice_feedback.phase != PET_VOICE_DRAFT) click->event.ts_ms = now;
+      /* Never move a voice click across the physical release or draft boundary. */
+      if (state->voice_feedback.phase == PET_VOICE_IDLE) click->event.ts_ms = now;
       dispatch_binding_event(state, send_line, ctx, &click->event, event_name, "short_press");
     }
   }
@@ -2188,6 +2229,7 @@ void pet_p4_input_process(
   if (keyboard_gestures.active) keyboard_tick((uint32_t)(esp_timer_get_time() / 1000ULL));
 #endif
   finish_pending_clicks(state, send_line, ctx, esp_timer_get_time() / 1000ULL);
+  finish_pending_voice_press(state, send_line, ctx, esp_timer_get_time() / 1000ULL);
   pet_p4_miniapp_activation_guard(state && !strcmp(state->screen_page, "components")
     && !pet_p4_conversation_active(state));
 }

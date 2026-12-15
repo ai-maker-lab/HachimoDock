@@ -17,6 +17,7 @@ def test_device_and_bluetooth_click_windows(tmp_path):
 #define PET_P4_PAGE_MAX 24
 #define PET_P4_INPUT_EVENT_MAX 48
 #define PET_P4_INPUT_CONTROL_SW3 2
+#define PET_VOICE_IDLE 0
 #define PET_VOICE_DRAFT 1
 typedef struct {unsigned control; unsigned long long ts_ms;} pet_p4_input_event_t;
 typedef struct {bool approval_active,session_voice_active,conversation;char screen_page[24];

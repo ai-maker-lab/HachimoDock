@@ -282,6 +282,36 @@ fn wireless_ota_capacity_respects_both_layouts_and_does_not_guess_a_larger_slot(
     assert!(ensure_wireless_capacity(0xdead, Some(0x300000), 1).is_err());
 }
 
+// These are UI observations only. Pending still checks the board, boot,
+// partition and image digest before accepting the update or a rollback.
+fn wireless_boot_stage(
+    expected_board: &str,
+    previous_boot: &str,
+    live_board: &str,
+    boot: Option<&Boot>,
+) -> &'static str {
+    match boot {
+        None => "recover",
+        Some(boot) if live_board != expected_board || boot.id.is_empty() => "recover",
+        Some(boot) if boot.id == previous_boot => "reboot",
+        Some(boot) if !boot.valid => "health",
+        Some(_) => "validate",
+    }
+}
+
+#[test]
+fn wireless_boot_progress_distinguishes_reconnection_self_test_and_validation() {
+    let stage = |board, boot| wireless_boot_stage("paired", "prior", board, boot);
+    let prior = Boot { id: "prior".into(), valid: true, partition: 0x10000, digest: [1; 32] };
+    let pending = Boot { id: "next".into(), valid: false, partition: 0x310000, digest: [2; 32] };
+    let healthy = Boot { valid: true, ..pending.clone() };
+    assert_eq!(stage("paired", Some(&prior)), "reboot");
+    assert_eq!(stage("paired", None), "recover");
+    assert_eq!(stage("other", Some(&healthy)), "recover");
+    assert_eq!(stage("paired", Some(&pending)), "health");
+    assert_eq!(stage("paired", Some(&healthy)), "validate");
+}
+
 fn install_firmware(
     app: &tauri::AppHandle,
     usb: &usb_serial::UsbSerialManager,
@@ -366,16 +396,16 @@ fn install_firmware(
     super::require_no_usb(usb)?;
     let pending =
         wireless_ota::install(&mut link, &id, transfer, image, progress).map_err(error_text)?;
-    progress(if pending.commit_confirmed() { "reboot" } else { "validate" }, 100);
+    // Even a missing receipt leaves us waiting for a new authenticated boot.
+    progress("reboot", 100);
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut next_scan = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1400));
         if let Ok(mut live) = Link::open(&peer) {
-            if let Ok(boot) = live.query_boot() {
-                if boot.id != expected_boot_id {
-                    progress("validate", 100);
-                }
+            let observed = live.query_boot();
+            progress(wireless_boot_stage(&id, expected_boot_id, live.board_id(), observed.as_ref().ok()), 100);
+            if let Ok(boot) = observed {
                 if pending.validated(live.board_id(), &boot) {
                     let font_sync_pending = if crate::shared_font::supports(&info.version) {
                         live.close();
@@ -394,15 +424,18 @@ fn install_firmware(
                     return Err(firmware_rollback::ROLLED_BACK.into());
                 }
             }
-        } else if Instant::now() >= next_scan {
-            let _ = recover_pairing(&peer);
-            if let Ok(Some(recovered)) = read_peer() {
-                if recovered.key.as_ref() != peer.key.as_ref() {
-                    return Err("无线升级期间配对已变更，当前镜像状态尚未确认。".into());
+        } else {
+            progress("recover", 100);
+            if Instant::now() >= next_scan {
+                let _ = recover_pairing(&peer);
+                if let Ok(Some(recovered)) = read_peer() {
+                    if recovered.key.as_ref() != peer.key.as_ref() {
+                        return Err("无线升级期间配对已变更，当前镜像状态尚未确认。".into());
+                    }
+                    peer = recovered;
                 }
-                peer = recovered;
+                next_scan = Instant::now() + Duration::from_secs(8);
             }
-            next_scan = Instant::now() + Duration::from_secs(8);
         }
     }
     Err("尚未验证目标镜像已成功启动。请恢复连接后核对固件状态。".into())

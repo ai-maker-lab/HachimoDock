@@ -62,6 +62,9 @@
 #include "pet_p4_app_store.h"
 #include "pet_p4_restart.h"
 #include "pet_p4_ota.h"
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+#include "pet_p4_ota_binary.h"
+#endif
 #include "pet_p4_raw_assets.h"
 #include "pet_p4_renderer.h"
 #include "pet_p4_bubble_pixels.h"
@@ -3768,6 +3771,15 @@ __attribute__((optimize("Oz"))) void pet_p4_send_hello_for_board(const char *boa
   cJSON_AddNumberToObject(firmware_update, "slots", 2);
   cJSON_AddNumberToObject(firmware_update, "maxImageBytes", pet_p4_ota_max_image_bytes());
   cJSON_AddNumberToObject(firmware_update, "chunkBytes", 4 * 1024);
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+  if (pet_p4_ota_uart_route(send_line, ctx) && pet_control_session_framed(ctx)) {
+    cJSON_AddStringToObject(firmware_update, "binaryChunk", PET_OTA_BINARY_NAME);
+    cJSON_AddStringToObject(firmware_update, "commitReceipt", "p4-receipt1");
+#ifdef PET_OTA_WINDOW_BYTES
+    cJSON_AddNumberToObject(firmware_update, "eraseWindowBytes", PET_OTA_WINDOW_BYTES);
+#endif
+  }
+#endif
   cJSON_AddStringToObject(firmware_update, "checksum", "sha256");
   cJSON_AddStringToObject(firmware_update, "projectName", "pet_manager_p4_runtime");
   esp_chip_info_t chip_info;
@@ -4524,6 +4536,14 @@ bool pet_p4_handle_line_with_reply(
   /* A retired physical ingress is consumed, never a fallback dispatch. */
   if (!asset_phase_send_current(send_line, ctx)) return true;
   if (!state || !line || !line[0] || (reply && reply->line)) return false;
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+  if (!strncmp(line, PET_OTA_BINARY_PREFIX, sizeof(PET_OTA_BINARY_PREFIX) - 1)) {
+    /* Non-JSON data must never reach the ordinary JSON dispatcher. */
+    if (pet_p4_ota_handle_binary(line, send_line, ctx))
+      pet_p4_state_note_host_activity(state, esp_timer_get_time() / 1000ULL);
+    return true;
+  }
+#endif
   if(!pet_p4_protocol_source_valid(line)){
     send_protocol_ack(send_line,ctx,"",NULL,false,"invalid_json","device JSON text is invalid or exceeds the container depth limit");
     return false;
@@ -4549,6 +4569,16 @@ bool pet_p4_handle_line_with_reply(
     cJSON_Delete(root);
     return false;
   }
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+  /* The only additional operation allowed while sealed is a receipt that
+   * can shorten a previously scheduled USB restart. No other side effects. */
+  if (!strcmp(topic, "firmware/receipt")) {
+    if (pet_p4_ota_uart_route(send_line, ctx))
+      pet_p4_ota_handle_topic(topic, payload, send_line, ctx);
+    cJSON_Delete(root);
+    return true;
+  }
+#endif
   /* A retransmitted commit still needs the cached response while sealed. */
   if(pet_restart_frozen()&&strcmp(topic,"firmware/query")&&strcmp(topic,"firmware/commit")
      &&strcmp(topic,"diagnostics/query")){

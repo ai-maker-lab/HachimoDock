@@ -34,3 +34,11 @@ test('unknown commit and legacy Wi-Fi capacity do not suggest replay', () => {
   assert.match(format('wireless_ota_capacity_unknown', {wireless:true}), /USB.*尚未写入/);
   assert.match(format('设备当前 OTA 分区余量不足', {wireless:true}), /分区空间不足/);
 });
+
+test('reboot timeouts stay inconclusive and identify the original update channel', () => {
+  const usb = format('timed out waiting for board p4-private to reconnect with firmware 1.2.3 in imageState=valid: device response timed out for diagnostics/query');
+  const wifi = format('尚未验证目标镜像已成功启动。请恢复连接后核对固件状态。', {wireless:true});
+  assert.match(usb, /超时.*尚未确认.*USB.*不要重复升级/);
+  assert.match(wifi, /超时.*尚未确认.*Wi-Fi.*不要重复升级/);
+  assert.doesNotMatch(usb + wifi, /private|已成功|已回退/);
+});

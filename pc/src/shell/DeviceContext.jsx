@@ -11,6 +11,7 @@ import React, {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ensureBridgeRuntime } from "../lib/bridge-runtime.js";
+import { isFirmwareUpdating, useFirmwareUpdating } from "../lib/firmware-progress.js";
 import { boundedLanRead, LAN_AGENT_PAIRING_UPDATED, readRealtimeWifiBoard } from "../dashboard/lanAgentPairing.js";
 import { buildUsageHelp } from "../lib/usage-help.js";
 import { createRealtimePressHandler } from "../lib/realtime-press.js";
@@ -202,7 +203,8 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   // 任意同步静默后做只读观察并跟随设备。只读、不重放、同步进行中不执行。
   const appearanceReconcileTimerRef = useRef(null);
   const route = usb.connected ? usb : wifi;
-  const appearanceScope = route?.boardDeviceId && (usb.connected || wifi?.controlTrusted && wifi?.appearanceCapacity)
+  const firmwareUpdating = useFirmwareUpdating();
+  const appearanceScope = !firmwareUpdating && route?.boardDeviceId && (usb.connected || wifi?.controlTrusted && wifi?.appearanceCapacity)
     ? JSON.stringify([usb.connected ? "usb" : "wifi", route.boardDeviceId, route.bootId, route.connectionId])
     : "";
   const observationScopeRef = useRef("");
@@ -210,7 +212,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const pendingObservationRef = useRef(null);
   const reconcileAppearanceFromDevice = useCallback(async () => {
     const scope = observationScopeRef.current;
-    if (!scope || pendingObservationRef.current?.scope === scope || appearanceAssignmentOwnerRef.current) return;
+    if (isFirmwareUpdating() || !scope || pendingObservationRef.current?.scope === scope || appearanceAssignmentOwnerRef.current) return;
     const [transport, boardDeviceId, bootId] = JSON.parse(scope);
     const generation = appearanceSyncTokenRef.current;
     const observationRequest = { scope };
@@ -584,11 +586,13 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   }, []);
 
   const rescanUsbDevices = useCallback(async () => {
+    if (isFirmwareUpdating()) return null;
     const devices = await invoke("usb_scan_devices");
     const list = Array.isArray(devices) ? devices : [];
     let connectedStatus = null;
     let lastError = null;
     for (const device of list) {
+      if (isFirmwareUpdating()) return null;
       const portName = device?.portName;
       if (!portName) continue;
       try {
@@ -606,6 +610,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       }
     }
     const nextUsb = connectedStatus || normalizeUsbStatusPayload(await invoke("usb_get_status"));
+    if (isFirmwareUpdating()) return null;
     setUsb(nextUsb);
     if (!nextUsb.connected && lastError) throw lastError;
     return { devices: list, status: nextUsb };

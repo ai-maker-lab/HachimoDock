@@ -761,7 +761,9 @@ def test_p4_ab_firmware_embeds_and_migrates_all_builtin_components():
     assert "pet_p4_miniapp_sync_builtins()" in main
     assert "MINIAPP_BUILTIN_MARKER_PATH" in miniapp
     assert "strcmp(marker, expected_marker) == 0" in miniapp
-    assert "miniapp_checksum((const char *) pet_p4_builtin_components_zlib" in miniapp
+    assert "PET_P4_BUILTIN_DIGEST" in miniapp
+    assert 'file(SHA256 "${pet_builtin_data}" pet_builtin_digest)' in cmake
+    assert 'CMAKE_CONFIGURE_DEPENDS "${pet_builtin_data}"' in cmake
     assert "strlen(expected_marker)" in miniapp
     assert "cJSON_Parse(json)" in miniapp
     assert "tinfl_decompress_mem_to_mem(" not in miniapp
@@ -1902,7 +1904,7 @@ def test_p4_ab_firmware_ota_is_verified_acknowledged_and_exposed_by_pc():
     idle = desktop[desktop.index("fn ensure_firmware_transfer_idle("):
                    desktop.index("pub(crate) fn firmware_chip_target(")]
     preflight = desktop[desktop.index("pub fn update_firmware<F, R>("):
-                        desktop.index("let begin_payload", desktop.index("pub fn update_firmware<F, R>("))]
+                        desktop.index("self.begin_firmware_transfer(", desktop.index("pub fn update_firmware<F, R>("))]
     assert preflight.count("self.query_firmware_status(") == 1
     assert "Self::ensure_firmware_transfer_idle(&actual_ota_status)?" in preflight
     assert "ensure_device_firmware_headroom(&actual_ota_status," in preflight
@@ -1923,7 +1925,9 @@ def test_p4_ab_firmware_ota_is_verified_acknowledged_and_exposed_by_pc():
     assert '"imageState"' in desktop
     assert "usb_update_firmware" in desktop_lib
     assert "expected_board_device_id" in desktop_lib
-    assert 'listen("usb-firmware-update-progress"' in desktop_ui
+    progress = read_workspace("pc/src/lib/firmware-progress.js")
+    assert 'listen("usb-firmware-update-progress"' in progress
+    assert "runFirmwareUpdate" in desktop_ui
     assert "usb_get_bundled_firmware_info" in desktop_lib
     assert "usb_update_bundled_firmware" in desktop_lib
     assert "compare_firmware_versions" in desktop_lib

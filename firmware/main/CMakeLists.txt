@@ -369,6 +369,14 @@ if(NOT PET_P4_BUILTIN_BUNDLE_STATUS EQUAL 0)
   message(FATAL_ERROR "Embedded built-in component bundle is stale; run tools/build_builtin_bundle.py")
 endif()
 
+# Cover the index, bootstrap data and separately compressed WASM modules.
+# A change to the generated file must invalidate even an incremental build.
+set(pet_builtin_data "${CMAKE_CURRENT_LIST_DIR}/pet_p4_builtin_components_data.c")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${pet_builtin_data}")
+file(SHA256 "${pet_builtin_data}" pet_builtin_digest)
+set_property(SOURCE "pet_p4_miniapp.c" APPEND PROPERTY COMPILE_DEFINITIONS
+  PET_P4_BUILTIN_DIGEST="${pet_builtin_digest}")
+
 target_compile_definitions(
   ${COMPONENT_LIB}
   PRIVATE

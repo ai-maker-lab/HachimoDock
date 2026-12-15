@@ -5,6 +5,7 @@ import { Bluetooth, Monitor, RefreshCw, Usb, Wifi, WifiOff } from "lucide-react"
 import { deviceDisplayId } from "../shell/DeviceContext.pure.js";
 import { useDeviceContext } from "../shell/DeviceContext.jsx";
 import { useToast } from "../shell/ToastStack.jsx";
+import { useFirmwareChannel } from "../lib/firmware-progress.js";
 
 export default function DeviceStatusBar({ onOpenDeviceSettings }) {
   const { binding, usb, wifi, activeBoardDeviceId, rescanUsbDevices, recoverAppearanceSerial, getAppearanceSerialResetRequired } = useDeviceContext();
@@ -13,16 +14,17 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
   const [scanningUsb, setScanningUsb] = useState(false);
   const [needsRecovery, setNeedsRecovery] = useState(false);
   const [recovering, setRecovering] = useState(false);
+  const firmwareChannel = useFirmwareChannel();
 
   useEffect(() => {
     setNeedsRecovery(false);
-    if (!recoveryBoardDeviceId || usb.connected || wifi) return;
+    if (firmwareChannel || !recoveryBoardDeviceId || usb.connected || wifi) return;
     let stale = false;
     getAppearanceSerialResetRequired(recoveryBoardDeviceId).then((required) => {
       if (!stale && required) setNeedsRecovery(true);
     }).catch(() => {});
     return () => { stale = true; };
-  }, [recoveryBoardDeviceId, usb.connected, wifi, getAppearanceSerialResetRequired]);
+  }, [firmwareChannel, recoveryBoardDeviceId, usb.connected, wifi, getAppearanceSerialResetRequired]);
 
   const handleRecover = async () => {
     setRecovering(true);
@@ -56,6 +58,7 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
     setScanningUsb(true);
     try {
       const result = await rescanUsbDevices();
+      if (!result) return;
       if (result?.status?.connected) {
         setNeedsRecovery(false);
         push({
@@ -131,14 +134,14 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
           type="button"
           className="dashboard-status-bar__scan-btn"
           onClick={handleRescanUsb}
-          disabled={scanningUsb || recovering}
-          title="重新扫描 USB 串口设备"
+          disabled={scanningUsb || recovering || Boolean(firmwareChannel)}
+          title={firmwareChannel ? `请保持 ${firmwareChannel} 连接，升级结束后可重新扫描串口` : "重新扫描 USB 串口设备"}
         >
           <RefreshCw size={14} className={scanningUsb ? "spin" : undefined} />
-          {scanningUsb ? "扫描中..." : "重新扫描串口"}
+          {firmwareChannel ? `${firmwareChannel} 升级中` : scanningUsb ? "扫描中..." : "重新扫描串口"}
         </button>
       </div>
-      {needsRecovery && !usb.connected && (
+      {needsRecovery && !usb.connected && !firmwareChannel && (
         <div className="dashboard-status-bar" role="status">
           <div className="dashboard-status-bar__copy">
             <strong>上次形象同步中断，USB 连接需要恢复</strong>
