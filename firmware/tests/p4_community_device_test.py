@@ -443,7 +443,9 @@ typedef unsigned char mz_uint8;
           "-I",tmp_path,"-I",TESTS/"audio_volume_stubs","-I",MAIN,"-I",CJSON,
           "-I",FW/"components/hachi_wamr","-I",headers,*inc]
     runtime=tmp_path/"runtime.o"
-    subprocess.run([*args,"-c",src,"-o",runtime],check=True)
+    # The host harness includes pet_p4_miniapp.c without its CMake source properties.
+    digest = hashlib.sha256((MAIN / "pet_p4_builtin_components_data.c").read_bytes()).hexdigest()
+    subprocess.run([*args, f'-DPET_P4_BUILTIN_DIGEST="{digest}"', "-c", src, "-o", runtime], check=True)
     exe=tmp_path/"dispatch"
     modules=("fruit_core","game","local_tools","side_scene","side_scene_json","sfx_core","surface","form_v2","form_v3")
     linker="-Wl,-dead_strip" if sys.platform=="darwin" else "-Wl,--gc-sections"

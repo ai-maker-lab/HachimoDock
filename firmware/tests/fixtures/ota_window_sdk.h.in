@@ -12,7 +12,7 @@ enum {
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
 #define ALIGN_UP(n,m) (((n)+(m)-1)/(m)*(m))
-#define MIN(a,b) ((a)<(b)?(a):(b))
+static inline size_t MIN(size_t a, size_t b) { return a < b ? a : b; }
 #define LIST_FIRST(h) (&entry)
 #define LIST_NEXT(it,member) NULL
 #define esp_partition_verify(p) (p)
