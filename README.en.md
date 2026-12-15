@@ -14,17 +14,17 @@ The installed app is named **HachimiDock**. Developer documentation may also cal
 
 | Component | Version | Download |
 | --- | --- | --- |
-| Windows x64 | **0.1.305** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_Windows-x64-setup.exe) |
-| macOS (Apple silicon) | **0.1.305** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_macOS-arm64.dmg) |
-| macOS (Intel) | **0.1.305** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_macOS-x64.dmg) |
-| Ubuntu 24.04 x86_64 | **0.1.305** | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_linux-amd64.deb) |
-| Device firmware | **0.7.148-p4-r349 / R349** | Included in the desktop client · [Four-board OTA bundle](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_OTA.zip) |
+| Windows x64 | **0.1.308** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_Windows-x64-setup.exe) |
+| macOS (Apple silicon) | **0.1.308** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_macOS-arm64.dmg) |
+| macOS (Intel) | **0.1.308** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_macOS-x64.dmg) |
+| Ubuntu 24.04 x86_64 | **0.1.308** | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_linux-amd64.deb) |
+| Device firmware | **0.7.148-p4-r354 / R354** | Included in the desktop client · [Four-board OTA bundle](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_OTA.zip) |
 
 Follow up to three Agents with one pet. On the pet screen, move the joystick left or right to switch Agents and up or down to browse session bubbles.
 
-Version 0.1.305 adds widget layout, drawing and input options. It improves animation generation and save recovery, restores community access when a local proxy has stopped, and helps voice input recover from port conflicts on Windows.
+Version 0.1.308 improves community downloads and proxy connections, and reduces wait times during USB OTA updates. Hold button 1 to speak, then release it and tap once to confirm. If transcription is still in progress, the device remembers your tap and sends the text once it is ready.
 
-See the [0.1.305 release notes](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.305). The installers include R349 OTA firmware for WiFi6 and Pico boards with v1 and v3 chips. Devices already running the matching R349 image only need the desktop update. After Wi-Fi pairing, the device can disconnect from the computer's USB data connection. It still needs power, and desktop-assisted features still require the client to run. Pico firmware does not include Wi-Fi or Bluetooth. Verify downloads against the SHA-256 shown on the release page.
+See the [0.1.308 release notes](https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.308). The installers include R354 OTA firmware for WiFi6 and Pico boards with v1 and v3 chips. Devices already running the matching R354 image only need the desktop update. After Wi-Fi pairing, the device can disconnect from the computer's USB data connection. It still needs power, and desktop-assisted features still require the client to run. Pico firmware does not include Wi-Fi or Bluetooth. Verify downloads against the SHA-256 shown on the release page.
 
 Complete flashing kits are for first installation or factory recovery and erase settings, appearances and components. Match both board model and chip revision. WiFi6 and Pico, and v1 and v3, are not interchangeable. For routine upgrades, use the built-in OTA updater.
 
@@ -32,16 +32,16 @@ Prebuilt installers support Apple silicon Macs, Intel Macs, Windows x64, and Ubu
 
 ### Complete flashing kits
 
-For first installation or factory recovery, download the R349 factory kit that matches your board and chip revision.
+For first installation or factory recovery, download the R354 factory kit that matches your board and chip revision.
 
 **For your first flash, we recommend using an AI tool such as ChatGPT or WorkBuddy to guide you.** Download and unzip the kit for your board, share its `README-FLASHING-CN.md` with the tool, and tell it your operating system and board model. For example, ask “Can you help me check that this kit matches my connected board, walk me through the first flash, and verify the result?”
 
-| Board | Chip revision | R349 factory kit |
+| Board | Chip revision | R354 factory kit |
 | --- | --- | --- |
-| WiFi6 | v1 | [Download WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_wifi6-v1_FULL-FACTORY.zip) |
-| WiFi6 | v3 | [Download WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_wifi6-v3_FULL-FACTORY.zip) |
-| Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_pico-v1_FULL-FACTORY.zip) |
-| Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.305/HachimiDock_0.1.305_pico-v3_FULL-FACTORY.zip) |
+| WiFi6 | v1 | [Download WiFi6 v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_wifi6-v1_FULL-FACTORY.zip) |
+| WiFi6 | v3 | [Download WiFi6 v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_wifi6-v3_FULL-FACTORY.zip) |
+| Pico | v1 | [Download Pico v1](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_pico-v1_FULL-FACTORY.zip) |
+| Pico | v3 | [Download Pico v3](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.308/HachimiDock_0.1.308_pico-v3_FULL-FACTORY.zip) |
 
 ## Creator contributions
 
@@ -157,7 +157,7 @@ The paired hardware uses ESP32-P4, 32 MiB Flash, 32 MiB PSRAM and a 480×640 MIP
 
 ### Source and release provenance
 
-The [public source snapshot](https://github.com/ai-maker-lab/HachimoDock/tree/0837bb4ed796f52ec9ebb1df778f0752509f9505) covers desktop 0.1.305 and firmware R349. The [release metadata](latest-release.json) lists SHA-256 digests for all nine downloads.
+The [public source snapshot](https://github.com/ai-maker-lab/HachimoDock/tree/0837bb4ed796f52ec9ebb1df778f0752509f9505) covers desktop 0.1.305 and firmware R349. Source for 0.1.308 and R354 has not been published. The [release manifest](latest-release.json) lists SHA-256 checksums for all nine current downloads.
 
 Resources are stored in ordinary Git; Git LFS is not required. Preserve dependency locks and choose the correct target configuration. Published binaries retain their original build contents even when `main` changes.
 
