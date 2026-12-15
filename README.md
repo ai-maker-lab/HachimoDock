@@ -238,7 +238,7 @@ macOS 安装受阻时，先检查下载来源和校验值，再按系统“隐�
 
 ### 源码与发布对应关系
 
-当前[公开源码](https://github.com/ai-maker-lab/HachimoDock/tree/0837bb4ed796f52ec9ebb1df778f0752509f9505)对应桌面客户端 0.1.305 和固件 R349。0.1.308 和 R354 的源码尚未公开。最新 9 个下载附件的 SHA-256 见[发布清单](latest-release.json)。
+桌面客户端 0.1.308 和固件 R354 对应这份[公开源码](https://github.com/ai-maker-lab/HachimoDock/tree/742e5408b0a644509c3279d0a171f0e8a0e84f82)。主分支另含发布后的 Wi-Fi 字库同步和语音恢复修复。下载文件的 SHA-256 见[发布清单](latest-release.json)。
 
 资源保存在普通 Git 中，克隆不依赖 Git LFS。构建以锁定依赖和目标平台配置为准；不同发布包的源码对应关系以各 Release 说明为准。自行编译请查阅下列构建文档，并按实际板型选择配置。
 

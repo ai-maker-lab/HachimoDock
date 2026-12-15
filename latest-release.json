@@ -4,8 +4,8 @@
   "desktopVersion": "0.1.308",
   "firmwareVersion": "0.7.148-p4-r354",
   "releaseTag": "v0.1.308",
-  "sourceRef": null,
-  "sourcePublished": false,
+  "sourceRef": "742e5408b0a644509c3279d0a171f0e8a0e84f82",
+  "sourcePublished": true,
   "flashingTools": {
     "python": "3.10+",
     "esptool": "5.4.0"

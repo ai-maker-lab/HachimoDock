@@ -157,7 +157,7 @@ The paired hardware uses ESP32-P4, 32 MiB Flash, 32 MiB PSRAM and a 480×640 MIP
 
 ### Source and release provenance
 
-The [public source snapshot](https://github.com/ai-maker-lab/HachimoDock/tree/0837bb4ed796f52ec9ebb1df778f0752509f9505) covers desktop 0.1.305 and firmware R349. Source for 0.1.308 and R354 has not been published. The [release manifest](latest-release.json) lists SHA-256 checksums for all nine current downloads.
+The [source snapshot for desktop 0.1.308 and firmware R354](https://github.com/ai-maker-lab/HachimoDock/tree/742e5408b0a644509c3279d0a171f0e8a0e84f82) corresponds to the published downloads. The main branch also includes subsequent fixes for Wi-Fi font synchronization and voice recovery. See the [release manifest](latest-release.json) for SHA-256 checksums.
 
 Resources are stored in ordinary Git; Git LFS is not required. Preserve dependency locks and choose the correct target configuration. Published binaries retain their original build contents even when `main` changes.
 
