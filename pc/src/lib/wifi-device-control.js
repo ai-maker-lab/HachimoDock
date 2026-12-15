@@ -1,3 +1,5 @@
+// This is a capability check. Temporary USB ownership must not erase the
+// authenticated Wi-Fi identity or make callers fall back to another device.
 export function wifiDeviceControlReady(wifi) {
   return wifi?.panelControl === true && wifi.controlTrusted === true
     && typeof wifi.boardDeviceId === "string" && wifi.boardDeviceId.length > 0
@@ -5,6 +7,7 @@ export function wifiDeviceControlReady(wifi) {
 }
 
 export function wifiDeviceControl(invoke, wifi, operation, args = {}) {
+  if (wifi?.usbActive === true) return Promise.reject(new Error("设备暂时无法接受 Wi-Fi 操作，请稍后重试。"));
   if (!wifiDeviceControlReady(wifi)) return Promise.reject(new Error("当前设备未开放这项 Wi-Fi 控制。"));
   return invoke("lan_panel_control", { ...args, boardDeviceId: wifi.boardDeviceId, expectedBootId: wifi.bootId, operation });
 }

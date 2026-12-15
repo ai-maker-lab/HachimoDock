@@ -3,6 +3,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {COMPONENT_CONTROL_OPTIONS,componentControlOptionAllowed} from "./component-center/button-config.js";
+import { wifiDeviceControlReady } from "./lib/wifi-device-control.js";
+import { activeComponentTargetKey } from "./lib/active-component-store.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -630,6 +632,41 @@ test("a live USB handshake wins over a remembered SSH target during install", ()
     installBody,
     /const useSsh = !useWifi && !options\.forceUsb && !liveUsbConnected && sshHost\.length > 0/,
   );
+});
+
+test("a paired device under USB control suspends inventory without choosing a remembered SSH target", () => {
+  const source = readSource("ComponentCenter.jsx");
+  const selection = source.slice(source.indexOf("const wifiUsbActive ="), source.indexOf("const deviceConnected ="));
+  const select = new Function("usb", "wifi", "configuredSshHost", "wifiDeviceControlReady", "useMemo",
+    selection + "\nreturn liveInventoryTarget;");
+  const wifi = {wifiConnected: true, componentDelivery: true, boardDeviceId: "p4-0123456789ab",
+    bootId: "0123456789abcdef", controlTrusted: true, panelControl: true, usbActive: true};
+  const choose = (usb, peer) => select(usb, peer, "remembered", wifiDeviceControlReady, fn => fn());
+  assert.equal(choose({}, wifi), null);
+  assert.equal(choose({}, {...wifi, panelControl: false}), null);
+  assert.equal(choose({}, {...wifi, usbActive: false}).transport, "wifi");
+  assert.equal(choose({connected: true, boardDeviceId: "local"}, wifi).transport, "usb");
+  assert.equal(choose({}, null).transport, "ssh");
+});
+
+test("losing the approved SSH target during a USB check never writes to the remembered host", async () => {
+  const source = readSource("ComponentCenter.jsx");
+  const handler = source.slice(source.indexOf("async function performOtaInstall("), source.indexOf("async function installBuiltinToDevice("));
+  const target = {transport:"ssh", sshHost:"remembered"};
+  const targetRef = {current:target};
+  const calls = [], errors = [];
+  const noop = () => {};
+  const ctx = {
+    targetRef, activeComponentTargetKey, inventoryTargetKey:activeComponentTargetKey,
+    readConfiguredComponentSshHost:() => target.sshHost,
+    setOtaError:error => errors.push(error), setOtaProgress:noop, setOtaPhase:noop, push:noop,
+    componentCommitOutcomeUnknown:() => false, componentTransferError:String, transferInFlight:{current:false},
+    invoke:async command => { calls.push(command); targetRef.current = null; return {connected:false}; },
+  };
+  const run = new Function(...Object.keys(ctx), handler + "\nreturn performOtaInstall;")(...Object.values(ctx));
+  assert.equal(await run("component","package",{component:{id:"component"},target}), false);
+  assert.deepEqual(calls, ["usb_get_status"]);
+  assert.match(errors[0], /目标已变化/);
 });
 
 test("component generation uses the current Agent and the shared PetUI tools", () => {

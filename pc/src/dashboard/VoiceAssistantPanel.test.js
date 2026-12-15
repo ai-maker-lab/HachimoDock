@@ -5,12 +5,53 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
+import { runInNewContext } from "node:vm";
+import { buildSync } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { voiceRuntimeTarget } from "./voice-runtime-target.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "VoiceAssistantPanel.jsx"), "utf8");
 
 test("VoiceAssistantPanel exports a default React component", () => {
   assert.match(source, /export default function VoiceAssistantPanel\s*\(/);
+});
+
+test("Wi-Fi with an active USB owner shows a pause instead of stale microphone success or missing support", () => {
+  const require = createRequire(import.meta.url);
+  const bundle = buildSync({ entryPoints: [join(here, "VoiceAssistantPanel.jsx")],
+    bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
+    external: ["../shell/DeviceContext.jsx", "../UsageHelp.jsx"], define: {"import.meta.env.DEV":"false"} });
+  const module = { exports: {} };
+  runInNewContext(bundle.outputFiles[0].text, {
+    module, exports: module.exports, URL, TextEncoder,
+    require(id) {
+      if (id.endsWith("DeviceContext.jsx")) return { useUsageHelp: () => ({}) };
+      if (id.endsWith("UsageHelp.jsx")) return () => null;
+      return require(id);
+    },
+  });
+  function render(usbActive) {
+    const target = voiceRuntimeTarget({}, "codex", { wifiConnected: true, controlTrusted: true, panelControl: true,
+      wirelessVoiceInput: true, boardDeviceId: "p4-0123456789ab", bootId: "0123456789abcdef", usbActive });
+    return renderToStaticMarkup(React.createElement(module.exports.default, {
+      voiceConfig: {enabled: true},
+      state: {
+        wifiConnected: true, voiceOnWifi: target.kind === "wifi", voiceWaitHint: target.waitHint,
+        voiceRuntimeTargetReady: target.kind !== "waiting", voiceRuntimeTargetKey: target.key,
+        voiceRuntime: {targetKey: target.key, running: true}, audioBridgeEnabled: true,
+        audioBridgeMessage: "设备麦克风已自动恢复", mockInjectInput: "", deviceVoiceFlow: {phase:"listening"},
+      },
+    }));
+  }
+  const blocked = render(true);
+  assert.match(blocked, /正在等待设备就绪/);
+  assert.doesNotMatch(blocked, /USB 占用|USB 控制/);
+  assert.match(blocked, /voice-panel__listen-btn"[^>]*disabled/);
+  assert.doesNotMatch(blocked, /设备麦克风监听中|已自动恢复|停止语音监听|当前固件未开放|正在聆听/);
+  assert.match(render(false), /设备麦克风监听中/);
 });
 
 test("Linux composer recovery never renders Mac settings or permission controls", () => {

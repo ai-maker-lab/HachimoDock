@@ -922,8 +922,9 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const buttonConfigQueryTokenRef = useRef(0);
   const buttonPanelCapabilities = usb.connected ? usb.capabilities : wifi;
   const buttonPanelOnWifi = !usb.connected && Boolean(wifi);
+  const wifiUsbActive = buttonPanelOnWifi && wifi.usbActive === true;
   const usbIsBle = usb.connected && usb.transport === "ble";
-  const wifiControlReady = buttonPanelOnWifi && wifiDeviceControlReady(wifi);
+  const wifiControlReady = buttonPanelOnWifi && !wifiUsbActive && wifiDeviceControlReady(wifi);
   // A panel status poll can change clocks or counters without changing the input configuration.
   const wifiInputTarget = useMemo(() => wifiControlReady ? ({
     boardDeviceId: wifi.boardDeviceId, bootId: wifi.bootId, panelControl: true, controlTrusted: true,
@@ -950,7 +951,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   const [chatPanelOpen, setChatPanelOpen] = useState(true);
   const voicePanelVisible = active && voicePanelOpen;
   const monitorVoiceRuntime = voicePanelVisible || voiceTarget.kind === "legacy";
-  const p4VoiceRuntime = isP4Runtime || voiceOnWifi;
+  const p4VoiceRuntime = isP4Runtime || voiceOnWifi || wifiUsbActive;
   const voiceTargetKeyRef = useRef(voiceTarget.key);
   // Update during render: an old Promise may settle before effect cleanup.
   voiceTargetKeyRef.current = voiceTarget.key;
@@ -1157,9 +1158,14 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   // Poll only after reading the connected device's identity and capability.
   useEffect(() => {
     voiceDispatch({type:"set_voice_runtime",value:{mode:"waiting_device",running:false,
-      message:"正在等待设备握手确认",agentId:"",targetKey:voiceTarget.key}});
-    voiceDispatch({type:"set_audio_bridge_pending",value:false});
-  }, [voiceTarget.key]);
+      message:voiceTarget.waitHint || "正在等待设备握手确认",agentId:"",targetKey:voiceTarget.key}});
+    // Retire only the local acknowledgement. Do not send a stop to a USB owner.
+    if (wifiUsbActive) {
+      voiceDispatch({ type: "set_audio_bridge_state", enabled: false, deferred: true });
+    } else {
+      voiceDispatch({type:"set_audio_bridge_pending",value:false});
+    }
+  }, [voiceTarget.key, voiceTarget.waitHint, wifiUsbActive]);
 
   useEffect(() => {
     const poller=createVoiceRuntimePoller({target:voiceTarget,invoke,
@@ -1198,10 +1204,12 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     setVoiceConfigDirty(true);
     setVoiceConfigOtaState({ pending: false, tone: "warning", message: !stored
       ? "按键修改尚未同步到设备。"
+      : wifiUsbActive
+        ? "修改已保存在电脑上，设备就绪后可通过 Wi-Fi 同步。"
       : buttonPanelOnWifi && !wifiControlReady
         ? "修改已保存在电脑上。普通按键配置需要通过 USB 同步。"
         : "修改已保存在电脑上，点击「同步到设备」后生效。" });
-  }, [buttonPanelOnWifi, buttonPanelRuntime, storeButtonDraft, wifiControlReady]);
+  }, [buttonPanelOnWifi, buttonPanelRuntime, storeButtonDraft, wifiControlReady, wifiUsbActive]);
 
   useEffect(() => {
     if (!keyboardActive || !wifiInputScope) return;
@@ -1448,7 +1456,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
 
   useEffect(() => {
     if (
-      !runtimeVoiceEnabled || voicePausedRef.current
+      !runtimeVoiceEnabled || voicePausedRef.current || voiceTarget.kind === "waiting"
       || (voiceOnWifi && !wifiVoiceTarget)
       || (!voiceOnWifi && (usbIsBle || !isP4Runtime || !usb.connected || !p4TargetBoardDeviceId
         || buttonConfigHydratedFor !== p4TargetBoardDeviceId))
@@ -1510,6 +1518,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
     usb.connectionId,
     usbIsBle,
     voiceOnWifi,
+    voiceTarget.kind,
     voiceTarget.key,
     wifiVoiceTarget,
   ]);
@@ -1618,7 +1627,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
 
   const [appearanceObservationBusy, setAppearanceObservationBusy] = useState(false);
   const appearanceObservationOwnerRef = useRef(null);
-  const observationTarget = appearanceTarget(usb, wifi, binding?.boardDeviceId);
+  const observationTarget = wifiUsbActive ? null : appearanceTarget(usb, wifi, binding?.boardDeviceId);
   const observationKey = JSON.stringify(observationTarget);
   const observationScope = useRef(null);
   useLayoutEffect(() => {
@@ -1647,7 +1656,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
   }, [appearanceSync?.pending, push]);
 
   // ---------- Action-menu callbacks ----------
-  const testTarget = testMessageTarget(usb, wifi, binding?.boardDeviceId);
+  const testTarget = wifiUsbActive ? null : testMessageTarget(usb, wifi, binding?.boardDeviceId);
   const testScope = JSON.stringify(testTarget);
   const testOwner = useRef(null);
   useEffect(() => {
@@ -1747,6 +1756,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
           voiceConfigOtaState={voiceConfigOtaState}
           usbConnected={Boolean(usb.connected)}
           wifiConnected={buttonPanelOnWifi}
+          wifiUsbActive={wifiUsbActive}
           wifiSyncAvailable={wifiControlReady}
           doublePressSupported={buttonPanelCapabilities?.inputDoublePress === true}
           systemSettingsSupported={buttonPanelCapabilities?.systemSettings === true}
@@ -1768,14 +1778,14 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
           onCopyDesktopId={binding.desktopDeviceId ? onCopyDesktopId : undefined}
           onUnbind={onUnbind ? onUnbindClick : undefined}
           onDeviceReturnHome={usb.connected || wifiControlReady ? onDeviceReturnHome : undefined}
-          onForceSyncAppearance={canDeliverAppearance && !appearanceSync?.pending ? onForceSyncAppearance : undefined}
+          onForceSyncAppearance={canDeliverAppearance && !appearanceSync?.pending && !wifiUsbActive ? onForceSyncAppearance : undefined}
           onReconcileAppearance={onReconcileAppearance}
           canReconcileAppearance={Boolean(observationTarget) && !appearanceSync?.pending && !appearanceObservationBusy}
           keepAwake={macPlatform ? keepAwake : undefined}
           onToggleKeepAwake={macPlatform ? toggleKeepAwake : undefined}
           onUpdateFirmware={(usb.connected
             ? !usbIsBle && usb.boardDeviceId && usb.connectionId && usb.runtime === P4_RUNTIME_ID
-            : wifi?.controlTrusted && wifi?.wirelessOta && wifi?.boardDeviceId && wifi?.bootId)
+            : !wifiUsbActive && wifi?.controlTrusted && wifi?.wirelessOta && wifi?.boardDeviceId && wifi?.bootId)
             ? () => {
               setFirmwareWifiBootId(usb.connected ? "" : wifi.bootId);
               setFirmwareTargetBoardDeviceId(usb.connected ? usb.boardDeviceId : wifi.boardDeviceId);
@@ -1852,6 +1862,7 @@ export default function DeviceDashboard({ active = true, keyboardActive = false,
             selectedAgentId,
             deviceOnline: Boolean(usb.connected || wifi),
             wifiConnected: Boolean(wifi),
+            voiceWaitHint: voiceTarget.waitHint,
             voiceOnWifi,
             voiceRuntimeTargetKey: voiceTarget.key,
             voiceRuntimeTargetReady: voiceTarget.kind !== "waiting",

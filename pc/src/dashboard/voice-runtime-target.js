@@ -4,6 +4,15 @@ export function voiceRuntimeTarget(usb, agentId = '', wifi = null) {
   if (!usbWired && wifi?.wifiConnected === true && wifi.controlTrusted === true
     && wifi.wirelessVoiceInput === true && wifi.panelControl === true
     && /^p4-[0-9a-f]{12}$/.test(wifi.boardDeviceId || '') && /^[0-9a-f]{16}$/.test(wifi.bootId || '')) {
+    // USB ownership can change on the same boot without dropping Wi-Fi.
+    // The different key retires the old poller and any pending microphone start.
+    if (wifi.usbActive === true) {
+      return {
+        kind: 'waiting',
+        key: JSON.stringify(['wifi-usb-active', wifi.boardDeviceId, wifi.bootId, agentId]),
+        waitHint: '正在等待设备就绪',
+      };
+    }
     return {kind:'wifi',key:JSON.stringify(['wifi',wifi.boardDeviceId,wifi.bootId,agentId])};
   }
   const runtime = String(usb?.runtime || '').trim().toLowerCase();
@@ -26,7 +35,7 @@ export function createVoiceRuntimePoller({target, invoke, publish, isCurrent}) {
     async poll() {
       if (!current() || inFlight) return;
       if (target.kind === 'waiting') {
-        publish({mode:'waiting_device',running:false,message:'正在等待设备握手确认',agentId:'',targetKey:target.key});
+        publish({mode:'waiting_device',running:false,message:target.waitHint || '正在等待设备握手确认',agentId:'',targetKey:target.key});
         return;
       }
       inFlight = true;

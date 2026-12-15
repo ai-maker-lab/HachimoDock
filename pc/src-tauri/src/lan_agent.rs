@@ -30,6 +30,7 @@ pub(crate) mod bubble_pixels;
 #[path = "lan_agent/confirmation_tests.rs"]
 mod confirmation_tests;
 use num_bigint_dig::BigUint;
+use crate::shared_font::FontCheckError;
 use ring::{
     aead, digest, hmac,
     rand::{SecureRandom, SystemRandom},
@@ -329,6 +330,19 @@ pub(crate) struct LanDeviceStatus {
     board_device_id: String,
 }
 
+const USB_CONTROL_BUSY: &str = "设备暂时无法接受 Wi-Fi 操作，请稍后重试。";
+
+impl LanDeviceStatus {
+    // R354 reports bit 1 even when the USB owner is on another computer.
+    // A successful authenticated status read alone doesn't grant control.
+    fn usb_active(&self) -> bool { self.rtc_key & 2 != 0 }
+
+    fn require_wireless_control(&self) -> Result<(), String> {
+        if self.usb_active() { return Err(USB_CONTROL_BUSY.into()); }
+        Ok(())
+    }
+}
+
 // The retry here only applies to a read. A volume request is sent once.
 fn read_with_recovery<T>(read: impl Fn(&Peer) -> io::Result<T>, error: &str) -> Result<(Peer, T), String> {
     let peer = read_peer()?.ok_or("请先配对 Wi-Fi 设备。")?;
@@ -373,7 +387,7 @@ struct ComponentTarget {
 
 fn query_component_status(peer: &Peer) -> io::Result<LanDeviceStatus> {
     let mut status = query_status(peer)?;
-    if status.control_trusted && status.wifi_connected && status.component_bundle && status.rtc_key & 64 != 0 {
+    if !status.usb_active() && status.control_trusted && status.wifi_connected && status.component_bundle && status.rtc_key & 64 != 0 {
         match read_component_target(peer, &status) {
             Ok(target) => status.component_target = Some(target),
             Err(error) => {
@@ -446,7 +460,7 @@ fn current_status(app: &tauri::AppHandle, peer: Peer) -> Result<(Peer, PairedLan
     let (version, blocked) = ota::bundled_wifi6_status(app, &device.board_device_id);
     // The status payload is at its wire budget, so session selection is
     // advertised by answering selector 4 rather than by a rtcKey bit or field.
-    let selection = if device.control_trusted {
+    let selection = if device.control_trusted && !device.usb_active() {
         read_local_selection(&peer, &device.boot_id, 4).ok()
     } else { None };
     let session_selection = selection.is_some();
@@ -603,14 +617,36 @@ pub(crate) struct LanComponentRemoval {
     clear_device_save_confirmed: bool,
 }
 
-pub(crate) fn ensure_bubble_font(usb: &crate::usb_serial::UsbSerialManager, board: &str, boot: &str) -> Result<(), String> {
-    require_no_usb(usb)?;
-    let (peer, status) = read_with_recovery(query_status, "无法读取设备状态。")?;
+fn validate_font_target(status: &LanDeviceStatus, board: &str, boot: &str) -> Result<(), FontCheckError> {
     if !status.control_trusted || !status.panel_control || !status.wifi_connected ||
         status.board_device_id != board || status.boot_id != boot || !crate::usb_serial::bubble_pixels::valid_boot(boot) ||
         !crate::shared_font::supports(&status.firmware) {
-        return Err("无线设备或配对状态已变化。".into());
+        return Err(FontCheckError::manual("无线设备或配对状态已变化。"));
     }
+    status.require_wireless_control().map_err(|message| FontCheckError::UsbBusy { message })
+}
+
+fn font_reply(bytes: &[u8], rid: &str, board: &str, boot: &str, probe: bool) -> Result<Value, String> {
+    if bytes == [0] { return Err("设备暂未接受无线字库请求，请核对控制通道。".into()); }
+    let reply: Value = serde_json::from_slice(bytes).map_err(|_| "设备未返回字库确认")?;
+    if reply["requestId"] != rid || !panel_receipt_matches(&reply, board, boot) {
+        return Err("无线字库确认标识不匹配。".into());
+    }
+    if probe && (reply["ok"] != true || !reply["loaded"].is_boolean()) {
+        return Err("设备未确认字库状态。".into());
+    }
+    Ok(reply)
+}
+
+fn font_failure(write_attempted: bool, message: String) -> FontCheckError {
+    if write_attempted { FontCheckError::manual(message) } else { FontCheckError::probe_unavailable() }
+}
+
+pub(crate) fn ensure_bubble_font(usb: &crate::usb_serial::UsbSerialManager, board: &str, boot: &str) -> Result<(), FontCheckError> {
+    require_no_usb(usb).map_err(|message| FontCheckError::UsbBusy { message })?;
+    let (peer, status) = read_with_recovery(query_status, "无法读取设备状态。")
+        .map_err(|_| FontCheckError::probe_unavailable())?;
+    validate_font_target(&status, board, boot)?;
     let current = || {
         require_no_usb(usb)?;
         if !read_peer()?.is_some_and(|saved| widget_data::same_peer(&saved, &peer)) {
@@ -618,18 +654,22 @@ pub(crate) fn ensure_bubble_font(usb: &crate::usb_serial::UsbSerialManager, boar
         }
         Ok(())
     };
-    crate::shared_font::ensure_with_stream(board, |mut payload| {
+    let mut write_attempted = false;
+    let result = crate::shared_font::ensure_with_stream(board, |mut payload| {
         current()?;
         let rid = uuid::Uuid::new_v4().simple().to_string();
         payload["requestId"] = json!(rid);
         let mut body = boot.as_bytes().to_vec();
         body.push(12); // PET_LAN_PANEL_BUBBLE_FONT
         serde_json::to_writer(&mut body, &payload).map_err(|e| e.to_string())?;
+        let probe = payload["phase"] == "status";
+        // A lost begin ACK, a failed abort or a post-commit status timeout
+        // must never promote the entire transaction to an automatic retry.
+        write_attempted |= !probe;
         let bytes = exchange_response_with_timeout(&peer, PANEL_CONTROL, &body, Some(512), Duration::from_secs(12)).map_err(|e| e.to_string())?;
-        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| "设备未返回字库确认")?;
-        if reply["requestId"] != rid { return Err("无线字库确认标识不匹配。".into()); }
-        Ok(reply)
-    }, Some(&mut |id, bytes| component::send_font(&peer, boot, id, bytes, current, || require_no_usb(usb))), None, current)
+        font_reply(&bytes, &rid, board, boot, probe)
+    }, Some(&mut |id, bytes| component::send_font(&peer, boot, id, bytes, current, || require_no_usb(usb))), None, current);
+    result.map_err(|message| font_failure(write_attempted, message))
 }
 
 fn panel_receipt_matches(response: &Value, board: &str, boot: &str) -> bool {
@@ -692,10 +732,18 @@ pub(crate) async fn lan_panel_control(
         if !status.control_trusted {
             return Err("当前设备尚未授权 Wi-Fi 控制。".into());
         }
+        status.require_wireless_control()?;
         require_no_usb(&usb)?;
         let bytes = exchange_response_with_timeout(&peer, PANEL_CONTROL, &body,
             Some(MAX_BODY - 2), Duration::from_secs(10)).map_err(|_| "设备未返回确认，请重新读取当前状态。")?;
         if bytes == [0] {
+            // USB may have taken over between the query and the command.
+            // Only refresh status. Never replay the original operation.
+            if let Ok(latest) = query_status(&peer) {
+                if latest.board_device_id == board_device_id && latest.boot_id == expected_boot_id {
+                    latest.require_wireless_control()?;
+                }
+            }
             return Err("设备未接受无线请求，请检查连接和设备状态。".into());
         }
         let response: Value = serde_json::from_slice(&bytes).map_err(|_| "设备返回无效数据。")?;
@@ -1389,6 +1437,7 @@ pub(crate) async fn lan_follow_agent(
         {
             return Err("设备或启动状态已变化，本次未切换跟随。".into());
         }
+        status.require_wireless_control()?;
         let _pairing = PAIRING_MUTATION.lock().map_err(|_| "配对记录繁忙")?;
         require_no_usb(&usb)?;
         if !load_peer().is_some_and(|current| current.address == peer.address
@@ -1419,7 +1468,7 @@ pub(super) fn observe_follow(usb: &crate::usb_serial::UsbSerialManager, board: &
     let _pair = PAIRING_MUTATION.lock().map_err(|_| pending)?;
     let peer = read_peer()?.ok_or(pending)?;
     let status = query_status(&peer).map_err(|_| pending)?;
-    if !status.control_trusted || !status.panel_control || !status.wifi_connected
+    if status.usb_active() || !status.control_trusted || !status.panel_control || !status.wifi_connected
         || status.board_device_id != board || status.boot_id != boot || boot.len() != 16 {
         return Err(pending.into());
     }
@@ -1809,6 +1858,55 @@ pub(crate) fn set_wasm_config_slots(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wifi_status_is_readable_during_usb_control_then_allows_the_same_boot_again() {
+        let board = "p4-010203040506";
+        let boot = "0000000000000001";
+        let mut wire = json!({
+            "boardDeviceId":board, "bootId":boot, "firmware":"0.7.148-p4-r354-wifi6",
+            "ops":true, "ptt":true, "wifiConnected":true, "controlTrusted":true,
+            "clockSynchronized":false, "httpsSuccesses":0, "httpsFailures":0,
+        });
+        for flags in [255, 253, 7, 5] {
+            wire["rtcKey"] = json!(flags);
+            let status = decode_status(&serde_json::to_vec(&wire).unwrap()).unwrap();
+            assert!(status.wifi_connected && status.control_trusted && status.wireless_voice_input);
+            assert_eq!(serde_json::to_value(&status).unwrap()["rtcKey"], flags);
+            let result = validate_font_target(&status, board, boot);
+            if flags == 255 || flags == 7 {
+                assert_eq!(status.require_wireless_control().unwrap_err(), USB_CONTROL_BUSY);
+                assert_eq!(serde_json::to_value(result.unwrap_err()).unwrap()["code"], "usb_busy");
+            } else {
+                status.require_wireless_control().unwrap();
+                result.unwrap();
+            }
+            assert!(matches!(validate_font_target(&status, board, "0000000000000002"),
+                Err(FontCheckError::ManualRetry { .. })));
+        }
+    }
+
+    #[test]
+    fn unconfirmed_wifi_font_status_never_counts_as_a_missing_font_or_replays_a_write() {
+        let decode = |bytes: &[u8]| font_reply(bytes, "r", "board", "boot", true);
+        assert!(decode(&[0]).is_err());
+        for bad in [
+            json!({"requestId":"r","boardDeviceId":"board","ok":true}),
+            json!({"requestId":"other","boardDeviceId":"board","ok":true,"loaded":false}),
+            json!({"requestId":"r","boardDeviceId":"other","ok":true,"loaded":false}),
+            json!({"requestId":"r","boardDeviceId":"board","bootId":"old","ok":true,"loaded":false}),
+            json!({"requestId":"r","boardDeviceId":"board","ok":false,"loaded":false}),
+        ] {
+            assert!(decode(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        for loaded in [true, false] {
+            let valid = json!({"requestId":"r","boardDeviceId":"board","ok":true,"loaded":loaded});
+            assert_eq!(decode(&serde_json::to_vec(&valid).unwrap()).unwrap()["loaded"], loaded);
+        }
+        let code = |attempted| serde_json::to_value(font_failure(attempted, "lost ack".into())).unwrap();
+        assert_eq!(code(false)["code"], "font_probe_unavailable");
+        assert_eq!(code(true)["code"], "manual_retry");
+    }
+
     #[test]
     fn follow_switch_uses_only_the_target_session_for_both_transports() {
         let source = json!({"agentId":"workbuddy","sessionId":"auto","displayEnabled":true,

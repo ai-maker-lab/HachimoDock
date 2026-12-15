@@ -59,6 +59,10 @@ impl Route {
     fn retire(&self) {
         self.valid.store(false, Ordering::Release);
     }
+
+    pub(crate) fn retired(&self) -> bool {
+        !self.valid.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -178,9 +182,18 @@ fn capture(
     None
 }
 
-fn probe(peer: &Peer, usb: &UsbSerialManager) -> Option<Route> {
+fn probe(peer: &Peer, usb: &UsbSerialManager, previous: Option<&Route>) -> Option<Route> {
     let pairing_revision = super::component_events::pairing_revision();
     let status = query_status(peer).ok()?;
+    // A verified takeover retires the original route even on the same boot.
+    // A lost poll alone must not invalidate an existing draft.
+    if status.usb_active() {
+        if let Some(route) = previous.filter(|r| r.target.matches_peer(Some(peer))
+            && r.target.board_id() == status.board_device_id && r.target.boot_matches(&status.boot_id)) {
+            route.retire();
+        }
+        return None;
+    }
     if !status.wireless_voice_input
         || super::link_preempts_board(usb, Some(status.board_device_id.as_str()))
         || pairing_revision != super::component_events::pairing_revision() {
@@ -238,7 +251,7 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
             if route.as_ref().is_none_or(|r| r.uncertain.load(Ordering::Acquire)) {
                 if Instant::now() < next_probe { continue; }
                 next_probe = Instant::now() + STATUS_INTERVAL;
-                let Some(new) = probe(&peer, &usb) else { continue };
+                let Some(new) = probe(&peer, &usb, route.as_ref()) else { continue };
                 if let Some(old) = route.as_mut().filter(|old| old.active_link()
                     && old.target.board_id() == new.target.board_id()
                     && old.target.boot_matches(new.target.boot_id())) {

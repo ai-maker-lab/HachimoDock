@@ -79,6 +79,27 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_cannot_claim_an_early_press_or_an_inflight_submit() {
+        let pending = DraftConfirmation::default();
+        assert_eq!(pending.press(true), Press::Consumed);
+        assert!(!pending.claim_for_desktop_task());
+        assert!(pending.publish_ready());
+        assert!(!pending.claim_for_desktop_task());
+
+        for _ in 0..100 {
+            let draft = DraftConfirmation::default();
+            assert!(!draft.publish_ready());
+            std::thread::scope(|scope| {
+                let confirm = scope.spawn(|| draft.press(true) == Press::Submit);
+                let preserve = draft.claim_for_desktop_task();
+                assert_ne!(confirm.join().unwrap(), preserve);
+            });
+            assert!(!draft.claim_for_desktop_task());
+            assert_eq!(draft.press(true), Press::Consumed);
+        }
+    }
+
+    #[test]
     fn racing_confirmation_and_finalization_never_lose_or_repeat_a_submission() {
         for _ in 0..200 {
             let gate = DraftConfirmation::default();

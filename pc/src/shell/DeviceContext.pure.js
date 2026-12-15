@@ -145,6 +145,9 @@ export function pairedWifiTarget(status) {
     bundledFirmwareVersion: status.bundledFirmwareVersion || "",
     bundledFirmwareRollbackBlocked: status.bundledFirmwareRollbackBlocked === true,
     wifiConnected: true,
+    // LAN status is still readable while a desktop holds the board's USB lease.
+    // Keep false explicit so pairedWifiTargetsEqual sees the release as well.
+    usbActive: Boolean(Number(status.rtcKey) & 2),
     sessionSelection: status.sessionSelection === true,
     selectionDirection: status.selection?.direction || 0,
     selectionSequence: status.selection?.sequence || 0,

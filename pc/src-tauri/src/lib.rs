@@ -1537,19 +1537,33 @@ fn clear_active_device_voice_context(context: &Arc<DeviceVoiceContext>) {
     }
 }
 
-fn retire_changed_device_voice_transport(manager: &usb_serial::UsbSerialManager) {
-    let context = active_device_voice_context().try_lock().ok()
-        .and_then(|active| active.clone());
-    let Some(context) = context else { return; };
-    if context.connection_id.is_empty() || context.final_handled.load(Ordering::SeqCst)
-        || context.cancelled.load(Ordering::SeqCst) { return; }
-    // Read after capturing the owner: an old status poll has no authority to
-    // retire a newly connected recording. Failure retirement is UUID-bound.
-    let status = manager.status();
-    if !status.connected || status.board_device_id != context.board_device_id
-        || status.connection_id != context.connection_id || status.boot_id != context.boot_id
-    {
-        fail_device_voice_context(&context,
+fn usb_voice_scope_detached(
+    board: &str, connection: &str, boot: &str, status: &usb_serial::UsbConnectionStatus,
+) -> bool {
+    !connection.is_empty() && (!status.connected || status.board_device_id != board
+        || status.connection_id != connection || status.boot_id != boot)
+}
+
+fn retire_changed_device_voice_transport(
+    context: &Arc<DeviceVoiceContext>, manager: &usb_serial::UsbSerialManager,
+) {
+    if context.cancelled.load(Ordering::SeqCst) { return; }
+    // Read after capturing the owner. A missed Wi-Fi poll cannot retire a route.
+    let detached = match &context.wireless_route {
+        Some(route) => route.retired(),
+        None => usb_voice_scope_detached(&context.board_device_id, &context.connection_id,
+            &context.boot_id, &manager.status()),
+    };
+    if !detached { return; }
+    if context.final_handled.load(Ordering::SeqCst) {
+        // Final can precede the editor write. Only an unconfirmed READY draft
+        // can be preserved here. A racing press or submit keeps ownership.
+        if context.draft_confirmation.claim_for_desktop_task() {
+            record_device_voice_timing(context, "draft_detached", true);
+            complete_device_voice_context(context);
+        }
+    } else if context.wireless_route.is_none() {
+        fail_device_voice_context(context,
             "USB 设备已断开或重新连接，本段录音已停止；连接就绪后请重新按住说话");
     }
 }
@@ -1952,9 +1966,6 @@ fn finalize_device_voice_final(
             &format!("{agent_label} 语音草稿写入失败"),
             "VISIBLE_COMPOSER_DRAFT_FAILED",
         );
-        return;
-    }
-    if !device_voice_target_is_current(&context) {
         return;
     }
     context.feedback_inserted.store(true, Ordering::Release);
@@ -6248,6 +6259,12 @@ fn require_idle_agent_switch(board: Option<&str>) -> Result<(), String> {
     let context = active_device_voice_context().lock()
         .map_err(|_| "无法确认语音状态")?.clone();
     if let Some(context) = context {
+        // A switch may arrive before the next heartbeat sees the disconnect.
+        // Preserve the old draft and still require its writer release below.
+        if context.final_handled.load(Ordering::SeqCst) {
+            let manager = context.emitter.state::<usb_serial::UsbSerialManager>();
+            retire_changed_device_voice_transport(&context, &manager);
+        }
         if !context.cancelled.load(Ordering::SeqCst) && context.lifecycle.admission_open() {
             // A written draft can outlive the device confirmation UI. Retire its
             // writer on navigation and atomically exclude a racing confirm.
@@ -13236,7 +13253,11 @@ fn start_usb_host_heartbeat(usb_manager: usb_serial::UsbSerialManager) {
         let mut generation = String::new();
         loop {
             thread::sleep(Duration::from_secs(2));
-            retire_changed_device_voice_transport(&usb_manager);
+            let voice = active_device_voice_context().try_lock().ok()
+                .and_then(|active| active.clone());
+            if let Some(context) = voice {
+                retire_changed_device_voice_transport(&context, &usb_manager);
+            }
             let status = usb_manager.link_status();
             ble_transport::set_macos_app_nap_suppressed(status.connected || lan_agent::paired());
             let is_usb = status.transport == "usb";
@@ -16233,6 +16254,22 @@ mod tests {
         assert_eq!(lifecycle.release_result().unwrap(), Some(Ok(())));
     }
     use super::*;
+
+    #[test]
+    fn voice_draft_detaches_only_when_its_original_usb_scope_is_gone() {
+        let mut current = usb_serial::UsbSerialManager::new().status();
+        assert!(usb_voice_scope_detached("old", "7", "boot", &current));
+        assert!(!usb_voice_scope_detached("old", "", "boot", &current));
+        current.connected = true;
+        current.board_device_id = "old".into();
+        current.connection_id = "7".into();
+        current.boot_id = "boot".into();
+        assert!(!usb_voice_scope_detached("old", "7", "boot", &current));
+        assert!(usb_voice_scope_detached("old", "6", "boot", &current));
+        assert!(usb_voice_scope_detached("old", "7", "previous", &current));
+        current.board_device_id = "new".into();
+        assert!(usb_voice_scope_detached("old", "7", "boot", &current));
+    }
 
     #[test]
     fn desktop_task_only_releases_completed_same_board_voice_ownership() {

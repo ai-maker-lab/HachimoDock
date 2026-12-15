@@ -119,7 +119,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     [usb, wifi],
   );
   const activeBoardDeviceId = onlineBoardDeviceId || binding?.boardDeviceId || "";
-  const realtimeWifiReady = Boolean(wifi && wifiStatus?.wirelessRealtime && wifiStatus?.controlTrusted);
+  const realtimeWifiReady = Boolean(wifi && !wifi.usbActive && wifiStatus?.wirelessRealtime && wifiStatus?.controlTrusted);
   const [wifiAppearance, setWifiAppearance] = useState(null);
   const [appearances, setAppearances] = useState([]);
   const [appearanceId, setAppearanceId] = useState(readActiveAppearanceId);
@@ -204,7 +204,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const appearanceReconcileTimerRef = useRef(null);
   const route = usb.connected ? usb : wifi;
   const firmwareUpdating = useFirmwareUpdating();
-  const appearanceScope = !firmwareUpdating && route?.boardDeviceId && (usb.connected || wifi?.controlTrusted && wifi?.appearanceCapacity)
+  const appearanceScope = !firmwareUpdating && route?.boardDeviceId && (usb.connected || wifi?.controlTrusted && wifi?.appearanceCapacity && !wifi.usbActive)
     ? JSON.stringify([usb.connected ? "usb" : "wifi", route.boardDeviceId, route.bootId, route.connectionId])
     : "";
   const observationScopeRef = useRef("");
@@ -624,7 +624,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       agentOptions,
       activeAgentId,
     );
-    const verified = wifi && wifiAppearance?.boardDeviceId === wifi.boardDeviceId
+    const verified = wifi && !wifi.usbActive && wifiAppearance?.boardDeviceId === wifi.boardDeviceId
       && wifiAppearance.bootId === wifi.bootId;
     if (verified) {
       const retained = appearances.find(record => record.id === wifiAppearance.appearanceId);
@@ -637,6 +637,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const deviceConnected = usb.connected;
 
   const applyWifiDesktopPet = useCallback(async (appearance, intentOptions = {}) => {
+    if (wifi?.usbActive) throw new Error("设备尚未就绪，请稍后再更换形象。");
     if (!wifi?.appearanceCapacity) throw new Error("请更新设备固件后再通过 Wi-Fi 更换形象。");
     if (!wifi.controlTrusted) throw new Error("请通过 USB 连接同一台设备一次，授权无线控制后即可通过 Wi-Fi 更换形象。");
     if (!appearance?.id) throw new Error("请选择一个形象。");
@@ -934,6 +935,10 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       const { enabledAgents: enabled, activeAgentId: active } = next;
       if (realtimeActive) throw new Error("请先结束实时对话，再调整跟随。");
       if (route && (restore || active !== current.activeAgentId)) {
+        if (!usb.connected && wifi?.usbActive) {
+          if (intent) return;
+          throw new Error("设备尚未就绪，请稍后再切换 Agent。");
+        }
         const dismissScope = JSON.stringify([route?.boardDeviceId, active]);
         const dismissedAt = sourceRoute.current.dismissedBySource[dismissScope];
         let initialSessions = null;

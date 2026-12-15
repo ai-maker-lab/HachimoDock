@@ -253,9 +253,9 @@ export default function VoiceAssistantPanel({
   const listening = runtimeCurrent && state.audioBridgeEnabled;
   const voiceRunning = runtimeCurrent && state.voiceRuntime?.running === true;
   const voiceTransport = state.voiceOnWifi ? "Wi-Fi" : "USB";
-  const runtimeWaitHint = state.wifiConnected && !state.voiceOnWifi
+  const runtimeWaitHint = state.voiceWaitHint || (state.wifiConnected && !state.voiceOnWifi
     ? "当前固件未开放 Wi-Fi 按键语音输入，可通过 USB 使用。"
-    : "正在等待设备握手确认";
+    : "正在等待设备握手确认");
   let audioBlockingReason = null;
   if (!runtimeCurrent || state.voiceRuntime?.mode === "waiting_device") {
     audioBlockingReason = runtimeWaitHint;
@@ -275,7 +275,9 @@ export default function VoiceAssistantPanel({
 
   const boardOffline = state.deviceOnline === false;
   const triggerLabel = friendlyControlLabel(selectedTrigger?.label || "未绑定快捷键");
-  const voicePhase = state.deviceVoiceFlow?.phase || "idle";
+  const reportedPhase = state.deviceVoiceFlow?.phase || "idle";
+  const voicePhase = state.voiceWaitHint && ["listening", "partial"].includes(reportedPhase)
+    ? "idle" : reportedPhase;
   const composerEvidence = voicePhase === "error" ? composerFailureEvidence(
     state.deviceVoiceFlow?.composerError, state.deviceVoiceFlow?.message, state.audioBridgeMessage) : null;
   const showAccessibilityGuidance = needsVisibleComposerGuidance(state);
@@ -431,6 +433,7 @@ export default function VoiceAssistantPanel({
         <Switch
           className="voice-panel__command-switch"
           checked={voiceConfig.enabled}
+          disabled={Boolean(state.voiceWaitHint)}
           onCheckedChange={(enabled) => (
             onVoiceEnabledChange
               ? onVoiceEnabledChange(enabled)
@@ -438,7 +441,7 @@ export default function VoiceAssistantPanel({
           )}
           label="启用"
           ariaLabel="启用按键语音"
-          title="控制设备端按键语音功能是否启用"
+          title={state.voiceWaitHint || "控制设备端按键语音功能是否启用"}
         />
         <button
           type="button"

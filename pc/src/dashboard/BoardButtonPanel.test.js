@@ -57,6 +57,19 @@ test("OTA hint banner renders between sync toolbar and workspace", () => {
   assert.doesNotMatch(source, /message-banner voice-config-message/);
 });
 
+test("an occupied USB owner suspends wireless sync while keeping local keyboard drafts", () => {
+  const sync = source.slice(source.indexOf("const syncAvailable ="), source.indexOf("if (controlRows.length === 0)"));
+  const read = new Function("usbConnected", "wifiConnected", "wifiSyncAvailable", "wifiUsbActive",
+    "voiceConfigDirty", "localButtonsUnsaved", "voiceConfigOtaState", sync + "\nreturn {syncHint,syncAvailable,syncPending};");
+  const waiting = read(false, true, false, true, true, false, { pending: true });
+  assert.equal(waiting.syncAvailable, false);
+  assert.equal(waiting.syncPending, false);
+  assert.match(waiting.syncHint, /修改已保存在电脑上.*设备就绪后.*Wi-Fi 同步/);
+  assert.doesNotMatch(read(false, true, false, true, true, true).syncHint, /已保存/);
+  assert.equal(read(true, false, false, false).syncAvailable, true);
+  assert.equal(read(false, true, true, false).syncAvailable, true);
+});
+
 test("Button configuration header is one compact toolbar instead of a duplicated Card header", () => {
   const css = readFileSync(join(here, "..", "styles.css"), "utf8");
   const dashboard = readFileSync(join(here, "..", "DeviceDashboard.jsx"), "utf8");

@@ -371,6 +371,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
   } = useDeviceContext();
   const capabilityTarget = useMemo(()=>featureTarget(usb,wifi),[usb,wifi]);
   const configuredSshHost = readConfiguredComponentSshHost();
+  const wifiUsbActive = !usb.connected && wifi?.usbActive === true;
   const wirelessInventoryReady = wifiDeviceControlReady(wifi) && wifi?.wifiConnected === true && wifi?.componentDelivery === true;
   const wifiBoardDeviceId = wifi?.boardDeviceId;
   const wifiBootId = wifi?.bootId;
@@ -380,6 +381,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     if (usb.connected && boardDeviceId) {
       return { transport: "usb", boardDeviceId, connectionId: usb.connectionId };
     }
+    if (wifiUsbActive) return null;
     if (!usb.connected && wirelessInventoryReady && wifiBoardDeviceId && wifiBootId) {
       return { transport: "wifi", boardDeviceId: wifiBoardDeviceId, bootId: wifiBootId, association,
         controlTrusted: true, panelControl: true };
@@ -387,7 +389,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
     return configuredSshHost
       ? { transport: "ssh", sshHost: configuredSshHost }
       : null;
-  }, [configuredSshHost, usb.boardDeviceId, usb.connectionId, usb.connected, wirelessInventoryReady, wifiBoardDeviceId, wifiBootId, association]);
+  }, [configuredSshHost, usb.boardDeviceId, usb.connectionId, usb.connected, wifiUsbActive, wirelessInventoryReady, wifiBoardDeviceId, wifiBootId, association]);
   const deviceConnected = Boolean(liveInventoryTarget);
   const readsGlobalButtons = liveInventoryTarget?.transport === "wifi"
     || (liveInventoryTarget?.transport === "usb" && usb.runtime === "esp-p4");
@@ -924,6 +926,10 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
 
   async function syncSelectedComponent(component, approval=null, {freshImport=false}={}) {
     if (!component?.id || component.isDeviceOnly || syncInFlight.current || transferInFlight.current) return;
+    if (!usb.connected && wifi?.usbActive === true) {
+      push({tone:"warning", title:"设备暂未就绪", message:"请稍后再通过 Wi-Fi 同步。"});
+      return;
+    }
     const conflict=bindingConflictForComponent(component);
     if(conflict){push({tone:'warning',title:'请先调整按钮设置',message:conflict});return;}
     const validationError = localInstallBlockedReason(component);
@@ -1476,7 +1482,10 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
         });
       } else if (useSsh) {
         installTarget = { transport: "ssh", sshHost };
-        if(options.target&&activeComponentTargetKey(options.target)!==activeComponentTargetKey(installTarget))throw new Error('连接方式或目标已变化，请重新确认同步目标。');
+        if (options.target?.transport !== "ssh" || inventoryTargetKey(options.target) !== inventoryTargetKey(targetRef.current)
+          || activeComponentTargetKey(options.target) !== activeComponentTargetKey(installTarget)) {
+          throw new Error("连接方式或目标已变化，请重新确认同步目标。");
+        }
         result = await invoke("install_clawpkg_over_ssh", {
           input: {
             clawpkgPath,
@@ -1717,7 +1726,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
           <RefreshCw size={14} />
           {componentLibraryLoading || inventoryLoading ? "刷新中…" : "刷新组件库"}
         </button>,
-        wifi?.componentDelivery && !wirelessInventoryReady && onOpenWirelessMaintenance && <button key="wireless-component-install"
+        !wifiUsbActive && wifi?.componentDelivery && !wirelessInventoryReady && onOpenWirelessMaintenance && <button key="wireless-component-install"
           type="button" className="btn-ghost btn-sm" onClick={onOpenWirelessMaintenance}>
           Wi-Fi 安装组件包
         </button>,
@@ -1812,6 +1821,7 @@ export default function ComponentCenter({ active = true, onOpenWirelessMaintenan
       {componentLibraryError&&<div role="alert" className="community-error">本机组件库暂未刷新。<button onClick={refreshComponentLibrary}>重新读取</button><DisclosurePanel summary="查看详情">{componentLibraryError}</DisclosurePanel></div>}
       {deviceInventory.freshness !== 'live' && <p role="status">{deviceConnected
         ? '设备清单待核对；安装状态暂不确定。'
+        : wifiUsbActive ? '设备清单待核对；安装状态暂不确定。'
         : wifi ? '此固件暂未提供 Wi-Fi 组件清单。'
           : '设备未连接；仍可管理本机组件。'}</p>}
       {deviceInventory.warnings?.map(w=><p role="alert" className="community-error" key={w}>{w}</p>)}

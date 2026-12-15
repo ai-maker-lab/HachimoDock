@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { setImmediate as settle } from "node:timers/promises";
 import { createVoiceSignalQueue, waitForVoiceBridge } from "./voice-restore.js";
+import { voiceRuntimeTarget } from "./voice-runtime-target.js";
 
 // Exercise the actual dashboard callbacks, including their AbortController,
 // USB/Wi-Fi routing, manual override and result publication. Stub IPC only.
@@ -14,10 +15,13 @@ const callbacks =
   source.slice(source.lastIndexOf("  useEffect(() => {",rearm),source.indexOf("// This controller stays mounted",rearm)) +
   "\n({toggleAudioBridge,resumeDeviceVoiceAfterCredentialAccess})";
 
-function fixture({wifi=false,check,asr,send,sleep=async()=>{}}={}) {
+function fixture({wifi=false,usbActive=false,check,asr,send,sleep=async()=>{}}={}) {
   const events=[], commands=[], delays=[];
   let attempts=0, reads=0, cleanup, effect;
-  const voiceTargetKeyRef={ current:"board:boot:agent" };
+  const peer = {boardDeviceId:"p4-0123456789ab", bootId:"0123456789abcdef", wifiConnected:true,
+    controlTrusted:true, wirelessVoiceInput:true, panelControl:true, usbActive};
+  const voiceTarget=wifi?voiceRuntimeTarget({}, "codex", peer):{key:"board:boot:agent", kind:"p4"};
+  const voiceTargetKeyRef={ current:voiceTarget.key };
   const transmit = async action => {
     commands.push(action);
     return send ? send(action) : {ok:true,usbSent:true};
@@ -27,9 +31,9 @@ function fixture({wifi=false,check,asr,send,sleep=async()=>{}}={}) {
     useRef:current=>({current}), useCallback:fn=>fn, useEffect:fn=>{effect=fn;cleanup=fn();},
     runtimeVoiceEnabled:true, activeVoiceTriggerId:"sw1.hold", p4VoiceRuntime:true,
     usb:{connected:!wifi,boardDeviceId:"board",connectionId:"1"}, usbIsBle:false, isP4Runtime:!wifi,
-    voiceOnWifi:wifi, wifiVoiceTarget:wifi?{boardDeviceId:"board"}:null,
+    voiceOnWifi:voiceTarget.kind==="wifi", wifiVoiceTarget:voiceTarget.kind==="wifi"?peer:null,
     p4TargetBoardDeviceId:"board",buttonConfigHydratedFor:"board",
-    voiceTarget:{key:voiceTargetKeyRef.current,kind:wifi?"wifi":"p4"},voiceTargetKeyRef,
+    voiceTarget,voiceTargetKeyRef,
     ensureBridgeRuntime:async options=>{attempts++;return check?check(attempts,options):{running:true};},
     waitForVoiceBridge:(probe,current,signal)=>waitForVoiceBridge(probe,current,signal,async(ms,sig)=>{
       delays.push(ms);await sleep(ms,sig);
@@ -45,6 +49,33 @@ function fixture({wifi=false,check,asr,send,sleep=async()=>{}}={}) {
   return { ...controls,events,commands,delays,voiceTargetKeyRef,cleanup,effect,
     get checks(){return attempts;},get reads(){return reads;} };
 }
+
+test("USB ownership blocks Wi-Fi restore, manual toggles and credential rearming without stopping USB", async()=>{
+  const held=fixture({wifi:true,usbActive:true});
+  await held.toggleAudioBridge("start");
+  await held.toggleAudioBridge("stop");
+  await held.resumeDeviceVoiceAfterCredentialAccess();
+  await settle();
+  assert.equal(held.checks,0);
+  assert.equal(held.reads,0);
+  assert.deepEqual(held.commands,[]);
+  assert.deepEqual(held.events,[]);
+  const released=fixture({wifi:true});
+  await settle();
+  assert.deepEqual(released.commands,["enableMicrophone"]);
+  assert.equal(released.events[0].enabled,true);
+});
+
+test("taking USB ownership while Wi-Fi restore is waiting cancels the unsent command",async()=>{
+  let release;
+  const f=fixture({wifi:true,asr:()=>new Promise(resolve=>{release=resolve;})});
+  await settle();
+  f.cleanup();
+  release({running:true});
+  await settle();
+  assert.deepEqual(f.commands,[]);
+  assert.deepEqual(f.events,[]);
+});
 
 for(const wifi of [false,true]) {
   test((wifi?"Wi-Fi":"USB")+" retries only Bridge readiness then sends one microphone start",async()=>{

@@ -87,3 +87,35 @@ test("Wi-Fi PTT requires trusted firmware capability and yields to USB", async (
   await poller.poll();
   assert.deepEqual(calls, [["ensure_device_voice_runtime", {input:{interactive:false}}]]);
 });
+
+test("device-side USB ownership retires Wi-Fi readiness and releases on the same boot", async () => {
+  const wifi = {wifiConnected: true, controlTrusted: true, panelControl: true,
+    wirelessVoiceInput: true, boardDeviceId: "p4-0123456789ab", bootId: "0123456789abcdef"};
+  const busy = {...wifi, usbActive: true};
+  const before = voiceRuntimeTarget({}, "codex", wifi);
+  const waiting = voiceRuntimeTarget({}, "codex", busy);
+  const after = voiceRuntimeTarget({}, "codex", {...wifi, usbActive: false});
+  assert.equal(waiting.kind, "waiting");
+  assert.notEqual(waiting.key, before.key);
+  assert.deepEqual(after, before);
+  const rows = [];
+  let release;
+  const pending = createVoiceRuntimePoller({target: before, isCurrent: () => true,
+    invoke: () => new Promise(resolve => { release = resolve; }), publish: row => rows.push(row)});
+  const old = pending.poll();
+  pending.cancel();
+  await createVoiceRuntimePoller({target: waiting, isCurrent: () => true,
+    invoke: () => assert.fail("USB owns the board"), publish: row => rows.push(row)}).poll();
+  assert.equal(rows[0].running, false);
+  assert.equal(rows[0].message, "正在等待设备就绪");
+  await createVoiceRuntimePoller({target: after, isCurrent: () => true,
+    invoke: async () => ({running: true}), publish: row => rows.push(row)}).poll();
+  release({running: false});
+  await old;
+  assert.deepEqual(rows.map(row => row.running), [false, true]);
+  for (const boardDeviceId of [wifi.boardDeviceId, "p4-fedcba987654"]) {
+    const usb = {connected: true, runtime: "esp-p4", transport: "usb", connectionId: "101", boardDeviceId};
+    assert.deepEqual(voiceRuntimeTarget(usb, "codex", busy), voiceRuntimeTarget(usb, "codex"));
+    assert.equal(voiceRuntimeTarget({...usb, transport: "ble"}, "codex", busy).kind, "waiting");
+  }
+});

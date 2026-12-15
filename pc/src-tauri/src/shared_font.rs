@@ -122,21 +122,41 @@ pub(super) fn ensure_with_stream(
     current()
 }
 
+// The UI may schedule another probe only if the previous request could
+// not have started a write. Keep this decision independent of translations.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub(crate) enum FontCheckError {
+    UsbBusy { message: String },
+    FontProbeUnavailable { message: String },
+    ManualRetry { message: String },
+}
+
+impl FontCheckError {
+    pub(crate) fn probe_unavailable() -> Self {
+        Self::FontProbeUnavailable { message: "暂时无法核对 Wi-Fi 设备的字库状态，稍后自动重试。".into() }
+    }
+
+    pub(crate) fn manual(message: impl Into<String>) -> Self {
+        Self::ManualRetry { message: message.into() }
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn ensure_device_bubble_font(
     usb_manager: tauri::State<'_, crate::usb_serial::UsbSerialManager>,
     board: String,
     connection: Option<String>,
     boot: Option<String>,
-) -> Result<(), String> {
+) -> Result<(), FontCheckError> {
     let usb = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || match (connection, boot) {
-        (Some(id), None) => usb.ensure_bubble_font(&board, &id),
+        (Some(id), None) => usb.ensure_bubble_font(&board, &id).map_err(FontCheckError::manual),
         (None, Some(id)) => crate::lan_agent::ensure_bubble_font(&usb, &board, &id),
-        _ => Err("无法确认字库同步目标。".into()),
+        _ => Err(FontCheckError::manual("无法确认字库同步目标。")),
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|_| FontCheckError::manual("字库核对任务未完成。"))?
 }
 
 #[cfg(test)]

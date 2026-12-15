@@ -123,39 +123,57 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
     : "unknown";
   const wifiRollback = !usb.connected && wifiDisposition === "update" &&
     (wifi?.bundledFirmwareRollbackBlocked || rollbackBoardId === wifi?.boardDeviceId);
-  const wifiUpdate = !usb.connected && wifi?.wirelessOta && wifiDisposition === "update" && !wifiRollback;
   const showRollback = (usbRollback && disposition !== "latest") || wifiRollback;
 
   // Also reconcile when a client reconnects after an interrupted update.
   const directFontLink = connectedP4 || bleFontReady;
-  const fontBoard = directFontLink ? boardDeviceId : !usb.connected && wifi?.controlTrusted ? wifi.boardDeviceId : "";
+  const wifiFontReady = !usb.connected && wifi?.wifiConnected && wifi.controlTrusted && wifi.panelControl && !wifi.usbActive;
+  const fontBoard = directFontLink ? boardDeviceId : wifiFontReady ? wifi.boardDeviceId : "";
   const fontConnection = directFontLink ? connectionId : null;
   const fontBoot = directFontLink ? null : wifi?.bootId;
   const needsFontCheck = parseFirmwareRevision(directFontLink ? firmware : wifi?.firmware) >= 302;
   const fontKey = JSON.stringify([fontBoard, fontConnection, fontBoot]);
   const [fontCheck, setFontCheck] = useState(null);
   const [fontAttempt, setFontAttempt] = useState(0);
+  const fontState = needsFontCheck && fontBoard && fontCheck?.key === fontKey ? fontCheck.state : null;
+  // A Wi-Fi write may have reached the board even if its receipt was lost.
+  // Do not replay it on a timer or when this same boot regains control.
+  const waitForManualRetry = !directFontLink && fontState === "failed" && fontCheck.attempt === fontAttempt;
   useEffect(() => {
-    if (pending || !needsFontCheck || !fontBoard || !(fontConnection || fontBoot)) return;
+    if (pending || waitForManualRetry || !needsFontCheck || !fontBoard || !(fontConnection || fontBoot)) return;
     let active = true;
     let timer;
-    const check = (retry) => {
-      setFontCheck({ key: fontKey, state: "checking" });
+    const check = (attempt) => {
+      if (!active || isFirmwareUpdating()) return;
+      if (!attempt || fontConnection) setFontCheck({ key: fontKey, state: "checking" });
       invoke("ensure_device_bubble_font", { board: fontBoard, connection: fontConnection, boot: fontBoot })
         .then(() => { if (active) setFontCheck({ key: fontKey, state: "ready" }); })
         .catch(error => {
           if (!active) return;
-          setFontCheck({ key: fontKey, state: "failed", error: String(error) });
-          if (retry) timer = setTimeout(() => check(false), 16000);
+          // Only pre-write failures are safe to retry on Wi-Fi. The USB lease
+          // can also change between a normal status poll and this request.
+          const busy = error?.code === "usb_busy";
+          if (fontBoot && (busy || error?.code === "font_probe_unavailable")) {
+            setFontCheck({ key: fontKey, state: busy ? "usbBusy" : "waiting" });
+            timer = setTimeout(() => check(attempt + 1), Math.min(5000 * 2 ** attempt, 60000));
+            return;
+          }
+          setFontCheck({ key: fontKey, state: "failed", error: String(error?.message || error), attempt: fontAttempt });
+          if (fontConnection && !attempt) timer = setTimeout(() => check(1), 16000);
         });
     };
-    check(true);
+    check(0);
     return () => { active = false; clearTimeout(timer); };
-  }, [pending, needsFontCheck, fontBoard, fontConnection, fontBoot, fontKey, fontAttempt]);
-  const fontState = needsFontCheck && fontBoard && fontCheck?.key === fontKey ? fontCheck.state : null;
+  }, [pending, waitForManualRetry, needsFontCheck, fontBoard, fontConnection, fontBoot, fontKey, fontAttempt]);
+
+  const wifiUsbBusy = !usb.connected && (wifi?.usbActive || fontState === "usbBusy");
+  const wifiUpdate = !usb.connected && wifi?.wirelessOta && wifiDisposition === "update" && !wifiRollback;
+  const wifiFontHint = wifiDisposition === "latest" && needsFontCheck && !wifiUsbBusy && !fontBoard
+    ? (wifi.controlTrusted ? "设备未开放无线字库核对，请连接 USB 核对。" : "授权无线控制后可核对字库。")
+    : undefined;
 
   const startUpdate = async (confirmedBoardModel) => {
-    if (isFirmwareUpdating() || showRollback) return;
+    if (isFirmwareUpdating() || showRollback || wifiUsbBusy) return;
     if (wifiUpdate) {
       if (!wifi.controlTrusted) {
         push({
@@ -244,7 +262,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
       {pending ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}
       <span className="sidebar-nav-label">固件升级</span>
       {!pending && !usb.connected && !wifi && <span className="sidebar-firmware-update__latest">未连接</span>}
-      {!pending && !showRollback && !usb.connected && wifi && !wifiUpdate && wifiDisposition !== "latest" && (
+      {!pending && !showRollback && !usb.connected && wifi && !wifiUpdate && !wifiUsbBusy && wifiDisposition !== "latest" && (
         <span className="sidebar-firmware-update__latest" role="status" title="请连接 USB 核对设备和内置固件版本">
           {wifiDisposition === "unknown" ? "版本待核对" : "需 USB 升级"}
         </span>
@@ -266,7 +284,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
             if (requiresBoardChoice) setChoosingBoard(probeKey);
             else startUpdate();
           }}
-          disabled={pending}
+          disabled={pending || wifiUsbBusy}
           aria-live="polite"
         >
           {pending ? <>{progress.label}<span aria-hidden="true">{progress.elapsed && ` ${progress.elapsed}`}</span></> : "更新"}
@@ -278,18 +296,18 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
       {!pending && showRollback && (
         <span className="sidebar-firmware-update__latest" role="status">已回退</span>
       )}
+      {!pending && (wifiDisposition === "latest" || (disposition === "latest" && (!needsFontCheck || fontState === "ready"))) && (
+        <span className="sidebar-firmware-update__latest" title={wifiFontHint}>{wifiFontHint ? "固件已最新" : "已最新"}</span>
+      )}
+      {!pending && fontState === "waiting" && (
+        <span className="sidebar-firmware-update__latest" role="status" title="暂未收到设备的字库状态，将自动重新核对。">字库待核对</span>
+      )}
       {!pending && fontState === "failed" && (
         <button type="button" className="sidebar-firmware-update__action" title={fontCheck.error}
           onClick={() => setFontAttempt(n => n + 1)}>重试字库</button>
       )}
       {!pending && fontState === "checking" && (
         <span className="sidebar-firmware-update__latest" role="status">核对字库中</span>
-      )}
-      {!pending && needsFontCheck && !usb.connected && wifiDisposition === "latest" && !fontBoard && (
-        <span className="sidebar-firmware-update__latest" title="固件版本已核对，授权无线控制后可核对字库。">固件已最新</span>
-      )}
-      {!pending && (!needsFontCheck || fontState === "ready") && (disposition === "latest" || wifiDisposition === "latest") && (
-        <span className="sidebar-firmware-update__latest">已最新</span>
       )}
     </div>
   );

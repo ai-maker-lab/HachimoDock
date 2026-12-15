@@ -341,6 +341,7 @@ fn install_firmware(
     if !status.wireless_ota || !status.control_trusted {
         return Err("当前设备未开放无线升级，或尚未授权无线控制。".into());
     }
+    status.require_wireless_control()?;
     // Resolve and inspect the bundled image outside of the transfer session.
     let mut link = Link::open(&peer).map_err(error_text)?;
     let revision = link.revision;

@@ -20,7 +20,8 @@ impl AudioTarget {
     }
 
     pub(super) fn from_status(peer: Peer, status: super::LanDeviceStatus, expected_board_id: &str) -> Result<Self, String> {
-        if status.rtc_key & 2 != 0 || !status.wifi_connected
+        status.require_wireless_control()?;
+        if !status.wifi_connected
             || !status.wireless_realtime
             || !status.control_trusted
             || status.boot_id.len() != 16
@@ -57,7 +58,7 @@ impl AudioTarget {
     }
 
     pub(super) fn verify_voice_boot(&self) -> bool {
-        query_status(&self.peer).is_ok_and(|status| status.control_trusted && status.wifi_connected
+        query_status(&self.peer).is_ok_and(|status| !status.usb_active() && status.control_trusted && status.wifi_connected
             && status.wireless_voice_input && status.board_device_id == self.board_id && status.boot_id == self.boot)
     }
 

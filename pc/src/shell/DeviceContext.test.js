@@ -233,7 +233,7 @@ test("P4 reachability prefers USB and uses authenticated Wi-Fi when USB disconne
   assert.equal(pairedWifiTarget({ ...status, centerThumb: 1, componentBundle: true }).centerThumb, false);
   const wifiCapabilities = { globalAudioCues: true, trustedVolume: true, controlTrusted: true, wirelessOta: true, componentDelivery: true, appearanceCapacity: 8388608, panelControl: true };
   assert.deepEqual(wifi, { boardDeviceId: status.boardDeviceId, bootId: status.bootId,
-    address: "", firmware: "", bundledFirmwareVersion: "", bundledFirmwareRollbackBlocked: false, wifiConnected: true,
+    address: "", firmware: "", bundledFirmwareVersion: "", bundledFirmwareRollbackBlocked: false, wifiConnected: true, usbActive: false,
     sessionSelection: false, selectionDirection: 0, selectionSequence: 0, selectionAgent: "", selectionSession: "",
     clockSynchronized: false, widgetCredentialStorageReady: false, rebootSupported: false, wirelessRealtime: false, wirelessVoiceInput: false,
     globalAudioCues: false, trustedVolume: false, controlTrusted: false, wirelessOta: false, componentDelivery: false, componentBundle: false, componentTarget: null, componentTargetError: null, centerThumb: false,
@@ -257,6 +257,20 @@ test("Wi-Fi status reconciliation preserves version and recovery information", (
   assert.equal(pairedWifiTargetsEqual(old, pairedWifiTarget({ ...status, firmware: status.bundledFirmwareVersion })), false);
   assert.equal(pairedWifiTargetsEqual(old, pairedWifiTarget({ ...status, address: "192.168.1.13" })), false);
   assert.equal(pairedWifiTargetsEqual(old, null), false);
+});
+
+test("Wi-Fi stays online and publishes both edges of a device-side USB lease", () => {
+  const status = { boardDeviceId: "p4-123456789abc", bootId: "0123456789abcdef", wifiConnected: true };
+  const online = pairedWifiTarget(status);
+  for (const rtcKey of [5, 253]) {
+    const free = pairedWifiTarget({ ...status, rtcKey });
+    const busy = pairedWifiTarget({ ...status, rtcKey: rtcKey | 2 });
+    assert.equal(pairedWifiTargetsEqual(online, free), true);
+    assert.equal(busy.usbActive, true);
+    assert.equal(busy.wifiConnected, true);
+    assert.equal(pairedWifiTargetsEqual(free, busy), false);
+    assert.equal(pairedWifiTargetsEqual(busy, free), false);
+  }
 });
 
 test("authenticated Wi-Fi keeps double-press capability and recognizes released WiFi6 system settings", () => {
