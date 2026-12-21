@@ -731,6 +731,11 @@ static void wifi_task(void *arg) {
         retry = xTaskGetTickCount() + pdMS_TO_TICKS(retry_delay_ms);
       } else if (request.operation == PET_WIFI_SCAN) {
         scan();
+        /* A manual scan can be the first successful radio start of this boot.
+         * Re-arm the saved-network retry so it does not wait out the backoff. */
+        retry_index = 0;
+        retry_delay_ms = WIFI_RETRY_FIRST_MS;
+        retry = xTaskGetTickCount();
       } else if (request.operation == PET_WIFI_START) {
         /* A completed scan also proves a working C6 if version RPC is unavailable. */
         if (!pet_p4_is_wifi6_hardware()) scan();
@@ -753,8 +758,12 @@ static void wifi_task(void *arg) {
       attempted_ble_restore = true;
       (void)start_radio();
     }
-    const bool init_retry = view.status == PET_WIFI_INIT_RETRY;
-    if ((init_retry || next_auto < saved.count) && !view.connected[0] && view.status != PET_WIFI_UNAVAILABLE &&
+    /* An early radio failure is transient: the hosted C6 needs time after a cold
+     * boot. Manual requests already retry start_radio(), so the automatic path
+     * must not stay blocked by PET_WIFI_UNAVAILABLE, or a wireless boot only
+     * joins Wi-Fi after the user opens the Wi-Fi settings page. */
+    const bool init_retry = view.status == PET_WIFI_INIT_RETRY || view.status == PET_WIFI_UNAVAILABLE;
+    if ((init_retry || next_auto < saved.count) && !view.connected[0] &&
         view.status != PET_WIFI_REBOOT_REQUIRED &&
         (int32_t)(xTaskGetTickCount() - retry) >= 0) {
       const bool ready = start_radio();
