@@ -50,6 +50,12 @@
   ],
   "artifacts": [
     {
+      "file": "HachimiDock_0.1.354_linux-amd64.deb",
+      "role": "linux",
+      "bytes": 183799210,
+      "sha256": "72ae95c92aa3782c4a80c77401e76b979a9a9d7afb8d6340aa003875e26f5bcb"
+    },
+    {
       "file": "HachimiDock_0.1.354_macOS-arm64.dmg",
       "role": "macos",
       "bytes": 207028898,
@@ -93,13 +99,5 @@
     }
   ],
   "releaseUrl": "https://github.com/ai-maker-lab/HachimoDock/releases/tag/v0.1.354",
-  "retainedArtifacts": [
-    {
-      "file": "HachimiDock_0.1.328_linux-amd64.deb",
-      "role": "linux",
-      "bytes": 182570562,
-      "sha256": "f906b38f2e90d607eaeb42069a9daff4948a72b844c2533f775fa0b0f7a496d5",
-      "releaseTag": "v0.1.328"
-    }
-  ]
+  "retainedArtifacts": []
 }

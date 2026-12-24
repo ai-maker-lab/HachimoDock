@@ -46,7 +46,7 @@ HachimoDock（哈基米机）是一台与电脑协作的桌面小伙伴：让 AI
 | Windows x64 | **0.1.354** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.354/HachimiDock_0.1.354_Windows-x64-setup.exe) |
 | macOS Apple silicon | **0.1.354** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.354/HachimiDock_0.1.354_macOS-arm64.dmg) |
 | macOS Intel | **0.1.354** | [下载安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.354/HachimiDock_0.1.354_macOS-x64.dmg) |
-| Ubuntu 24.04 x86_64 | **0.1.328** （上一版） | [下载 DEB 安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.328/HachimiDock_0.1.328_linux-amd64.deb) |
+| Ubuntu 24.04 x86_64 | **0.1.354** | [下载 DEB 安装包](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.354/HachimiDock_0.1.354_linux-amd64.deb) |
 | 配套设备固件 | **0.7.165-p4-r375 / R375** | 日常升级请使用客户端内的「固件升级」 |
 
 最多可跟随三个 Agent。宠物主屏上左右拨动摇杆可切换当前 Agent，上下拨动可查看会话气泡。各 Agent 共用当前桌宠形象。

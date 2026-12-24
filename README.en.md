@@ -17,7 +17,7 @@ The installed app is named **HachimiDock**. Developer documentation may also cal
 | Windows x64 | **0.1.354** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.354/HachimiDock_0.1.354_Windows-x64-setup.exe) |
 | macOS (Apple silicon) | **0.1.354** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.354/HachimiDock_0.1.354_macOS-arm64.dmg) |
 | macOS (Intel) | **0.1.354** | [Download installer](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.354/HachimiDock_0.1.354_macOS-x64.dmg) |
-| Ubuntu 24.04 x86_64 | **0.1.328** (previous release) | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.328/HachimiDock_0.1.328_linux-amd64.deb) |
+| Ubuntu 24.04 x86_64 | **0.1.354** | [Download Debian package](https://github.com/ai-maker-lab/HachimoDock/releases/download/v0.1.354/HachimiDock_0.1.354_linux-amd64.deb) |
 | Device firmware | **0.7.165-p4-r375 / R375** | For routine updates, use Firmware Upgrade in the desktop client. |
 
 Follow up to three Agents with one pet. On the pet screen, move the joystick left or right to switch Agents and up or down to browse session bubbles.
