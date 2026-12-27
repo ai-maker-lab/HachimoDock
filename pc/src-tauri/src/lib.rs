@@ -709,6 +709,9 @@ fn device_voice_platform_block_reason(agent_id: &str, platform: &str) -> Option<
     if agent_id == "mico" {
         return Some("MiCO 支持任务状态跟随，暂不支持按键语音输入。");
     }
+    if agent_id == "pi" {
+        return Some("Pi 目前只支持状态跟随，暂不支持按键语音输入。");
+    }
     if agent_id == "opencode" {
         return Some("OpenCode 目前只支持状态跟随，暂不支持按键语音输入。");
     }
@@ -4037,7 +4040,7 @@ const BRIDGE_WINDOWS_LAUNCH_SCRIPT_FILE_NAME: &str = "run-status-bridge.ps1";
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
-const KNOWN_USB_STATE_SOURCES: [&str; 16] = [
+const KNOWN_USB_STATE_SOURCES: [&str; 17] = [
     "claude-code",
     "codex",
     "openclaw",
@@ -4054,6 +4057,7 @@ const KNOWN_USB_STATE_SOURCES: [&str; 16] = [
     "kiro",
     "opencode",
     "mico",
+    "pi",
 ];
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
@@ -8388,6 +8392,33 @@ fn detect_hermes() -> DetectedAgent {
     }
 }
 
+fn detect_pi() -> DetectedAgent {
+    let root = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| get_home_dir().ok().map(|home| home.join(".pi").join("agent")));
+    let path = root.as_deref().and_then(pi_sessions_dir);
+    let detected = path.is_some();
+    DetectedAgent {
+        id: "pi".into(),
+        label: "Pi".into(),
+        detected,
+        ready: detected,
+        status: if detected { "ready" } else { "not_found" }.into(),
+        detail: if detected { "跟随 Pi 编码会话状态" } else { "尚未找到 Pi 会话目录" }.into(),
+        command_path: String::new(),
+        config_path: String::new(),
+        activity_path: path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+        can_sync_hook: false,
+    }
+}
+
+// Inspect metadata only. A directory, device or symlink is not a session store.
+fn pi_sessions_dir(root: &Path) -> Option<PathBuf> {
+    let sessions = root.join("sessions");
+    fs::symlink_metadata(&sessions).ok()?.is_dir().then_some(sessions)
+}
+
 fn detect_antigravity() -> DetectedAgent {
     let home = get_home_dir().ok();
     let brain = home.as_ref().map(|home| home.join(".gemini/antigravity/brain"));
@@ -8489,6 +8520,7 @@ fn detect_local_agents_inner(devin_cloud_enabled: bool) -> Result<AgentDiscovery
         detect_kiro(),
         detect_opencode(),
         detect_mico(),
+        detect_pi(),
         #[cfg(not(target_os = "linux"))]
         detect_desktop_work_agent("doubao-work", "豆包工作", &["DoubaoWork"]),
         #[cfg(not(target_os = "linux"))]
@@ -12334,6 +12366,7 @@ fn normalize_agent_id(value: &str) -> Option<String> {
         "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => Some("qoder".to_string()),
         "kiro" | "kiro-ide" | "kiro-cli" => Some("kiro".to_string()),
         "mico" => Some("mico".to_string()),
+        "pi" => Some("pi".to_string()),
         "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
             Some("opencode".to_string())
         }
@@ -12887,6 +12920,7 @@ fn usb_source_display_name(source: &str) -> String {
         "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "Qoder".into(),
         "kiro" | "kiro-ide" | "kiro-cli" => "Kiro".to_string(),
         "mico" => "MiCO".to_string(),
+        "pi" => "Pi".to_string(),
         "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
             "OpenCode".to_string()
         }
@@ -14551,6 +14585,7 @@ fn selected_agent_to_channel_id(value: &str) -> String {
         "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "qoder".to_string(),
         "kiro" | "kiro-ide" | "kiro-cli" => "kiro".to_string(),
         "mico" => "mico".to_string(),
+        "pi" => "pi".to_string(),
         "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
             "opencode".to_string()
         }
@@ -14577,6 +14612,7 @@ fn normalize_pet_channel_id(value: String) -> String {
         "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "qoder".to_string(),
         "kiro" | "kiro-ide" | "kiro-cli" => "kiro".to_string(),
         "mico" => "mico".to_string(),
+        "pi" => "pi".to_string(),
         "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
             "opencode".to_string()
         }
@@ -16411,6 +16447,28 @@ mod tests {
     }
 
     #[test]
+    fn pi_channel_follows_session_logs_and_stays_state_only() {
+        assert_eq!(normalize_agent_id("Pi").as_deref(), Some("pi"));
+        assert_eq!(selected_agent_to_channel_id("pi"), "pi");
+        assert_eq!(normalize_pet_channel_id("PI".into()), "pi");
+        assert_eq!(usb_source_display_name("pi"), "Pi");
+        assert_eq!(usb_state_source_from_file_stem("pi--session-abc"), "pi");
+        assert!(KNOWN_USB_STATE_SOURCES.contains(&"pi"));
+        assert!(!agent_uses_visible_composer("pi"));
+        for platform in ["macos", "windows", "linux"] {
+            assert!(device_voice_platform_block_reason("pi", platform).is_some());
+        }
+        let home = tempfile::tempdir().unwrap();
+        assert!(pi_sessions_dir(home.path()).is_none());
+        let sessions = home.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        assert_eq!(pi_sessions_dir(home.path()), Some(sessions));
+        let detected = detect_pi();
+        assert_eq!(detected.id, "pi");
+        assert_eq!(detected.label, "Pi");
+    }
+
+    #[test]
     fn opencode_channel_stays_state_only_and_is_registered() {
         assert_eq!(normalize_agent_id("OpenCode").as_deref(), Some("opencode"));
         assert_eq!(normalize_agent_id("open-code").as_deref(), Some("opencode"));
@@ -18006,6 +18064,7 @@ mod tests {
                 "mimocode".to_string(),
                 "openclaw".to_string(),
                 "opencode".to_string(),
+                "pi".to_string(),
                 "qianwen-work".to_string(),
                 "qoder".to_string(),
                 "trae".to_string(),

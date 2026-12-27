@@ -8,6 +8,7 @@ export function voiceAgentLabel(agentId) {
 export function deviceVoicePlatformWarning(agentId, platform) {
   if (agentId === "hermes") return "Hermes 目前只支持状态与气泡跟随，暂不支持按键语音输入。";
   if (agentId === "mico") return "MiCO 目前只支持任务状态跟随，暂不支持按键语音输入。";
+  if (agentId === "pi") return "Pi 目前只支持状态跟随，暂不支持按键语音输入。";
   if (agentId === "kiro") return "Kiro 目前只支持状态与气泡跟随，暂不支持按键语音输入。";
   if (agentId === "opencode") return "OpenCode 目前只支持状态与气泡跟随，暂不支持按键语音输入。";
   if (agentId === "antigravity" && platform !== "macos") return "Antigravity 按键语音输入目前支持 macOS 桌面版。";

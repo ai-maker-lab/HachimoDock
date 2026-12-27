@@ -69,3 +69,11 @@ test("MiCO never offers input even when another CLI is ready", () => {
     assert.equal(deviceVoiceTransportReady("mico", host, true), false);
   }
 });
+
+test("Pi stays state-only until a dictation route exists", () => {
+  assert.equal(voiceAgentLabel("pi"), "Pi");
+  for (const host of ["windows", "macos", "linux"]) {
+    assert.match(deviceVoicePlatformWarning("pi", host), /Pi.*状态.*暂不支持按键语音/);
+    assert.equal(deviceVoiceTransportReady("pi", host, true), false);
+  }
+});
