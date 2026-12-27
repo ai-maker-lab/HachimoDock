@@ -17,6 +17,7 @@ const { KiroAdapter } = require("./adapters/kiro");
 const { MicoAdapter } = require("./adapters/mico");
 const { OpenCodeAdapter } = require("./adapters/opencode");
 const { HermesAdapter } = require("./adapters/hermes");
+const { PiAdapter } = require("./adapters/pi");
 const { defaultLog } = require("./log");
 const { readPort } = require("./env");
 
@@ -35,6 +36,7 @@ function createDefaultAdapters({ log, scopeLog } = {}) {
     new MicoAdapter({ log: loggerFor("mico") }),
     new OpenCodeAdapter({ log: loggerFor("opencode") }),
     new HermesAdapter({ log: loggerFor("hermes") }),
+    new PiAdapter({ log: loggerFor("pi") }),
     ...["trae", "qoder", "doubao-work", "qianwen-work", "antigravity"].map(
       (agentId) => new DesktopComposerAdapter({ agentId, log: loggerFor(agentId) }),
     ),
@@ -95,5 +97,6 @@ module.exports = {
   MicoAdapter,
   OpenCodeAdapter,
   HermesAdapter,
+  PiAdapter,
   createDefaultAdapters,
 };

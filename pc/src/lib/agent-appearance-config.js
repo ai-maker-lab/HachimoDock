@@ -78,6 +78,11 @@ const AGENT_OPTIONS = [
     label: "MiCO",
     detail: "跟随 MiCO Desktop 任务状态及可用的标题，暂不支持语音输入",
   },
+  {
+    id: "pi",
+    label: "Pi",
+    detail: "跟随 Pi 编码会话的状态与今日用量，暂不支持语音输入",
+  },
 ];
 
 export function agentAvailableOnPlatform(id, host = platform) {

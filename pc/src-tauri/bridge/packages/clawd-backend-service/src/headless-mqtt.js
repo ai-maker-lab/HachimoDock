@@ -1723,6 +1723,8 @@ function publishClawdState(config, payload) {
           updatedAtMs: Date.now() }
     : source === "mico"
       ? micoDisplay(payload, status, event)
+    : source === "pi"
+      ? piDisplay(status, event)
     : source === "kiro"
       ? buildKiroHookDisplay(payload, status, event)
     : source === "opencode"
@@ -1906,6 +1908,16 @@ function micoDisplay(payload, status, event) {
     : event === "mico_done" && round ? "本次已完成" : MICO_CAPTIONS[event] || "正在处理任务";
   return {title: compactHookText(payload?.session_title, 120) || "MiCO",
     content, status, event, updatedAtMs: Date.now()};
+}
+const PI_CAPTIONS = Object.freeze({
+  pi_user: "正在处理任务", pi_tool_call: "正在调用工具", pi_tool_result: "工具执行完成",
+  pi_tool_failed: "工具执行失败", pi_reply: "正在回复", pi_done: "回复已完成",
+  pi_aborted: "已停止执行", pi_compaction: "正在整理上下文", pi_error: "执行出错",
+  pi_idle: "等待任务",
+});
+function piDisplay(status, event) {
+  return {title: "Pi", content: PI_CAPTIONS[event] || "正在处理任务",
+    status, event, updatedAtMs: Date.now()};
 }
 function buildKiroHookDisplay(payload, status, event) {
   const cwd = typeof payload?.cwd === "string" ? payload.cwd : "";
@@ -2444,6 +2456,10 @@ function resolveConfig() {
       enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("mico")
         || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "mico",
     },
+    pi: {
+      enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("pi")
+        || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "pi",
+    },
     dsh: {
       enabled: require("../../../agents/dsh-status-monitor").isDshFollowEnabled(),
     },
@@ -2771,6 +2787,18 @@ async function main() {
   }
 
 
+  let piMonitor = { stop() {} };
+  if (config.pi.enabled) {
+    try {
+      piMonitor = require("../../../agents/pi-monitor").startPiMonitor({
+        onState: (payload) => publishClawdState({ publisher, metricsTracker, includeRaw: false }, payload),
+        onUnavailable: () => log("warn", "Pi session logs unavailable"),
+      });
+    } catch {
+      log("warn", "Pi monitor not started");
+    }
+  }
+
   const dshMonitor = require("../../../agents/dsh-status-monitor").startDshMonitor({
     enabled: config.dsh.enabled,
     onState: (payload, options) => publisher.publishSource(enrichPayloadMetrics(metricsTracker, payload), options),
@@ -2825,6 +2853,7 @@ async function main() {
       MicoAdapter,
       OpenCodeAdapter,
       HermesAdapter,
+      PiAdapter,
     } = busModule;
     const busLog = (level, message, details) => log(level, `bus :: ${message}`, details);
     const adapters = typeof createDefaultAdapters === "function"
@@ -2842,6 +2871,7 @@ async function main() {
           new MicoAdapter({ log: busLog }),
           new OpenCodeAdapter({ log: busLog }),
           new HermesAdapter({ log: busLog }),
+          new PiAdapter({ log: busLog }),
           ...["trae", "qoder", "doubao-work", "qianwen-work", "antigravity"].map(
             (agentId) => new DesktopComposerAdapter({ agentId, log: busLog }),
           ),
@@ -2908,6 +2938,7 @@ async function main() {
     antigravityMonitor.stop();
     hermesMonitor.stop();
     micoMonitor.stop();
+    piMonitor.stop();
     dshMonitor.stop();
     server.stop();
     publisher.stop();
