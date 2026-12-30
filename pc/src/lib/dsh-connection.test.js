@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createDshConnectionController } from './dsh-connection.js';
+import { createDshConnectionController, dshFollowTarget } from './dsh-connection.js';
 
 test('only selecting DeepSeek installs; reselecting after switching agents retries setup', async () => {
   const calls = [];
@@ -89,7 +89,7 @@ test('diagnostic retry is explicit, follows only the selected DSH agent and shar
 test('App is the single persistent follow-install owner, including without a dashboard', () => {
   const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
   const app = read('../App.jsx');
-  assert.match(app, /useDshFollowConnection\(hasTauriRuntime\(\) \? selectedAgentId : ""\)/);
+  assert.match(app, /useDshFollowConnection\(hasTauriRuntime\(\) && !pendingFollow\s+\? dshFollowTarget\(selectedAgentId, enabledAgents, agentOptions\) : ""\)/);
   assert.doesNotMatch(app, /LanAgentSessionFeed/);
   assert.match(app, /dashboardBinding && \(\s*<DeviceDashboard/);
   assert.doesNotMatch(app, /DshConnectionPanel|dshFollowConnection\.message/);
@@ -99,4 +99,18 @@ test('App is the single persistent follow-install owner, including without a das
   const hook = read('../dashboard/useDshFollowConnection.js');
   assert.match(hook, /return \(\) => owner\.retire\(\)/);
   assert.doesNotMatch(hook, /setInterval|fetchAgentBusStatus|role=|重试连接/);
+});
+
+test('detected Harness stays connected across target changes only in the followed three', async () => {
+  const id = 'deepseek-harness';
+  const found = [{ id, detected: true }];
+  const queue = new Set(['codex', id, 'workbuddy']);
+  assert.equal(dshFollowTarget(id), id);
+  assert.equal(dshFollowTarget('codex', queue, []), '');
+  assert.equal(dshFollowTarget('codex', ['a','b','c',id], found), '');
+  assert.equal(dshFollowTarget('codex', [], found), '');
+  const calls = [];
+  const c = createDshConnectionController(async command => { calls.push(command); return { ok: true }; });
+  for (const selected of queue) await c.select(dshFollowTarget(selected, queue, found));
+  assert.deepEqual(calls, ['connect_dsh_desktop']);
 });

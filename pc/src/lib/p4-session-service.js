@@ -1,9 +1,16 @@
-
+/**
+ * [Input] Ordered Agent session snapshots/events and the previous device-visible queue.
+ * [Output] Agent-isolated P4 routing sessions, stable 60-second terminal cards, and bounded transport payloads.
+ * [Pos] Pure P4 Session service shared by the persistent dashboard orchestrator.
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import { isInternalCodexSession } from "../../src-tauri/bridge/packages/agent-session-bus/src/util/codex-session-filter.mjs";
 import {
   DEVICE_SESSION_TERMINAL_HOLD_MS,
   isActiveDeviceSession,
+  isImplicitTerminalDeviceSession,
+  isTerminalDeviceSession,
   reconcileDeviceSessionQueue,
 } from "./session-display.js";
 
@@ -25,7 +32,17 @@ function retainNewerLifecycle(previous, incoming, merged, concurrentEvent = fals
   const older = (before > 0 && after > 0 && after < before) || (versionedTie && seqBefore > seqAfter);
   const ambiguous = !incoming?.state || !after || (after === before && !(versionedTie && seqAfter > seqBefore));
   const closeTransition = previous?.sessionClosed !== incoming?.sessionClosed && incoming?.sessionClosed === true;
-  if (!previous || !(older || (concurrentEvent && ambiguous && !closeTransition))) return;
+  if (!previous) return;
+  if (!(older || (concurrentEvent && ambiguous && !closeTransition))) {
+    // A sparse transition must not inherit the start time of the prior
+    // lifecycle as its end time. Preserve the legacy stop-only timestamp.
+    if (!after && isActiveDeviceSession(previous)
+      && (isTerminalDeviceSession(incoming) || isImplicitTerminalDeviceSession(incoming))) {
+      merged.statusUpdatedAt = incoming.state === "stopped"
+        ? Number(incoming.lastModified || 0) : 0;
+    }
+    return;
+  }
   for (const key of ["state", "statusUpdatedAt", "displayTitle", "displayContent", "status", "active", "activitySource", "stateDetailUnknown", "epoch", "sourceSeq", "transitionRevision", "sessionClosed"]) {
     if (Object.hasOwn(previous, key)) merged[key] = previous[key];
     else delete merged[key];
@@ -157,7 +174,7 @@ export function buildP4ConversationQueue(
   sessions,
   previousQueue = [],
   nowMs = Date.now(),
-  { authoritativeSnapshot = false, restoreRecentTerminal = false } = {},
+  { authoritativeSnapshot = false, restoreRecentTerminal = false, pinnedId, onOverflow } = {},
 ) {
   const eligibleSessions = buildP4RoutingSessions(sessions).filter((session) => (
     session.sessionClosed || !isActiveDeviceSession(session) || p4SessionHasMeaningfulTitle(session)
@@ -167,7 +184,7 @@ export function buildP4ConversationQueue(
     eligibleSessions,
     nowMs,
     P4_DEVICE_SESSION_LIMIT,
-    { authoritativeSnapshot, restoreRecentTerminal },
+    { authoritativeSnapshot, restoreRecentTerminal, pinnedId, onOverflow },
   );
 }
 

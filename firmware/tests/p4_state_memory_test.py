@@ -10,6 +10,85 @@ from p4_render_trace_test import function
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize('wifi', [0, 1])
+def test_conversation_snapshot_reuses_only_published_appearance(tmp_path, wifi):
+    main = (ROOT / 'main/pet_p4_main.c').read_text()
+    handoff = main.index('snapshot_render_state_locked(rtc_ready);')
+    lock = main.rindex('xSemaphoreTake(g_state_mutex, portMAX_DELAY)', 0, handoff)
+    unlock = main.index('xSemaphoreGive(g_state_mutex)', handoff)
+    assert lock < handoff < main.index('pet_p4_build_view_model(g_render_state,') < unlock
+    assert unlock < main.index('pet_p4_renderer_render(g_render_state,')
+    code = r'''
+#include "pet_p4_protocol.h"
+#include <assert.h>
+#include <string.h>
+static pet_p4_runtime_state_t g_state, copy, *g_render_state = &copy;
+static size_t copied;
+static void *counted_copy(void *out, const void *in, size_t size) {
+  copied += size;
+  return memcpy(out, in, size);
+}
+#define memcpy counted_copy
+''' + function(main, 'snapshot_render_state_locked') + r'''
+#undef memcpy
+static void check(bool ready, bool reuse) {
+  copied = 0;
+  snapshot_render_state_locked(ready);
+  size_t assets = sizeof(g_state.asset_manifest_json) + sizeof(g_state.asset_catalog);
+  assert(copied == sizeof(g_state) - (reuse ? assets : 0));
+  assert(!memcmp(&g_state, &copy, sizeof(copy)));
+}
+int main(void) {
+  g_state.asset_revision = 19;
+  g_state.asset_family_count = g_state.asset_catalog.count = 1;
+  g_state.asset_catalog.codec = PET_P4_ASSET_CODEC_H264;
+  strcpy(g_state.asset_manifest_json, "first");
+  strcpy(g_state.asset_catalog.entries[0].path, "1.h264");
+  g_state.session_queue_count = 1;
+  check(true, false);
+  /* The previous rendered frame hid the queue. Update fields on both sides
+   * of the retained region, including a caption and the connection state. */
+  copy.session_queue_count = 0;
+  strcpy(g_state.conversation_text, "caption");
+  g_state.last_update_ms++;
+  g_state.lan_client_connected = true;
+  check(true, true);
+  assert(copy.session_queue_count == 1);
+  ++g_state.asset_revision;
+  strcpy(g_state.asset_manifest_json, "second");
+  strcpy(g_state.asset_catalog.entries[0].path, "2.h264");
+  assert(!strcmp(copy.asset_catalog.entries[0].path, "1.h264"));
+  check(true, false);
+  check(true, true);
+  check(false, false);
+  g_state.asset_slot_read_only = true;
+  check(true, false);
+  g_state.asset_slot_read_only = false;
+  g_state.asset_transfer_active = true;
+  check(true, false);
+  g_state.asset_transfer_active = false;
+  g_state.asset_family_count = g_state.asset_catalog.count = 2;
+  check(true, false);
+  g_state.asset_catalog.codec = PET_P4_ASSET_CODEC_MJPEG;
+  check(true, false);
+  g_state.asset_catalog.codec = PET_P4_ASSET_CODEC_H264;
+  g_state.asset_family_count = g_state.asset_catalog.count = 0;
+  check(true, false);
+  check(true, false);
+  g_state.asset_family_count = g_state.asset_catalog.count = 1;
+  g_state.asset_revision = 0;
+  check(true, false);
+  check(true, false);
+}
+'''
+    src = tmp_path / 'snapshot.c'
+    src.write_text(code)
+    exe = tmp_path / 'snapshot'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    f'-DPET_P4_SYSTEM_WIFI={wifi}', '-I', str(ROOT / 'main'), str(src), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
 @pytest.mark.parametrize('external', [0, 1])
 def test_state_model_keeps_layout_address_and_snapshot_semantics(tmp_path, external):
     main = (ROOT/'main/pet_p4_main.c').read_text()

@@ -235,7 +235,7 @@ static bool miniapp_ext_abort(pet_cext_publish_ticket_t*t){assert((boot||!held)&
     cold.test_cold_activation_queue_prepare_publish_cancel_and_faults(tmp_path)
 
 
-def test_actual_render_entry_keeps_polling_and_blocks_main_decoder_on_errors(tmp_path):
+def render_entry_fixture():
     text=(ROOT/'main/pet_p4_renderer.c').read_text()
     code=r'''
 #include <assert.h>
@@ -259,7 +259,21 @@ typedef int esp_err_t;
 static bool g_last_component_card_visible;
 #define pet_p4_envelope_allowed(...) true
 #define draw_component_card(...) ((void)0)
-typedef struct{pet_component_card_t component_card;unsigned session_queue_count;bool lan_client_connected;}pet_p4_runtime_state_t;
+typedef struct{pet_component_card_t component_card;unsigned session_queue_count,asset_revision;bool lan_client_connected,approval_active,asset_transfer_active;}pet_p4_runtime_state_t;
+#if __has_include("pet_p4_display_effect.h")
+#include "pet_p4_display_effect.h"
+// The main and components pages in this 1x1 fixture never own a keyboard.
+static unsigned g_wasm_keyboard_view_revision;
+static bool g_wasm_keyboard_view_tracks, g_last_keyboard_view;
+static const uint8_t *font5x7(char ch){return NULL;}
+static bool pet_p4_wasm_keyboard_view_active(unsigned revision, bool frame_tracks){
+  assert(0 && "unexpected keyboard query");return false;
+}
+static void pet_p4_wasm_keyboard_view_draw(unsigned revision, bool frame_tracks, uint16_t *panel,
+                                           const uint8_t *(*glyph)(char)){
+  assert(0 && "unexpected keyboard drawing");
+}
+#endif
 #include "pet_p4_logical_retention.h"
 #define pet_p4_state_usb_client_connected(...) false
 typedef struct{const char *page;bool realtime_conversation,component_loading,show_voice_overlay,show_bubble,compact_bubble;}pet_p4_view_model_t;
@@ -268,6 +282,9 @@ static struct{uint64_t start_us,previous_end_us,gap_us,content_us,common_overlay
 static uint16_t outputs[2][1],*g_native_framebuffers[2]={outputs[0],outputs[1]},*g_native_framebuffer=outputs[0];
 static unsigned g_native_framebuffer_index,g_render_trace_frame,g_lcd_skipped,g_lcd_submitted;
 static int64_t g_previous_render_ended_us;
+static bool g_rendering_boot;
+static unsigned loading_frames;
+static void render_component_loading(void){ ++loading_frames; }
 static bool g_main_appearance_ready,g_last_native_valid,g_app_logical_same,g_asset_cache_pending,g_framebuffer_initialized,g_last_realtime_conversation,g_last_approval_visible,g_session_overlay_cache_valid,g_logged_missing_asset;
 static unsigned g_last_decode_us,g_last_h264_pack_us,g_last_h264_convert_us;
 static char g_last_render_page[32];static bool worker_idle,init_fail,rotate_fail,lcd_fail;
@@ -288,10 +305,25 @@ static unsigned elapsed_us_clamped(int64_t a,int64_t b){return b-a;}
 #define instrument_release(...) ((void)0)
 #define render_component_center_page(...) ((void)0)
 #define render_touch_test_page(...) ((void)0)
-#define component_font_begin() ((void)0)
 static bool g_component_font_active;
-#define render_miniapp_page(...) ((void)0)
-static bool render_asset_pet_frame(const pet_p4_runtime_state_t*s,const pet_p4_view_model_t*v,uint64_t n,int*frame,bool*tail){(void)s;(void)v;(void)n;(void)tail;assert(worker_idle);*frame=decoder_starts++;return true;}
+#define component_font_begin() (g_component_font_active=true)
+static uint32_t hid_ticket_pending;
+static unsigned hid_draws,hid_presentations,hid_cancels,app_draws;
+static uint32_t pet_p4_miniapp_hid_modal(char prompt[121],uint64_t now){
+  if(hid_ticket_pending)strcpy(prompt,"Allow navigation?");
+  return hid_ticket_pending;
+}
+static void render_confirmation_panel(const char *prompt){
+  assert(!g_component_font_active && !strcmp(prompt,"Allow navigation?"));
+  ++hid_draws;
+}
+static void pet_p4_miniapp_hid_presented(uint32_t ticket,uint64_t now){
+  assert(ticket && ticket==hid_ticket_pending && !lcd_fail);
+  ++hid_presentations;
+}
+static void pet_p4_miniapp_hid_cancel(void){hid_ticket_pending=0;++hid_cancels;}
+#define render_miniapp_page(...) (++app_draws)
+static bool render_asset_pet_frame(const pet_p4_runtime_state_t*s,const pet_p4_view_model_t*v,uint64_t n,int*frame,int*lcd_frame){(void)s;(void)v;(void)n;assert(worker_idle);*lcd_frame=*frame=decoder_starts++;return true;}
 static void pet_p4_behavior_presented_video_frame(int*behavior,int frame,uint64_t ms){(void)ms;assert(behavior==&g_behavior&&frame>=0&&!lcd_fail);frames_presented++;}
 static bool g_voice_bar_drawn, g_voice_draft_drawn;
 static unsigned voice_draws, voice_clears;
@@ -327,7 +359,13 @@ static int rotate_landscape_to_panel(void){return rotate_fail?8:0;}
 #define pet_p4_lcd_draw_rgb565(...) (lcd_fail?9:0)
 #define ppa_trace_frame_snapshot(...) ((void)0)
 #define record_render_performance(a,b,c,d,e,f) ((void)(a),(void)(b),(void)(c),(void)(d),(void)(e),(void)(f))
-'''+function(text,'pet_p4_renderer_render')+r'''
+'''
+    return code, function(text,'pet_p4_renderer_render')
+
+
+def test_actual_render_entry_keeps_polling_and_blocks_main_decoder_on_errors(tmp_path):
+    prelude, entry = render_entry_fixture()
+    code = prelude + entry + r'''
 int main(void){pet_p4_runtime_state_t s={0};pet_p4_view_model_t v={.page="main"};
  for(unsigned frame=0;frame<4;frame++){assert(pet_p4_renderer_render(&s,&v,frame)==0);assert(retire_polls==frame+1&&!decoder_starts&&g_asset_cache_pending);}
  rotate_fail=true;assert(pet_p4_renderer_render(&s,&v,10)==8&&retire_polls==5&&!decoder_starts);
@@ -344,6 +382,101 @@ int main(void){pet_p4_runtime_state_t s={0};pet_p4_view_model_t v={.page="main"}
  return 0;}
 '''
     run(tmp_path,code,'render-entry')
+
+
+def test_component_hid_requires_visible_successful_display_submission(tmp_path):
+    prelude, entry = render_entry_fixture()
+    code = prelude + r'''
+#undef pet_p4_frame_unchanged
+static bool skip_lcd;
+#define pet_p4_frame_unchanged(...) skip_lcd
+#undef pet_p4_state_approval_pending
+#define pet_p4_state_approval_pending(s,n) ((s)->approval_active)
+''' + entry + r'''
+int main(void){
+  pet_p4_runtime_state_t s={0};
+  pet_p4_view_model_t v={.page="app"};
+  hid_ticket_pending=47;
+  lcd_fail=true;
+  assert(pet_p4_renderer_render(&s,&v,1)==9 && hid_draws==1 && !hid_presentations);
+  lcd_fail=false;
+  assert(!pet_p4_renderer_render(&s,&v,2) && hid_draws==2 && hid_presentations==1);
+  skip_lcd=true;
+  assert(!pet_p4_renderer_render(&s,&v,3) && g_lcd_skipped==1 && hid_presentations==1);
+  assert(hid_draws==3 && !app_draws && !hid_cancels);
+  skip_lcd=false;
+  s.component_card.until_ms=5;
+  assert(!pet_p4_renderer_render(&s,&v,4) && !hid_ticket_pending && hid_cancels==1);
+  s.approval_active=true;
+  hid_ticket_pending=48;
+  assert(!pet_p4_renderer_render(&s,&v,5) && !hid_ticket_pending && hid_cancels==2);
+  s.approval_active=false;
+  v.component_loading=true;
+  hid_ticket_pending=49;
+  assert(!pet_p4_renderer_render(&s,&v,6) && !hid_ticket_pending && hid_cancels==3);
+  assert(hid_draws==3 && hid_presentations==1 && app_draws==3);
+  return 0;
+}
+'''
+    run(tmp_path,code,'hid-presentation')
+
+
+def test_cached_appearance_counts_only_lcd_success_without_completing_selected_action(tmp_path):
+    prelude, entry = render_entry_fixture()
+    source = (ROOT/'main/pet_p4_renderer.c').read_text()
+    # Use the production outputs after decode, with the decoder itself stubbed.
+    start = source.index('if (track_selected_asset) *presented_frame = frame;')
+    result = source[start:source.index('#if PET_P4_CONVERSATION_VIDEO', start)]
+    code = prelude + r'''
+#define PET_P4_H264_PREFETCH 1
+#define PET_H264_OVERLAP_APPEARANCE 1
+#define portENTER_CRITICAL(m) ((void)0)
+#define portEXIT_CRITICAL(m) ((void)0)
+#define pet_render_counter_increment(p) (++*(p))
+static struct { struct {
+  unsigned last_loop_gap_ms,completed_clips,last_clip_duration_ms,last_clip_expected_ms;
+  unsigned last_clip_source_frames,last_clip_presented_frames;
+} prefetch; } g_metrics;
+static int g_h264_presented_frame,g_h264_playback_last_frame=-1;
+static unsigned g_h264_playback_presented,g_h264_playback_frames=2,g_h264_playback_duration_ms=84;
+static uint64_t g_h264_first_presented_ms=1,g_h264_tail_lcd_ms;
+static bool g_h264_tail_confirmed,track_selected_asset;
+static uint8_t g_h264_worker_packed[2][1];
+static struct { uint8_t *data; } g_h264_packed_current={g_h264_worker_packed[0]};
+static bool decode_h264(int *presented_frame,int *lcd_h264_frame) {
+  int frame=g_h264_presented_frame;
+''' + result + r'''
+  return true;
+}
+#define render_asset_pet_frame(s,v,n,f,l) decode_h264(f,l)
+#undef pet_p4_frame_unchanged
+static unsigned comparisons;
+#define pet_p4_frame_unchanged(...) (++comparisons,true)
+#define esp_timer_get_time() 100000
+''' + entry + r'''
+int main(void){
+  pet_p4_runtime_state_t s={0}; pet_p4_view_model_t v={.page="main",.realtime_conversation=true};
+  worker_idle=true;
+  rotate_fail=true;
+  assert(pet_p4_renderer_render(&s,&v,1)==8 && g_h264_playback_last_frame==-1);
+  rotate_fail=false;
+  assert(!pet_p4_renderer_render(&s,&v,2) && g_h264_playback_last_frame==0);
+  assert(g_h264_playback_presented==1 && !frames_presented && !comparisons);
+  assert(!pet_p4_renderer_render(&s,&v,3) && g_h264_playback_presented==1 && comparisons==1);
+  g_h264_presented_frame=1; lcd_fail=true;
+  assert(pet_p4_renderer_render(&s,&v,4)==9 && g_h264_playback_last_frame==0);
+  assert(!g_h264_tail_confirmed && !frames_presented && g_h264_playback_presented==1);
+  lcd_fail=false;
+  assert(!pet_p4_renderer_render(&s,&v,5) && g_h264_playback_last_frame==1);
+  assert(g_h264_tail_confirmed && g_metrics.prefetch.completed_clips==1);
+  assert(g_metrics.prefetch.last_clip_presented_frames==2 && comparisons==1 && !frames_presented);
+  track_selected_asset=true;
+  assert(!pet_p4_renderer_render(&s,&v,6) && frames_presented==1);
+  assert(g_h264_playback_presented==2 && g_metrics.prefetch.completed_clips==1);
+  return 0;
+}
+'''
+    run(tmp_path,code,'cached-appearance-lcd')
 
 
 def test_frame_and_periodic_media_calls_do_not_use_blocking_store_entries():
@@ -372,3 +505,141 @@ def test_publication_never_waits_for_media_or_model_under_ext():
             assert before.rfind('ext_unlock()') > before.rfind('ext_lock()'), (name, call[0])
     prepare = function(source, 'miniapp_ext_prepare')
     assert 'g_ext_pending_publish == ticket && g_ext_publish_phase == EXT_PUBLISH_PREPARING' in prepare
+
+
+def test_realtime_transition_keeps_clean_pet_and_captions_without_frames(tmp_path):
+    """Exercise the production transition, underlay and repaint gate with marked pixels."""
+    text = (ROOT/'main/pet_p4_renderer.c').read_text()
+    prelude, entry = render_entry_fixture()
+    # Stub only hardware and painted shapes. Track pet, old queue, modal, text and USB separately.
+    code = prelude + r'''
+#define PET_P4_CONVERSATION_VIDEO 1
+#include "pet_p4_h264_packed.h"
+#undef PET_P4_UI_HEIGHT
+#define PET_P4_UI_HEIGHT 480
+static uint16_t g_framebuffer[480], clean[480], saved[480], *g_jpeg_output=clean;
+static uint16_t *g_main_bubble_underlay=saved;
+static size_t g_jpeg_output_capacity=sizeof(clean);
+static bool g_h264_rgb_cached=true,g_main_bubble_underlay_alloc_failed,dark;
+static unsigned rgb_copies,conversions,captions;
+static int g_h264_presented_frame=0,slot=1;
+static const char *g_h264_presented_path="pet";
+static pet_h264_packed_view_t g_h264_packed_current;
+static struct {bool valid;unsigned revision;int source_slot;uint64_t storage_epoch,cancel_epoch;const char *fs_path;}
+  g_conversation_animation;
+static bool g_asset_prepare_suspended,ready;
+static uint64_t g_asset_prepare_storage_epoch=1,g_asset_prepare_cancel_epoch=1;
+#define portENTER_CRITICAL(m) ((void)0)
+#define portEXIT_CRITICAL(m) ((void)0)
+#define pet_p4_asset_active_slot() slot
+#define h264_frame_supports_ppa_yuv420(...) false
+#define scale_h264_frame_ppa(...) false
+#define scale_h264_packed_cpu(front) (conversions++,memcpy(g_framebuffer,clean,sizeof(clean)))
+#define copy_appearance_rgb565(to,from,size) (rgb_copies++,memcpy(to,from,size))
+#define heap_caps_malloc(...) (assert(0),NULL)
+#define ESP_LOGW(...) ((void)0)
+#undef main_bubble_underlay_forget
+#undef main_bubble_underlay_restore
+#undef main_bubble_underlay_capture_band
+#undef bubble_dark_glass_style
+#define bubble_dark_glass_style() dark
+#undef fill_rect
+#define fill_rect(...) memset(g_framebuffer,0,sizeof(g_framebuffer))
+#undef draw_common_connection
+#define draw_common_connection(...) (g_framebuffer[0]=42)
+#undef draw_session_queue
+#define draw_session_queue(s,n) do {if ((s)->session_queue_count) g_framebuffer[150]=77;} while(0)
+#undef draw_bubble
+#define draw_bubble(s,v,n) do {if ((v)->realtime_conversation && (v)->show_bubble) { \
+  assert(g_framebuffer[150]!=77 && g_framebuffer[100]!=99); \
+  assert(g_main_appearance_ready || !g_bubble_opacity_allow_blend); \
+  g_framebuffer[400]=++captions+100;}} while(0)
+#undef pet_p4_state_approval_pending
+#define pet_p4_state_approval_pending(s,n) ((s)->approval_active)
+#undef draw_approval_overlay
+#define draw_approval_overlay(s,n) do {if ((s)->approval_active) g_framebuffer[100]=99;} while(0)
+static bool decode(const pet_p4_runtime_state_t *s,int *frame) {
+  if (!ready) {g_asset_cache_pending=true;return false;}
+  *frame=decoder_starts++;
+  g_conversation_animation.valid=true;
+  g_conversation_animation.revision=s->asset_revision;
+  g_conversation_animation.source_slot=slot;
+  g_conversation_animation.storage_epoch=g_asset_prepare_storage_epoch;
+  g_conversation_animation.cancel_epoch=g_asset_prepare_cancel_epoch;
+  g_conversation_animation.fs_path="pet";
+  g_h264_packed_current.data=(const uint8_t*)clean;
+  memcpy(g_framebuffer,clean,sizeof(clean));
+  return true;
+}
+#define render_asset_pet_frame(s,v,n,f,t) decode(s,f)
+'''
+    code += '\n'.join(function(text,n) for n in (
+        'main_bubble_underlay_forget', 'main_bubble_underlay_restore',
+        'main_bubble_underlay_capture_band', 'conversation_pet_current', 'restore_conversation_pet'))
+    code += '\n' + entry + r'''
+static unsigned tick;
+static pet_p4_runtime_state_t s={.asset_revision=3};
+static pet_p4_view_model_t v={.page="main"};
+static void frame(void){
+  unsigned old=captions;
+  assert(pet_p4_renderer_render(&s,&v,++tick*66)==0);
+  assert(g_framebuffer[0]==42);
+  if(v.realtime_conversation)assert(captions==old+1 && g_framebuffer[400]==captions+100);
+}
+int main(void){
+  worker_idle=true;
+  for(unsigned i=0;i<480;i++)clean[i]=11;
+  for(unsigned pass=0;pass<2;pass++){
+    dark=pass;ready=true;g_h264_rgb_cached=!pass;
+    v.realtime_conversation=false;v.show_bubble=false;
+    s.session_queue_count=3;s.approval_active=!pass;
+    frame();assert(g_framebuffer[150]==77 && (pass || g_framebuffer[100]==99));
+    s.approval_active=false;ready=false;v.realtime_conversation=v.show_bubble=true;
+    unsigned submitted=frames_presented;
+    frame();
+    assert(g_framebuffer[150]==11 && g_framebuffer[100]==11 && g_framebuffer[200]==11);
+    g_h264_packed_current.data=NULL; /* decoder retires the old stream */
+    for(unsigned n=0;n<150;n++){
+      frame();
+      assert(g_main_appearance_ready && g_framebuffer[200]==11 && g_framebuffer[150]==11);
+    }
+    assert(rgb_copies==1 && conversions==pass && frames_presented==submitted);
+    v.realtime_conversation=v.show_bubble=false;s.session_queue_count=0;
+    frame();assert(g_framebuffer[400]==11 && g_framebuffer[150]==11);
+    ready=true;frame();assert(frames_presented==submitted+1);
+  }
+  dark=false;
+  for(unsigned change=0;change<7;change++){
+    ready=true;v.realtime_conversation=v.show_bubble=false;frame();
+    if(change==0)s.asset_revision++;
+    if(change==1)slot++;
+    if(change==2)g_asset_prepare_storage_epoch++;
+    if(change==3)g_asset_prepare_cancel_epoch++;
+    if(change==4)g_asset_prepare_suspended=true;
+    if(change==5)s.asset_transfer_active=true;
+    if(change==6)g_conversation_animation.valid=false;
+    ready=false;v.realtime_conversation=v.show_bubble=true;
+    frame();frame();
+    assert(!g_main_appearance_ready && g_framebuffer[200]==0);
+    g_asset_prepare_suspended=false;s.asset_transfer_active=false;
+  }
+  ready=true;frame();assert(g_main_appearance_ready && g_framebuffer[200]==11);
+  return 0;
+}
+'''
+    run(tmp_path,code,'conversation-handoff')
+
+
+def test_component_startup_shows_loading_before_catalog_is_readable(tmp_path):
+    prelude, entry = render_entry_fixture()
+    code = prelude + entry + r'''
+int main(void){
+  pet_p4_runtime_state_t s={0};
+  pet_p4_view_model_t v={.page="main",.component_loading=true};
+  g_rendering_boot=true;
+  assert(!pet_p4_renderer_render(&s,&v,1));
+  assert(loading_frames==1 && !decoder_starts);
+  return 0;
+}
+'''
+    run(tmp_path, code)

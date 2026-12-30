@@ -414,10 +414,12 @@ def test_hello_hooks_and_audio_exclusivity_wiring():
     assert 'cext_mix_step((int16_t*)pcm,true)' in drain and 'cext_mix_step((int16_t*)pcm,false)' in drain, 'blocked drains reset the sequencer/sampler, never queue'
     assert 'CEXT_ENABLED() || atomic_load(&g_instrument_enabled)' in audio, 'file cues yield to component audio like sfx'
     runtime = (FW / 'main/pet_p4_miniapp.c').read_text()
+    # Verify the generation and failure guard, independent of cast spacing.
+    assert re.search(r'if\s*\(\s*!pet_cmedia_persist\(\(size_t\)\s*slot,\s*package_generation,\s*&next->cext\)\s*\)\s*break;', runtime)
     for hook in ('miniapp_ext_parse(parsed, root, runtime_v4, error, error_size)', 'miniapp_ext_fire(&g_runtime, &transition->cext)', 'miniapp_ext_fire(&g_runtime, &tick->completion_cext)',
                  'miniapp_ext_process(now_ms, visible)', 'miniapp_ext_prepare(next,g_catalog[index].slot', 'miniapp_ext_removed(widget_id, removed_slot)',
                  'miniapp_ext_install_chunk(payload, path, data, index, error, error_size)', 'pet_cmedia_stage_matches(&next->cext,error,error_size)',
-                 'pet_cmedia_persist((size_t) slot, package_generation, &next->cext)', 'miniapp_ext_installed(next)', 'miniapp_ext_save_text(alarms_text,sizeof(',
+                 'miniapp_ext_installed(next)', 'miniapp_ext_save_text(alarms_text,sizeof(',
                  'miniapp_ext_restore_text(r,saved_alarms)', '#include "pet_p4_miniapp_ext.inc"', 'MINIAPP_EXT_OR_EVENT_ACTION(action)'):
         assert hook in runtime, hook
     for hook in ('miniapp_ext_prepare(', 'miniapp_ext_commit(', 'miniapp_ext_abort('):

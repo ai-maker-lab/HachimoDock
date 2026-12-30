@@ -1,4 +1,11 @@
-
+/**
+ * [Input] Resolve DeepSeek setup for followed agents. Consume DeviceSetup.jsx and DeviceDashboard.jsx.
+ * [Output] Persistent desktop icon rail and responsive navigation for keyboard configuration, USB setup, authenticated Wi-Fi maintenance, Agent sessions and scoped foreground component input. Accessibility consent is requested by native Agent operations.
+ *          Desktop startup restores pending avatar receipts after configuration is loaded. Only visible page enums enter navigation diagnostics.
+ * [Pos] component node in pc/src
+ * Confirmed USB unbinds recheck the connection before removal. OTA owners and home drafts survive temporary view changes.
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -11,13 +18,19 @@ import {
   Blocks,
   KeyRound,
   Keyboard,
+  PanelLeftClose,
+  PanelLeftOpen,
   Settings,
   Home,
 } from "lucide-react";
 import DeviceSetup from "./DeviceSetup";
 import DeviceDashboard from "./DeviceDashboard";
+import { SidebarThemePicker } from "./DesktopThemePicker.jsx";
+import { sidebarCollapsed, saveSidebarCollapsed, sidebarShortcut, WIDE_SIDEBAR } from "./lib/sidebar-collapse.js";
+import "./sidebar-rail.css";
 import KeyboardConfiguration from "./dashboard/KeyboardConfiguration.jsx";
 import { bindingRemovalScope } from "./shell/DeviceContext.pure.js";
+import { dshFollowTarget } from "./lib/dsh-connection.js";
 import { useDshFollowConnection } from "./dashboard/useDshFollowConnection.js";
 const AppearanceGallery = lazy(() => import("./AppearanceGallery"));
 const CustomAvatarWizard = lazy(() => import("./CustomAvatarWizard"));
@@ -32,14 +45,21 @@ import ToastStack, { ToastProvider, useToast } from "./shell/ToastStack.jsx";
 import FirmwareUpdateNavItem from "./shell/FirmwareUpdateNavItem.jsx";
 import {
   acknowledgeGenerationTask,
+  initializeGenerationRecovery,
   subscribeGenerationTask,
 } from "./lib/generation-task.js";
+import { recordActivity } from "./lib/client-activity.js";
+import { scheduleDesktopCheck } from "./lib/desktop-update.js";
+import { UpdateHint } from "./DesktopUpdate.jsx";
 import { version as clientVersion } from "../package.json";
 import { initializeProviderConfigs } from "./lib/avatar-pipeline/provider-config.js";
 import { observeActions } from "./lib/appearance-jobs.js";
 import { emitApiConfigurationUpdated } from "./lib/api-configuration.js";
 import { loadDesktopStartup, readDesktopConfigs } from "./lib/desktop-startup.js";
 import { installBrowserExitProtection, setExitReason } from "./lib/exit-protection.js";
+import { useFirmwareUpdating } from "./lib/firmware-progress.js";
+import { supportsForegroundComponentKeys } from "./component-center/foreground-component-keys.js";
+const ForegroundKeyboardLink = lazy(() => import("./component-center/ForegroundKeyboardLink.jsx"));
 
 const DEV_DIRECT_DASHBOARD_BINDING = {
   boardDeviceId: "board-dev-direct-001",
@@ -55,9 +75,21 @@ function hasTauriRuntime() {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 }
 
+function usePageActivity(page) {
+  const previous = useRef(null);
+  useEffect(() => {
+    if (page && page !== previous.current) {
+      recordActivity({ module: "ui", event: page, outcome: "info" });
+    }
+    previous.current = page;
+  }, [page]);
+}
+
 export default function App() {
   useEffect(installBrowserExitProtection, []);
-  const [view, setView] = useState("loading"); // loading | dashboard | setup | gallery | wizard | detail | components | home | api
+  useEffect(scheduleDesktopCheck, []);
+  const [view, setView] = useState("loading");
+  usePageActivity(view === "loading" ? view : null);
   const [binding, setBinding] = useState(null);
   const [detailAppearanceId, setDetailAppearanceId] = useState("");
   const [apiReturnView, setApiReturnView] = useState("");
@@ -70,6 +102,7 @@ export default function App() {
     try {
       await readDesktopConfigs(initializeProviderConfigs);
       setConfigReadError("");
+      void initializeGenerationRecovery();
       emitApiConfigurationUpdated({});
     } catch (error) {
       setConfigReadError(error?.message || String(error));
@@ -111,6 +144,9 @@ export default function App() {
         if (!current) return;
         setConfigReadError(configError);
         enterBestAvailableDeviceSurface(bindings);
+        // The gallery is lazy. Recover after native configuration is ready,
+        // including when the desktop opens directly on the dashboard.
+        if (!configError) void initializeGenerationRecovery();
       })
       .catch(error => {
         if (!current) return;
@@ -272,6 +308,21 @@ function AppInner({
   const { push, dismiss } = useToast();
   const [wizardDraft, setWizardDraft] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
+  const [rail, setRail] = useState(sidebarCollapsed);
+  const toggleRail = useCallback(() => {
+    setRail(!rail);
+    saveSidebarCollapsed(!rail);
+  }, [rail]);
+  useEffect(() => {
+    const wide = window.matchMedia(WIDE_SIDEBAR);
+    const onKey = event => {
+      if (!wide.matches || !sidebarShortcut(event) || document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      event.preventDefault();
+      toggleRail();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleRail]);
   const navToggle = useRef(null);
   const contentRef = useRef(null);
   useLayoutEffect(() => {
@@ -280,9 +331,11 @@ function AppInner({
     if (contentRef.current) contentRef.current.scrollTop = 0;
     if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
   }, [view]);
-  const { refresh, usb, wifi, selectedAgentId, activeBoardDeviceId } = useDeviceContext();
+  const { refresh, usb, wifi, selectedAgentId, enabledAgents, agentOptions, pendingFollow, activeBoardDeviceId, currentComponent, appearanceSync } = useDeviceContext();
+  const firmwareUpdating = useFirmwareUpdating();
   // One persistent owner for both USB dashboard and LAN-only follow paths.
-  useDshFollowConnection(hasTauriRuntime() ? selectedAgentId : "");
+  useDshFollowConnection(hasTauriRuntime() && !pendingFollow
+    ? dshFollowTarget(selectedAgentId, enabledAgents, agentOptions) : "");
   // Keep the owner of pending work mounted across Wi-Fi reboot gaps. The live
   // context still controls every operation, never this retained board ID.
   const [retainedBoard, setRetainedBoard] = useState(null);
@@ -292,6 +345,7 @@ function AppInner({
   const dashboardAvailable = Boolean(binding || wifi || retainedBoard?.updating);
   const isDashboard = dashboardAvailable && (view === "dashboard" || (view === "setup" && !binding));
   const isSetup = (view === "setup" && (Boolean(binding) || !dashboardAvailable)) || (view === "dashboard" && !dashboardAvailable);
+  usePageActivity(isDashboard ? "dashboard" : isSetup ? "setup" : view);
   const lastEpochRef = useRef(0);
   const generationToastRef = useRef(null);
   const [componentsVisited, setComponentsVisited] = useState(view === "components");
@@ -370,7 +424,7 @@ function AppInner({
 
   return (
     <div className="app-shell">
-      <div className="app-layout">
+      <div className="app-layout" data-icon-rail={rail}>
         <aside className="app-sidebar" data-expanded={navOpen} onKeyDown={event => {
           if (event.key === "Escape" && navOpen) {
             setNavOpen(false);
@@ -443,18 +497,33 @@ function AppInner({
               <span className="sidebar-nav-label">模型配置</span>
             </button>
             <button type="button" className={`sidebar-nav__item ${activeTab === "settings" ? "is-active" : ""}`} aria-current={activeTab === "settings" ? "page" : undefined} onClick={() => setView("settings")} title="其它设置">
-              <Settings size={16} /><span className="sidebar-nav-label">其它设置</span>
+              <Settings size={16} /><span className="sidebar-nav-label">其它设置</span><UpdateHint />
             </button>
             <FirmwareUpdateNavItem usb={usb} wifi={wifi} />
           </nav>
           {!activeBoardDeviceId && (
-            <button type="button" className="sidebar-bind" onClick={() => setView("setup")}>
-              <Plus size={14} />绑定设备
+            <button type="button" className="sidebar-bind" title="绑定设备" onClick={() => setView("setup")}>
+              <Plus size={14} /><span>绑定设备</span>
             </button>
           )}
+          <SidebarThemePicker>
+            <button type="button" className="sidebar-rail-toggle"
+              aria-label={rail ? "展开侧边栏" : "收起侧边栏"}
+              title={rail ? "展开侧边栏" : "收起侧边栏"}
+              aria-controls="main-navigation" aria-expanded={!rail}
+              aria-keyshortcuts={"Meta+\\ Control+\\"} onClick={toggleRail}>
+              {rail ? <PanelLeftOpen size={18} aria-hidden="true" /> : <PanelLeftClose size={18} aria-hidden="true" />}
+            </button>
+          </SidebarThemePicker>
         </aside>
         <section className="app-main">
-          <main className="app-content" ref={contentRef} tabIndex={-1}>
+          <main className="app-content" ref={contentRef} tabIndex={-1} data-foreground-key-page={view}>
+            {!isSetup && hasTauriRuntime() && supportsForegroundComponentKeys(view) && (
+              <Suspense fallback={null}>
+                <ForegroundKeyboardLink view={view} usb={usb} wifi={wifi} surfaceRef={contentRef}
+                  componentId={currentComponent?.id} blocked={firmwareUpdating || appearanceSync?.pending} />
+              </Suspense>
+            )}
             {configReadError && <div className="message-banner message-banner--warning" role="alert">
               <strong>已有 API 配置暂时无法读取，原文件已保留。</strong>
               <p>设备管理和本地组件仍可使用；依赖这些凭据的服务暂不可用。不会自动清空或覆盖原配置。</p>

@@ -35,6 +35,18 @@ def test_cached_video_keeps_worker_lifetime_and_audio_startup_protection(tmp_pat
  assert(h264_prefetch_worker());
  assert(harness_frame(&asset,"conversation",&g_asset_cache[0],300));
  assert(g_h264_presented_frame==0);
+ /* A preallocated turn on this live conversation can finish the one decode
+  * already in flight. Frame 1 follows frame 0 without restarting the codec. */
+ pet_resource_realtime_t turn={0};
+ assert(pet_resources_playback_begin(&broker,&turn,&voice)==PET_RESOURCE_OK);
+ assert(pet_resources_current(&broker,g_h264_prefetch_job.lease));
+ assert(h264_prefetch_worker());
+ assert(g_h264_prefetch_lifetime.phase==PET_PREFETCH_READY);
+ assert(pet_resources_realtime_video_ready(&broker,turn,true));
+ now_us=(g_h264_first_presented_ms+100)*1000;
+ assert(harness_frame(&asset,"conversation",&g_asset_cache[0],300));
+ assert(g_h264_presented_frame==1);
+ assert(pet_resources_realtime_finish(&broker,turn));
  assert(pet_resources_realtime_begin(&broker,&initializing)==PET_RESOURCE_OK);
  pet_resource_usage_t during;pet_resources_usage(&broker,&during);
  assert(during.leases[PET_RESOURCE_CACHED_VIDEO]==1);

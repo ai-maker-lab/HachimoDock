@@ -165,6 +165,93 @@ def test_pcm_checksum_checks_real_bytes_without_retaining_them():
         assert not probe.valid_pcm_checksum(dict(p, **patch))
 
 
+def _stream_message(topic, **patch):
+    payload = dict(boardDeviceId='test-board', sessionId='PRIVATE-CAPTURE')
+    if topic != 'audio/end':
+        payload['conversationSessionId'] = 'test-session'
+    if topic != 'audio/begin':
+        payload.update(bytes=640, checksum=f'{probe._fnv_update(probe.FNV_OFFSET, bytes(640)):016x}')
+    if topic == 'audio/chunk':
+        payload.update(seq=0, aec=True, data=base64.b64encode(bytes(640)).decode())
+    if topic == 'audio/end':
+        payload.update(chunks=1, reason='released')
+    return message(topic, **dict(payload, **patch))
+
+
+@pytest.mark.parametrize('reason,patch', [
+    ('data_type', {'data': None}),
+    ('encoded_length', {'data': 'x'*24}),
+    ('base64_decode', {'data': '!'*856}),
+    ('pcm_length', {'data': base64.b64encode(bytes(641)).decode()}),
+    ('base64_noncanonical', {'data': 'A'*853 + 'B=='}),
+    ('declared_bytes', {'bytes': True}),
+    ('checksum_format', {'checksum': 'PRIVATE-CHECKSUM'}),
+    ('checksum_mismatch', {'checksum': '0'*16}),
+])
+def test_corruption_classifier_is_bounded_and_private(reason, patch):
+    e = evidence()
+    e.consume(_stream_message('audio/begin'))
+    for seq in range(41):
+        e.consume(_stream_message('audio/chunk', seq=seq, **patch))
+    assert e.report['integrityFailures'] == 41
+    assert e.report['integrityFailureCounts'] == {reason: 41}
+    details = e.report['integrityDetails']
+    assert len(details) == 32 and details[-1]['seq'] == 31 and details[0]['reason'] == reason
+    wire = json.dumps(e.report)
+    for value in ('PRIVATE', 'test-board', 'test-session', '0'*16, 'A'*100, '!'*100):
+        assert value not in wire
+
+
+@pytest.mark.parametrize('chunk,end,issue', [
+    ({'sessionId':'other'}, {}, 'capture_mismatch'),
+    ({'boardDeviceId':'other'}, {}, 'board_mismatch'),
+    ({'conversationSessionId':'other'}, {}, 'conversation_mismatch'),
+    ({'seq':3}, {}, 'first_sequence_nonzero'),
+    ({}, {'chunks':2}, 'end_chunks_mismatch'),
+    ({}, {'bytes':False}, 'end_bytes_mismatch'),
+    ({}, {'sessionId':'retired'}, 'missing_end'),
+    ({}, {'checksum':None}, 'end_checksum_format'),
+    ({}, {'checksum':'0'*16}, 'end_checksum_mismatch'),
+    ({}, {'reason':'PRIVATE-FAILURE'}, 'end_reason'),
+])
+def test_stream_verification_rejects_wrong_identity_prefix_or_tail(chunk, end, issue):
+    e = evidence()
+    e.consume(_stream_message('audio/begin'))
+    e.consume(_stream_message('audio/chunk', **chunk))
+    e.consume(_stream_message('audio/end', **end))
+    assert not e.finish_capture()
+    assert issue in e.report['captureStream']['issues']
+    assert 'PRIVATE' not in json.dumps(e.report)
+
+
+def test_capture_receipts_ignore_unrelated_streams_and_are_bound_once():
+    e = evidence()
+    e.consume(_stream_message('audio/begin', conversationSessionId='past', sessionId='past-mic'))
+    e.consume(_stream_message('audio/begin'))
+    e.consume(_stream_message('audio/chunk', conversationSessionId='past', sessionId='past-mic'))
+    e.consume(_stream_message('audio/chunk'))
+    e.consume(_stream_message('audio/end', sessionId='past-mic'))
+    e.consume(_stream_message('audio/end'))
+    assert e.finish_capture()
+    assert e.report['frames'] == 1
+    assert e.report['captureStream']['checksumMatches'] is True
+    assert _stream_message('audio/end')['payload']['checksum'] not in json.dumps(e.report)
+
+
+@pytest.mark.parametrize('packets,issue', [
+    (['chunk','end'], 'missing_begin'),
+    (['begin','begin','chunk','end'], 'duplicate_begin'),
+    (['begin','chunk','end','end'], 'duplicate_end'),
+    (['begin','chunk','end','chunk'], 'frame_after_end'),
+])
+def test_missing_or_reordered_capture_receipts_fail_closed(packets, issue):
+    e = evidence()
+    for topic in packets:
+        e.consume(_stream_message('audio/' + topic))
+    assert not e.finish_capture()
+    assert issue in e.report['captureStream']['issues']
+
+
 @pytest.mark.parametrize('patch', [{'integrityChecked': 1499}, {'integrityFailures': 1}])
 def test_integrity_failure_or_missing_coverage_cannot_pass(patch):
     e = valid_evidence()
@@ -395,6 +482,36 @@ def test_serial_fragmentation_does_not_drop_or_duplicate_frames(size):
         receiver.check()
     finally:
         receiver.close()
+
+
+@pytest.mark.parametrize('size', [64, 256, 640, 1020])
+def test_fragmented_stream_checks_nonzero_pcm_and_full_digest(size):
+    def checksum(pcm):
+        result = 0xcbf29ce484222325
+        for byte in pcm:
+            result = ((result ^ byte) * 0x100000001b3) % 2**64
+        return f'{result:016x}'
+
+    samples = [bytes((i * 5 + n) % 256 for i in range(640)) for n in range(4)]
+    packets = [_stream_message('audio/begin')]
+    for seq, pcm in enumerate(samples):
+        packets.append(_stream_message('audio/chunk', seq=seq, checksum=checksum(pcm),
+                                       data=base64.b64encode(pcm).decode()))
+    packets.append(_stream_message('audio/end', chunks=4, bytes=2560, checksum=checksum(b''.join(samples))))
+    stream = b''.join((json.dumps(p, separators=(',', ':'))+'\n').encode() for p in packets)
+    port, e = IncomingPort(), evidence()
+    for offset in range(0, len(stream), size):
+        port.incoming.put(stream[offset:offset+size])
+    receiver = probe.DuplexReceiver(port, e)
+    receiver.start()
+    try:
+        wait_for(lambda: e.report['captureStream']['endSeen'])
+        receiver.check()
+    finally:
+        receiver.close()
+    assert e.finish_capture()
+    assert e.report['captureStream']['decodedBytes'] == 2560
+    assert all(checksum(pcm) not in json.dumps(e.report) for pcm in samples)
 
 
 def test_reader_keeps_accepting_stop_confirmation_after_fault():

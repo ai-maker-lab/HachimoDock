@@ -1,4 +1,10 @@
-
+/*
+ * [Input] Desktop window, system tray, and explicit quit requests.
+ * [Output] Close-to-background, restore/quit menu, bounded window sizing and
+ *          protection for unsaved work, recording, transfers and app updates.
+ * [Pos] Desktop window and tray lifecycle shared by the Tauri event loop.
+ * [Sync] If this file changes, update `pc/.folder.md` and background usage docs.
+ */
 use std::sync::{Mutex,atomic::{AtomicBool,Ordering}};
 use tauri::{Manager, AppHandle};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -6,6 +12,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 static REASONS:Mutex<Vec<String>>=Mutex::new(Vec::new());
 static PROMPT:AtomicBool=AtomicBool::new(false);
+static UPDATE_NOTICE:AtomicBool=AtomicBool::new(false);
 static APPROVED:AtomicBool=AtomicBool::new(false);
 const TRAY_ID:&str="hachimidock-background";
 
@@ -117,7 +124,21 @@ pub fn init_tray(app:&AppHandle)->tauri::Result<()>{
     app.manage(tray);
     Ok(())
 }
-pub fn show_main(app:&AppHandle){
+pub(crate) mod residency;
+pub(crate) fn activity(app:&AppHandle)->hachimi_core::lifecycle::Activity {
+    let usb=app.state::<crate::usb_serial::UsbSerialManager>();
+    hachimi_core::lifecycle::Activity {
+        unsaved: !REASONS.lock().is_ok_and(|r|r.is_empty()) || PROMPT.load(Ordering::Acquire),
+        transfer: crate::firmware_rollback::update_in_progress() || usb.transfer_in_progress(),
+        recording: usb.capture_busy_for_ui() || crate::realtime_chat::status().active
+            || !crate::active_device_voice_context().lock().is_ok_and(|ctx|ctx.is_none())
+            || !crate::pc_audio_board_binding().lock().is_ok_and(|b|b.active_capture_id.is_none()),
+        playback: crate::component_media::is_playing() || crate::component_audio::active_for_exit(),
+        updating: crate::desktop_update::busy(),
+    }
+}
+pub fn show_main(app:&AppHandle){ residency::restore(app,true); }
+fn focus_main(app:&AppHandle){
     if let Some(window)=app.get_webview_window("main"){
         #[cfg(target_os="macos")]
         let _=app.set_activation_policy(tauri::ActivationPolicy::Regular);
@@ -135,6 +156,7 @@ pub fn hide_main(app:&AppHandle)->bool{
     if !app.get_webview_window("main").is_some_and(|window|window.hide().is_ok()){return false;}
     #[cfg(target_os="macos")]
     let _=app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    residency::hidden(app);
     true
 }
 
@@ -143,11 +165,23 @@ pub fn set_exit_reasons(reasons:Vec<String>){
     if let Ok(mut state)=REASONS.lock(){*state=reasons.into_iter().take(30).map(|s|s.chars().take(120).collect()).collect();}
 }
 pub fn request_exit(app:&AppHandle)->bool{
+    // Windows update handoff and a user choosing Quit both call app.exit(0).
+    // Even a previously approved quit must not interrupt an installer.
+    if crate::desktop_update::handing_off(){return false;}
+    if crate::desktop_update::busy() {
+        APPROVED.store(false, Ordering::Release);
+        // This notice must not count as an unsaved task at update preflight.
+        if !UPDATE_NOTICE.swap(true, Ordering::AcqRel) {
+            app.dialog().message("客户端正在更新，请等待更新完成。您可以关闭主窗口，让更新在后台继续。")
+                .title("更新尚未完成")
+                .show(|_| UPDATE_NOTICE.store(false, Ordering::Release));
+        }
+        return true;
+    }
     if APPROVED.load(Ordering::SeqCst){return false;}
+    if PROMPT.load(Ordering::Acquire){return true;}
     let mut reasons=REASONS.lock().map(|s|s.clone()).unwrap_or_default();
-    if crate::firmware_rollback::update_in_progress() || app.state::<crate::usb_serial::UsbSerialManager>().transfer_in_progress(){reasons.push("设备仍在传输数据，请勿中断固件或资源写入".into());}
-    if crate::realtime_chat::status().active{reasons.push("实时对话仍在进行".into());}
-    if crate::component_media::is_playing() || crate::component_audio::active_for_exit(){reasons.push("组件音频仍在播放，退出将停止播放".into());}
+    append_exit_reasons(&mut reasons, activity(app));
     if reasons.is_empty(){return false;}
     if !PROMPT.swap(true,Ordering::SeqCst){
         show_main(app);
@@ -155,9 +189,18 @@ pub fn request_exit(app:&AppHandle)->bool{
         app.dialog().message(format!("{}\n\n退出会中断以上任务或丢弃未保存修改。是否仍要退出？",reasons.join("\n")))
             .title("退出 Pet Manager？").kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom("仍然退出".into(),"继续使用".into()))
-            .show(move |yes|{PROMPT.store(false,Ordering::SeqCst);if yes{APPROVED.store(true,Ordering::SeqCst);handle.exit(0);}});
+            .show(move |yes|{
+                if yes{APPROVED.store(true,Ordering::SeqCst);}
+                PROMPT.store(false,Ordering::SeqCst);
+                if yes{handle.exit(0);}
+            });
     }
     true
+}
+fn append_exit_reasons(reasons: &mut Vec<String>, active: hachimi_core::lifecycle::Activity) {
+    if active.transfer { reasons.push("设备仍在传输数据，请勿中断固件或资源写入".into()); }
+    if active.recording { reasons.push("录音或实时对话仍在进行".into()); }
+    if active.playback { reasons.push("组件音频仍在播放，退出将停止播放".into()); }
 }
 fn fit_size(width:f64,height:f64,scale:f64,wanted:(f64,f64))->((f64,f64),(f64,f64)){
     let scale=if scale.is_finite()&&scale>0.0{scale}else{1.0};
@@ -181,6 +224,16 @@ pub fn fit(app:&AppHandle,initial:bool){
     }
 }
 #[cfg(test)]mod tests{use super::*;
+    #[test]
+    fn exit_protects_recording_but_not_idle() {
+        use hachimi_core::lifecycle::Activity;
+        let mut reasons = Vec::new();
+        append_exit_reasons(&mut reasons, Activity::default());
+        assert!(reasons.is_empty());
+        append_exit_reasons(&mut reasons, Activity { recording: true, ..Default::default() });
+        assert_eq!(reasons.len(), 1);
+        assert!(reasons[0].contains("录音"));
+    }
     #[test]fn high_dpi_windows_fit_work_area(){for scale in [1.0,1.25,1.5,2.0]{let(size,min)=fit_size(1366.0,728.0,scale,(1200.0,760.0));assert!(size.0*scale<1366.0);assert!(size.1*scale<728.0);assert!(min.0<=size.0&&min.1<=size.1);}}
     #[test]fn returning_to_low_dpi_keeps_size_above_minimum(){let(size,min)=fit_size(1920.0,1080.0,1.0,(600.0,350.0));assert_eq!(size,min);}
 }

@@ -1,6 +1,7 @@
 //! Agent presentation and authenticated status for a paired WiFi6 board.
 #[path = "lan_agent/discovery.rs"]
 mod discovery;
+mod link_monitor;
 pub(crate) mod test_message;
 pub(crate) mod runtime_events;
 pub(crate) mod maintenance;
@@ -17,12 +18,15 @@ pub(crate) mod trust;
 #[path = "lan_agent/realtime.rs"]
 pub(crate) mod realtime;
 pub(crate) mod voice;
+mod idle_poll;
+pub(crate) mod navigation;
 pub(crate) mod private_feed;
 pub(crate) mod component_av;
 #[path = "lan_agent/component_events.rs"]
 pub(crate) mod component_events;
 #[path = "lan_agent/widget_data.rs"]
 pub(crate) mod widget_data;
+mod desktop_input;
 pub(crate) mod press;
 mod press_state;
 pub(crate) mod bubble_pixels;
@@ -31,6 +35,7 @@ pub(crate) mod bubble_pixels;
 mod confirmation_tests;
 use num_bigint_dig::BigUint;
 use crate::shared_font::FontCheckError;
+use crate::device_settings::{DeviceSetting, Repeat};
 use ring::{
     aead, digest, hmac,
     rand::{SecureRandom, SystemRandom},
@@ -50,7 +55,7 @@ const MAX_BODY: usize = 16384;
 const REDISCOVER_INTERVAL: Duration = Duration::from_secs(15);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_millis(2200);
-const STATUS_MAX_AGE_MS: u64 = 30_000;
+const STATUS_MAX_AGE_MS: u64 = crate::BRIDGE_STATUS_MAX_AGE_MS;
 const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(9);
 const PURPOSE: &str = "wifi6-agent-lan-v1";
 const PROBE: u8 = 0;
@@ -363,16 +368,24 @@ fn read_peer_with_recovery<T>(peer: Peer, read: impl Fn(&Peer) -> io::Result<T>,
 }
 
 fn query_status(peer: &Peer) -> io::Result<LanDeviceStatus> {
+    query_status_until(peer, None)
+}
+
+fn query_status_until(peer: &Peer, until: Option<Instant>) -> io::Result<LanDeviceStatus> {
+    let request = |body: &[u8]| {
+        exchange_link_bounded(peer, DEVICE_STATUS, body, Some(DEVICE_STATUS_MAX), IO_TIMEOUT, until)
+            .map(|link| link.reply)
+    };
     // The single-byte request opts into extended fields. Released firmware
     // returns the original status only for an empty request.
-    let reply = exchange_response(peer, DEVICE_STATUS, &[1], Some(DEVICE_STATUS_MAX))
+    let reply = request(&[1])
         .or_else(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe =>
-                exchange_response(peer, DEVICE_STATUS, &[], Some(DEVICE_STATUS_MAX)),
+                request(&[]),
             _ => Err(error),
         })?;
     let status = decode_status(&reply)?;
-    remember_peer_board(peer, &status.board_device_id);
+    link_monitor::remember(peer, &status);
     Ok(status)
 }
 
@@ -448,7 +461,11 @@ struct LocalSelection {
 }
 
 fn read_local_selection(peer: &Peer, boot: &str, request: u8) -> io::Result<LocalSelection> {
-    let bytes = exchange_response(peer, DEVICE_STATUS, &[request], Some(2048))?;
+    read_selection_until(peer, boot, request, None)
+}
+
+fn read_selection_until(peer: &Peer, boot: &str, request: u8, until: Option<Instant>) -> io::Result<LocalSelection> {
+    let bytes = exchange_link_bounded(peer, DEVICE_STATUS, &[request], Some(2048), IO_TIMEOUT, until)?.reply;
     let row: LocalSelection = serde_json::from_slice(&bytes)?;
     if row.boot_id != boot { return Err(io::Error::other("Wi-Fi device restarted")); }
     Ok(row)
@@ -460,12 +477,23 @@ fn current_status(app: &tauri::AppHandle, peer: Peer) -> Result<(Peer, PairedLan
     let (version, blocked) = ota::bundled_wifi6_status(app, &device.board_device_id);
     // The status payload is at its wire budget, so session selection is
     // advertised by answering selector 4 rather than by a rtcKey bit or field.
+    let revision = component_events::pairing_revision();
     let selection = if device.control_trusted && !device.usb_active() {
         read_local_selection(&peer, &device.boot_id, 4).ok()
     } else { None };
+    if let Some(row) = &selection { navigation::observe(&device.board_device_id, revision, row); }
     let session_selection = selection.is_some();
-    maintenance::observe(app, &peer, &device);
+    // Status reads do not schedule writes. Background repairs have an independent owner.
     let status = PairedLanStatus {
+        firmware_disposition: crate::firmware_policy::disposition(
+            &device.firmware, version, blocked,
+            crate::firmware_policy::Link::Wifi {
+                supported: device.wireless_ota,
+                trusted: device.control_trusted,
+                usb_busy: device.usb_active(),
+            },
+        ),
+        needs_font_check: crate::shared_font::supports(&device.firmware),
         session_selection, selection,
         address: peer.address.ip().to_string(),
         bundled_firmware_version: version,
@@ -493,7 +521,8 @@ pub(crate) async fn lan_connection_snapshot(
         let started = Instant::now();
         let pairing = component_events::pairing_revision();
         let Some(peer) = read_peer()? else {
-            observe_route(&usb, pairing, started, None);
+            // An unpaired desktop has no failed connection to diagnose.
+            usb.observe_paired_wifi(pairing, started, None);
             return Ok(ConnectionSnapshot { address: None, status: None, error: None });
         };
         let address = peer.address.ip().to_string();
@@ -518,6 +547,26 @@ pub(crate) async fn lan_connection_snapshot(
     }).await.map_err(|_| "Wi-Fi 设备状态查询任务未完成。")?
 }
 
+// Both the dashboard and the background key monitor publish here after
+// paired status reads. Discovery candidates, retries and media packets are
+// not connection transitions. Remember no address, board ID or pairing key.
+struct WifiActivity {
+    last: Option<(u64, Instant, bool)>,
+}
+
+impl WifiActivity {
+    fn change(&mut self, pairing: u64, current: u64, started: Instant, online: bool) -> Option<&'static str> {
+        if pairing != current || self.last.is_some_and(|(_, at, _)| started < at) {
+            return None;
+        }
+        let previous = self.last.replace((pairing, started, online));
+        if previous.is_some_and(|(revision, _, up)| revision == pairing && up == online) {
+            return None;
+        }
+        Some(if online { "ok" } else { "error" })
+    }
+}
+
 fn observe_route(
     usb: &crate::usb_serial::UsbSerialManager, pairing: u64, started: Instant,
     status: Option<&LanDeviceStatus>,
@@ -525,17 +574,25 @@ fn observe_route(
     fn lower_hex(text: &str, len: usize) -> bool {
         text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     }
-    let online = status.is_some_and(|status| {
+    let online = status.filter(|status| {
         status.wifi_connected
             && status.board_device_id.strip_prefix("p4-").is_some_and(|id| lower_hex(id, 12))
             && lower_hex(&status.boot_id, 16)
     });
-    usb.observe_paired_wifi(pairing, started, online);
+    usb.observe_paired_wifi(pairing, started, online.map(|s| (s.board_device_id.as_str(), s.boot_id.as_str())));
+    static ACTIVITY: Mutex<WifiActivity> = Mutex::new(WifiActivity { last: None });
+    if let Ok(mut activity) = ACTIVITY.lock() {
+        if let Some(outcome) = activity.change(pairing, component_events::pairing_revision(), started, online.is_some()) {
+            crate::client_activity::native("wifi", "connection", outcome);
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PairedLanStatus {
+    firmware_disposition: crate::firmware_policy::Disposition,
+    needs_font_check: bool,
     session_selection: bool,
     selection: Option<LocalSelection>,
     address: String,
@@ -607,6 +664,36 @@ pub(crate) enum LanPanelOperation {
     EnableMicrophone = 9,
     DisableMicrophone = 10,
     SetBubbleOpacity = 14,
+    SetSleepSchedule = 15,
+    SetBootTarget = 16,
+}
+
+#[derive(Default)]
+pub(crate) struct PanelArgs {
+    bindings: Option<Vec<crate::ButtonConfigBinding>>,
+    removal: Option<LanComponentRemoval>,
+    opacity: Option<u8>,
+    enabled: Option<bool>,
+    repeat: Option<Repeat>,
+    sleep_minute: Option<u16>,
+    wake_minute: Option<u16>,
+    component_id: Option<String>,
+}
+
+impl PanelArgs {
+    fn setting(&self, op: LanPanelOperation) -> Result<Option<DeviceSetting>, String> {
+        use LanPanelOperation::{SetBootTarget, SetSleepSchedule};
+        let invalid = || "设备设置参数无效。".to_string();
+        match (op, self.enabled, self.repeat, self.sleep_minute, self.wake_minute, &self.component_id) {
+            (SetSleepSchedule, Some(enabled), Some(repeat), Some(sleep), Some(wake), None) =>
+                DeviceSetting::sleep(enabled, repeat, sleep, wake).map(Some),
+            (SetBootTarget, None, None, None, None, Some(id)) =>
+                DeviceSetting::boot_target(id.clone()).map(Some),
+            (SetBootTarget | SetSleepSchedule, ..) => Err(invalid()),
+            (_, None, None, None, None, None) => Ok(None),
+            _ => Err(invalid()),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -677,6 +764,49 @@ fn panel_receipt_matches(response: &Value, board: &str, boot: &str) -> bool {
         && response.get("bootId").is_none_or(|id| id.as_str() == Some(boot))
 }
 
+// Pin the first authenticated read. A new Wi-Fi association or a schedule
+// edited elsewhere must not inherit an outstanding retry.
+struct LanSleepOrigin {
+    peer: Peer,
+    association: u32,
+    plan: Value,
+}
+
+fn bind_sleep_origin(origin: &mut Option<LanSleepOrigin>, peer: &Peer, target: &ComponentTarget) -> Result<(), String> {
+    let plan = &target.capabilities["sleepScheduleValue"];
+    if let Some(first) = origin {
+        if !widget_data::same_peer(peer, &first.peer) || target.association != first.association {
+            return Err(crate::device_settings::STALE.into());
+        }
+        if plan != &first.plan {
+            return Err("设备的定时计划已变化，未覆盖新设置。".into());
+        }
+    } else {
+        let times = (plan["wakeMinute"].as_u64(), plan["sleepMinute"].as_u64());
+        if !plan["enabled"].is_boolean() || !matches!(plan["repeat"].as_str(), Some("daily" | "weekdays"))
+            || !matches!(times, (Some(wake), Some(sleep)) if wake < sleep && sleep < 1440)
+        {
+            return Err("未能读取当前定时休眠设置，请重新连接设备。".into());
+        }
+        *origin = Some(LanSleepOrigin { peer: peer.clone(), association: target.association, plan: plan.clone() });
+    }
+    Ok(())
+}
+
+fn sleep_retry_delay(reply: &Value, board: &str, boot: &str, retries: usize) -> Result<Duration, String> {
+    use crate::device_settings::{sleep_busy, sleep_busy_message, SLEEP_RETRY_MS};
+    if let Some(message) = sleep_busy(reply, board, boot) {
+        return SLEEP_RETRY_MS.get(retries).copied().map(Duration::from_millis).ok_or(message);
+    }
+    // A transport change, identity change or pending reboot is terminal.
+    if reply["boardDeviceId"] == board && reply["bootId"] == boot && reply["code"] == "device_busy"
+        && reply["persisted"] == false && reply["ok"] == false
+    {
+        return Err(sleep_busy_message(reply["busyReason"].as_str()).into());
+    }
+    Err("设备未确认保存，请重新读取定时休眠设置。".into())
+}
+
 #[tauri::command]
 pub(crate) async fn lan_panel_control(
     usb_manager: tauri::State<'_, crate::usb_serial::UsbSerialManager>,
@@ -686,12 +816,32 @@ pub(crate) async fn lan_panel_control(
     bindings: Option<Vec<crate::ButtonConfigBinding>>,
     removal: Option<LanComponentRemoval>,
     opacity: Option<u8>,
+    enabled: Option<bool>,
+    repeat: Option<Repeat>,
+    sleep_minute: Option<u16>,
+    wake_minute: Option<u16>,
+    component_id: Option<String>,
+) -> Result<Value, String> {
+    run_panel_control(usb_manager, board_device_id, expected_boot_id, operation, PanelArgs {
+        bindings, removal, opacity, enabled, repeat, sleep_minute, wake_minute, component_id,
+    }).await
+}
+
+pub(crate) async fn run_panel_control(
+    usb_manager: tauri::State<'_, crate::usb_serial::UsbSerialManager>,
+    board_device_id: String,
+    expected_boot_id: String,
+    operation: LanPanelOperation,
+    args: PanelArgs,
 ) -> Result<Value, String> {
     if expected_boot_id.len() != 16 || !expected_boot_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("无法确认设备的启动身份，请重新连接。".into());
     }
     let mut body = expected_boot_id.clone().into_bytes();
     body.push(operation as u8);
+    let setting = args.setting(operation)?;
+    let PanelArgs {bindings, removal, opacity, ..} = args;
+    let removed = removal.as_ref().map(|r| r.component_id.clone());
     match (operation, bindings, removal, opacity) {
         (LanPanelOperation::WriteInput, Some(bindings), None, None) if (1..=19).contains(&bindings.len()) => {
             let rows = crate::normalize_button_config_bindings(bindings, true)?;
@@ -717,9 +867,20 @@ pub(crate) async fn lan_panel_control(
         return Err("设备操作内容超过长度限制。".into());
     }
     let usb = usb_manager.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let mut origin: Option<LanSleepOrigin> = None;
+    let mut retries = 0;
+    let prefix_len = body.len();
+    tauri::async_runtime::spawn_blocking(move || loop {
         require_no_usb(&usb)?;
-        let (peer, status) = read_with_recovery(query_status, "无法读取 Wi-Fi 设备状态。")?;
+        let (peer, status) = if let Some(first) = &origin {
+            // After a negative receipt, do not rediscover or switch peers.
+            let peer = read_peer()?.filter(|saved| widget_data::same_peer(saved, &first.peer))
+                .ok_or(crate::device_settings::STALE)?;
+            let status = query_status(&peer).map_err(|_| "无法读取 Wi-Fi 设备状态。")?;
+            (peer, status)
+        } else {
+            read_with_recovery(query_status, "无法读取 Wi-Fi 设备状态。")?
+        };
         if !status.wifi_connected || status.board_device_id != board_device_id || status.boot_id != expected_boot_id {
             return Err("Wi-Fi 设备身份已变化，请重新读取状态。".into());
         }
@@ -733,6 +894,25 @@ pub(crate) async fn lan_panel_control(
             return Err("当前设备尚未授权 Wi-Fi 控制。".into());
         }
         status.require_wireless_control()?;
+        if let Some(setting) = &setting {
+            // The compact status header omits both settings. Recheck
+            // the extended, boot-bound capability before every mutation.
+            let target = read_component_target(&peer, &status)
+                .map_err(|_| "无法确认无线设备是否支持此设置，请重新读取状态。")?;
+            crate::device_settings::require_support(setting.topic(), &target.capabilities)?;
+            if matches!(setting, DeviceSetting::Sleep { .. }) {
+                bind_sleep_origin(&mut origin, &peer, &target)?;
+            }
+            if !read_peer()?.is_some_and(|saved| widget_data::same_peer(&saved, &peer)) {
+                return Err(crate::device_settings::STALE.into());
+            }
+            let json = setting.payload().to_string();
+            if json.len() > 256 {
+                return Err("设备设置超过支持的长度。".into());
+            }
+            body.truncate(prefix_len);
+            body.extend_from_slice(json.as_bytes());
+        }
         require_no_usb(&usb)?;
         let bytes = exchange_response_with_timeout(&peer, PANEL_CONTROL, &body,
             Some(MAX_BODY - 2), Duration::from_secs(10)).map_err(|_| "设备未返回确认，请重新读取当前状态。")?;
@@ -751,9 +931,28 @@ pub(crate) async fn lan_panel_control(
             return Err("设备连接已变化，本次结果待核对。请读取当前设备状态。".into());
         }
         if response["ok"].as_bool() != Some(true) {
+            if origin.is_some() {
+                if !read_peer()?.is_some_and(|saved| widget_data::same_peer(&saved, &peer)) {
+                    return Err(crate::device_settings::STALE.into());
+                }
+                let delay = sleep_retry_delay(&response, &board_device_id, &expected_boot_id, retries)?;
+                retries += 1;
+                std::thread::sleep(delay);
+                continue;
+            }
             return Err(response["message"].as_str().unwrap_or("设备拒绝这项无线操作。").into());
         }
-        Ok(response)
+        if let Some(setting) = &setting {
+            if !read_peer()?.is_some_and(|saved| widget_data::same_peer(&saved, &peer)) {
+                return Err(crate::device_settings::STALE.into());
+            }
+            setting.verify(&response, &board_device_id, &expected_boot_id)?;
+        }
+        if matches!(operation, LanPanelOperation::WriteInput | LanPanelOperation::ResetInput) {
+            crate::voice_engine::buttons_changed();
+        }
+        if let Some(id) = removed { crate::activity_lifecycle::forget(&id, Some(&board_device_id)); }
+        return Ok(response);
     }).await.map_err(|_| "无线设备操作任务未完成。")?
 }
 
@@ -1117,12 +1316,18 @@ fn find_paired_peer(
 }
 
 fn recover_pairing(previous: &Peer) -> Result<(), String> {
+    static SCAN: Mutex<()> = Mutex::new(());
+    let _scan = SCAN.try_lock().map_err(|_| "正在重新发现 Wi-Fi 设备，请稍后重试。")?;
+    if !load_peer().is_some_and(|p| widget_data::same_peer(&p, previous)) {
+        return Err("配对已变更，停止重新发现。".into());
+    }
     let results = scan_network(Duration::from_millis(1700))?;
-    let addresses = results.iter().filter(|item| item["paired"] != false)
-        .filter_map(|item| parse_address(item["ip"].as_str()?).ok());
+    let addresses = link_monitor::candidates(previous, &results);
     let mut failure = None;
     let Some(recovered) = find_paired_peer(previous, addresses, |candidate| {
-        match exchange(candidate, PROBE, &[]) {
+        // Discovery is just a hint. Authenticate using the original pairing.
+        let deadline = Instant::now() + IO_TIMEOUT;
+        match exchange_link_bounded(candidate, PROBE, &[], None, IO_TIMEOUT, Some(deadline)) {
             Ok(_) => true,
             Err(error) => { failure = Some(error); false }
         }
@@ -1231,8 +1436,10 @@ static PEER_CACHE: Mutex<Option<(u64, Instant, Option<Peer>)>> = Mutex::new(None
 const PEER_CACHE_TTL: Duration = Duration::from_secs(5);
 
 fn invalidate_peer_cache() {
+    link_monitor::invalidate();
     if let Ok(mut guard) = PEER_CACHE.lock() {
         *guard = None;
+        idle_poll::CACHE_CHANGED.notify_all();
     }
 }
 
@@ -1248,7 +1455,11 @@ fn load_peer() -> Option<Peer> {
     let loaded = read_peer().ok().flatten();
     if let Ok(mut guard) = PEER_CACHE.lock() {
         if component_events::pairing_revision() == revision {
+            let became_available = loaded.is_some() && matches!(guard.as_ref(), Some((_, _, None)));
             *guard = Some((revision, Instant::now(), loaded.clone()));
+            if became_available {
+                idle_poll::CACHE_CHANGED.notify_all();
+            }
         }
     }
     loaded
@@ -1258,10 +1469,15 @@ pub(crate) fn paired() -> bool {
     load_peer().is_some()
 }
 
+mod background_sessions;
+pub(super) use background_sessions::publish_background_sessions;
+
 struct SessionSnapshot {
+    // Local only. A background display refresh must not echo a selection ACK.
+    seen_selection: Option<(u64, u32)>,
     value: Value,
     observed: Instant,
-    voice_observed: Instant,
+    voice_observed: Option<Instant>,
     voice_target: crate::P4SessionBinding,
     boot_id: String,
 }
@@ -1318,6 +1534,7 @@ fn session_payload(input: &Value, agent: &str) -> Result<Value, String> {
 
 #[tauri::command]
 pub(crate) fn lan_agent_sessions(input: Value) -> Result<(), String> {
+    if !crate::agent_session_feed::renderer_present() {return Err("管理窗口已关闭，请刷新会话".into());}
     let agent = input["agentId"]
         .as_str()
         .and_then(crate::normalize_agent_id)
@@ -1327,11 +1544,16 @@ pub(crate) fn lan_agent_sessions(input: Value) -> Result<(), String> {
     }
     let value = session_payload(&input, &agent)?;
     let mut slot = SESSIONS.lock().map_err(|_| "LAN session queue unavailable.")?;
+    if !crate::agent_session_feed::renderer_present() {return Err("管理窗口已关闭，请刷新会话".into());}
     let now = Instant::now();
     crate::session_lease::remember(input["boardDeviceId"].as_str().unwrap_or_default(),
         input["bootId"].as_str().unwrap_or_default(), None, input["streamId"].as_str().unwrap_or_default(),
-        input["cursor"].as_u64().unwrap_or_default(), &value);
+        input["cursor"].as_u64().unwrap_or_default(), &value, input["backgroundDisplay"] == true,
+        input["clearedAt"].as_u64().unwrap_or_default(), input["selectedAt"].as_u64().unwrap_or_default());
     *slot = Some(SessionSnapshot {
+        seen_selection: value["selectionSequence"].as_u64()
+            .and_then(|n| u32::try_from(n).ok()).filter(|n| *n != 0)
+            .map(|n| (component_events::pairing_revision(), n)),
         voice_target: crate::P4SessionBinding {
             board_device_id: input["boardDeviceId"].as_str().unwrap_or_default().into(),
             agent_id: agent,
@@ -1345,7 +1567,7 @@ pub(crate) fn lan_agent_sessions(input: Value) -> Result<(), String> {
         boot_id: input["bootId"].as_str().unwrap_or_default().into(),
         value,
         observed: now,
-        voice_observed: now,
+        voice_observed: Some(now),
     });
     Ok(())
 }
@@ -1354,7 +1576,7 @@ pub(crate) fn voice_target(board: &str, boot: &str) -> Option<crate::P4SessionBi
     let guard = SESSIONS.lock().ok()?;
     let row = guard.as_ref()?;
     (row.voice_target.board_device_id == board && row.boot_id == boot &&
-        row.voice_observed.elapsed() <= SNAPSHOT_MAX_AGE).then(|| row.voice_target.clone())
+        row.voice_observed?.elapsed() <= SNAPSHOT_MAX_AGE).then(|| row.voice_target.clone())
 }
 
 // Fresh display evidence does not renew the voice route or acknowledge a
@@ -1417,6 +1639,7 @@ pub(crate) fn initial_follow_status(agent: &str, sessions: Option<&Value>) -> Va
 
 #[tauri::command]
 pub(crate) async fn lan_follow_agent(
+    navigation_sequence: Option<u32>,
     initial_sessions: Option<Value>,
     enabled_agents: Option<Vec<String>>,
     board_device_id: String,
@@ -1445,7 +1668,11 @@ pub(crate) async fn lan_follow_agent(
         {
             return Err("Wi-Fi 配对已变化，本次未切换跟随。".into());
         }
-        crate::require_idle_agent_switch(Some(&board_device_id))?;
+        if navigation_sequence.is_some_and(|seq| !navigation::submit(&peer, &board_device_id, &boot_id, seq)) {
+            return Err("摇杆输入已失效，本次未切换跟随。".into());
+        }
+        require_no_usb(&usb)?;
+        let _switch = crate::require_idle_agent_switch(Some(&board_device_id))?;
         let sessions = initial_follow_sessions(&agent, initial_sessions.as_ref())?.or_else(|| current_sessions(&agent)).unwrap_or_else(|| json!({
             "agentId": agent, "sessionId": "auto", "sessions": [],
             "activeSessionIds": [], "displayEnabled": false,
@@ -1513,21 +1740,11 @@ fn matches_session(sessions: Option<&Value>, payload: &Value) -> bool {
 
 fn current_speech(source: &str, sessions: Option<&Value>, now_ms: u64) -> Option<Value> {
     let directory = std::env::temp_dir().join("pet-manager-bridge-speech");
-    crate::recent_bridge_json_paths(&directory, now_ms)
-        .into_iter()
-        .filter(|path| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| crate::usb_state_source_from_file_stem(stem) == source)
-        })
-        .filter_map(|path| {
-            let raw = std::fs::File::open(path).ok()?;
-            let mut bytes = Vec::new();
-            raw.take(MAX_BODY as u64 + 1).read_to_end(&mut bytes).ok()?;
-            if bytes.len() > MAX_BODY {
-                return None;
-            }
-            let payload: Value = serde_json::from_slice(&bytes).ok()?;
+    crate::agent_session_feed::bridge_changes::snapshots(
+        crate::agent_session_feed::bridge_changes::Kind::Speech,&directory,source,now_ms)
+        .into_iter().filter(|row|row.bytes<=MAX_BODY)
+        .filter_map(|row| {
+            let payload=&row.value;
             let ts = payload["tsMs"].as_u64()?;
             let expires = payload["expiresAtMs"]
                 .as_u64()
@@ -1536,32 +1753,13 @@ fn current_speech(source: &str, sessions: Option<&Value>, now_ms: u64) -> Option
                 && now_ms - ts <= STATUS_MAX_AGE_MS
                 && now_ms < expires
                 && matches_session(sessions, &payload))
-            .then_some((ts, payload))
+            .then_some((ts, row))
         })
         .max_by_key(|(ts, _)| *ts)
-        .map(|(_, payload)| status_payload(&payload))
+        .map(|(_, row)| status_payload(&row.value))
 }
 
-static PEER_BOARD_IDENTITY: std::sync::LazyLock<Mutex<Option<(SocketAddr, [u8; 16], String)>>> =
-    std::sync::LazyLock::new(|| Mutex::new(None));
-
-fn remember_peer_board(peer: &Peer, board_device_id: &str) {
-    let trimmed = board_device_id.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if let Ok(mut slot) = PEER_BOARD_IDENTITY.lock() {
-        *slot = Some((peer.address, *peer.key, trimmed.to_owned()));
-    }
-}
-
-fn known_board_for_peer(peer: &Peer) -> Option<String> {
-    PEER_BOARD_IDENTITY.lock().ok().and_then(|slot| {
-        slot.as_ref()
-            .filter(|(addr, key, _)| *addr == peer.address && *key == *peer.key)
-            .map(|(_, _, board)| board.clone())
-    })
-}
+use link_monitor::known_board_for_peer;
 
 pub(crate) fn usb_preempts_board(
     usb: &crate::usb_serial::UsbSerialManager,
@@ -1604,47 +1802,40 @@ pub(crate) fn require_no_usb(usb: &crate::usb_serial::UsbSerialManager) -> Resul
 }
 
 pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialManager) {
+    link_monitor::start(app.clone(), usb.clone());
     runtime_events::start(app.clone(), usb.clone());
     voice::start(app.clone(), usb.clone());
     std::thread::spawn(move || {
         let mut presses = press::Poller::default();
         let mut last_sent: Option<(SocketAddr, Value, Instant)> = None;
-        let mut next_probe = Instant::now();
-        let mut next_discovery = Instant::now();
-        let mut failures = 0u8;
-        let mut last_address = None;
-        let mut rediscover = None;
+        let mut next_scan = Instant::now();
+        let mut changes = crate::agent_session_feed::bridge_changes::Listener::default();
+        let mut next_press = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_millis(800));
+            changes.wait();
             let pairing = component_events::pairing_revision();
             let Some(peer) = load_peer() else {
+                changes.no_target();
                 presses.reset();
                 bubble_pixels::reset();
-                last_address = None;
+                next_scan = Instant::now();
                 last_sent = None;
                 continue;
             };
-            if known_board_for_peer(&peer).is_none()
-                && usb.status().connected
-                && !usb.status().board_device_id.trim().is_empty()
-                && Instant::now() >= next_probe
-            {
-                next_probe = Instant::now() + PROBE_INTERVAL;
-                let _ = query_status(&peer);
-            }
             if usb_preempts_board(&usb, known_board_for_peer(&peer).as_deref()) {
                 presses.reset();
                 bubble_pixels::reset();
                 last_sent = None;
                 continue;
             }
-            if let Some(previous) = rediscover.take() {
-                if widget_data::same_peer(&peer, &previous) {
-                    let _ = recover_pairing(&previous);
-                    continue;
+            // Bursts of status changes must not increase hardware key polling.
+            if Instant::now() >= next_press {
+                next_press = Instant::now() + Duration::from_millis(800);
+                presses.tick(&app, &usb, &peer, pairing);
+                if !crate::agent_session_feed::renderer_present() {
+                    background_sessions::check_selection(&usb, &peer, pairing);
                 }
             }
-            let press_polled = presses.tick(&app, &usb, &peer, pairing);
             let Ok(_follow) = FOLLOW.try_lock() else {
                 continue;
             };
@@ -1653,45 +1844,36 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
                 last_sent = None;
                 continue;
             }
-            if last_address != Some(peer.address) {
-                last_address = Some(peer.address);
-                failures = 0;
-                next_probe = Instant::now();
-                next_discovery = next_probe;
-            }
-            let probe_due = Instant::now() >= next_probe;
-            let mut connected = |success| {
-                if success {
-                    failures = 0;
-                } else {
-                    failures = failures.saturating_add(1);
-                    if failures >= 2 && Instant::now() >= next_discovery {
-                        rediscover = Some(peer.clone());
-                        next_discovery = Instant::now() + REDISCOVER_INTERVAL;
-                    }
-                }
-                next_probe = Instant::now() + PROBE_INTERVAL;
-            };
             if usb.ble_status().connected {
-                // A responsive BLE link must not prevent rediscovery of a
-                // paired Wi-Fi peer whose IP changed while BLE was active.
                 bubble_pixels::reset();
                 last_sent = None;
-                if probe_due {
-                    connected(false);
-                }
                 continue;
             }
             let source = crate::resolve_usb_inject_agent_id();
             if source.is_empty() { last_sent = None; continue; }
             let sessions = current_sessions(&source);
+            // The press poller and discovery above keep their own deadlines.
+            // A new card queue must never wait for the next Bridge update.
+            let mut queue_signature = sessions.clone();
+            if let Some(rows) = queue_signature.as_mut().and_then(|s| s["sessions"].as_array_mut()) {
+                for row in rows {
+                    if let Some(fields) = row.as_object_mut() { fields.remove("terminalRemainingMs"); }
+                }
+            }
+            let changed = match last_sent.as_ref() {
+                Some((addr, prior, _)) => *addr != peer.address || prior["source"] != source
+                    || prior.get("sessions") != queue_signature.as_ref(),
+                None => sessions.is_some(),
+            };
+            let scan_due = Instant::now() >= next_scan;
+            if !changes.scan_due(scan_due || changed) { continue; }
+            if scan_due { next_scan = Instant::now() + PROBE_INTERVAL; }
             let now_ms = crate::current_timestamp_ms();
-            let best = crate::pick_best_bridge_state(false, |candidate, payload| {
-                candidate == source
+            let exact_session = sessions.as_ref().and_then(|s| s["sessionId"].as_str())
+                .is_some_and(|id| !id.is_empty() && id != "auto");
+            let best = crate::pick_best_bridge_state(false, |candidate, key, payload| {
+                candidate == source && crate::state_scope_matches(key, exact_session)
                     && matches_session(sessions.as_ref(), payload)
-                    && payload["tsMs"]
-                        .as_u64()
-                        .is_some_and(|ts| ts <= now_ms && now_ms - ts <= STATUS_MAX_AGE_MS)
             });
             let mut body = Map::new();
             if let Some((_, status)) = best {
@@ -1706,9 +1888,6 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
             if body.is_empty() {
                 bubble_pixels::reset();
                 last_sent = None;
-                if probe_due {
-                    connected(press_polled || exchange(&peer, PROBE, &[]).is_ok());
-                }
                 continue;
             }
             body.insert("source".into(), json!(source));
@@ -1733,7 +1912,6 @@ pub(crate) fn start(app: tauri::AppHandle, usb: crate::usb_serial::UsbSerialMana
             }
             if let Ok(payload) = serde_json::to_vec(&body) {
                 let success = exchange(&peer, SNAPSHOT, &payload).is_ok();
-                connected(success);
                 if success {
                     bubble_pixels::sent(&peer, &body);
                     last_sent = Some((peer.address, signature, Instant::now()));
@@ -1858,6 +2036,117 @@ pub(crate) fn set_wasm_config_slots(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wifi_activity_ignores_stale_pairings_and_out_of_order_duplicate_polls() {
+        use std::time::{Duration, Instant};
+        let mut activity = super::WifiActivity { last: None };
+        let now = Instant::now();
+        let at = |n| now + Duration::from_millis(n);
+        assert_eq!(activity.change(1, 1, at(0), true), Some("ok"));
+        assert_eq!(activity.change(1, 1, at(3), true), None);
+        assert_eq!(activity.change(1, 1, at(2), false), None);
+        assert_eq!(activity.change(1, 1, at(4), false), Some("error"));
+        assert_eq!(activity.change(1, 1, at(5), false), None);
+        assert_eq!(activity.change(1, 1, at(6), true), Some("ok"));
+        assert_eq!(activity.change(1, 2, at(8), false), None);
+        assert_eq!(activity.change(2, 2, at(7), true), Some("ok"));
+        assert_eq!(activity.change(2, 2, at(9), true), None);
+    }
+
+    #[test]
+    fn sleep_schedule_lan_uses_only_complete_panel_operation_15() {
+        use super::{PanelArgs, LanPanelOperation, Repeat};
+        let set: LanPanelOperation = serde_json::from_str(r#""setSleepSchedule""#).unwrap();
+        assert_eq!(set as u8, 15);
+        let args = || PanelArgs {
+            enabled: Some(true), repeat: Some(Repeat::Daily),
+            sleep_minute: Some(1380), wake_minute: Some(480), ..Default::default()
+        };
+        let plan = args().setting(set).unwrap().unwrap();
+        let body = plan.payload();
+        assert_eq!(body["repeat"], "daily");
+        assert_eq!(body.as_object().unwrap().len(), 6);
+        assert!(body.to_string().len() <= 256);
+        assert!(PanelArgs { enabled: None, ..args() }.setting(set).is_err());
+        assert!(PanelArgs { repeat: None, ..args() }.setting(set).is_err());
+        assert!(PanelArgs { wake_minute: Some(1400), ..args() }.setting(set).is_err());
+        assert!(PanelArgs { component_id: Some("clock".into()), ..args() }.setting(set).is_err());
+        assert!(args().setting(LanPanelOperation::ReturnHome).is_err());
+        assert!(PanelArgs::default().setting(LanPanelOperation::ReturnHome).unwrap().is_none());
+    }
+
+    #[test]
+    fn sleep_schedule_lan_retries_only_bound_negative_receipts_twice() {
+        let (board, boot) = ("p4-1234567890ab", "0123456789abcdef");
+        let busy = json!({
+            "boardDeviceId":board, "bootId":boot, "ok":false, "persisted":false,
+            "code":"device_busy", "message":"device busy; sleep schedule was not changed"
+        });
+        assert_eq!(sleep_retry_delay(&busy, board, boot, 0), Ok(Duration::from_millis(250)));
+        assert_eq!(sleep_retry_delay(&busy, board, boot, 1), Ok(Duration::from_millis(650)));
+        assert!(sleep_retry_delay(&busy, board, boot, 2).unwrap_err().contains("忙"));
+        let mut detailed = busy.clone();
+        detailed["busyReason"] = json!("recording");
+        assert!(sleep_retry_delay(&detailed, board, boot, 2).unwrap_err().contains("录音"));
+        for key in ["boardDeviceId", "bootId", "code", "persisted", "ok"] {
+            let mut incomplete = busy.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert!(sleep_retry_delay(&incomplete, board, boot, 0).is_err());
+        }
+        for (key, value) in [
+            ("boardDeviceId", json!("other")), ("bootId", json!("1123456789abcdef")),
+            ("ok", json!(true)), ("persisted", json!(true)), ("persisted", json!("false")),
+            ("code", json!("persist_failed")), ("busyReason", json!("transport")),
+            ("busyReason", json!("identity")), ("busyReason", json!("reboot")),
+        ] {
+            let mut stale = busy.clone();
+            stale[key] = value;
+            assert!(sleep_retry_delay(&stale, board, boot, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn sleep_schedule_lan_rechecks_original_peer_association_and_plan() {
+        let peer = Peer { address: "192.0.2.1:29461".parse().unwrap(), key: Zeroizing::new([1; 16]) };
+        let mut target = ComponentTarget {
+            board_device_id: "p4-1234567890ab".into(), boot_id: "0123456789abcdef".into(), association: 7,
+            capabilities: json!({"sleepScheduleValue":{
+                "enabled":true, "repeat":"daily", "wakeMinute":540, "sleepMinute":1140
+            }}),
+        };
+        let mut first = None;
+        bind_sleep_origin(&mut first, &peer, &target).unwrap();
+        bind_sleep_origin(&mut first, &peer, &target).unwrap();
+        let mut changed = peer.clone();
+        changed.key[0] ^= 1;
+        assert!(bind_sleep_origin(&mut first, &changed, &target).is_err());
+        target.association += 1;
+        assert!(bind_sleep_origin(&mut first, &peer, &target).is_err());
+        target.association -= 1;
+        target.capabilities["sleepScheduleValue"]["enabled"] = json!(false);
+        assert!(bind_sleep_origin(&mut first, &peer, &target).is_err());
+        target.capabilities["sleepScheduleValue"] = Value::Null;
+        assert!(bind_sleep_origin(&mut None, &peer, &target).is_err());
+    }
+
+    #[test]
+    fn boot_target_lan_panel_operation_16_requires_an_explicit_component_id() {
+        use super::{PanelArgs, LanPanelOperation};
+        let set: LanPanelOperation = serde_json::from_str(r#""setBootTarget""#).unwrap();
+        assert_eq!(set as u8, 16);
+        assert!(PanelArgs::default().setting(set).is_err());
+        for id in ["", "timer-v2"] {
+            let mut args = PanelArgs { component_id: Some(id.into()), ..Default::default() };
+            let body = args.setting(set).unwrap().unwrap().payload();
+            assert_eq!(body, serde_json::json!({"componentId": id}));
+            assert!(args.setting(LanPanelOperation::ReturnHome).is_err());
+            args.enabled = Some(false);
+            assert!(args.setting(set).is_err());
+        }
+        let bad = PanelArgs { component_id: Some("  ".into()), ..Default::default() };
+        assert!(bad.setting(set).is_err());
+    }
+
     #[test]
     fn wifi_status_is_readable_during_usb_control_then_allows_the_same_boot_again() {
         let board = "p4-010203040506";

@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 "use strict";
-
+/**
+ * [Input] OpenCode V2 HTTP/SSE event stream (`OPENCODE_SERVER_URL` or `--url`, default `http://127.0.0.1:4096/event`).
+ * [Output] Best-effort POSTs to the local or SSH-tunneled HachimiDock bridge `/state` endpoint with `agent_id: "opencode"`.
+ * [Pos] Standalone zero-dependency status follower for local or remote Linux OpenCode V2 instances.
+ */
 
 const http = require("node:http");
 const https = require("node:https");

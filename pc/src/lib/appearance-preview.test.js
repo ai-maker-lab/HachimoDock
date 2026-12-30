@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Appearance manifest preview helper fixtures.
+ * [Output] Node test coverage for gallery and family thumbnail media selection.
+ * [Pos] test node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -79,6 +84,8 @@ test("resolveGalleryPreviewMedia prefers generated video for animated gallery ca
       path: "custom-appearances/codex-rx93/preview.png",
       mime: "image/png",
       label: "RX-93",
+      fallback: {kind: "image", src: "", path: "custom-appearances/codex-rx93/source.webp",
+        mime: "image/webp", label: "RX-93"},
     },
   });
 });
@@ -114,6 +121,19 @@ test("resolveGeneratedPreviewMedia keeps generated videos for family previews", 
       path: "custom-appearances/codex-rx93/preview.png",
       mime: "image/png",
       label: "RX-93",
+      fallback: {kind: "image", src: "", path: "custom-appearances/codex-rx93/source.webp",
+        mime: "image/webp", label: "RX-93"},
     },
   });
+});
+
+test("failed gallery clips fall through distinct videos, preview, then original", () => {
+  const first = resolveGalleryPreviewMedia({ families: [
+    {family: "working", ok:true, videoPath:"good.mp4"},
+    {family: "idle.default", ok:true, videoPath:"bad.mp4"},
+    {family: "done", ok:true, videoPath:"bad.mp4"},
+  ], source_preview: "preview.png", source_image: "original.png" });
+  const paths = [];
+  for (let entry = first; entry; entry = entry.fallback) paths.push(entry.path);
+  assert.deepEqual(paths, ["bad.mp4", "good.mp4", "preview.png", "original.png"]);
 });

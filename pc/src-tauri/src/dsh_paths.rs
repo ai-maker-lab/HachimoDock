@@ -8,6 +8,12 @@ pub(crate) fn user_home(windows: bool, home: Option<&OsStr>, profile: Option<&Os
     (if windows { profile } else { home }).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
+// PathBuf::join appends the raw suffix, including any embedded slashes.
+// The Windows verifier accepts only native separators, even for a valid ACL.
+pub(crate) fn capability_file(home: &Path) -> PathBuf {
+    home.join(".claw-pet").join("dsh-bridge").join("capability.json")
+}
+
 pub(crate) fn profile_dir(home: Option<&Path>, configured: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
     let root = match configured.filter(|s| !s.to_string_lossy().trim().is_empty()) {
         Some(s) if s == OsStr::new("~") => home?.to_path_buf(),

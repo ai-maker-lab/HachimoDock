@@ -105,6 +105,52 @@ pub fn component_speech_set_pet_voice(input: Option<PetVoice>) -> Result<(), Str
     CURRENT.lock().map_err(|_| "宠物音色暂不可用")?.0 = input.map(|v| (v, Instant::now()));
     Ok(())
 }
+// Refresh only on an active device view that uses speech. The editor can
+// supply instant updates, but playback doesn't rely on its timers surviving.
+pub(crate) fn refresh_if_due(
+    app:&tauri::AppHandle, usb:&crate::usb_serial::UsbSerialManager,
+    target:crate::lan_agent::component_events::EventTarget,
+) {
+    static LAST: Mutex<Option<(Route,Instant)>>=Mutex::new(None);
+    let now=Instant::now();
+    let Ok(current)=CURRENT.lock() else{return;};
+    if current.0.as_ref().is_some_and(|(voice,at)|
+        voice.matches(&target.route) && now.saturating_duration_since(*at)<Duration::from_secs(18))
+    {return;}
+    let baseline=current.0.as_ref().map(|(_,at)|*at);
+    drop(current);
+    {
+        let Ok(mut last)=LAST.lock() else{return;};
+        if last.as_ref().is_some_and(|(route,at)|*route==target.route &&
+            now.saturating_duration_since(*at)<Duration::from_secs(5)){return;}
+        *last=Some((target.route.clone(),now));
+    }
+    if usb.transfer_in_progress() || crate::component_audio::voice_busy(){return;}
+    let app=app.clone();
+    let usb=usb.clone();
+    tauri::async_runtime::spawn(async move {
+        if !target.local(&usb){return;}
+        let Ok(profile)=crate::realtime_chat::hardware::resolve(&app,&target.route).await else{return;};
+        // A late observation cannot override a more recent edit, route or
+        // disconnect. Only the route-scoped TTS subset enters this cache.
+        if !target.local(&usb) || now.elapsed()>=Duration::from_secs(15){return;}
+        let voice=PetVoice{
+            board_device_id:profile.board_device_id,
+            appearance_id:profile.appearance_id,
+            route:Some(match &target.route {
+                Route::Usb{connection,..}=>VoiceRoute::Usb(connection.to_string()),
+                Route::Wifi{boot,..}=>VoiceRoute::Wifi(boot.clone()),
+            }),
+            speaker:profile.voice.speaker,clone_speaker_id:profile.voice.clone_speaker_id,
+            speed:profile.voice.speed,tts_overrides:profile.voice.tts_overrides,
+        };
+        if voice.validate().is_err() || !voice.matches(&target.route){return;}
+        if let Ok(mut current)=CURRENT.lock(){
+            if current.0.as_ref().map(|(_,at)|*at)==baseline {current.0=Some((voice,now));}
+        }
+    });
+}
+
 pub(crate) fn ready_for(board: &str, target: Option<&Route>) -> bool {
     CURRENT.lock().ok().and_then(|v| v.voice(board, Instant::now()))
         .is_some_and(|voice| target.map_or(voice.route.is_none(), |target| voice.matches(target)))
@@ -132,8 +178,7 @@ pub(crate) fn acceptance_persona(root:&std::path::Path,id:&str)->serde_json::Val
         Ok(raw)=>serde_json::from_slice(&raw).expect("saved voice must be valid"),
         Err(e) if e.kind()==std::io::ErrorKind::NotFound&&id=="builtin-terrier"=>{
             // Same factory fallback used by the frontend when no override exists.
-            assert!(include_str!("../../src/lib/persona-voice.js").contains("speaker: \"zh_female_peiqi_uranus_bigtts\""));
-            serde_json::json!({"voice":{"speaker":"zh_female_peiqi_uranus_bigtts","clone_speaker_id":"","speed":1.05}})
+            crate::realtime_chat::native_persona::defaults()["terrier"].clone()
         },
         Err(e)=>panic!("cannot read selected pet voice: {e}"),
     }

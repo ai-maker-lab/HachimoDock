@@ -3,6 +3,116 @@
 
 #include "hachi.h"
 
+/* desktopWindowKeys: 1 accepts one physical code with optional modifiers on
+ * blank areas of My Components or the matching component's detail page in
+ * the visible, focused HachimoDock main window. Older clients use a focused
+ * key pad. Other applications contribute anonymous activity only.
+ * R355+ carries codes in the text mailbox. In mode 3 count only activity. */
+#if defined(HACHI_DESKTOP_KEYS) && HACHI_DESKTOP_KEYS
+#if !defined(HACHI_DESKTOP_INPUT) || !(HACHI_DESKTOP_INPUT & 2)
+#error "HACHI_DESKTOP_KEYS requires HACHI_DESKTOP_INPUT 2 or 3"
+#endif
+#if defined(__wasm__)
+__asm__(".section \".custom_section.hachi-keys-v1\",\"\",@\n"
+        ".int8 1\n"
+        ".text\n");
+#endif
+#endif
+
+/* Call only after hachi_input_text_push completes. The result borrows the
+ * buffer until the next message. NULL means an ordinary text submission. */
+static inline const char *hachi_input_key(const hachi_input_text_t *line) {
+#if defined(HACHI_DESKTOP_KEYS) && HACHI_DESKTOP_KEYS
+    static const char tag[] = "\tHACHI-KEY/1\t";
+    if (!line || line->used != line->size || line->used < sizeof tag ||
+        line->used > HACHI_INPUT_TEXT_MAX || line->utf8[line->used] != 0) return 0;
+    for (unsigned i = 0; i < sizeof tag - 1; ++i)
+        if (line->utf8[i] != tag[i]) return 0;
+    return line->utf8 + sizeof tag - 1;
+#else
+    (void)line;
+    return 0;
+#endif
+}
+
+enum {
+    HACHI_MOD_CTRL = 1, HACHI_MOD_ALT = 2, HACHI_MOD_SHIFT = 4, HACHI_MOD_META = 8
+};
+
+/* Decode a completed, tagged foreground event. The code borrows line's
+ * buffer. Ordinary text and malformed or unknown codes return NULL and
+ * clear the optional mask. Modifiers carry no left/right information. */
+static inline __attribute__((always_inline)) const char *
+hachi_input_key_code(const hachi_input_text_t *line, unsigned *mods) {
+    if (mods) *mods = 0;
+    const char *code = hachi_input_key(line);
+    if (!code) return 0;
+    static const char prefixes[] = "ctrl+\0alt+\0shift+\0meta+";
+    const char *prefix = prefixes;
+    unsigned flags = 0;
+    for (unsigned bit = HACHI_MOD_CTRL; bit <= HACHI_MOD_META; bit <<= 1) {
+        unsigned i = 0;
+        while (prefix[i] && code[i] == prefix[i]) ++i;
+        if (!prefix[i]) {
+            flags |= bit;
+            code += i;
+        }
+        while (*prefix++) {}
+    }
+
+    /* Match the desktop's physical-code vocabulary, not typed characters.
+     * Check the full byte length so embedded NULs never hide a suffix. */
+    unsigned n = (unsigned)(line->utf8 + line->used - code);
+    int valid =
+        (n == 4 && code[0] == 'K' && code[1] == 'e' && code[2] == 'y' &&
+         code[3] >= 'A' && code[3] <= 'Z') ||
+        (n == 6 && code[0] == 'D' && code[1] == 'i' && code[2] == 'g' &&
+         code[3] == 'i' && code[4] == 't' && code[5] >= '0' && code[5] <= '9') ||
+        (n == 7 && code[0] == 'N' && code[1] == 'u' && code[2] == 'm' &&
+         code[3] == 'p' && code[4] == 'a' && code[5] == 'd' && code[6] >= '0' && code[6] <= '9') ||
+        (n == 2 && code[0] == 'F' && code[1] >= '1' && code[1] <= '9') ||
+        (n == 3 && code[0] == 'F' && code[1] == '1' && code[2] >= '0' && code[2] <= '2');
+    static const char names[] =
+        "ArrowUp\0ArrowDown\0ArrowLeft\0ArrowRight\0Enter\0Space\0Backspace\0Delete\0"
+        "Home\0End\0PageUp\0PageDown\0Insert\0NumpadAdd\0NumpadSubtract\0NumpadMultiply\0"
+        "NumpadDivide\0NumpadDecimal\0NumpadEnter\0Minus\0Equal\0BracketLeft\0BracketRight\0"
+        "Backslash\0Semicolon\0Quote\0Comma\0Period\0Slash\0Backquote\0";
+    for (const char *name = names; !valid && *name;) {
+        unsigned i = 0;
+        while (name[i] && code[i] == name[i]) ++i;
+        valid = !name[i] && i == n;
+        while (*name++) {}
+    }
+    if (!valid) return 0;
+    if (mods) *mods = flags;
+    return code;
+}
+
+/* One zero-initialized link per foreground guest. Use the same monotonically
+ * advancing millisecond clock for events and frames. No totals or text here. */
+typedef struct {
+    uint32_t last_ms;
+    uint8_t seen;
+} hachi_activity_link_t;
+
+/* -1 = unrelated/invalid, 0 = heartbeat or protected-layer state, 1..8 = new activity.
+ * In a protected motion profile b=HACHI_ACTIVITY_HOST_EFFECT asks the guest
+ * to leave the declared moving art to the host. b=0 restores guest drawing. */
+static inline int hachi_activity_receive(hachi_activity_link_t *link, uint32_t now_ms,
+                                         int type, int a, int b) {
+    if (!link || type != HACHI_DESKTOP_ACTIVITY || (unsigned)a > 8 ||
+        (b != 0 && b != HACHI_ACTIVITY_HOST_EFFECT)) return -1;
+    link->last_ms = now_ms;
+    link->seen = 1;
+    return a;
+}
+
+static inline int hachi_activity_connected(hachi_activity_link_t *link, uint32_t now_ms) {
+    if (!link || !link->seen) return 0;
+    if (now_ms - link->last_ms >= 6500u) link->seen = 0;
+    return link->seen;
+}
+
 /* One zero-initialized state per surface. No callbacks, host reads, or heap.
  * id identifies the control captured on DOWN. dx/dy are relative to DOWN,
  * even if the device coalesces MOVE events. Gesture commits occur only on UP. */

@@ -2,7 +2,7 @@
 // The cover and installation payload now share the same source of truth.
 import {initialApp,appDashboard} from './app-runtime.js';
 import {COMPONENT_AUTHORS} from './component-authors.js';
-import {sortComponentsByDefaultOrder} from './library-order.js';
+import {DEFAULT_COMPONENT_ORDER} from './library-order.js';
 import {keyframeImageEntries} from './keyframe-background.js';
 import {builtinFeatureManifest} from './feature-manifest.js';
 const manifests=import.meta.glob('../../builtin-clawpkgs/*/component.json',{eager:true,import:'default'});
@@ -41,13 +41,18 @@ export function latestBuiltinPreview(component){
   };
 }
 export function completeBuiltinCatalog(existing) {
-  const ids=new Set(existing.map(c=>c.id));
-  const added=Object.values(manifests).filter(m=>!ids.has(m.id)).map(m=>({
-    id:m.id,name:m.name,kind:m.kind,status:'ready',builtin:true,
-    category:m.id.startsWith('hachimi-')?'哈基米专属':m.kind==='game'?'小游戏':'实用工具',
-  }));
-  return sortComponentsByDefaultOrder([...existing,...added].map(component=>{
+  // Only the shared catalog can add a card. UI metadata may outlive a package.
+  const descriptions=new Map(existing.map(component=>[component.id,component]));
+  return DEFAULT_COMPONENT_ORDER.map(id=>{
+    const root='../../builtin-clawpkgs/'+id;
+    const manifest=manifests[root+'/component.json'];
+    const component=descriptions.get(id) || {
+      id,name:manifest?.name || id,kind:manifest?.kind,status:'ready',builtin:true,
+      category:id.startsWith('hachimi-')?'哈基米专属':manifest?.kind==='game'?'小游戏':'实用工具',
+    };
+    if (manifest?.id!==id || !runtimes[root+'/runtime/widget.json'])
+      return {...component,valid:false,validationErrors:['内置组件资源不完整，请重新安装客户端。']};
     try{return latestBuiltinPreview(component);}
     catch{return {id:component.id,name:component.name||component.id,kind:component.kind,valid:false,validationErrors:['内置组件预览结构无效，请更新客户端或选择其他来源。'],dashboard:{title:'组件资源待修复'},defaultBindings:[]};}
-  }));
+  });
 }

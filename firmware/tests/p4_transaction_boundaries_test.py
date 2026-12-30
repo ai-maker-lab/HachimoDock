@@ -40,6 +40,14 @@ static void pet_app_store_drain(bool yes){drain=yes;if(!yes)sealed=false;}
 static bool pet_app_store_seal_if_clean(void){assert(drain&&ticket);return sealed=turns>6;}
 #define pdMS_TO_TICKS(x) (x)
 static void vTaskDelay(unsigned);
+static uint64_t deadline;
+static unsigned sleeps;
+static bool idle=true;
+static uint64_t pet_sleep_schedule_due(uint64_t ms){(void)ms;return deadline;}
+static bool sleep_hardware_idle(uint64_t ms){(void)ms;return idle;}
+static void pet_sleep_schedule_enter(uint64_t wake){
+  assert(sealed&&drain&&ticket&&wake==deadline);sleeps++;
+}
 #include "pet_p4_restart.inc"
 static void vTaskDelay(unsigned n){
   now+=n*1000;turns++;
@@ -47,6 +55,19 @@ static void vTaskDelay(unsigned n){
 }
 int main(void){
   assert(!pet_restart_frozen()&&!pet_restart_failed());
+  deadline=300000;idle=false;
+  assert(!restart_step(1)&&!pet_restart_frozen());
+  idle=true;assert(restart_step(2)&&pet_restart_frozen()&&drain&&!sealed&&!sleeps);
+  assert(!pet_restart_prepare_ota());
+  turns=7;idle=false;
+  assert(!restart_step(3)&&!sleeps&&!drain&&!ticket&&!pet_restart_frozen());
+  idle=true;
+  assert(!restart_step(4)&&sleeps==1&&!drain&&!ticket&&!pet_restart_frozen());
+  broken=true;
+  assert(restart_step(5)&&!restart_step(2505)&&pet_restart_failed()&&!pet_restart_frozen());
+  broken=false;assert(!restart_step(2506)&&sleeps==1);
+  assert(!restart_step(62505)&&sleeps==2&&!sealed&&!ticket);
+  deadline=0;
   busy=drain=true;ticket=UINT32_C(0x80000010);
   assert(!pet_restart_prepare_ota());assert(pet_restart_failed()&&drain&&ticket==UINT32_C(0x80000010));
   drain=false;ticket=0;
@@ -188,6 +209,12 @@ static bool pet_private_retire_component(const char *id){assert(id);return effec
 static bool pet_app_store_forget_with_lease(const char *id,unsigned lease){assert(id&&lease);return effect(4);}
 static bool pet_p4_wasm_forget_save(const char *id){assert(id);return effect(5);}
 static bool pet_component_vault_forget(const char *id){assert(id);return effect(6);}
+static bool boot_target=true,fail_boot_commit;
+static bool pet_boot_target_removed(const char *id) {
+  assert(!strcmp(id,"garden"));
+  if(fail_boot_commit)return false;
+  boot_target=false;return true;
+}
 #include "pet_p4_catalog_retire.inc"
 int main(void){
  miniapp_catalog_snapshot_t old={.parsed=true,.sequence=5,.count=1,.items={{3,1,369,"garden"}}};
@@ -219,8 +246,11 @@ int main(void){
  next.items[0]=*item;assert(catalog_intent_recover(&next,&old)&&effected==2&&!size);
  next.count=0;assert(catalog_intent_prepare(RETIRE_PRESERVE,item,0));
  assert(catalog_intent_recover(&next,&old)&&effected==14&&!size);
- effected=0;assert(catalog_intent_prepare(RETIRE_BATCH,NULL,8));
- assert(!catalog_intent_recover(&next,NULL)&&!effected&&size);
- assert(catalog_intent_recover(&next,&old)&&effected==14&&!size);
+ effected=0;boot_target=true;assert(catalog_intent_prepare(RETIRE_BATCH,NULL,8));
+ assert(!catalog_intent_recover(&next,NULL)&&!effected&&size&&boot_target);
+ fail_boot_commit=true;
+ assert(!catalog_intent_recover(&next,&old)&&size&&boot_target);
+ fail_boot_commit=false;
+ assert(catalog_intent_recover(&next,&old)&&effected==14&&!size&&!boot_target);
 }
 ''')

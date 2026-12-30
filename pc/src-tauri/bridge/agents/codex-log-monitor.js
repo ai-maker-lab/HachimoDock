@@ -1,6 +1,11 @@
 "use strict";
 
-
+/*
+ * [Input] Codex rollouts, read-only Desktop diagnostics, append notifications and session titles.
+ * [Output] Bounded state recovery, original resumed-thread identity, current-day tokens, modern/legacy exact user receipts and public message mirror deduplication; older diagnostics cannot overwrite newer rollouts.
+ * [Pos] Codex live-state monitor for the managed Pet Manager Bridge.
+ * [Sync] If discovery or state-tail semantics change, update `pc/.folder.md`.
+ */
 
 const sessionTail = require("./session-tail");
 const fs = require("fs");
@@ -287,9 +292,9 @@ function isVisibleAssistantPayload(payload) {
     !value || ["commentary", "final", "final_answer"].includes(value));
 }
 
-function isMirroredAssistantMessage(entry, message, source, phase = "") {
+function isMirroredAssistantMessage(entry, message, source, phase = "", nativeHash = "") {
   phase = phase === "final_answer" ? "final" : phase;
-  const fingerprint = createHash("sha256").update(message.trim()).digest("hex");
+  const fingerprint = nativeHash || createHash("sha256").update(message.trim()).digest("hex");
   const pending = entry.pendingAssistantMessages || (entry.pendingAssistantMessages = []);
   const index = pending.findIndex((item) =>
     item.fingerprint === fingerprint && item.source !== source
@@ -993,6 +998,14 @@ class CodexLogMonitor {
       return;
     }
 
+    this.processRecord(obj, entry);
+  }
+
+  processRecord(obj, entry, nativeProjection = false) {
+    // Only the managed Rust projection may supply a digest of an unabridged
+    // message. Never accept receipt fields from untrusted transcript input.
+    const nativeHash = nativeProjection && /^[0-9a-f]{64}$/.test(obj?.payload?.messageHash)
+      ? obj.payload.messageHash : "";
     const type = obj && typeof obj.type === "string" ? obj.type : "";
     let payload = obj && typeof obj.payload === "object" ? obj.payload : null;
     const sourceEventTime = readTimestampMs(obj?.timestamp);
@@ -1018,7 +1031,7 @@ class CodexLogMonitor {
     if (key === "response_item:message" && payload?.role === "assistant") {
       const message = responseAssistantText(payload);
       if (!message) return;
-      if (isMirroredAssistantMessage(entry, message, "response_item", payload.phase || payload.channel)) return;
+      if (isMirroredAssistantMessage(entry, message, "response_item", payload.phase || payload.channel, nativeHash)) return;
       entry.lastAgentMessage = wrapDisplayBody(message);
       entry.agentMessageCount = (entry.agentMessageCount || 0) + 1;
       entry.lastState = "speaking";
@@ -1086,15 +1099,15 @@ class CodexLogMonitor {
         return;
       }
       const request = requestText(payload.message);
-      const userHash = typeof payload.message === "string"
-        ? createHash("sha256").update(request.text).digest("hex") : "";
+      const userHash = nativeHash || (typeof payload.message === "string"
+        ? createHash("sha256").update(request.text).digest("hex") : "");
       const pending = entry.pendingUserMessages || (entry.pendingUserMessages = []);
       const mirror = pending.findIndex(item => item.hash === userHash && item.source !== userSource);
       if (mirror >= 0) { pending.splice(mirror, 1); return; }
       pending.push({ hash: userHash, source: userSource });
       if (pending.length > 32) pending.shift();
       entry.lastUserHash = userHash;
-      entry.browserContextNormalized = request.normalized;
+      entry.browserContextNormalized = nativeHash ? obj.payload.browserContextNormalized === true : request.normalized;
       if (!entry.turnActive) entry.userAwaitingStart = true;
       const message = compactText(payload.message || "", MAX_MESSAGE_PREVIEW);
       if (message) {
@@ -1111,7 +1124,7 @@ class CodexLogMonitor {
     if (key === "event_msg:agent_message" && payload) {
       if (!isVisibleAssistantPayload(payload)) return;
       if (typeof payload.message === "string" && payload.message.trim()
-          && isMirroredAssistantMessage(entry, payload.message, "event_msg", payload.phase || payload.channel)) return;
+          && isMirroredAssistantMessage(entry, payload.message, "event_msg", payload.phase || payload.channel, nativeHash)) return;
       const message = wrapDisplayBody(payload.message || "");
       if (message) entry.lastAgentMessage = message;
       entry.agentMessageCount = (entry.agentMessageCount || 0) + 1;
@@ -1301,6 +1314,10 @@ class CodexLogMonitor {
 
     const lines = buffer.toString("utf8").split("\n");
     if (stat.size > buffer.length) lines.shift();
+    return this.seedDailyRecords(filePath, sessionId, stat.mtimeMs, lines);
+  }
+
+  seedDailyRecords(filePath, sessionId, mtimeMs, lines) {
     const today = this.dailyUsageDayKey;
     let sessionStartDayKey = sessionDayKeyFromPath(this.config.SESSION_DIR, filePath);
     let baselineUsage = null;
@@ -1308,16 +1325,16 @@ class CodexLogMonitor {
     let latestTimestamp = 0;
     let internalSession = false;
     for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      let obj;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
+      let obj = rawLine;
+      if (typeof rawLine === "string") {
+        try {
+          obj = JSON.parse(rawLine);
+        } catch {
+          continue;
+        }
       }
       const payload = obj && typeof obj.payload === "object" ? obj.payload : null;
-      const eventTimestamp = readTimestampMs(obj?.timestamp) || stat.mtimeMs;
+      const eventTimestamp = readTimestampMs(obj?.timestamp) || mtimeMs;
       if (!sessionStartDayKey && eventTimestamp) {
         sessionStartDayKey = localDayKey(eventTimestamp);
       }
@@ -1433,6 +1450,10 @@ class CodexLogMonitor {
     } finally {
       entry.suppressEmit = false;
     }
+    this.publishRestoredEntry(entry);
+  }
+
+  publishRestoredEntry(entry) {
     if (!RESTORABLE_ACTIVE_STATES.has(entry.lastState)) return;
     const now = Date.now();
     const staleTimeoutMs = Math.max(

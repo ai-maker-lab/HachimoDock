@@ -1,0 +1,60 @@
+.desktop-input {
+  display: grid;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-lg);
+  background: var(--surface-muted);
+}
+.desktop-input__row,
+.desktop-input__row h4 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.desktop-input__row h4 {
+  margin: 0 auto 0 0;
+  font-size: 14px;
+}
+.desktop-input p {
+  flex: 1 1 180px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.desktop-input__badge {
+  color: var(--success);
+  font-size: 12px;
+}
+.desktop-input__link {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+  font-size: 12px;
+  color: var(--success);
+}
+.desktop-input__field {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  font: inherit;
+  font-size: 13px;
+  resize: vertical;
+}
+.desktop-input__field:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+.desktop-input .desktop-input__error {
+  color: var(--danger);
+}

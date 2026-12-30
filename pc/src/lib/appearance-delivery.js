@@ -1,3 +1,10 @@
+// Each source edit publishes a fresh immutable video path. Bind the whole
+// appearance to those paths, not the currently selected action in the detail view.
+export function appearanceMediaVersion(record) {
+  return JSON.stringify([record.id, record.families.map(row =>
+    [row.family, row.ok, row.videoPath || "", row.audioPath || ""])]);
+}
+
 export function appearanceTarget(usb, wifi, boundBoard) {
   if (usb?.connected) {
     if (!usb.boardDeviceId || !usb.connectionId || (boundBoard && boundBoard !== usb.boardDeviceId)) return null;
@@ -24,6 +31,15 @@ export function wifiAppearanceProgress(event, owner) {
       || event.boardDeviceId !== owner.boardDeviceId || event.bootId !== owner.bootId) return null;
   if (event.stage === "activating") {
     return { text: "正在激活设备上已有的形象…", indeterminate: true };
+  }
+  if (event.stage === "preparing_slot") {
+    return { text: "正在准备设备形象存储槽…", indeterminate: true };
+  }
+  if (event.stage === "preparing_storage") {
+    return { text: "设备正在准备形象存储空间…", indeterminate: true };
+  }
+  if (event.stage === "verifying_assets") {
+    return { text: "素材已传完，正在校验并激活…", indeterminate: true };
   }
   if (event.stage === "preparing") {
     const text = event.reason === "different_pack"

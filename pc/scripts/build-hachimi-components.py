@@ -120,7 +120,7 @@ def hosted(name,service,actions,palette,ink,paper,accent,headline,note,descripti
     return r,buttons([('host.'+a,label) for a,op,label in actions]),description,config
 
 def agent():
-    return hosted('桌面任务台','desktop-tasks',[('primary','voice','语音补充'),('secondary','details','查看进展'),('previous','previous','上一项任务'),('next','next','下一项任务')],'ocean','#2b4456','#edf3f6','#517c98','等一个新任务','只展示当前设备跟随 Agent 的真实回执。','查看当前跟随 Agent 的真实任务状态，可开启实时对话补充要求；不停止旧任务，不自动确认敏感操作。',reading=True)
+    return hosted('桌面任务台','desktop-tasks',[('primary','voice','语音补充'),('secondary','details','查看进展'),('previous','previous','上一项任务'),('next','next','下一项任务')],'ocean','#2b4456','#edf3f6','#517c98','等一个新任务','只展示当前设备跟随 Agent 的真实回执。','查看当前跟随 Agent 的真实任务状态，实时对话请返回宠物主页开启。不会停止旧任务或自动确认敏感操作。',reading=True)
 def travel():
     cards=[{'id':'coast','title':'风铃海岸','text':'海风绕过风铃，小西捡到一枚圆圆的贝壳。明信片上写着：慢一点也很好。','minutes':15},{'id':'forest','title':'苔藓森林','text':'阳光落在苔藓小路上。小西停下来听树叶沙沙响，把绿色的一天寄给你。','minutes':30},{'id':'hill','title':'云朵山丘','text':'小西登上软绵绵的云朵山丘，看见远处屋顶。明信片上画着一条回家的路。','minutes':45},{'id':'night','title':'星光小镇','text':'晚风亮起街灯，小西在小镇邮局盖下星星邮戳。下一次旅行，也要记得回家。','minutes':60}]
     result=hosted('宠物旅行','journey',[('primary','depart','出发或确认下一站'),('secondary','collection','明信片或取消选地'),('previous','previous','上个目的地'),('next','next','下个目的地')],'mint','#46563c','#f4f0da','#7b8758','在设备上选一站','左右挑选目的地，确认后出发；也可以先看看明信片。','目的地直接在设备通过触屏或摇杆选择，确认后开始计时；旅途中可预选下一站，不中断当前旅程。需 PC 保持运行，到期收获原创明信片。',cards)

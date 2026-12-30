@@ -4,7 +4,7 @@ const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { parseAntigravityStep } = require("./antigravity-transcript");
+const { parseAntigravityStep, parseAntigravityRecord } = require("./antigravity-transcript");
 
 const POLL_MS = 750;
 const REFRESH_MS = 10_000;
@@ -75,6 +75,7 @@ class AntigravityLogMonitor {
     idleClearMs = process.env.CLAWD_ANTIGRAVITY_SPEECH_IDLE_CLEAR_MS,
   }, onState) {
     this.brainDir = brainDir;
+    this.pollIntervalMs = POLL_MS;
     this.now = now;
     this.onState = onState;
     const timeout = idleClearMs == null || idleClearMs === "" ? NaN : Number(idleClearMs);
@@ -152,6 +153,24 @@ class AntigravityLogMonitor {
         last,
       });
     }
+    this.finishPoll(now);
+  }
+
+  // In managed mode the host owns the transcript cursor and overlap detection.
+  // Keep only the reducer state needed for pending approvals and partial replies.
+  consumeProjected(sessionId, records, historical, now) {
+    let last = this.files.get(sessionId)?.last;
+    for (const record of records) {
+      const step = parseAntigravityRecord(record, last, true);
+      if (!step) continue;
+      last = step;
+      if (!historical) this.publish({ ...step, sessionId, changedAt: now }, now);
+    }
+    this.files.delete(sessionId);
+    this.files.set(sessionId, { last });
+  }
+
+  finishPoll(now) {
     while (this.files.size > MAX_TRACKED_FILES) this.files.delete(this.files.keys().next().value);
 
     if (!this.current) {

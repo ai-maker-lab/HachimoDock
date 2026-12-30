@@ -24,18 +24,17 @@ paused, playing, ended, disconnected and error states remain distinguishable.
 
 Inputs: primary play/pause; secondary queue/player; joystick previous/next or seek
 in seek mode, up/down volume or queue selection, middle seek/confirm selection.
-Global exit and long-press voice bindings remain owned by the product.
+The global Back gesture takes priority over component bindings.
 Leaving the component stops playback on the device and emits `media/event`
 with `operation=stop` to cancel desktop playback or preparation. The configured
 global Back on the pet home page can also cancel desktop preparation.
 PC cancels the current generation immediately without blocking the USB receive
 thread; any cleanup request is scoped to that generation's registered session.
 The library is retained. Back in realtime mode still exits the conversation first.
-The global realtime action works in components and takes precedence over package
-bindings, including remapped keys. SW1 long press toggles immersive lyrics in the
-music component; its existing short press remains play/pause. Global realtime or
-exit bound to that same gesture takes precedence. SW2 short press still opens the
-queue; SW2 long press uses the user's realtime binding, not a hardcoded shortcut.
+On firmware R371 and later, return to the pet home page to start realtime chat.
+Remapping the chat shortcut leaves legal component gestures available. SW1 long
+press toggles immersive lyrics, SW1 short press controls playback and SW2 short
+press opens the queue. The default SW2 long press has no component action.
 Playback opens the native music component by its stable ID, not a relative catalog
 step. Firmware built-in sync includes the bundle checksum, so updated components
 are installed even when two development images share the same build identity.

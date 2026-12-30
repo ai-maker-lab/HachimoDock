@@ -74,14 +74,14 @@ fn exercise(write: bool, tunnel_version: Option<&'static str>, status: u16) {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let proxy_auth = format!("fixture-user:fixture-{}", addr.port());
     let mut builder = Client::builder()
         .no_proxy()
         .retry(reqwest::retry::never())
         .connect_timeout(LIMIT)
         .redirect(reqwest::redirect::Policy::none());
     let scheme = if tunnel_version.is_some() {
-        let proxy = super::route::fixture_proxy(&format!("http://{proxy_auth}@{addr}"));
+        let proxy =
+            super::route::fixture_proxy(&format!("http://fixture-user:fixture-pass@{addr}"));
         builder = builder.proxy(proxy);
         "https"
     } else {
@@ -150,7 +150,7 @@ fn exercise(write: bool, tunnel_version: Option<&'static str>, status: u16) {
     assert_eq!(event["operation"], if write { "write" } else { "read" });
     assert_eq!(event["attempt"], 1);
     assert_eq!(event["retry"], false);
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&proxy_auth);
+    let encoded = base64::engine::general_purpose::STANDARD.encode("fixture-user:fixture-pass");
     for private in ["fixture-", "127.0.0.1", encoded.as_str()] {
         assert!(!log.contains(private) && !public.as_str().unwrap().contains(private));
     }

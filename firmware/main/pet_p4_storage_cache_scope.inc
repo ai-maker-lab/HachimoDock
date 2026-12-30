@@ -17,6 +17,22 @@ static void storage_cache_scope_begin(pet_storage_scope_t *scope){
    * caching. Never adopt, reset or stop that other observer's generation. */
   if(generation){g_storage_cache_scope.scope=scope;g_storage_cache_scope.job_serial=scope->job_serial;g_storage_cache_scope.generation=generation;}
 }
+/* Called between completed VFS writes of an unpublished file. A long
+ * transaction may outlive its first cache. Only begin a fresh empty window
+ * if our own previous generation has expired and all pins have drained.
+ * A diagnostic or another job that won the race keeps its window. */
+static void storage_cache_scope_step(const pet_storage_scope_t *scope) {
+  if (!scope || scope != g_storage_cache_scope.scope
+      || scope->job_serial != g_storage_cache_scope.job_serial
+      || scope->lane != &g_storage_lane || scope->phase != PET_STORAGE_PREPARE
+      || !scope->unlocked || !pet_storage_scope_cancel_allowed(scope)
+      || !storage_work_current()) return;
+  pet_storage_io_status_t status = {0};
+  if (!pet_storage_io_status(g_storage_cache_scope.generation, &status)
+      || status.active || !status.complete || status.inflight) return;
+  uint32_t next = pet_storage_io_begin(PET_STORAGE_IO_MAX_WINDOW_US);
+  if (next) g_storage_cache_scope.generation = next;
+}
 static void storage_cache_scope_finish(const pet_storage_scope_t *scope){
   /* Call only AFTER the actual scope finish proved physical completion and
    * reacquired the same command lock. A copied/stale/failed finish owns nothing. */

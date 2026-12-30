@@ -1,4 +1,11 @@
-
+/*
+ * [Input] .clawpkg zip/directory files, dashboard safe content/visual slots, bounded PNG sprite sheets, and per-component buttons.json records.
+ * [Output] Shared package validation/preview plus game/tool kind and COMPONENT_DASHBOARD_V1 payload rendering,
+ *          including v3/v4 runtimes, modern scene shapes, animated sprites, P4 vars compatibility,
+ *          four-effect rules, button count, label-byte, allowed-event, and overlap guards.
+ * [Pos] .clawpkg contract node in pc/src-tauri/src
+ * [Sync] If this file changes, update `pc/.folder.md` and the mirrored frontend contract.
+ */
 
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -363,6 +370,17 @@ fn validate_component_buttons(files: &HashMap<String, Vec<u8>>, errors: &mut Vec
             .and_then(|item| item.as_str())
             .map(str::trim)
             .unwrap_or("");
+        // Packages can propose a fixed navigation step, never a keycode or macro.
+        if action.starts_with("usb-hid.") && (!matches!(event,
+            "button.sw1.short_press" | "button.sw2.short_press" | "button.sw3.short_press")
+            || !matches!(action,
+                "usb-hid.page-up" | "usb-hid.page-down" | "usb-hid.left" | "usb-hid.right" |
+                "usb-hid.up" | "usb-hid.down" | "usb-hid.scroll-up" | "usb-hid.scroll-down" |
+                "usb-hid.move-left" | "usb-hid.move-right" | "usb-hid.move-up" | "usb-hid.move-down")
+            || object["event"] != event || object["action"] != action)
+        {
+            errors.push(format!("buttons.json 第 {} 项只允许实体按键短按请求单次 USB 导航", index + 1));
+        }
         if !action.is_empty() && !actions.insert(action.to_string()) {
             errors.push(format!("buttons.json 动作 {} 重复，无法独立换键", action));
         }
@@ -2579,6 +2597,16 @@ fn vault_signature(mut types: &[u8], index: u32, name: &[u8]) -> Option<()> {
 }
 
 fn wasm_imports(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>)> {
+    wasm_sections(bytes).map(|(pages, names, _)| (pages, names))
+}
+
+pub(crate) fn desktop_input_profile(bytes: &[u8]) -> Option<(u8, bool)> {
+    wasm_sections(bytes).map(|(_, _, profile)| profile)
+}
+
+fn wasm_sections(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>, (u8, bool))> {
+    let mut desktop = 0;
+    let mut focused_keys = false;
     if bytes.len() > HACHI_MAX_MODULE_BYTES { return None; }
     let mut cursor = bytes.strip_prefix(b"\0asm\x01\0\0\0")?;
     let mut pages = None;
@@ -2591,6 +2619,18 @@ fn wasm_imports(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>)> 
         let mut section = cursor.get(..size)?;
         cursor = &cursor[size..];
         match id {
+            0 => {
+                let name = wasm_name(&mut section)?;
+                if name == b"hachi-keys-v1" {
+                    if focused_keys || section != [1] { return None; }
+                    focused_keys = true;
+                } else if name == b"hachi-input-v1" {
+                    if desktop != 0 || section.len() != 1 || !(1..=3).contains(&section[0]) {
+                        return None;
+                    }
+                    desktop = section[0];
+                }
+            }
             1 => types = section,
             8 => return None,
             2 => {
@@ -2630,7 +2670,9 @@ fn wasm_imports(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>)> 
     if !imports.contains(b"canvas640".as_slice()) {
         return None;
     }
-    Some((pages?, imports))
+    // Focused key names share the text mailbox on R355.
+    if focused_keys && desktop & 2 == 0 { return None; }
+    Some((pages?, imports, (desktop, focused_keys)))
 }
 
 pub(crate) fn wasm_render_profiles(bytes: &[u8]) -> Option<impl Iterator<Item = (WasmRenderProfile, bool)> + '_> {
@@ -2860,6 +2902,28 @@ pub(crate) fn wasm_profile_fixture(names: &[&[u8]], pages: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn usb_hid_requires_physical_navigation_and_matches_device_table() {
+        let validate = |event: &str, action: &str| {
+            let list = serde_json::json!([{"event":event,"action":action,"label":"翻页","control":"SW1"}]);
+            let files = HashMap::from([("buttons.json".into(), list.to_string().into_bytes())]);
+            let mut errors = Vec::new();
+            validate_component_buttons(&files, &mut errors);
+            errors.is_empty()
+        };
+        let buttons = ["button.sw1.short_press","button.sw2.short_press","button.sw3.short_press"];
+        for button in buttons {
+            assert!(validate(button, "usb-hid.page-up"));
+            assert!(validate(button, "usb-hid.scroll-down"));
+            for forbidden in ["usb-hid.enter", "usb-hid.shell", "usb-hid.click", "usb-hid.up "] {
+                assert!(!validate(button, forbidden));
+            }
+        }
+        for other in ["screen.region.tap","button.sw1.double_press","knob.rotate_cw","joystick.up"] {
+            assert!(!validate(other, "usb-hid.up"));
+        }
+    }
+
+    #[test]
     fn mirui_imports_require_canvas_and_exact_manifest_and_device_profiles() {
         use serde_json::json;
         use super::{validate_wasm_render_declarations, wasm_render_profiles, HACHI_RENDER_PROFILES};
@@ -3011,7 +3075,7 @@ mod tests {
 
     #[test]
     fn scene_guards_respect_first_eight_declared_slots() {
-        let suite: serde_json::Value = serde_json::from_str(include_str!("../../test-fixtures/petui/component-navigation-cases.json")).unwrap();
+        let suite: serde_json::Value = serde_json::from_str(include_str!("../../skills/petui/contracts/pc-contract-regressions-v1.json")).unwrap();
         for case in suite["sceneGuards"].as_array().unwrap() {
             let runtime = &case["runtime"];
             let names = runtime["vars"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();

@@ -1,7 +1,13 @@
-
+/**
+ * [Input] Library records, file dates and confirmed device installation times.
+ * [Output] Recent imports and installs first, preserving the default order otherwise.
+ * [Pos] component-center library node in pc/src/component-center
+ * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
+ */
 
 import {wifiComponentTarget} from '../lib/wifi-device-control.js';
 import {compareVersions} from './catalog-state.js';
+import {COMPONENT_AUTHORS} from './component-authors.js';
 import factoryConfig from '../../../firmware/factory-config.json' with {type: 'json'};
 
 // Shared with device bootstrap, factory resources and launcher artwork generation.
@@ -24,13 +30,33 @@ export function componentCreatedAtMs(component) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+export function componentLastUserImportAtMs(component) {
+  const timestamp = component?.lastUserImportAtMs;
+  return Number.isSafeInteger(timestamp) && timestamp > 0 ? timestamp : 0;
+}
+
+// Apply this after source selection and device-only reconciliation. Stable
+// ties preserve the existing import, legacy, factory and inventory order.
+export function sortByRecentActivity(items, installs) {
+  if (!installs.size) return items;
+  const latest = item => Math.max(componentLastUserImportAtMs(item), installs.get(item.id) || 0);
+  return [...items].sort((a, b) => latest(b) - latest(a));
+}
+
 export function sortComponentsByCreatedAt(components) {
   return [...(components || [])]
     .map((component, index) => ({ component, index }))
-    .sort((left, right) => (
-      componentCreatedAtMs(right.component) - componentCreatedAtMs(left.component)
-      || left.index - right.index
-    ))
+    .sort((left, right) => {
+      const leftImported = componentLastUserImportAtMs(left.component);
+      const rightImported = componentLastUserImportAtMs(right.component);
+      if (leftImported !== rightImported) return rightImported - leftImported;
+      if (leftImported) {
+        // Use the same ASCII tie-breaker as the native library on refresh.
+        if (left.component.id < right.component.id) return -1;
+        if (left.component.id > right.component.id) return 1;
+      }
+      return componentCreatedAtMs(right.component) - componentCreatedAtMs(left.component) || left.index - right.index;
+    })
     .map(({ component }) => component);
 }
 
@@ -39,13 +65,24 @@ export function mergeComponentCatalog(publishedItems, builtins) {
   const merged = publishedItems.map(local => {
       const builtin=builtins.find(item=>item.id===local.id);
       if(!builtin)return local;
-      // Keep both sources available: choosing the newer default never deletes a custom revision.
-      const selected=builtin.valid!==false&&(local.valid===false||compareVersions(builtin.version,local.version)===1)?builtin:local;
-      return {...selected, isBundledCopy:local.isBundledCopy===true, sourceAlternatives:[local,builtin]};
+      // Respect a valid revision explicitly imported by the user. Automatic
+      // factory defaults may still supersede unselected older copies.
+      const explicitlyImported=componentLastUserImportAtMs(local)>0 && local.valid!==false;
+      const preferBuiltin=builtin.valid!==false&&(local.valid===false
+        || (!explicitlyImported&&compareVersions(builtin.version,local.version)===1));
+      const selected=preferBuiltin?builtin:local;
+      // The seeded archive may omit its byline. Only an exact bundled copy
+      // can inherit that credit; a same-ID user revision owns its own metadata.
+      const bundledCopy=local.isBundledCopy===true;
+      const credit=bundledCopy && !selected.author && COMPONENT_AUTHORS[selected.id];
+      return {...selected, ...(credit ? {author:credit} : {}), isBundledCopy:bundledCopy, sourceAlternatives:[local,builtin]};
     });
   return [
-    ...merged.filter(item=>!item.isBundledCopy),
-    ...sortComponentsByDefaultOrder([...merged.filter(item=>item.isBundledCopy),...builtins.filter((item) => !publishedIds.has(item.id))]),
+    ...merged.filter(item=>!item.isBundledCopy || componentLastUserImportAtMs(item)>0),
+    ...sortComponentsByDefaultOrder([
+      ...merged.filter(item=>item.isBundledCopy && !componentLastUserImportAtMs(item)),
+      ...builtins.filter(item=>!publishedIds.has(item.id)),
+    ]),
   ].filter(isComponentVisible);
 }
 

@@ -175,7 +175,7 @@ static bool run_trace(hachi_runtime_t *runtime, FILE *trace, unsigned *step) {
         }
         return true;
     }
-    char line[192];
+    char line[224];
     uint32_t observed = 0;
     bool have_frame = false, have_observation = false;
     hachi_saves_t observed_saves = {0};
@@ -204,6 +204,18 @@ static bool run_trace(hachi_runtime_t *runtime, FILE *trace, unsigned *step) {
         } else if (sscanf(line, "frame %d %c", &a, &extra) == 1 && a >= 0 && a <= 10000) {
             if (!draw(runtime, a)) return false;
             have_frame = true;
+        } else if (sscanf(line, "desktop-activity %d %c", &a, &extra) == 1) {
+            if (!(runtime->desktop_input & 1) || a < 0 || a > 8 || !event(runtime, 9, a, 0)) return false;
+        } else if (!strncmp(line, "desktop-text ", 13)) {
+            const unsigned char *text = (const unsigned char *)line + 13;
+            size_t n = strlen((const char *)text);
+            if (!(runtime->desktop_input & 2) || !n || n > 192) return false;
+            for (unsigned at = 0; at < n; at += 4) {
+                uint32_t word = 0;
+                for (unsigned i = 0; i < 4 && at+i < n; ++i)
+                    word |= (uint32_t)text[at+i] << (i*8);
+                if (!event(runtime, 10, (int)word, (int)((n << 8) | at))) return false;
+            }
         } else if (sscanf(line, "event %d %d %d %c", &a, &b, &c, &extra) == 3
                    && a >= 1 && a <= 6 && b >= 0 && b <= 640 && c >= 0 && c <= 480) {
             if (!event(runtime, a, b, c)) return false;

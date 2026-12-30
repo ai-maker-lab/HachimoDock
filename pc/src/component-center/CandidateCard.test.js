@@ -1,10 +1,20 @@
-
+/**
+ * [Input] Read CandidateCard.jsx source.
+ * [Output] Static Node coverage: default export, prop signature, explicit game/tool kind
+ *          resolution, state-driven card variants without preview status overlays,
+ *          repeatable sync/update device action and consolidated deletion,
+ *          device-screen reuse, complete component copy, mapping-aware play guidance,
+ *          and adaptive card geometry CSS.
+ * [Pos] test node in pc/src/component-center
+ * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { resolveComponentKind } from "./catalog-state.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "CandidateCard.jsx"), "utf8");
@@ -52,17 +62,14 @@ test("CandidateCard tags builtin and local cards with source modifier classes", 
 });
 
 test("CandidateCard resolves explicit kind before falling back from gameType", () => {
-  const resolverStart = source.indexOf("export function resolveComponentKind");
-  const resolverEnd = source.indexOf("export function componentKindLabel", resolverStart);
-  const resolver = source.slice(resolverStart, resolverEnd);
-  assert.notEqual(resolverStart, -1);
-  assert.notEqual(resolverEnd, -1);
-  assert.ok(
-    resolver.indexOf('["game", "mini-game", "minigame", "小游戏"]') < resolver.indexOf("return gameType"),
-  );
-  assert.ok(
-    resolver.indexOf('["tool", "utility", "widget", "工具", "工具组件"]') < resolver.indexOf("return gameType"),
-  );
+  for (const kind of ["game", "mini-game", "minigame", "小游戏"]) {
+    assert.equal(resolveComponentKind(kind, undefined), "game");
+  }
+  for (const kind of ["tool", "utility", "widget", "工具", "工具组件"]) {
+    assert.equal(resolveComponentKind(kind, "legacy-game"), "tool");
+  }
+  assert.equal(resolveComponentKind("", "legacy-game"), "game");
+  assert.equal(resolveComponentKind("", undefined), "tool");
   assert.match(source, /return kind === "game" \? "小游戏" : "工具组件"/);
   assert.match(source, /resolveComponentKind\(kind, component\.gameType\)/);
 });
@@ -147,4 +154,13 @@ test("CandidateCard preview frame is the sizing source and clips oversized scree
   assert.match(previewRule, /align-self:\s*stretch/);
   assert.match(previewRule, /overflow:\s*hidden/);
   assert.match(screenRule, /display:\s*block/);
+});
+
+test("permission hint is visible, associated with the details control, and can wrap beside device status", () => {
+  assert.match(source, /aria-describedby=\{needsPermission \? permissionHintId/);
+  assert.match(source, /id=\{permissionHintId\}>[\s\S]*?使用前需在详情页内开启权限/);
+  assert.match(extractCssRule(".candidate-card__metadata"), /flex-wrap:\s*wrap/);
+  const permissionRule = extractCssRule(".candidate-card__badge--permission");
+  assert.match(permissionRule, /background: color-mix\(in srgb, var\(--success\) \d+%, transparent\)/);
+  assert.doesNotMatch(permissionRule, /(?:font(?:-size|-weight)?|padding|border):/);
 });

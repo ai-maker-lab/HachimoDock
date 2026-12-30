@@ -131,6 +131,7 @@ PC 同样必须支持 pc-app-composition-v1；只有新固件而旧客户端时�
 | timer | seconds 为 1–86400；输出 seconds/progress/phase，phase 为 paused/running/finished | start/pause/reset |
 | ledger | unit 为 day/event、target 为 1–capacity、capacity 为 1–128、label 为 1–24 UTF-8 字节 | append/remove_latest/previous/next |
 | json-get | endpoint、hosts、refresh_sec；输出公网 JSON | refresh |
+| local-telemetry | `source` 选择本机数据源。仅 [`desktop.activity`](#本机活动统计) 支持 `lifecycle`、`metrics` | 依注册表，活动统计仅支持 `refresh` |
 
 counter/timer 按数据源名字保存在该组件的 `composition-state.json`，原子更新；换包不清除。暂停的计时器不推进，运行中的计时器按 PC 墙钟恢复。存档损坏或类型/范围不兼容时明确报错，不覆盖原数据。最多保留 64 个历史源名；达到配额报错，不静默删除。
 
@@ -197,3 +198,59 @@ available 为 false 时显示等待数据；updating 表示后台扫描中。
 账号管理目前需要 macOS。没有明确账号和用户归属的记录不会计入。组件只能读取统计结果。
 
 默认读取当前 Codex 登录账号的本地用量。在 macOS 上配置独立账号后，按勾选顺序切换。全部取消勾选后，组件返回无可用账号。
+
+## 本机活动统计
+
+在电脑上汇总当日活动，设备经 USB 或已配对 Wi-Fi 接收所绑定的标量。无需 Python 或外部数据文件。组合应用 v1、v2、v3 的 `pc/application.json` 最多声明一个 `desktop.activity` 来源。多个控件或页面可共用同一个别名。唯一可用操作是 `refresh`，只刷新快照，不能更改统计设置。
+
+### 按客户端能力选择声明
+
+先运行 `petui tool-info`，以实际执行打包和运行组件的客户端能力为准。
+
+- **有 `desktopActivityLifecycle: 1`** 时可使用下例。把这段计划放在 `content[0]`，在设备 runtime 中声明 `keys`、`status` 两个字符串变量。可按需将 `host.refresh` 绑定到 `activity:refresh`，并为它配置同名 transition。
+- **只有 `desktopActivity: 1`** 时，包括 0.1.314，须省略 `lifecycle` 和 `metrics`，来源写作 `{"kind":"local-telemetry","source":"desktop.activity"}`。旧客户端仍需在组件详情中手动开始本次会话的统计。旧客户端进入组件中心可能重新安装随包技能，升级后请重新检查工具。要求限制指标或仅前台时，请先升级客户端再分发。
+- 两项能力都没有时，不依赖该来源。缺少设备端变量绑定能力时也不能同步，仍需核对真实设备的 `widgetVariableBindings`。
+
+```json
+{
+  "sources": {
+    "activity": {
+      "kind": "local-telemetry",
+      "source": "desktop.activity",
+      "lifecycle": "smart",
+      "metrics": ["keys"]
+    }
+  },
+  "bindings": {
+    "keys": {"source": "activity", "pointer": "/keysLabel", "fallback": "—"},
+    "status": {"source": "activity", "pointer": "/status", "fallback": "等待电脑"}
+  }
+}
+```
+
+### 何时统计
+
+- 省略 `lifecycle` 或声明 `"smart"` 时，支持新能力的客户端采用智能模式。设备首次实际在前台打开组件后启动。持续展示和再次打开会续期。默认连续 7 天未使用后休眠，再次打开可唤醒。电脑重启后，客户端启动时按剩余有效期恢复。客户端退出期间不采样。
+- 只在设备显示时需要数据的组件可声明 `"lifecycle": "foreground"`。离开前台后，这个组件不再要求后台采样。
+- 组件详情中的用户选择优先，可选仅前台、智能、始终运行、关闭，智能期限可选 1、3、7、14、30 天。包内只接受 `smart` 和 `foreground`。包不能强制常驻、设定天数、解除用户关闭或代替系统权限。
+- 安装、导入、打开电脑上的详情和手动刷新都不能替代设备首次前台打开。设备按键和触摸仍由组件自行处理。
+
+### 选择指标和显示字段
+
+`metrics` 省略时兼容已有声明，默认请求全部五类。新组件按需列出一至五个不同的名称。拒绝空数组、重复项、未知名称和非字符串。两个可选字段都不可显式传 `null`，也不可加到其他来源上。
+
+| 指标 | 可绑定的 JSON Pointer | 含义 |
+| --- | --- | --- |
+| `keys` | `/today/keys`、`/keysLabel` | 按键总量和带单位的标签 |
+| `clicks` | `/today/clicks`、`/clicksLabel` | 鼠标点击总量和带单位的标签 |
+| `movement` | `/today/move_px`、`/distanceLabel` | 移动距离估计值和带单位的标签 |
+| `heatmap` | `/heatTop`、`/heatBottom`、`/heatStatus` | 上下两段各 60 个 a 至 d 字符，按行排列成 15×8 的点击热区，a 表示该格没有记录到点击 |
+| `shortcuts` | `/today/copy`、`/today/paste`、`/today/select_all`、`/today/cut`、`/today/undo` | 五类快捷操作的估计次数，另有 `/copyLabel`、`/pasteLabel`、`/top1` 到 `/top5` 和 `/topStatus` |
+
+`/status` 说明当前统计状态。只统计电脑当地日期内启用期间的活动。未请求、未运行或平台受限的数值为 `null`，显示占位符并保留状态提示。已正常运行且没有活动时才显示零。热区和排行各自显示专用状态，避免把未启用的空图解释为用户没有点击。
+
+macOS 快捷操作统计依赖系统输入监控权限。组件只读取汇总，不接收原始键位、剪贴板内容或指针坐标。需要前台逐次反馈时，另见 [WASM 电脑输入](hachiapp.md#电脑输入)。
+
+### 回归检查
+
+以 USB、已配对 Wi-Fi 分别验证首次打开、前台持续展示、离开后按模式继续或停止、客户端重启、有效期到期和再次唤醒。还应检查用户关闭后重新打开不激活、跨午夜换日、权限受限、仅请求一个指标、旧包省略选项。多组件共用统计时，分别确认各自仅能看到所请求的指标。

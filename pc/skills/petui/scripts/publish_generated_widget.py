@@ -14,6 +14,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # Installed skills may be shared and receipt-checked.
+
 from validate_generated_widget import CLAWPKG_MAX_ENTRIES, load_capabilities, validate_package_files, validate_widget
 from smoke_test_widget_game import smoke_test_game
 from pack_hachiapp import COVER, COVER_MAX, FORMAT, json_bytes, package_entries, publication_cover

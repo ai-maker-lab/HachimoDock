@@ -143,10 +143,25 @@ int main(void) {
   binding.action = "session_next";
   assert(apply_local_action(&state, &binding, 3, result, sizeof(result)));
   assert(navigation == 0 && !strcmp(state.current_session_id, "second"));
-  state.voice_feedback.phase = PET_VOICE_DRAFT;
   binding.action = "nav_left";
+  state.voice_feedback = (pet_voice_feedback_t){.phase=PET_VOICE_DRAFT, .token=41, .pending_press_ms=3,
+    .blocks_unscoped_confirm=true, .ended=true, .text="draft on original agent"};
   assert(apply_local_action(&state, &binding, 4, result, sizeof(result)));
-  assert(!strcmp(result, "navigation_blocked") && navigation == 0);
+  assert(!result[0] && navigation == -1 && !state.voice_feedback.token);
+  assert(!state.voice_feedback.pending_press_ms && state.voice_feedback.blocks_unscoped_confirm);
+  assert(!strcmp(state.current_session_id, "second"));
+  navigation = 0;
+  for (int phase=PET_VOICE_LISTENING; phase<=PET_VOICE_SUBMITTING; ++phase) {
+    if (phase==PET_VOICE_DRAFT) continue;
+    state.voice_feedback.phase = phase;
+    result[0] = 0;
+    assert(apply_local_action(&state, &binding, 4, result, sizeof(result)));
+    assert(!strcmp(result, "navigation_blocked") && navigation == 0);
+  }
+  state.voice_feedback.phase = PET_VOICE_DRAFT;
+  state.session_voice_active = true;
+  assert(apply_local_action(&state, &binding, 4, result, sizeof(result)) && navigation == 0);
+  state.session_voice_active = false;
   state.voice_feedback.phase = 0;
   conversation = true;
   assert(apply_local_action(&state, &binding, 5, result, sizeof(result)) && navigation == 0);
@@ -160,5 +175,5 @@ int main(void) {
 ''')
     binary = tmp_path / "navigation"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-I", str(ROOT / "main"),
-                    "-I", str(ROOT / "tests/vendor/cjson"), str(harness), "-o", str(binary)], check=True)
+                    "-I", str(ROOT / "tests/vendor/cjson"), str(ROOT / "main/pet_p4_voice_feedback.c"), str(harness), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

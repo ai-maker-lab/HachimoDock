@@ -26,7 +26,7 @@ test("Windows cancellation joins only its own operation before releasing buffers
   assert.match(source, /WriteTotalTimeoutConstant: ms.max\(500\)/);
 });
 
-test("CH343 live audio retains 64-byte bursts and never drains or pauses RX", () => {
+test("CH343 live audio and desktop input retain 64-byte bursts without draining or pausing RX", () => {
   const source = rust("usb_serial.rs");
   assert.match(source, /P4_CH343_SERIAL_WRITE_SLICE_BYTES: usize = 64/);
   assert.match(source, /write_serial_live_frame\(conn.writer.as_mut\(\), bytes,\s*paced_slice_bytes.unwrap_or\(bytes.len\(\)\), live_audio_pacing::serial_frame_gap\(topic, P4_CH343_SERIAL_WRITE_GAP\)\)/);
@@ -34,9 +34,10 @@ test("CH343 live audio retains 64-byte bursts and never drains or pauses RX", ()
   assert.doesNotMatch(live, /writer\.flush\(/);
   assert.match(source, /let audio_frame = topic.starts_with\("audio\/"\) \|\| topic.starts_with\("media\/"\) \|\| topic == "ui\/conversation";/);
   assert.match(source, /let live_frame = audio_frame \|\| voice_feedback \|\| topic == "widget\/data" \|\| topic == "app\/snapshot" \|\| topic == "ui\/text-pixels"\s*\|\| \(!bulk_frame && conn.capture_active.load\(Ordering::Acquire\)\);/);
-  assert.match(source, /let bounded_frame = serial_frame_is_bounded\(topic, live_frame\);/);
+  assert.match(source, /let desktop_frame = topic == desktop_input::TOPIC\s*\|\| \(topic == desktop_input::VIEW && desktop_input::view_message\(topic, payload\)\);/);
+  assert.match(source, /let bounded_frame = desktop_frame \|\| serial_frame_is_bounded\(topic, live_frame\);/);
   const classify=source.split("fn serial_frame_is_bounded(")[1].split("fn flush_serial_writer")[0];
-  assert.match(classify, /live_frame \|\| matches!\(topic, "system\/heartbeat" \| "diagnostics\/query"\)/);
+  assert.match(classify, /live_frame \|\| matches!\(topic, "system\/heartbeat" \| "diagnostics\/query" \| "debug\/identity"\)/);
   const write=source.split("let write_result = {")[1].split("if let Err(error) = write_result")[0];
   assert.match(write, /let _pause = \(!bounded_frame\).then\(\|\| SerialReaderPause::new\(&self.serial_body_write_active\)\);/);
   assert.equal((write.match(/SerialReaderPause/g)||[]).length,1);

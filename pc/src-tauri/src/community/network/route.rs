@@ -265,7 +265,7 @@ mod tests {
         for value in [
             "localhost:1234",
             "proxy.example:1234",
-            "192.0.2.1:1234",
+            "10.0.0.1:1234",
             "https://127.0.0.1:1234",
             "http://u:p@127.0.0.1:1234",
             "socks5://127.0.0.1:1234",
@@ -304,9 +304,11 @@ mod tests {
             Route::Managed(_)
         ));
         assert_eq!(resolve("invalid://bad", "", true), Route::Invalid);
-        let proxy = |value: &str| resolve(&format!("socks5h://test:{value}@localhost:8080"), "", true);
-        let socks = proxy("private");
-        assert_ne!(socks, proxy("other"));
+        let socks = resolve("socks5h://test:private@localhost:8080", "", true);
+        assert_ne!(
+            socks,
+            resolve("socks5h://test:other@localhost:8080", "", true)
+        );
         assert!(!format!("{socks:?}").contains("private"));
         assert!(build(socks).is_ok());
     }

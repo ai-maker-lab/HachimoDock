@@ -57,6 +57,19 @@ impl AudioTarget {
         else { Err("Wi-Fi 配对已变化，请重新长按开始".into()) }
     }
 
+    // Stay on the peer and boot that supplied this press. Never rediscover a
+    // different device to satisfy an activation check.
+    pub(crate) fn realtime_page(&self) -> Result<(serde_json::Value, &str), String> {
+        const UNKNOWN: &str = "无法确认 Wi-Fi 设备的当前页面。";
+        self.ensure_current_pair()?;
+        let mut body = self.boot.as_bytes().to_vec();
+        body.push(super::LanPanelOperation::ReadDiagnostics as u8);
+        let reply = super::exchange_response(&self.peer, super::PANEL_CONTROL, &body,
+            Some(super::MAX_BODY - 2)).map_err(|_| UNKNOWN)?;
+        self.ensure_current_pair()?;
+        Ok((serde_json::from_slice(&reply).map_err(|_| UNKNOWN)?, &self.boot))
+    }
+
     pub(super) fn verify_voice_boot(&self) -> bool {
         query_status(&self.peer).is_ok_and(|status| !status.usb_active() && status.control_trusted && status.wifi_connected
             && status.wireless_voice_input && status.board_device_id == self.board_id && status.boot_id == self.boot)

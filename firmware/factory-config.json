@@ -19,9 +19,11 @@
     "packagesDir": "../pc/builtin-clawpkgs",
     "ids": [
       "city-radio",
-      "inkline-gomoku",
+      "qiaoqiao-typing-cat",
+      "yuzu-onsen",
       "wooden-fish",
       "stock-watchlist",
+      "inkline-gomoku",
       "wasm-piano",
       "cozy-pop-stars",
       "xiangqi",
@@ -39,12 +41,9 @@
       "hachimi-sounds",
       "two-key-pong",
       "computer-status",
-      "drink-reminder",
       "hachimi-notes",
-      "token-usage",
       "decision-capsule",
-      "answer-book",
-      "hope-train"
+      "answer-book"
     ],
     "defaultActiveId": "city-radio",
     "maxInstalled": 40,
@@ -52,11 +51,27 @@
     "buttonsMaxBytes": 2047,
     "firmwareOnlyIds": [],
     "factoryWasmIds": [
+      "qiaoqiao-typing-cat",
+      "yuzu-onsen",
       "cozy-pop-stars",
       "today-meal-menu",
       "chengyu-jian"
     ],
-    "firmwareOnlyPackagesDir": "../pc/optional-clawpkgs"
+    "firmwareOnlyPackagesDir": "../pc/optional-clawpkgs",
+    "legacyBootstrapChecksums": {
+      "daily-news": [
+        "953a8906"
+      ],
+      "drink-reminder": [
+        "a0749e61"
+      ],
+      "token-usage": [
+        "af673721"
+      ],
+      "hope-train": [
+        "811d91f5"
+      ]
+    }
   },
   "spiffs": {
     "partitionLabel": "storage",

@@ -1,4 +1,12 @@
-
+/**
+ * [Input] Product experience bug report and core Pet Manager source files.
+ * [Output] Static Node regression coverage for top-level shell routing including a mounted-while-bound dashboard service lifecycle, centralized API configuration, Tauri-first setup routing, component center routing, flattened
+ *          desktop HTTP bridge calls, fixed-height desktop sidebar, unified pet album naming, USB-only single desktop-pet assignment,
+ *          dashboard guide entry, faster previews, shared-provider wizard help affordances, target-specific install-relative Tauri resources,
+ *          stable and config-versioned local macOS Accessibility packaging, Spotlight-independent macOS Agent application discovery with Claude Desktop's bundled Code runtime, relocatable bundled Node enforcement, source-matched P4 ready-cache reuse, audited LGPL-only platform-H.264 FFmpeg packaging with public corresponding-source release gates, binding-scoped appearance detail, Tauri local-media playback, and a release CSP without the removed browser-local background model surface.
+ * [Pos] test node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -537,7 +545,7 @@ test("device dashboard remains the management surface with one desktop-pet assig
   assert.match(channelMatrix, /resolveDashboardPreviewMedia/);
   assert.match(dashboard, /title="桌宠伙伴"/);
   assert.doesNotMatch(channelMatrix, /className="channel-row__thumb-wrap"/);
-  assert.match(channelMatrix, /agentOptions\.filter\(\(agent\) => agent\?\.id\)/);
+  assert.match(channelMatrix, /dashboardAgents\(agentOptions\)/);
   assert.match(channelMatrix, /BUILTIN_TERRIER_APPEARANCE_ID/);
   assert.match(channelMatrix, /applyDesktopPet\(appearance/);
   assert.match(channelMatrix, /enabledAgents\.has\(agent\.id\)/);

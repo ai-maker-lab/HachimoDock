@@ -3,6 +3,7 @@
 #if PET_P4_SYSTEM_WIFI
 #include "pet_p4_protocol.h"
 #include "pet_p4_lan_volume.h"
+#include "pet_p4_sleep_schedule_wire.h"
 #include "cJSON.h"
 
 typedef enum {
@@ -12,7 +13,8 @@ typedef enum {
   PET_LAN_CONTROL_PANEL = 17,
   PET_LAN_CONTROL_APPEARANCE = 18,
   PET_LAN_CONTROL_WIDGET_DATA = 19,
-  PET_LAN_CONTROL_APP_HOST = 22
+  PET_LAN_CONTROL_APP_HOST = 22,
+  PET_LAN_CONTROL_DESKTOP_INPUT = 27
 } pet_lan_control_op_t;
 
 enum { PET_LAN_AUDIO_BEGIN = 6, PET_LAN_AUDIO_CHUNK, PET_LAN_AUDIO_COMMIT, PET_LAN_AUDIO_ABORT };
@@ -33,6 +35,8 @@ typedef enum {
   PET_LAN_PANEL_BUBBLE_FONT = 12,
   PET_LAN_PANEL_TEST_MESSAGE = 13,
   PET_LAN_PANEL_BUBBLE_OPACITY = 14,
+  PET_LAN_PANEL_SLEEP_SCHEDULE = 15,
+  PET_LAN_PANEL_BOOT_TARGET = 16,
 } pet_lan_panel_op_t;
 #include "pet_p4_font_delivery.h"
 cJSON *pet_p4_keyboard_config(const cJSON *request, const char *board);
@@ -50,6 +54,7 @@ void pet_p4_lan_start(void);
 void pet_p4_lan_add_diagnostics(cJSON *out);
 void pet_p4_lan_usb_active(void);
 void pet_p4_lan_select_session(const pet_p4_runtime_state_t *state, int direction);
+bool pet_p4_lan_realtime_home(void);
 bool pet_p4_lan_realtime_press(const pet_p4_runtime_state_t *state, uint64_t pressed_ms, uint64_t now_ms);
 bool pet_p4_lan_voice_press(const pet_p4_runtime_state_t *state, uint8_t button, uint64_t now_ms);
 void pet_p4_lan_voice_button(uint8_t button, bool held);
@@ -66,7 +71,7 @@ bool pet_p4_lan_appearance_current(void *route);
 void pet_p4_lan_appearance_reply(const char *line, void *route);
 void pet_p4_handle_lan_appearance(pet_p4_runtime_state_t *state, unsigned phase,
                                   const cJSON *payload, void *route);
-void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool admitted, bool audio_idle);
+void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, pet_setting_gate_t gate, bool audio_idle);
 bool pet_p4_lan_volume_claim(uint8_t *volume);
 void pet_p4_lan_volume_finish(bool applied);
 

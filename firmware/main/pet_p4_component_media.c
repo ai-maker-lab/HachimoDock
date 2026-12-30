@@ -1,3 +1,6 @@
+#if PET_P4_INSTALL_TIMING
+#include "pet_p4_install_timing.h"
+#endif
 /* Track C component media store; see pet_p4_component_media.h. */
 #include "pet_p4_component_media.h"
 #include <stdio.h>
@@ -15,6 +18,9 @@
 #include "freertos/semphr.h"
 #if PET_P4_WASM_AUDIO
 #include "mbedtls/sha256.h"
+#if PET_P4_SPARE_EXACT_REUSE
+#include "pet_p4_file_exact.h"
+#endif
 #endif
 #ifdef ESP_PLATFORM
 #include "freertos/task.h"
@@ -74,7 +80,9 @@ static bool try_lock(void) {
 }
 static void unlock(void) { xSemaphoreGive(atomic_load(&g_lock)); }
 static char kind_char(pet_cext_media_kind_t k) { return k == PET_CEXT_MEDIA_SAMPLE ? 's' : k == PET_CEXT_MEDIA_CLIP ? 'c' : 'b'; }
-static void media_path(size_t slot, uint8_t generation, pet_cext_media_kind_t kind, unsigned index, bool temporary, char *out, size_t size) {
+/* This uncommon SPIFFS formatter otherwise expands at eight call sites.
+ * Share the format strings and argument setup to preserve OTA headroom. */
+static __attribute__((noinline)) void media_path(size_t slot, uint8_t generation, pet_cext_media_kind_t kind, unsigned index, bool temporary, char *out, size_t size) {
   snprintf(out, size, temporary ? "/spiffs/p4m%02u-%u-%c%u.tmp" : "/spiffs/p4m%02u-%u-%c%u.bin", (unsigned) slot, (unsigned) generation, kind_char(kind), index);
 }
 static uint32_t kind_budget(pet_cext_media_kind_t kind) {
@@ -425,6 +433,7 @@ static bool disk_budget_ok(void) {
   return budget_scan_current(epoch, deadline, 0);
 }
 static bool persist_locked(size_t slot, uint8_t generation, const pet_cext_runtime_t *r);
+static uint64_t media_remove_bit(const char *name, size_t slot);
 static uint64_t media_remove_snapshot(size_t slot);
 static bool unlink_media_candidate(const char *path, size_t slot, uint64_t present);
 bool pet_cmedia_persist(size_t slot, uint8_t generation, const pet_cext_runtime_t *r) {
@@ -439,14 +448,10 @@ bool pet_cmedia_persist(size_t slot, uint8_t generation, const pet_cext_runtime_
 static bool persist_locked(size_t slot, uint8_t generation, const pet_cext_runtime_t *r) {
   if (!r) return true;
   if (!pet_cmedia_stage_matches(r, NULL, 0)) return false;
-  /* Most built-ins have no media. A missing path costs a full SPIFFS lookup.
-   * Use one guarded presence scan only for cleanup-only transactions. Any
-   * staged writes or inconclusive scan retain the original per-file checks. */
-  bool cleanup_only = !g_stage.count;
-#if PET_P4_WASM_AUDIO
-  cleanup_only = cleanup_only && !g_speech_stage.size;
-#endif
-  const uint64_t present = cleanup_only ? media_remove_snapshot(slot) : UINT64_MAX;
+  /* Speech is written after the regular media sweep. With no staged samples,
+   * clips or images, that sweep can skip known misses even for a speech bank.
+   * An inconclusive snapshot falls back to checking every candidate. */
+  const uint64_t present = g_stage.count ? UINT64_MAX : media_remove_snapshot(slot);
   char path[32], tmp[32];
   for (pet_cext_media_kind_t kind = PET_CEXT_MEDIA_SAMPLE; kind <= PET_CEXT_MEDIA_BIG; kind++) {
     unsigned count = kind == PET_CEXT_MEDIA_SAMPLE ? r->sample_count : kind == PET_CEXT_MEDIA_CLIP ? r->clip_count : r->big_count;
@@ -464,11 +469,28 @@ static bool persist_locked(size_t slot, uint8_t generation, const pet_cext_runti
     }
   }
 #if PET_P4_WASM_AUDIO
+#if PET_P4_INSTALL_TIMING
+  pet_install_mark(INSTALL_SPEECH);
+#endif
   speech_path(slot, generation, false, path);
   speech_path(slot, generation, true, tmp);
+#if PET_P4_SPARE_EXACT_REUSE
+  /* A complete, locked scan is only a rejection filter. Preserve the old
+   * writer (and its tmp cleanup) on missing, ambiguous or partial targets. */
+  if (r->speech_sha256[0] && present != UINT64_MAX) {
+    uint64_t bank = media_remove_bit(path + sizeof("/spiffs/") - 1, slot);
+    uint64_t temp = media_remove_bit(tmp + sizeof("/spiffs/") - 1, slot);
+    if (bank && temp && (present & bank) && !(present & temp)) {
+      int exact = pet_p4_miniapp_compare_spare_speech(slot, generation, path,
+          g_speech_stage.bytes, g_speech_stage.used);
+      if (exact == PET_FILE_EXACT_CANCELLED) return false;
+      if (exact == PET_FILE_EXACT_MATCH) return true;
+    }
+  }
+#endif
   /* The storage owner selected the spare generation. SPIFFS rename refuses
    * existing names, so remove only the inactive sidecar before replacing it. */
-  if (!unlink_media_candidate(path, slot, present)) return false;
+  if (!unlink_media_candidate(path, slot, r->speech_sha256[0] ? UINT64_MAX : present)) return false;
   if (r->speech_sha256[0]) {
     if (!speech_write(tmp, path, g_speech_stage.bytes, g_speech_stage.used)) return false;
   } else {

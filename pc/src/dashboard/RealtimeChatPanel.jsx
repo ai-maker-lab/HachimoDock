@@ -1,4 +1,13 @@
-
+/**
+ * [Input] `useDeviceContext()` realtime chat status, the current on-device appearance (with its
+ *         `personaVoice`), Wi-Fi or USB connectivity, and the start/stop helpers.
+ * [Output] The 实时对话 card on the device dashboard: which persona will talk, whether the board
+ *          key is bound, live state (listening / thinking / speaking), the last transcript and
+ *          reply, public search sources, errors, prerequisite checks and actionable setup links, plus PC-side
+ *          开始/结束聊天 buttons, scoped stop verification and explicit local-only dismissal.
+ * [Pos] dashboard node in pc/src/dashboard, rendered by DeviceDashboard.jsx.
+ * [Sync] If this file changes, update this header and `pc/src/dashboard/.folder.md`.
+ */
 
 import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -19,6 +28,8 @@ export const REALTIME_STATE_LABELS = Object.freeze({
   thinking: "在想",
   synthesizing: "正在合成语音",
   speaking: "在说",
+  stopping: "正在结束",
+  stop_unconfirmed: "设备停止未确认",
   ended: "已结束",
 });
 
@@ -33,7 +44,12 @@ export default function RealtimeChatPanel({ panelOpen = true, keyBound = false, 
   const appearance = currentDisplay?.appearance || null;
   const personaReady = Boolean(appearance?.personaVoice?.configured);
   const active = Boolean(realtimeChat?.active);
-  const state = active ? realtimeChat.state : "idle";
+  const releasedLocally = realtimeChat?.deviceStopState === "user_dismissed_unconfirmed";
+  const state = active ? realtimeChat.state : releasedLocally ? "stop_unconfirmed" : "idle";
+  const sessionId = realtimeChat?.sessionId;
+  const [dismissTarget, setDismissTarget] = useState("");
+  const pendingStop = state === "stop_unconfirmed" && active;
+  useEffect(() => { setDismissTarget(""); }, [sessionId, pendingStop]);
   const error = localError || realtimeErrorMessage(realtimeChat);
   const recovering = !localError && isRecoveringAsr(realtimeChat);
   const [check, setCheck] = useState({ loading: true });
@@ -76,16 +92,18 @@ export default function RealtimeChatPanel({ panelOpen = true, keyBound = false, 
     }
   }, [startRealtimeChat]);
 
-  const handleStop = useCallback(async () => {
+  const handleStop = useCallback(async (reason) => {
     setBusy(true);
+    setLocalError("");
+    setDismissTarget("");
     try {
-      await stopRealtimeChat("ui");
+      await stopRealtimeChat(reason, sessionId);
     } catch (err) {
       setLocalError(speechModelMessage(err));
     } finally {
       setBusy(false);
     }
-  }, [stopRealtimeChat]);
+  }, [stopRealtimeChat, sessionId]);
 
   return (
     <div className="realtime-chat-panel">
@@ -103,7 +121,7 @@ export default function RealtimeChatPanel({ panelOpen = true, keyBound = false, 
         </span>
       </div>
       <UsageHelp onOpenApiSettings={onOpenApiSettings} />
-      {!keyBound && <p className="muted small">未绑定设备快捷键时，也可以点击下方「开始聊天」。</p>}
+      {!keyBound && <p className="muted small">未绑定快捷键时，请先回到设备宠物主页，再点击下方「开始聊天」。</p>}
       {!active && readiness && <div className="usage-help" role="status">
         <p>{readiness.message} {readiness.action === "retry" && check.readError}</p>
         {nextAction && <button type="button" className="btn-secondary btn-sm" onClick={nextAction}>
@@ -132,14 +150,29 @@ export default function RealtimeChatPanel({ panelOpen = true, keyBound = false, 
           {realtimeChat.searchRetrievedAt && <p className="muted small">查询时间 {new Date(realtimeChat.searchRetrievedAt).toLocaleString()}</p>}
         </DisclosurePanel>
       )}
-      {error && <div role={recovering ? "status" : "alert"} className={recovering ? "usage-help" : "message-banner message-banner--error"}>{recovering ? "" : "实时对话失败："}{error}</div>}
+      {(pendingStop || releasedLocally) && <p className="usage-help" role="alert">
+        {releasedLocally ? "已释放本地会话，设备停止仍未确认。" : "尚未收到完整的停止确认。"}
+        请检查设备是否仍在收音。如仍在收音，请断电重启设备。
+        {pendingStop && "释放本地会话只解除客户端占用，无法确认设备已停麦。"}
+      </p>}
+      {error && error !== "设备停止尚未确认。" && <div role={recovering ? "status" : "alert"} className={recovering ? "usage-help" : "message-banner message-banner--error"}>{recovering ? "" : "实时对话失败："}{error}</div>}
       <DisclosurePanel summary="问题排查与日志"><p>遇到问题时，可提供报错信息及诊断日志。日志位于应用数据目录 / logs / realtime-chat.jsonl，不记录录音与完整对话。</p></DisclosurePanel>
       {!active && realtimeChat?.reason && realtimeChat.reason !== "ui" && (
         <div className="muted small">上次结束：{realtimeChat.reason === "idle" ? "60 秒无人说话" : realtimeChat.reason === "key" ? "按键结束" : realtimeChat.reason}</div>
       )}
       <div className="realtime-chat-panel__actions">
-        {active ? (
-          <button type="button" className="btn-secondary btn-sm" onClick={handleStop} disabled={busy}>
+        {pendingStop ? <>
+          <button type="button" className="btn-secondary btn-sm" disabled={busy}
+            onClick={() => handleStop("recheck_stop")}>{busy ? "处理中…" : "重新检查"}</button>
+          {sessionId && (dismissTarget === sessionId ? <>
+            <button type="button" className="btn-secondary btn-sm" disabled={busy}
+              onClick={() => setDismissTarget("")}>取消</button>
+            <button type="button" className="btn-secondary btn-sm" disabled={busy}
+              onClick={() => handleStop("dismiss_unconfirmed")}>确认仅释放本地会话</button>
+          </> : <button type="button" className="btn-secondary btn-sm" disabled={busy}
+            onClick={() => setDismissTarget(sessionId)}>释放本地会话</button>)}
+        </> : active ? (
+          <button type="button" className="btn-secondary btn-sm" onClick={() => handleStop("ui")} disabled={busy || state === "stopping"}>
             {busy ? <Loader size={14} className="spin" /> : <Square size={14} />} 结束聊天
           </button>
         ) : (
@@ -148,7 +181,7 @@ export default function RealtimeChatPanel({ panelOpen = true, keyBound = false, 
             className="btn-primary btn-sm"
             onClick={handleStart}
             disabled={busy || Boolean(readiness)}
-            title={readiness?.message || "和设备上的宠物开始聊天"}
+            title={readiness?.message || "请先回到设备宠物主页，再开始聊天"}
           >
             {busy ? <Loader size={14} className="spin" /> : <Mic size={14} />} 开始聊天
           </button>

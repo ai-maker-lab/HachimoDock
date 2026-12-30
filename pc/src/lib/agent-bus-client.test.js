@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Mock local Agent Bus HTTP responses.
+ * [Output] Contract coverage for status normalization and cursor request encoding.
+ * [Pos] Test node for the Agent Bus transport client.
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -75,5 +80,16 @@ test("cancelled Agent read never resolves with stale IPC data", async () => {
     ctl.abort();
     resolve({ ok: true, adapters: [{ agentId: "stale" }] });
     await assert.rejects(pending, { name: "AbortError" });
+  } finally { globalThis.window = previous; }
+});
+
+test("a recovering observer does not make the session bus unavailable", async () => {
+  const previous = globalThis.window;
+  const followHealth = { ready: false, entries: [
+    { id: "syncWorkBuddy", agentId: "workbuddy", phase: "retrying", lastHealthyAt: 1234 },
+  ] };
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => ({ ok: true, adapters: [], followHealth }) } };
+  try {
+    assert.deepEqual(await fetchAgentBusStatus(), { ok: true, agents: [], followHealth });
   } finally { globalThis.window = previous; }
 });

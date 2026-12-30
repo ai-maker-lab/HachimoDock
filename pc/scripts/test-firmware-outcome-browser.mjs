@@ -31,17 +31,16 @@ try {
           const h = React.createElement, boardDeviceId = "p4-010203040506", bootId = "0000000000000001";
           const firmware = "0.7.1-p4-r301-wifi6", version = "0.7.1-p4-r341-wifi6";
           const usb = wireless ? { connected: false } : { connected: true, runtime: "esp-p4", boardDeviceId, connectionId: "1", firmware };
-          const wifi = wireless ? { wifiConnected: true, controlTrusted: true, wirelessOta: true, boardDeviceId, bootId, firmware, bundledFirmwareVersion: version } : null;
-          const expected = wireless ? menu ? "lan_update_bundled_firmware" : "lan_update_firmware_file" : menu ? "usb_update_bundled_firmware" : "usb_update_firmware";
+          const wifi = wireless ? { wifiConnected: true, controlTrusted: true, wirelessOta: true, boardDeviceId, bootId, firmware, bundledFirmwareVersion: version, firmwareDisposition: "update" } : null;
           window.updateCalls = [];
           window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
           window.__TAURI_INTERNALS__ = {
             transformCallback: () => 1, unregisterCallback() {},
-            async invoke(command) {
+            async invoke(command, args) {
               if (command === "plugin:dialog|open") return "firmware.bin";
-              if (command === "usb_get_bundled_firmware_info") return { currentVersion: firmware, version, boardModel: "wifi6" };
-              if (command === expected) {
-                window.updateCalls.push(command);
+              if (command === "usb_get_bundled_firmware_info") return { currentVersion: firmware, version, firmwareDisposition: "update", boardModel: "wifi6" };
+              if (command === "device_update_firmware") {
+                window.updateCalls.push(args);
                 if (outcome === "rejected") throw "firmware_image_rolled_back";
                 return { version, connectionId: "1", bootId: "0000000000000002", fontSyncPending: outcome === "font-pending" };
               }
@@ -57,7 +56,14 @@ try {
         await page.getByRole("button", { name: menu ? "更新" : "开始升级", exact: true }).click();
         await page.getByText(outcome === "rejected" ? /设备回到了升级前/ : menu ? "设备固件已更新" : "新固件已在设备上确认有效", { exact: outcome !== "rejected" }).waitFor();
         assert.equal(await page.getByText(/气泡字库仍待同步/).count(), Number(outcome === "font-pending"));
-        assert.equal(await page.evaluate(() => window.updateCalls.length), 1);
+        const calls = await page.evaluate(() => window.updateCalls);
+        assert.equal(calls.length, 1);
+        assert.ok(calls[0].updateId);
+        assert.deepEqual(calls[0].target, {
+          transport: wireless ? "wifi" : "usb", boardDeviceId: "p4-010203040506",
+          bootId: wireless ? "0000000000000001" : "", connectionId: wireless ? "" : "1",
+        });
+        assert.deepEqual(calls[0].image, menu ? { source: "bundled" } : { source: "file", path: "firmware.bin" });
         console.log(wireless ? "Wi-Fi" : "USB", menu ? "sidebar" : "file picker", outcome, "PASS");
       } finally { await page.close(); }
     }

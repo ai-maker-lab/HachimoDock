@@ -30,6 +30,7 @@ def test_tuned_luma_deblock_is_bit_identical_to_the_reference_filter(tmp_path):
     source = tmp_path / 'equiv.c'
     source.write_text(r'''
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -42,6 +43,12 @@ static uint32_t rng = 0x9e3779b9u;
 static uint32_t next(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 
 int main(void) {
+  for (int diff = -255; diff <= 255; ++diff) {
+    for (int beta = -1; beta <= 256; ++beta)
+      assert(h264_luma_within_beta(diff, beta) == (ref_abs(diff) < beta));
+    assert(!h264_luma_within_beta(diff, INT_MIN));
+    assert(h264_luma_within_beta(diff, INT_MAX));
+  }
   uint8_t a[ROWS * STRIDE], b[ROWS * STRIDE];
   for (unsigned round = 0; round < 400000; ++round) {
     /* Smooth-ish planes pass the gates often; fully random planes exercise the rest. */

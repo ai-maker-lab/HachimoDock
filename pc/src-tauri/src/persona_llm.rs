@@ -1,4 +1,14 @@
-
+/*
+ * [Input] OpenAI-compatible chat endpoint settings (base URL, model, API key), a persona system
+ *         prompt, bounded conversation history, and the latest user utterance.
+ * [Output] Streamed assistant text (SSE `data:` deltas) delivered token by token, plus a
+ *          sentence splitter that turns the stream into TTS-sized spoken sentences;
+ *          bounded tool rounds with native policy/confirmation gates and a typed
+ *          reply-or-action contract for device conversations.
+ * [Pos] Tauri-side persona brain for realtime chat; deliberately separate from the Agent
+ *       Session Bus; model-selected desktop work uses the current-conversation Agent tool.
+ * [Sync] If this file changes, update `pc/.folder.md` and `pc/docs/realtime-chat.md`.
+ */
 
 mod spoken_failure;
 use crate::model_issue::{self, LLM};

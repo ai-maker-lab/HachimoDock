@@ -27,8 +27,14 @@ def _exercise_exact_spare_reuse(tmp_path,target=False,update=False,unbuffered=Fa
 #define pet_widget_trace_scope_end(token) ((void)(token))
 #define pdMS_TO_TICKS(ms) (ms)
 #define vTaskDelay(ticks) ((void)(ticks))
-typedef struct{unsigned slot,package_generation;uint32_t widget_checksum,buttons_checksum;uint8_t resource_state;}item_t;
-static item_t g_catalog[32]={{.slot=3,.package_generation=0,.resource_state=1}};
+#define PET_P4_MINIAPP_SPRITE_MAX 11
+#define MINIAPP_SPRITE_FILE_MAX 262144
+#define HACHI_WASM_FILE_INDEX 254u
+typedef struct{unsigned slot,package_generation;uint32_t widget_checksum,buttons_checksum;uint8_t resource_state;char widget_id[32];}item_t;
+static item_t g_catalog[32]={{.slot=3,.package_generation=0,.resource_state=1,.widget_id="unit"}};
+static struct {bool active,repair_resources; char widget_id[32];} g_staging={.active=true,.widget_id="unit"};
+static bool g_builtin_sync_in_progress;
+static unsigned removes;
 static size_t g_catalog_count=1;
 static uint8_t g_spare_json_seen[PET_P4_MINIAPP_CATALOG_MAX][MINIAPP_PACKAGE_GENERATION_COUNT];
 #if PET_P4_SPARE_TARGET_FILTER
@@ -42,7 +48,8 @@ static bool current=true,audio,collision,last_read;
 static uintptr_t task=1;
 static unsigned reads,writes,physical_begins,physical_finishes;
 enum{NONE,READ_OPEN,READ_DATA,READ_CLOSE,CANCEL_DATA,PHYSICAL_BEGIN,PHYSICAL_FINISH,CANCEL_WRITE_CLOSE,
- UPDATE_OPEN,WRITE_DATA,WRITE_FLUSH,WRITE_TRUNCATE,WRITE_CLOSE,CANCEL_WRITE_DATA,CANCEL_WRITE_FLUSH,CANCEL_WRITE_TRUNCATE,STREAM_POLICY};
+ UPDATE_OPEN,WRITE_DATA,WRITE_FLUSH,WRITE_TRUNCATE,WRITE_CLOSE,CANCEL_WRITE_DATA,CANCEL_WRITE_FLUSH,CANCEL_WRITE_TRUNCATE,STREAM_POLICY,
+ LOSE_JOB,LOSE_OWNER,CANCEL_AUDIO,VERIFY_FAIL,CANCEL_VERIFY,SKIP_EDIT};
 static int fault;
 static bool storage_work_current(void){return current;}
 static bool unchanged_storage_current(void){return current&&!audio;}
@@ -54,20 +61,27 @@ bool pet_storage_physical_begin(pet_storage_physical_scope_t*p){
 bool pet_storage_physical_finish(pet_storage_physical_scope_t*p){
  physical_finishes++;assert(p->self==p&&p->task==(void*)1);*p=(pet_storage_physical_scope_t){0};return fault!=PHYSICAL_FINISH;
 }
+static const char *local_path(const char *p){return !strncmp(p,"/spiffs/",8)?p+8:p;}
+static int remove_file(const char *p){removes++;return remove(local_path(p));}
 static FILE*open_file(const char*p,const char*mode){
  last_read=!strcmp(mode,"rb");assert(last_read||!strcmp(mode,"wb")||!strcmp(mode,"r+b"));
  if(!strcmp(mode,"r+b")&&fault==UPDATE_OPEN){errno=EIO;return NULL;}
- if(last_read){reads++;if(fault==READ_OPEN){errno=EIO;return NULL;}}else writes++;
- return fopen(p,mode);
+ if(last_read){reads++;if(fault==READ_OPEN||(reads==2&&fault==VERIFY_FAIL)){errno=EIO;return NULL;}}else writes++;
+ return fopen(local_path(p),mode);
 }
 static size_t read_file(void*p,size_t size,size_t count,FILE*f){
- if(fault==READ_DATA){errno=EIO;return 0;}size_t n=fread(p,size,count,f);if(fault==CANCEL_DATA)current=false;return n;
+ if(fault==READ_DATA){errno=EIO;return 0;}size_t n=fread(p,size,count,f);if(fault==CANCEL_DATA)current=false;
+ if(fault==CANCEL_VERIFY&&reads==2)current=false;
+ if(fault==LOSE_JOB)g_storage_lane.job_serial++;
+ if(fault==LOSE_OWNER)task=2;
+ if(fault==CANCEL_AUDIO)audio=true;
+ return n;
 }
 static int close_file(FILE*f){int result=fclose(f);if(!last_read&&fault==CANCEL_WRITE_CLOSE)current=false;if((last_read&&fault==READ_CLOSE)||(!last_read&&fault==WRITE_CLOSE)){errno=EIO;return EOF;}return result;}
 #if PET_P4_SPARE_UPDATE
 static unsigned truncates,write_calls;
 static size_t write_file(const void*p,size_t size,size_t count,FILE*f){
- write_calls++;if(fault==WRITE_DATA){errno=EIO;return 0;}size_t n=fwrite(p,size,count,f);if(fault==CANCEL_WRITE_DATA)current=false;return n;
+ write_calls++;if(fault==SKIP_EDIT)return count;if(fault==WRITE_DATA){errno=EIO;return 0;}size_t n=fwrite(p,size,count,f);if(fault==CANCEL_WRITE_DATA)current=false;return n;
 }
 static int flush_file(FILE*f){
  if(fault==WRITE_FLUSH){errno=EIO;return EOF;}int result=fflush(f);if(fault==CANCEL_WRITE_FLUSH)current=false;return result;
@@ -96,6 +110,9 @@ static int stream_policy(FILE *f,char *buffer,int mode,size_t size){
 '''+checksum+r'''
 static uint32_t miniapp_checksum(const char*p,size_t n){return collision?11:native_checksum(p,n);}
 '''+function(text,'write_spare_package_json')+r'''
+#define remove remove_file
+'''+function(text,'catalog_sprite_path')+function(text,'spare_window_current')+function(text,'patch_spare_window')+function(text,'write_spare_sprite')+r'''
+#undef remove
 #undef fopen
 #undef fread
 #undef fclose
@@ -106,9 +123,76 @@ static uint32_t miniapp_checksum(const char*p,size_t n){return collision?11:nati
 static void put(const char*p,const char*data){FILE*f=fopen(p,"wb");assert(f);assert(fputs(data,f)>=0);assert(!fclose(f));}
 static void verify(const char*p,const char*expected){FILE*f=fopen(p,"rb");assert(f);char data[100]={0};fread(data,1,99,f);assert(!fclose(f));assert(!strcmp(data,expected));}
 static void reset(void){current=true;audio=collision=false;fault=NONE;reads=writes=physical_begins=physical_finishes=0;g_catalog[0].widget_checksum=native_checksum("same-widget",11);g_catalog[0].buttons_checksum=native_checksum("same-buttons",12);}
+static void test_wasm_spare(void){
+ const char *target="p4s03-1-254.bin";
+ static uint8_t module[190918],actual[sizeof(module)];
+ for(size_t i=0;i<sizeof(module);i++)module[i]=(uint8_t)(i*29);
+ scope.lane=&g_storage_lane;scope.phase=PET_STORAGE_PREPARE;
+ put("p4s03-0-254.bin","live-wasm");
+#define WRITE_MODULE() write_spare_sprite(3,1,HACHI_WASM_FILE_INDEX,module,sizeof(module))
+#define FRESH() do{reset();removes=0;task=1;g_storage_lane.job_serial=scope.job_serial;}while(0)
+ FRESH();assert(!write_spare_sprite(3,0,HACHI_WASM_FILE_INDEX,module,sizeof(module)));
+ assert(!reads&&!writes&&!removes);
+ g_storage_lane.occupied=false;assert(!WRITE_MODULE());g_storage_lane.occupied=true;
+ scope.unlocked=false;assert(!WRITE_MODULE());scope.unlocked=true;
+ scope.phase=PET_STORAGE_DURABLE;assert(!WRITE_MODULE());scope.phase=PET_STORAGE_PREPARE;
+ audio=true;assert(!WRITE_MODULE());assert(!physical_begins&&!reads&&!writes&&!removes);
+ /* Missing spare falls through to the same chunked writer, then exact binary
+  * and EOF must be enough to skip both remove and open-for-write. */
+ FRESH();assert(WRITE_MODULE()&&reads==1&&writes==1&&removes==1);
+ FRESH();assert(WRITE_MODULE()&&reads==1&&!writes&&!removes&&physical_begins==1&&physical_finishes==1);
+ for(unsigned mode=0;mode<3;mode++){
+  FILE *f=fopen(target,"r+b");assert(f);
+  if(!mode)assert(!ftruncate(fileno(f),sizeof(module)-1));
+  else if(mode==1)assert(!fseek(f,0,SEEK_END)&&fputc(8,f)==8);
+  else assert(!fseek(f,-1,SEEK_END)&&fputc(module[sizeof(module)-1]^1,f)!=EOF);
+  assert(!fclose(f));FRESH();assert(WRITE_MODULE()&&writes==1);
+  assert(mode==2 ? (reads==2&&!removes) : (reads==1&&removes==1));
+  f=fopen(target,"rb");assert(f&&fread(actual,1,sizeof(actual),f)==sizeof(actual)&&fgetc(f)==EOF);
+  assert(!fclose(f)&&!memcmp(actual,module,sizeof(actual)));
+ }
+ /* Isolated changes are written without replacing the spare, then compared
+  * in full a second time. Wide changes still take the recreate path. */
+ module[0]^=1;module[4095]^=2;
+ FRESH();assert(WRITE_MODULE()&&writes==1&&reads==2&&!removes&&physical_finishes==2);
+ module[0]^=4;module[4096]^=8;
+ FRESH();assert(WRITE_MODULE()&&writes==1&&reads==1&&removes==1);
+ int failed_edits[]={UPDATE_OPEN,WRITE_CLOSE,CANCEL_WRITE_CLOSE,VERIFY_FAIL,CANCEL_VERIFY,
+#if PET_P4_SPARE_UPDATE
+     WRITE_DATA,WRITE_FLUSH,CANCEL_WRITE_DATA,CANCEL_WRITE_FLUSH,SKIP_EDIT,
+#endif
+#if PET_P4_SPARE_UNBUFFERED
+     STREAM_POLICY,
+#endif
+ };
+ for(size_t i=0;i<sizeof(failed_edits)/sizeof(*failed_edits);++i){
+  module[17007]^=1;FRESH();fault=failed_edits[i];
+  assert(!WRITE_MODULE()&&!removes&&writes<=1);
+  verify("p4s03-0-254.bin","live-wasm");
+  FRESH();assert(WRITE_MODULE());
+  FRESH();assert(WRITE_MODULE()&&!writes&&!removes);
+ }
+ for(int selected=READ_OPEN;selected<=READ_CLOSE;selected++){
+  FRESH();fault=selected;assert(WRITE_MODULE()&&reads==1&&writes==1&&removes==1&&physical_finishes==1);
+ }
+ int rejected[]={CANCEL_DATA,PHYSICAL_BEGIN,PHYSICAL_FINISH,LOSE_JOB,LOSE_OWNER,CANCEL_AUDIO};
+ for(size_t i=0;i<sizeof(rejected)/sizeof(*rejected);i++){
+  FRESH();fault=rejected[i];assert(!WRITE_MODULE()&&!writes&&!removes);
+  assert(physical_begins==1&&physical_finishes==(fault!=PHYSICAL_BEGIN));
+ }
+ FRESH();g_catalog_count=0;assert(WRITE_MODULE()&&!reads&&writes==1);g_catalog_count=1;
+ FRESH();g_catalog[0].resource_state=3;assert(WRITE_MODULE()&&!reads&&writes==1);g_catalog[0].resource_state=1;
+ FRESH();g_staging.repair_resources=true;assert(WRITE_MODULE()&&!reads&&writes==1);g_staging.repair_resources=false;
+ FRESH();g_staging.widget_id[0]='x';assert(WRITE_MODULE()&&!reads&&writes==1);g_staging.widget_id[0]='u';
+ FRESH();assert(write_spare_sprite(3,1,2,module,40)&&!reads&&writes==1);
+ verify("p4s03-0-254.bin","live-wasm");
+#undef FRESH
+#undef WRITE_MODULE
+}
 int main(void){
  scope=(pet_storage_scope_t){.owner=1,.active=true,.unlocked=true};
  g_storage_lane=(pet_storage_lane_t){.owner=owner,.scope_owner=&scope,.occupied=true};
+ test_wasm_spare();
  put("slot-3-0-0","live-widget");put("slot-3-0-1","live-buttons");reset();
  assert(!write_spare_package_json(3,0,false,"same-widget",11));assert(!reads&&!writes&&!physical_begins);
  task=2;assert(!write_spare_package_json(3,1,false,"same-widget",11));task=1;assert(!reads&&!writes);
@@ -193,7 +277,8 @@ int main(void){
       f'-DPET_P4_SPARE_TARGET_FILTER={int(target)}',
       f'-DPET_P4_SPARE_UPDATE={int(update)}',
       f'-DPET_P4_SPARE_UNBUFFERED={int(unbuffered)}',
-      '-DPET_P4_STORAGE_IO_TRACE_ENABLE=1','-I',str(ROOT/'main'),str(src),'-o',str(binary)],check=True)
+      '-DPET_P4_STORAGE_IO_TRACE_ENABLE=1','-I',str(ROOT/'main'),str(src),
+      str(ROOT/'main/pet_p4_storage_lane.c'),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],cwd=tmp_path,check=True)
 
 

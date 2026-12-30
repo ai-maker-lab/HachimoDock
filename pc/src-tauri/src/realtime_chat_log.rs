@@ -95,12 +95,51 @@ fn audio_chunk_failure_metadata(details: &Value) -> Value {
     Value::Object(out)
 }
 
-fn metadata(details: Value) -> Value {
+pub(crate) fn metadata(details: Value) -> Value {
+    if details["stage"] == "usb_audio_rx" {
+        let mut counts = json!({"stage":"usb_audio_rx"});
+        for key in ["rxReads", "rxBytes", "largestRead", "peakQueued"] {
+            if let Some(n) = details[key].as_u64() { counts[key] = json!(n); }
+        }
+        return counts;
+    }
+    if details["stage"] == "usb_ptt_recovery" {
+        let mut counts = json!({"stage":"usb_ptt_recovery","ok":details["ok"] == true});
+        for key in ["frames","bytes","rejectedFrames","retries","missingFrames","recoveredFrames",
+            "duplicates","endRetries","maxBufferedFrames","elapsedMs","pttSendErrors","pttRetries",
+            "pttRetryMisses","pttEndRetries","pttTxLines","pttTxShortWrites","pttTxFailures",
+            "retryWrites","retryBusy","retryWriteFailures"] {
+            if let Some(n) = details[key].as_u64() { counts[key] = json!(n); }
+        }
+        if let Some(reason) = details["reason"].as_str().filter(|v| matches!(*v, "ok" | "superseded" | "cancelled"
+            | "device_error" | "missing_frames" | "missing_end" | "invalid_end" | "stream_checksum"
+            | "frame_limit" | "recording_limit")) {
+            counts["reason"] = json!(reason);
+        }
+        return counts;
+    }
     if details["stage"] == "usb_audio_chunk_rejected" {
         return audio_chunk_failure_metadata(&details);
     }
     if details.get("aecTopic").is_some() { return aec::sanitize(&details); }
     let mut out = serde_json::Map::new();
+    if details["stage"] == "antigravity_editor_snapshot" {
+        for key in ["valueUnits", "rangeUnits", "childUnits", "markerUnits", "caret"] {
+            if let Some(n) = details[key].as_u64().filter(|n| *n <= 1_048_576) {
+                out.insert(key.into(), json!(n));
+            }
+        }
+        if let Some(changed) = details["countChanged"].as_bool() {
+            out.insert("countChanged".into(), json!(changed));
+        }
+    }
+    if details["stage"] == "antigravity_readback" {
+        if let Some(source) = details["source"].as_str().filter(|s|
+            matches!(*s, "value" | "range" | "attributed_range" | "children" | "editor_marker" | "unknown"))
+        {
+            out.insert("source".into(), json!(source));
+        }
+    }
     // Only the applied numeric gain, never appearance names or voice IDs.
     if let Some(gain) = details.get("volume").and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0 && *v <= 2.0) {
         out.insert("volume".into(), json!(gain));
@@ -175,19 +214,29 @@ pub fn flush() {
     }
 }
 
-struct LogFile {
+// Export runs on a blocking worker. Never wait indefinitely for a busy writer.
+pub(super) fn flush_for_export() -> bool {
+    let Some(tx) = LOG.get() else { return true; };
+    let (done, wait) = mpsc::channel();
+    tx.try_send(Message::Flush(done)).is_ok() && wait.recv_timeout(Duration::from_millis(750)) == Ok(true)
+}
+
+pub(super) struct LogFile {
     path: PathBuf,
     file: Option<File>,
     size: u64,
 }
 
 impl LogFile {
-    fn new(path: PathBuf) -> Self { Self { path, file: None, size: 0 } }
+    pub(super) fn new(path: PathBuf) -> Self { Self { path, file: None, size: 0 } }
 
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    pub(super) fn reset(&mut self) { self.file.take(); }
+
+    pub(super) fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         if self.file.is_none() {
-            self.size = match fs::metadata(&self.path) {
-                Ok(meta) => meta.len(),
+            self.size = match fs::symlink_metadata(&self.path) {
+                Ok(meta) if meta.is_file() => meta.len(),
+                Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
                 Err(e) => return Err(e),
             };
@@ -195,7 +244,7 @@ impl LogFile {
         // Rotate complete batches. The current name and its predecessor hold intact lines.
         if self.size > 0 && self.size.saturating_add(bytes.len() as u64) > MAX_BYTES {
             self.file.take(); // Windows requires the handle closed before rename.
-            let previous = self.path.with_file_name("realtime-chat.previous.jsonl");
+            let previous = self.path.with_extension("previous.jsonl");
             if previous.exists() { fs::remove_file(&previous)?; }
             fs::rename(&self.path, previous)?;
             self.size = 0;
@@ -203,7 +252,7 @@ impl LogFile {
         if self.file.is_none() {
             let mut options = OpenOptions::new();
             options.create(true).append(true);
-            #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+            #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK); }
             self.file = Some(options.open(&self.path)?);
         }
         let file = self.file.as_mut().unwrap();
@@ -338,6 +387,16 @@ mod tests {
             "errorKind":"PRIVATE_VALUE", "data":"PRIVATE_BASE64"})), json!({}));
     }
 
+    #[test]
+    fn ptt_recovery_never_records_wire_bytes_or_identifiers() {
+        assert_eq!(metadata(json!({"stage":"usb_ptt_recovery","ok":true,"reason":"ok","frames":72,
+            "pttStream":"abcdef","sessionId":"PRIVATE","data":"PCM","pttTxShortWrites":4,
+            "missingFrames":"private","retryWrites":1,"recoveredFrames":2})),
+            json!({"stage":"usb_ptt_recovery","ok":true,"reason":"ok","frames":72,
+                   "pttTxShortWrites":4,"retryWrites":1,"recoveredFrames":2}));
+        assert_eq!(metadata(json!({"stage":"usb_ptt_recovery","reason":"PRIVATE"})),
+                   json!({"stage":"usb_ptt_recovery","ok":false}));
+    }
     #[test]fn news_cache_diagnostics_keep_only_bounded_counts(){
         assert_eq!(metadata(json!({"hits":4,"prepared":16,"componentId":"private","text":"private","key":"private"})),json!({"hits":4,"prepared":16}));
         assert_eq!(metadata(json!({"hits":"private","prepared":10001})),json!({}));
@@ -436,4 +495,28 @@ mod aec_receipt_tests {
         assert_eq!(log["details"]["aecTrigger"],"chunk_vad_not_boolean");assert_eq!(log["details"]["errorKind"],"aec_metadata_invalid");
         assert!(!encoded.contains("PRIVATE")&&!encoded.contains("SECRET")&&!encoded.contains("privatewords"));
     }
+}
+
+#[test]
+fn readback_source_is_a_fixed_category_only_for_editor_diagnostics() {
+    for source in ["value", "range", "attributed_range", "children", "editor_marker", "unknown"] {
+        let result = metadata(json!({"stage":"antigravity_readback","source":source,"draft":"PRIVATE"}));
+        assert_eq!(result["source"], source);
+        assert!(result.get("draft").is_none());
+    }
+    assert!(metadata(json!({"stage":"antigravity_readback","source":"PRIVATE"})).get("source").is_none());
+    assert!(metadata(json!({"stage":"other","source":"value"})).get("source").is_none());
+}
+
+#[test]
+fn editor_telemetry_never_contains_the_editor_text() {
+    let snapshot=metadata(json!({"stage":"antigravity_editor_snapshot","count":11,"valueUnits":11,
+        "rangeUnits":0,"childUnits":17,"caret":17,"markerUnits":1_048_576,"countChanged":false,
+        "value":"PRIVATE","children":"PRIVATE","url":"PRIVATE","draft":"PRIVATE"}));
+    assert_eq!(snapshot,json!({"stage":"antigravity_editor_snapshot","count":11,"valueUnits":11,
+        "rangeUnits":0,"childUnits":17,"caret":17,"markerUnits":1_048_576,"countChanged":false}));
+    assert_eq!(metadata(json!({"stage":"antigravity_editor_snapshot","valueUnits":-1,"rangeUnits":1.1,
+        "childUnits":1_048_577,"markerUnits":"PRIVATE","caret":"PRIVATE","countChanged":1})),
+        json!({"stage":"antigravity_editor_snapshot"}));
+    assert_eq!(metadata(json!({"stage":"other","caret":0,"countChanged":true})),json!({"stage":"other"}));
 }

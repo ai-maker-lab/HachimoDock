@@ -1,4 +1,9 @@
-
+/**
+ * [Input] agentAppearanceMap, enabledAgents, appearances, agentOptions, and a verified P4 USB snapshot.
+ * [Output] Pure helpers that preserve verified USB runtime/capability/baud metadata, compare normalized snapshots without forcing Context churn, and stay importable in unit tests without pulling in @tauri-apps/api transitively.
+ * [Pos] lib node in pc/src/shell
+ * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
+ */
 
 import {wifiComponentTarget} from "../lib/wifi-device-control.js";
 import {
@@ -30,6 +35,46 @@ export function reconcileAppearanceFromDeviceObservation(observation, currentApp
   if (!appearanceId || !/^[A-Za-z0-9._-]+$/.test(appearanceId)) return null;
   if (appearanceId === String(currentAppearanceId || "")) return null;
   return { appearanceId };
+}
+
+// A source-video association is useful for display but is not permission to
+// delete anything. Only the device's exact active pack can authorize that.
+export function appearanceObservation(scope, observation) {
+  const [transport, boardDeviceId, bootId, connectionId] = JSON.parse(scope);
+  if (!boardDeviceId || !bootId || !["usb", "wifi"].includes(transport) ||
+      (transport === "usb" && (!connectionId || typeof connectionId !== "string" ||
+        observation?.boardDeviceId !== boardDeviceId || observation.bootId !== bootId ||
+        observation.connectionId !== connectionId))) {
+    return { scope, status: "changed" };
+  }
+  const target = reconcileAppearanceFromDeviceObservation(observation, "");
+  if (!target) return { scope, status: "unmatched" };
+  const { activeSlot, activePackId, appearanceMatch } = observation;
+  const exact = appearanceMatch === "pack" && typeof activePackId === "string" &&
+    /^[!-~]{1,64}$/.test(activePackId);
+  return {
+    scope, transport, boardDeviceId, bootId, connectionId,
+    appearanceId: target.appearanceId,
+    status: exact ? "verified" : "unmatched",
+    proof: exact ? JSON.stringify([scope, activeSlot, activePackId, target.appearanceId]) : "",
+  };
+}
+
+// Only retry a read when the device explicitly reports contention. A timeout
+// or malformed response requires a fresh request, never a repeated write.
+export async function readAppearanceWhenReady(read, isCurrent, delay = ms => new Promise(resolve => setTimeout(resolve, ms))) {
+  const delays = [450, 1100, 2400];
+  for (let i = 0; isCurrent(); i++) {
+    try {
+      const result = await read();
+      return isCurrent() ? result : undefined;
+    } catch (error) {
+      const reason = String(error?.code || error?.message || error);
+      if (i >= delays.length || !["appearance_recovery_busy", "appearance_recovery_waiting_quiescence", "usb_busy"].includes(reason)) throw error;
+      if (!isCurrent()) return;
+      await delay(delays[i]);
+    }
+  }
 }
 
 export function resolveUsbRuntime(status) {
@@ -91,6 +136,8 @@ export function normalizeUsbStatusPayload(status) {
     bootId,
     connected: !!status?.connected,
     scanState: status?.scanState || "",
+    ...(!status?.connected && status?.scanState === "sleeping" && status.sleepWake
+      ? { sleepWake: status.sleepWake } : {}),
     boardWedged: !!status?.boardWedged,
     transport: status?.connected ? String(status?.transport || "usb") : "",
     portName: status?.portName || "",
@@ -99,6 +146,7 @@ export function normalizeUsbStatusPayload(status) {
     runtime: resolveUsbRuntime({ ...status, capabilities }),
     deviceModel: status?.deviceModel || "",
     firmware: status?.firmware || "",
+    needsFontCheck: status?.needsFontCheck === true,
     buildId: status?.buildId || "",
     gitSha: status?.gitSha || "",
     buildDirty: !!status?.buildDirty,
@@ -114,6 +162,7 @@ export function usbStatusSnapshotsEqual(left, right) {
   return left.connected === right.connected
     && (left.boardWedged ?? false) === (right.boardWedged ?? false)
     && left.scanState === right.scanState
+    && JSON.stringify(left.sleepWake ?? null) === JSON.stringify(right.sleepWake ?? null)
     && (left.transport || "") === (right.transport || "")
     && left.portName === right.portName
     && left.baudRate === right.baudRate
@@ -123,6 +172,7 @@ export function usbStatusSnapshotsEqual(left, right) {
     && left.runtime === right.runtime
     && left.deviceModel === right.deviceModel
     && left.firmware === right.firmware
+    && left.needsFontCheck === right.needsFontCheck
     && left.buildId === right.buildId
     && left.gitSha === right.gitSha
     && left.buildDirty === right.buildDirty
@@ -143,6 +193,8 @@ export function pairedWifiTarget(status) {
     address: status.address || "",
     firmware: status.firmware || "",
     bundledFirmwareVersion: status.bundledFirmwareVersion || "",
+    firmwareDisposition: status.firmwareDisposition || "unknown",
+    needsFontCheck: status.needsFontCheck === true,
     bundledFirmwareRollbackBlocked: status.bundledFirmwareRollbackBlocked === true,
     wifiConnected: true,
     // LAN status is still readable while a desktop holds the board's USB lease.
@@ -190,10 +242,39 @@ export function deriveDeviceReachability({ usb, wifi }) {
   return { deviceOnline, onlineBoardDeviceId };
 }
 
-export function preferredCompanionLinks(direct, pairedWifi) {
-  if (direct.connected && direct.transport !== "ble") return { usb: direct, wifi: null };
-  if (pairedWifi) {
-    return { usb: direct.connected ? normalizeUsbStatusPayload({ connected: false }) : direct, wifi: pairedWifi };
-  }
-  return { usb: direct, wifi: null };
+// The native manager picks one route. An authenticated LAN status can be
+// present for the settings panel while the current display still uses USB.
+// Do not pass a previous board or a pre-reboot status to device operations.
+export function routedWifi(route, paired) {
+  return route?.transport === "wifi" && paired && route.boardDeviceId === paired.boardDeviceId
+    && route.bootId === paired.bootId ? paired : null;
+}
+
+// A USB event read and an authenticated LAN query can finish in either order.
+// Track the native sequence outside React state so an unchanged heartbeat
+// does not invalidate every context subscriber.
+export function createDeviceSnapshotSink(setUsb, setRoute) {
+  let generation = 0n;
+  return (snapshot) => {
+    const { generation: raw, route, direct } = snapshot ?? {};
+    if (typeof raw !== "string" || !/^[1-9][0-9]{0,19}$/.test(raw) || !direct ||
+        !["usb", "ble", "wifi", "offline"].includes(route?.transport)) return false;
+    const next = BigInt(raw);
+    if (next <= generation || next > 18446744073709551615n) return false;
+    const selectedDirect = route.transport === "usb" || route.transport === "ble";
+    const usb = normalizeUsbStatusPayload(selectedDirect || !direct.connected ? direct : { connected: false });
+    if (selectedDirect && (!usb.connected || usb.transport !== route.transport ||
+        usb.connectionId !== route.connectionId || usb.boardDeviceId !== route.boardDeviceId ||
+        usb.bootId !== route.bootId)) return false;
+    generation = next;
+    setUsb(current => usbStatusSnapshotsEqual(current, usb) ? current : usb);
+    setRoute(current => {
+      // A local-only read after sleep has no fresh LAN evidence. Keep the
+      // last rendering while the authenticated refresh is still in flight.
+      if (!snapshot.lan && route.transport === "offline" && current?.transport === "wifi") return current;
+      return current?.transport === route.transport && current.boardDeviceId === route.boardDeviceId &&
+        current.bootId === route.bootId && current.connectionId === route.connectionId ? current : route;
+    });
+    return true;
+  };
 }

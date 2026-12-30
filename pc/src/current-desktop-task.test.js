@@ -84,9 +84,9 @@ test("Windows ChatGPT task clicks the validated button once without an Invoke re
 test("macOS task and voice share focused-or-bottom composer selection and retain task guards", () => {
   const source = rust("codex_composer_macos.rs");
   const task = source.split("pub(super) fn begin_current_task_for(")[1].split("pub(super) fn update_voice")[0];
-  assert.match(task, /find_stable_current_target\(agent, true\)/);
+  assert.match(task, /find_stable_current_target\(agent, true, None, &\|\| true\)/);
   const voice = source.split("fn find_current_visible_target(")[1].split("fn find_stable_current_target")[0];
-  assert.match(voice, /find_stable_current_target\(agent, false\)/);
+  assert.match(voice, /find_stable_current_target\(agent, false, None, &\|\| true\)/);
   const ready = source.split("fn find_stable_current_target(")[1].split("fn find_voice_target")[0];
   assert.match(ready, /if current_task \{\s+current_task_window_for\(agent\)\?/);
   assert.match(ready, /current.window != pinned_window/);
@@ -103,6 +103,25 @@ test("macOS task and voice share focused-or-bottom composer selection and retain
   assert.match(ready, /refreshed_composer != composer/);
   assert.match(ready, /refreshed_value != candidate.value/);
   assert.doesNotMatch(ready, /replace_composer_text|post_workbuddy_key|press_unique_submission/);
+});
+
+test("macOS checks editor ownership before reading a focused control or appending a MiMo draft", () => {
+  const source = rust("codex_composer_macos.rs");
+  const section = (name) => source.split("fn " + name + "(")[1].split("\n}")[0];
+  for (const [name, element] of [["focused_codex_composer", "focus"], ["composer_candidates", "composer"]]) {
+    const body = section(name);
+    const check = body.indexOf("composer_page::allows(agent, &" + element + ")");
+    assert.ok(check >= 0 && check < body.indexOf("composer_value(&" + element + ")"), name);
+  }
+  const scan = section("mimo_composer_candidates");
+  assert.match(scan, /composer_page::mimo_main\) \{\s*continue;/);
+  assert.match(scan, /composer_page::mimo_editor\(&element\)/);
+  assert.match(section("prepare_mimo_text_target"), /mimo_composer_candidates\([\s\S]*composer_page::choose_mimo\(&candidates\)/);
+  assert.match(section("checked_mimo_focus"), /composer_page::mimo_editor\(&editor\)/);
+  const append = section("mimo_desktop_append");
+  assert.match(append, /checked_mimo_focus\([\s\S]*snapshot\.verify_written\(\)\?;\s*let composer = assert_target\(\)\?;[\s\S]*append_guard\([\s\S]*post_workbuddy_key\(&app, MAC_KEYCODE_V/);
+  assert.equal((append.match(/post_workbuddy_key\(/g) || []).length, 1);
+  assert.doesNotMatch(append, /MAC_KEYCODE_RETURN|press_enter|submit_once/);
 });
 
 test("both platforms append live drafts without waiting for old receipts", () => {
@@ -153,7 +172,7 @@ test("WorkBuddy snapshots share the safe task protocol but keep native adapters 
   assert.match(macSnapshot, /!state.current_task \|\| state.task_identity.is_none\(\)/);
   assert.match(macSnapshot, /"agent":state.agent.label\(\)/);
   const writer = mac.split("fn replace_composer_text(")[1].split("pub(super) fn begin_voice")[0];
-  assert.match(writer, /matches!\(target.agent, MacosAgent::WorkBuddy \| MacosAgent::DoubaoWork \| MacosAgent::QianwenWork \| MacosAgent::Trae \| MacosAgent::Qoder\)/);
+  assert.match(writer, /matches!\(target.agent, MacosAgent::WorkBuddy \| MacosAgent::DoubaoWork \| MacosAgent::QianwenWork \| MacosAgent::MiniMax \| MacosAgent::Trae \| MacosAgent::Qoder\)/);
   assert.match(writer, /select_workbuddy_draft/);
   assert.match(writer, /snapshot.restore\(\)/);
 });
@@ -166,7 +185,7 @@ test("macOS validates the live draft then uses one native submission without tri
   assert.match(dispatch, /expected.get\("text"\) != current.get\("text"\)/);
   assert.match(dispatch, /task_composer_stage\("draft_write", \|\| \{/);
   assert.match(dispatch, /matches!\(target.agent, MacosAgent::Codex \| MacosAgent::Antigravity \| MacosAgent::MimoDesktop\).*replace_codex_task_text\(&target, text, state.task_identity/);
-  assert.match(dispatch, /else \{ replace_composer_text\(&target, text\) \}/);
+  assert.match(dispatch, /else \{ replace_composer_text\(&target, text, &\|\| true\) \}/);
   assert.match(dispatch, /DESKTOP_TASK_WRITE_NOT_CONFIRMED/);
   assert.match(dispatch, /confirm_voice_inner\(state, Some\(text\)\)/);
   assert.match(dispatch, /state.agent == MacosAgent::Codex.*submit_codex_task_after_paste\(state\)/);

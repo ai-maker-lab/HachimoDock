@@ -67,7 +67,7 @@ data: {"code": "AGENT_UNAVAILABLE", "message": "..."}
 
 ### `GET /agent/status`
 
-Returns availability info for every registered adapter:
+Returns availability info for every registered adapter. Pass `?agentId=codex` to probe just the followed adapter. The managed service loads each adapter on its first use.
 ```jsonc
 {
   "adapters": [
@@ -90,6 +90,21 @@ Returns lightweight, ordered in-memory lifecycle updates. Omit `cursor` for a
 cold bootstrap: only currently active sessions are returned, so completed
 history is never replayed. Subsequent calls pass the returned `cursor` and
 `streamId`; `reset: true` means the bounded log expired or the bridge restarted.
+
+### `GET /agent/state-revision?after=<n>`
+
+The native state forwarder authenticates with a read capability. By default
+the server returns only the revision, immediately on change or after a
+15-second wait. A committed state or speech snapshot wakes pending readers.
+Reconnect without `after` to establish a new baseline.
+
+The native reader may add `keys=1`. The server retains up to 64 changes.
+Each entry carries the kind and one or two file stems with an Agent name
+and optional session hash. The response excludes paths, message contents
+and raw session IDs. A missing range or unknown change returns `changes: null`
+so the reader can reconcile from the atomic files. The renderer proxy cannot
+access this route. A notification never authorizes a device or session.
+
 ### `POST /agent/cancel`
 
 Body: `{ "runId": "..." }` — cancels an in-flight `inject` SSE. The agent run

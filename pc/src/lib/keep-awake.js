@@ -1,4 +1,8 @@
-
+/**
+ * [Input] Browser localStorage keep-awake preference and platform descriptor.
+ * [Output] Whether macOS HachimoDock should request a system-sleep-blocking assertion.
+ * [Pos] Shared macOS power preference helper in pc/src/lib
+ */
 
 export const KEEP_AWAKE_STORAGE_KEY = "hachimodock.keep-awake.v1";
 export const KEEP_AWAKE_DEFAULT = false;

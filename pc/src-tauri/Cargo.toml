@@ -1,6 +1,10 @@
+[workspace]
+members = ["crates/hachimi-core", "crates/hachimi-agent", "crates/hachimi-core-host"]
+resolver = "2"
+
 [package]
 name = "pet-manager-tauri"
-version = "0.1.308"
+version = "0.1.373"
 description = "pet-manager Tauri client"
 authors = ["pet-manager contributors"]
 license-file = "../../LICENSE"
@@ -11,6 +15,7 @@ name = "pet_manager_tauri_lib"
 crate-type = ["rlib"]
 
 [features]
+embedded-ui = ["tauri/custom-protocol"]
 default = []
 devtools = ["tauri/devtools"]
 # Development-only, user-triggered composer comparison. No USB, credentials,
@@ -18,9 +23,12 @@ devtools = ["tauri/devtools"]
 composer-diagnostic = []
 
 [build-dependencies]
+sha2 = "0.10"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+hachimi-agent = { path = "crates/hachimi-agent" }
+hachimi-core = { path = "crates/hachimi-core" }
 memchr = "2"
 cpal = "0.15"
 libc = "0.2"
@@ -39,12 +47,15 @@ chrono = "0.4"
 chrono-tz = "0.10"
 reqwest = { version = "0.12", features = ["blocking", "json", "stream", "native-tls", "system-proxy", "socks", "gzip", "multipart"] }
 # Use reqwest's own proxy selection rules for the fixed community origin.
-hyper-util = { version = "0.1.22", features = ["client-proxy", "client-proxy-system"] }
+hyper-util = { version = "0.1.22", features = ["client-proxy", "client-proxy-system", "tokio"] }
+hyper = { version = "1.9", features = ["server", "http1"] }
+http-body-util = "0.1"
+subtle = "2.6"
 uuid = { version = "1", features = ["v4"] }
 flate2 = "1"
 futures-util = "0.3"
 # Keep this compatible branch above the AsyncFd I/O-safety fix.
-tokio = { version = "~1.51.6", features = ["sync", "time"] }
+tokio = { version = "~1.51.6", features = ["sync", "time", "net", "rt", "io-util", "macros"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 # Security floors for the TLS runtime shared by WebSocket/HTTP clients. No new
 # default features: do not enable HTTP/3, a new crypto provider or cert compression.
@@ -74,9 +85,11 @@ zip = { version = "9.7", default-features = false, features = ["aes-crypto", "bz
 tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dependencies]
+tauri-runtime-wry = { version = "=2.11.4", default-features = false }
 keyring = { version = "3.6.3", features = ["windows-native"] }
 winreg = "0.52"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+windows = { version = "=0.61.3", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_StationsAndDesktops", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"
@@ -92,5 +105,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 objc2-core-bluetooth = { version = "=0.3.2", default-features = false, features = ["CBAdvertisementData", "CBAttribute", "CBPeer", "CBCentralManager", "CBPeripheral", "CBCharacteristic", "CBService", "CBUUID", "CBManager", "dispatch2"] }
 
 [dev-dependencies]
+tauri-runtime-wry = { version = "=2.11.4", default-features = false }
 glob = "0.3"
 tempfile = "3.27.0"

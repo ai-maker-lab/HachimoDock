@@ -156,7 +156,9 @@ test('packaged resources include runtime only; startup/shutdown and native Windo
   assert.ok(!included('../../integrations/dsh-hachimodock/test/follow-monitor.test.js'));
   assert.ok(!resources.some(entry => /follow-fixes|source-layout|installed-layout|test-dsh-monitor|Downloads/.test(entry)));
   const headless = fs.readFileSync(path.join(root, 'pc/src-tauri/bridge/packages/clawd-backend-service/src/headless-mqtt.js'), 'utf8');
-  assert.match(headless, /enabled: config\.dsh\.enabled/); assert.match(headless, /dshMonitor\.stop\(\)/);
+  assert.ok(included('bridge/packages/clawd-backend-service/src/follow-membership.js'));
+  assert.match(headless, /"deepseek-harness": guard => require\("\.\.\/\.\.\/\.\.\/agents\/dsh-status-monitor"\)\.startDshMonitor/);
+  assert.match(headless, /monitors\.stop\(\)/);
   assert.match(headless, /agentId === "deepseek-harness" \? \[\] : metricsTracker.sessionStatuses/);
   const native = fs.readFileSync(path.join(root, 'pc/src-tauri/src/lib.rs'), 'utf8');
   assert.match(native, /\$env:CLAWD_ENABLED_AGENTS = \{enabled_agents\}/);

@@ -130,9 +130,12 @@ void pet_resources_usage(const pet_resource_broker_t *broker, pet_resource_usage
 pet_resource_result_t pet_resources_realtime_begin(pet_resource_broker_t *broker,
   pet_resource_realtime_t *out);
 bool pet_resources_realtime_current(const pet_resource_broker_t *broker, pet_resource_realtime_t ticket);
-/* A live audio actor may admit cached animation only after initialization.
- * Every outstanding realtime actor must opt in; a new actor blocks/revokes
- * video atomically before its first codec/allocation operation. */
+/* A preallocated turn of an initialized conversation can retain an
+ * existing cached decode. The new ticket still blocks fresh offers until
+ * publication. A null/stale parent or any unready actor revokes as usual. */
+pet_resource_result_t pet_resources_playback_begin(pet_resource_broker_t *broker,
+  pet_resource_realtime_t *out, const pet_resource_realtime_t *conversation);
+/* Every outstanding realtime actor must opt in before new video admission. */
 bool pet_resources_realtime_video_ready(pet_resource_broker_t *broker,
   pet_resource_realtime_t ticket, bool ready);
 /* Only after actual realtime work ends; stale/duplicate completion does nothing. */

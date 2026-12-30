@@ -20,7 +20,7 @@
 
 板型、引脚与分区配置以 [boards/](boards/)、[sdkconfig.defaults](sdkconfig.defaults) 和 [partitions.csv](partitions.csv) 为准。不同硬件版本烧录前需核对配置。
 
-R344 继续使用原有的双槽 OTA 布局。16 px 字模采用无损编码，设备自行还原。四套固件构建都在私有目录中统一两份 cJSON 的输出检查和优化选项，保留 SDK 及托管组件的原始文件。可通过 `tools/compress_pico_font.py --check` 核验字模。
+R344 继续使用原有的双槽 OTA 布局。16 px 字模、乐器音色和内置象棋模块采用无损编码，设备自行还原。四种目标在各自的构建目录中统一两份 cJSON 的输出检查和优化选项，保留 SDK 及托管组件的原始文件。详见[固件构建指南](BUILD.md)。
 
 ESP32-P4-WIFI6-M 的 M 表示焊接排针，不代表芯片版本。v1 与 v3 使用不同固件镜像，同一种芯片的镜像由 Windows/macOS 共用；v3 的构建与实机验收要求见 [BUILD.md](BUILD.md)。
 
@@ -68,40 +68,38 @@ Wi‑Fi 6 和 Pico 的 v1/v3 固件均支持 ST7701S 和 NV3049F。空板烧录�
 
 ## 默认组件
 
-出厂配置包含 **28 个组件**，顺序及初始选择以 [factory-config.json](factory-config.json) 为准。当前初始选择为城市电台，设备开机仍进入宠物主界面。蛙蛙养成仅随设备出厂资源提供。
+出厂配置包含 **26 个组件**，顺序及初始选择以 [factory-config.json](factory-config.json) 为准。当前初始选择为城市电台，设备开机仍进入宠物主界面。敲敲猫的动作和音效可在设备上直接体验，跟随电脑打字需连接支持该功能的桌面客户端。
 
 | 顺序 | 名称 | ID |
 | --- | --- | --- |
 | 1 | 城市电台 | `city-radio` |
-| 2 | 墨线五子棋 | `inkline-gomoku` |
-| 3 | 静心木鱼 | `wooden-fish` |
-| 4 | 自选股行情 | `stock-watchlist` |
-| 5 | 模拟琴键 | `wasm-piano` |
-| 6 | 自然声景 | `hachimi-sounds` |
-| 7 | 中国象棋 | `xiangqi` |
-| 8 | 像素贪吃蛇 | `snake-turn` |
-| 9 | 2046 | `wasm-2046` |
-| 10 | 云端跳一跳 | `cloud-hop` |
-| 11 | 每日新鲜事 | `daily-news` |
-| 12 | 每天一本书 | `book-pocket` |
-| 13 | 像素方块 | `block-combo` |
-| 14 | 番茄钟 | `tomato-clock` |
+| 2 | 敲敲猫 | `qiaoqiao-typing-cat` |
+| 3 | 柚子汤屋 | `yuzu-onsen` |
+| 4 | 静心木鱼 | `wooden-fish` |
+| 5 | 自选股行情 | `stock-watchlist` |
+| 6 | 墨线五子棋 | `inkline-gomoku` |
+| 7 | 模拟琴键 | `wasm-piano` |
+| 8 | 消星星 | `cozy-pop-stars` |
+| 9 | 中国象棋 | `xiangqi` |
+| 10 | 像素贪吃蛇 | `snake-turn` |
+| 11 | 2048 | `wasm-2046` |
+| 12 | 云端跳一跳 | `cloud-hop` |
+| 13 | 今天吃点什么 | `today-meal-menu` |
+| 14 | 成语笺 | `chengyu-jian` |
 | 15 | 鲜果一刀 | `fresh-fruit-slice` |
-| 16 | 像素飞鸟 | `flappy-bird` |
-| 17 | 每日新知 | `hachimi-learn` |
-| 18 | 宠物旅行 | `hachimi-travel` |
-| 19 | 蛙蛙养成 | `bloomfrog_companion` |
-| 20 | 双键接球 | `two-key-pong` |
-| 21 | 近期待办 | `upcoming-todos` |
-| 22 | 电脑状态 | `computer-status` |
-| 23 | 喝水提醒 | `drink-reminder` |
-| 24 | 灵感胶囊 | `hachimi-notes` |
-| 25 | Token 仪表盘 | `token-usage` |
-| 26 | 纠结扭蛋机 | `decision-capsule` |
-| 27 | 答案之书 | `answer-book` |
-| 28 | 盼头列车 | `hope-train` |
+| 16 | 每天一本书 | `book-pocket` |
+| 17 | 像素方块 | `block-combo` |
+| 18 | 番茄钟 | `tomato-clock` |
+| 19 | 像素飞鸟 | `flappy-bird` |
+| 20 | 每日新知 | `hachimi-learn` |
+| 21 | 自然声景 | `hachimi-sounds` |
+| 22 | 双键接球 | `two-key-pong` |
+| 23 | 电脑状态 | `computer-status` |
+| 24 | 想法与待办 | `hachimi-notes` |
+| 25 | 纠结扭蛋机 | `decision-capsule` |
+| 26 | 答案之书 | `answer-book` |
 
-普通 OTA 更新应用内的内置组件资源，尊重已持久化的用户卸载记录；不会为了恢复出厂列表而删除用户组件或自动补回用户主动移除项。完整烧录则重新初始化出厂资源。依赖 PC 数据或媒体的组件需要客户端保持运行，内容源与可用性以对应组件配置为准。
+普通 OTA 保留原目录、顺序与存档。旧设备可从电脑同步柚子汤屋，原有 Token 仪表盘、喝水提醒和盼头列车仍可手动管理。完整烧录则重新初始化出厂资源。依赖 PC 数据或媒体的组件需要客户端保持运行，内容源与可用性以对应组件配置为准。
 
 ## 构建固件
 

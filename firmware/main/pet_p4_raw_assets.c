@@ -1,4 +1,9 @@
-
+/*
+ * [Input] P4 MJPEG/H.264 transaction chunks plus the `appearance` data partition.
+ * [Output] Sequential raw-flash writes and a commit-last 4KiB lookup header for slot 1.
+ * [Pos] High-throughput appearance storage backend for ESP32-P4.
+ * [Sync] If this file changes, update protocol.md and firmware/.folder.md.
+ */
 
 #include "pet_p4_raw_assets.h"
 
@@ -168,9 +173,13 @@ static bool parse_chunk_index(const char *text, uint32_t *out) {
 static bool erase_range_yielding(
   const esp_partition_t *partition,
   uint32_t offset,
-  uint32_t size
+  uint32_t size,
+  pet_p4_raw_erase_progress_fn progress,
+  void *ctx
 ) {
   uint32_t erased = 0;
+  unsigned reported = 0;
+  if (progress && size) progress(ctx, 0, size);
   while (erased < size) {
     uint32_t remaining = size - erased;
     // Slice on absolute flash block boundaries so every full slice is one
@@ -183,6 +192,14 @@ static bool erase_range_yielding(
       return false;
     }
     erased += slice;
+    if (progress) {
+      /* At most four updates; never round up or report a failed erase. */
+      unsigned quarter = (unsigned)((uint64_t)erased * 4U / size);
+      if (quarter > reported) {
+        reported = quarter;
+        progress(ctx, erased, size);
+      }
+    }
     vTaskDelay(pdMS_TO_TICKS(2));
   }
   return true;
@@ -279,6 +296,13 @@ bool pet_p4_raw_assets_prepare(
   char *error,
   size_t error_size
 ) {
+  return pet_p4_raw_assets_prepare_progress(total_bytes, error, error_size, NULL, NULL);
+}
+
+bool pet_p4_raw_assets_prepare_progress(
+  unsigned long long total_bytes, char *error, size_t error_size,
+  pet_p4_raw_erase_progress_fn progress, void *ctx
+) {
   const esp_partition_t *partition = raw_partition();
   unsigned long long requested;
   uint32_t erase_bytes;
@@ -286,13 +310,14 @@ bool pet_p4_raw_assets_prepare(
     set_error(error, error_size, "appearance partition not found");
     return false;
   }
-  requested = total_bytes > 0
-    ? total_bytes + PET_P4_RAW_HEADER_BYTES
-    : (unsigned long long) partition->size;
-  if (requested > partition->size) {
+  if (partition->size < PET_P4_RAW_HEADER_BYTES ||
+      total_bytes > partition->size - PET_P4_RAW_HEADER_BYTES) {
     set_error(error, error_size, "appearance pack exceeds raw partition capacity");
     return false;
   }
+  requested = total_bytes > 0
+    ? total_bytes + PET_P4_RAW_HEADER_BYTES
+    : (unsigned long long) partition->size;
   erase_bytes = align_up((uint32_t) requested, PET_P4_RAW_ERASE_BYTES);
   if (erase_bytes > partition->size) erase_bytes = partition->size;
   if (!begin_cache_mutation(PET_P4_RAW_APPEARANCE_SLOT)) {
@@ -300,7 +325,7 @@ bool pet_p4_raw_assets_prepare(
     return false;
   }
   pet_p4_raw_assets_reset_transfer();
-  bool erased = erase_range_yielding(partition, 0, erase_bytes);
+  bool erased = erase_range_yielding(partition, 0, erase_bytes, progress, ctx);
   if (erased) {
     g_transfer.prepared = true;
     g_transfer.cursor = PET_P4_RAW_HEADER_BYTES;
@@ -320,7 +345,7 @@ bool pet_p4_raw_assets_invalidate(char *error, size_t error_size) {
     return false;
   }
   pet_p4_raw_assets_reset_transfer();
-  bool erased = !partition || erase_range_yielding(partition, 0, PET_P4_RAW_ERASE_BYTES);
+  bool erased = !partition || erase_range_yielding(partition, 0, PET_P4_RAW_ERASE_BYTES, NULL, NULL);
   end_cache_mutation(PET_P4_RAW_APPEARANCE_SLOT);
   if (!erased) {
     set_error(error, error_size, "appearance partition header erase failed");

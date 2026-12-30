@@ -2,6 +2,7 @@
 #include "cJSON.h"
 #include "pet_p4_media_codec.h"
 #include "pet_p4_audio.h"
+#include "pet_p4_resources_device.h"
 #include "pet_p4_miniapp.h"
 #if PET_P4_SYSTEM_WIFI
 #include "pet_p4_device_wifi.h"
@@ -27,10 +28,18 @@
 #define EXT_RAM_BSS_ATTR
 #endif
 static SemaphoreHandle_t lock;
+/* Only serialized component commands renew this bounded staging reservation.
+ * A lost USB client cannot strand media. Commit pins until the caller returns,
+ * including flash I/O windows that temporarily drop the protocol state lock. */
+static int64_t install_until_us;
+static bool install_held_locked(void) {
+  return install_until_us > esp_timer_get_time();
+}
 /* Task-only catalog text is not DMA/ISR state. Keep its capacity without
  * taking the internal RAM needed by codecs, USB and task stacks. */
 static EXT_RAM_BSS_ATTR pet_p4_media_view_t view;
 static char session[64];
+static char session_source[PET_P4_MEDIA_SOURCE_MAX];
 static char visible_source[PET_P4_MEDIA_SOURCE_MAX];
 static uint32_t next_seq,offset_ms;
 static uint64_t last_request,media_visibility_last;
@@ -293,6 +302,7 @@ static bool radio_owns_controls(const char *source) {
 }
 
 static void radio_start_locked(live_item_t station) {
+  if (install_held_locked()) return;
   radio_cancel_locked("buffering", live_provider == &wifi_audio_provider
     ? "正在连接 Wi-Fi 音频" : "正在连接 Wi-Fi 电台");
   local_item = station;
@@ -610,6 +620,7 @@ void pet_p4_media_authorize_live_playlist_revision(const char *widget_id, const 
       radio_remote = radio_direct = radio_format_rejected = false;
       local_item = (live_item_t){0};
     }
+    if (install_held_locked()) radio_autoplay_pending=false;
     if (!radio_direct && !radio_remote && (wifi_audio || pet_device_wifi_online()) && !pet_p4_audio_music_active()) {
       radio_offer_local_locked(radio_autoplay_pending);
       radio_autoplay_pending = false;
@@ -701,8 +712,7 @@ static bool reports_media_visibility(const char *source) {
 }
 
 static void stop_visible_media_locked(void) {
-  const char *owner = view.source[0] ? view.source : "audio.player";
-  if (session[0] && !strcmp(visible_source, owner)) {
+  if (session[0] && !strcmp(visible_source, session_source)) {
     pet_p4_audio_music_flush_if_owner(session);
     session[0] = 0;
     offset_ms = view.position_ms = 0;
@@ -710,6 +720,14 @@ static void stop_visible_media_locked(void) {
     view.seeking = false;
     copy(view.status, sizeof(view.status), "idle");
     copy(view.message, sizeof(view.message), "已停止播放");
+  } else if (!session[0] && !strcmp(visible_source,view.source) && !strcmp(view.status,"buffering")
+      && !pet_p4_audio_music_active()
+#if PET_P4_SYSTEM_WIFI
+      && !radio_generation
+#endif
+  ) {
+    copy(view.status,sizeof(view.status),"idle");
+    view.message[0]=0;
   }
 }
 
@@ -798,6 +816,104 @@ void pet_p4_media_init(void) {
   view.lyric_index=-1;
   copy(view.status,sizeof(view.status),"idle");copy(view.message,sizeof(view.message),"在 PC 搜索歌曲或用实时对话点歌");
 }
+/* Snapshot physical owners, never infer ownership from UI text, selected
+ * library or a retired session. A submitted decoder owns its generation
+ * before the first PCM and throughout reconnects without a stream. */
+typedef enum { RES_IDLE, RES_CAPTURE, RES_CONVERSATION, RES_MUSIC, RES_PLAYBACK,
+               RES_PREPARING, RES_UNKNOWN } media_resource_t;
+static media_resource_t resource_locked(unsigned buffered) {
+  if (pet_p4_audio_conversation_active()) return RES_CONVERSATION;
+  if (pet_p4_audio_active()) return RES_CAPTURE;
+  if (pet_p4_audio_music_active()) return RES_MUSIC;
+  if (pet_p4_audio_playback_active() || pet_p4_audio_stream_playing()) return RES_PLAYBACK;
+#if PET_P4_SYSTEM_WIFI
+  if (radio_generation) return RES_PREPARING;
+#endif
+  if (buffered || !pet_p4_audio_install_idle()) return RES_UNKNOWN;
+  pet_resource_usage_t usage;
+  pet_resources_device_usage(&usage);
+  if (usage.realtime_reservations) return RES_UNKNOWN;
+  return RES_IDLE;
+}
+
+bool pet_p4_media_install_pending(void) {
+  if (!lock) return false;
+  if (xSemaphoreTake(lock, 0) != pdTRUE) return true;
+  bool pending = install_held_locked();
+  xSemaphoreGive(lock);
+  return pending;
+}
+
+bool pet_p4_media_install_hold(bool committing) {
+  if (!lock) return false;
+  xSemaphoreTake(lock,portMAX_DELAY);
+  bool ok = install_until_us != INT64_MAX &&
+    resource_locked(pet_p4_audio_music_buffered_ms()) == RES_IDLE;
+  if (ok) install_until_us = committing ? INT64_MAX : esp_timer_get_time()+15000000LL;
+  xSemaphoreGive(lock);
+  return ok;
+}
+void pet_p4_media_install_release(void) {
+  if (!lock) return;
+  xSemaphoreTake(lock,portMAX_DELAY);
+  install_until_us=0;
+  xSemaphoreGive(lock);
+}
+
+static void add_resource_fields_locked(cJSON *out, unsigned buffered) {
+  static const char *const labels[]={"idle","capture","conversation","music","playback","preparing","unknown"};
+  const char *boot=pet_p4_boot_identity(), *owner="", *source="";
+  media_resource_t kind=resource_locked(buffered);
+  if(kind==RES_MUSIC) {
+    owner=session;
+    source=session_source;
+#if PET_P4_SYSTEM_WIFI
+    if(radio_owner[0]) {
+      owner=radio_owner;
+      source=live_provider ? live_provider->source : "";
+    }
+#endif
+    if(!owner[0] || (!pet_p4_audio_music_ended() && !pet_p4_audio_stream_matches(owner))) {
+      kind=RES_UNKNOWN; owner=source="";
+    }
+  }
+#if PET_P4_SYSTEM_WIFI
+  if(kind==RES_PREPARING) {
+    if (!media_view_boot || !media_view_epoch || !radio_current_locked(radio_generation)
+        || strcmp(visible_source,view.source)) kind=RES_UNKNOWN;
+    else {
+      source=live_provider->source;
+      char token[18];
+      snprintf(token,sizeof(token),"%08lx-%08lx",(unsigned long)media_view_boot,(unsigned long)media_view_epoch);
+      cJSON *pending=cJSON_AddObjectToObject(out,"preparingOwner");
+      if(!pending || !cJSON_AddStringToObject(pending,"source",source)
+          || !cJSON_AddStringToObject(pending,"bootId",boot)
+          || !cJSON_AddNumberToObject(pending,"generation",radio_generation)
+          || !cJSON_AddStringToObject(pending,"instance",token)) return;
+    }
+  }
+#endif
+  if(kind!=RES_PREPARING)cJSON_AddNullToObject(out,"preparingOwner");
+  cJSON_AddStringToObject(out,"bootId",boot);
+  cJSON_AddStringToObject(out,"displayState",view.status);
+  cJSON_AddStringToObject(out,"audioResourceState",labels[kind]);
+  cJSON_AddBoolToObject(out,"audioActive",kind>=RES_CAPTURE && kind<=RES_PLAYBACK);
+  cJSON_AddStringToObject(out,"resourceSource",source);
+  cJSON_AddStringToObject(out,"resourceSessionId",owner);
+}
+void pet_p4_media_add_resources(cJSON *parent) {
+  if (!lock || !parent) return;
+  cJSON *out=cJSON_AddObjectToObject(parent,"audioResources");
+  if (!out) return;
+  xSemaphoreTake(lock,portMAX_DELAY);
+  unsigned buffered=pet_p4_audio_music_buffered_ms();
+  cJSON_AddBoolToObject(out,"ok",true);
+  cJSON_AddStringToObject(out,"sessionId",session);
+  cJSON_AddStringToObject(out,"state",view.status);
+  cJSON_AddNumberToObject(out,"bufferedMs",buffered);
+  add_resource_fields_locked(out,buffered);
+  xSemaphoreGive(lock);
+}
 static void refresh(void) {
 #if PET_P4_SYSTEM_WIFI
   if(radio_owner[0]) {
@@ -816,6 +932,7 @@ static void refresh(void) {
 #endif
   if(!session[0])return;
   if(!pet_p4_audio_music_active()) {
+    session[0]=0;
     if(strcmp(view.status,"error")) {copy(view.status,sizeof(view.status),"interrupted");copy(view.message,sizeof(view.message),"语音优先，音乐已暂停");}
     return;
   }
@@ -864,7 +981,8 @@ static bool media_execute(const char *topic,const cJSON *p,
 #endif
   if(!strcmp(topic,"media/begin")) {
     uint32_t rate,duration,offset,volume;
-    if(!id[0]||strlen(id)>=sizeof(session)||strncmp(id,"music-",6)||strcmp(str(p,"format"),"ima-block-v1")
+    if(!id[0]||strlen(id)>=sizeof(session)||strlen(str(p,"source"))>=sizeof(session_source)
+        ||strncmp(id,"music-",6)||strcmp(str(p,"format"),"ima-block-v1")
         ||!number(p,"sampleRate",48000,&rate)||rate!=48000
         ||!number(p,"durationMs",3600000,&duration)||!number(p,"offsetMs",3600000,&offset)
         ||!number(p,"volume",100,&volume)||!library_valid(p)) {ok=false;message="音乐格式或参数无效";}
@@ -875,6 +993,7 @@ static bool media_execute(const char *topic,const cJSON *p,
         (strcmp(str(p,"source"), visible_source) || !pet_p4_miniapp_host_source(str(p,"source")))) {
       ok=false;message="请先打开对应组件";
     }
+    else if(install_held_locked()) {ok=false;message="组件安装中，音乐未启动";}
     else if(pet_p4_audio_music_begin(id)!=ESP_OK) {ok=false;message="麦克风或语音正在使用，音乐未启动";}
     else {
 #if PET_P4_SYSTEM_WIFI
@@ -891,6 +1010,7 @@ static bool media_execute(const char *topic,const cJSON *p,
       const uint8_t page=view.page==2?2:0;
       memset(&view,0,sizeof(view));view.page=page;view.lyric_index=-1;lyric_received=lyric_total=0;
       copy(view.source,sizeof(view.source),str(p,"source"));if(!strcmp(str(p,"mode"),"live"))view.page=0;
+      copy(session_source,sizeof(session_source),view.source[0]?view.source:"audio.player");
       view.volume=volume;view.duration_ms=duration;offset_ms=offset;next_seq=0;cover_bytes=0;
       copy(session,sizeof(session),id);copy(view.title,sizeof(view.title),str(p,"title"));copy(view.artist,sizeof(view.artist),str(p,"artist"));
       apply_library(p);
@@ -997,25 +1117,31 @@ static bool media_execute(const char *topic,const cJSON *p,
     if(ok&&number(p,"volume",100,&n)) {view.volume=n;pet_p4_audio_music_volume(n);}
   } else if(!strcmp(topic,"media/notice")) {
     const char *source=str(p,"source"),*state=str(p,"state");
+    uint32_t boot,epoch;
+    bool scoped_notice=cJSON_GetObjectItemCaseSensitive(p,"boot") || cJSON_GetObjectItemCaseSensitive(p,"epoch");
     if(
 #if PET_P4_SYSTEM_WIFI
        !strcmp(source, PET_P4_MEDIA_WIFI_SOURCE) ||
 #endif
        !source[0]||strcmp(source,view.source)||strlen(str(p,"message"))>240
+       ||((scoped_notice || !strcmp(state,"buffering")) && strcmp(visible_source,source))
+       ||(scoped_notice && (!number(p,"boot",UINT32_MAX,&boot) || !number(p,"epoch",UINT32_MAX,&epoch)
+           || boot!=media_view_boot || epoch!=media_view_epoch))
        ||(strcmp(state,"error")&&strcmp(state,"idle")&&strcmp(state,"buffering"))) {ok=false;message="组件提示已过期或无效";}
     else if(!pet_p4_audio_music_active()
 #if PET_P4_SYSTEM_WIFI
       && !radio_generation && !radio_owns_controls(view.source)
 #endif
     ) {
-      session[0]=0;copy(view.status,sizeof(view.status),state);copy(view.message,sizeof(view.message),str(p,"message"));
+      copy(view.status,sizeof(view.status),state);copy(view.message,sizeof(view.message),str(p,"message"));
     }
   } else if(!strcmp(topic,"media/metadata")) {
     if(!exact || !number(p,"durationMs",3600000,&n)) {ok=false;message="曲目信息已过期";}else view.duration_ms=n;
   } else if(!strcmp(topic,"media/query")) {
     if(id[0]&&!exact) {ok=false;message="音乐会话不匹配";}
   } else {ok=false;message="未知媒体指令";}
-  if(ok && strcmp(topic,"media/library") && strcmp(topic,"media/notice"))last_request=esp_timer_get_time()/1000ULL;
+  if(ok && strcmp(topic,"media/library") && strcmp(topic,"media/notice")
+      && (strcmp(topic,"media/query") || exact))last_request=esp_timer_get_time()/1000ULL;
 #if PET_P4_SYSTEM_WIFI
   if(result && ok && !cleanup && media_poll_us && source && !strncmp(source,"pc.",3))
     media_poll_us=esp_timer_get_time();
@@ -1027,7 +1153,9 @@ static bool media_execute(const char *topic,const cJSON *p,
   cJSON_AddStringToObject(reply,"message",ok?view.message:message);
   cJSON_AddNumberToObject(reply,"playedBytes",pet_p4_audio_music_active()?pet_p4_audio_stream_played_bytes():0);
   cJSON_AddNumberToObject(reply,"positionMs",view.position_ms);
-  cJSON_AddNumberToObject(reply,"bufferedMs",pet_p4_audio_music_buffered_ms());
+  unsigned buffered=pet_p4_audio_music_buffered_ms();
+  cJSON_AddNumberToObject(reply,"bufferedMs",buffered);
+  if(reply && !result && !strcmp(topic,"media/query")) add_resource_fields_locked(reply,buffered);
   cJSON_AddNumberToObject(reply,"volume",view.volume);
   if(result) { cJSON_AddNumberToObject(reply,"nextSeq",next_seq); *result=reply; xSemaphoreGive(lock);return true; }
   if(deferred && send && !strcmp(topic,"media/chunk")) {
@@ -1080,7 +1208,7 @@ void pet_p4_media_tick(uint64_t now) {
 #endif
   if(session[0]&&pet_p4_audio_music_active()&&now>last_request+5000) {
     view.position_ms=offset_ms+pet_p4_audio_stream_played_bytes()/96;
-    pet_p4_audio_stream_flush();copy(view.status,sizeof(view.status),"error");copy(view.message,sizeof(view.message),"PC 连接已中断，请重新播放");
+    pet_p4_audio_stream_flush();session[0]=0;copy(view.status,sizeof(view.status),"error");copy(view.message,sizeof(view.message),"PC 连接已中断，请重新播放");
   }
   xSemaphoreGive(lock);
 }
@@ -1167,6 +1295,7 @@ bool pet_p4_media_live_action(const char *source,const char *action) {
     }
 #endif
     memset(&view,0,sizeof(view));copy(view.source,sizeof(view.source),source);
+    copy(view.status,sizeof(view.status),"idle");
   }
   view.seeking=false;
   const char *op=action+6,*remote=NULL;

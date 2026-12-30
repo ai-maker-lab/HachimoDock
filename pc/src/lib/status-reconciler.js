@@ -38,3 +38,11 @@ export function mergeStatus(current, status) {
   }
   return current;
 }
+
+// A delayed stop/recheck must never overwrite a successor or reopen a
+// session whose late, exact receipt already confirmed an idle device.
+export function mergeStopResult(current, result, expectedSessionId) {
+  if (expectedSessionId && (current?.sessionId !== expectedSessionId
+      || result?.sessionId !== expectedSessionId || (!current?.active && result?.active))) return current;
+  return mergeStatus(current, result);
+}

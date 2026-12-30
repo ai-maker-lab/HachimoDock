@@ -626,7 +626,7 @@ test("Qoder monitor deduplicates same sessionId across project and '-' dirs and 
   const logRoot = path.join(home, ".qoder-cn", "logs", "sessions");
   const projRoot = path.join(home, ".qoder-cn", "projects");
   const projectKey = "-Users-demo-Documents-Qoder-2026-12-09-f18bf2ec";
-  const sessionId = "f18bf2ec-c76f-48e8-ba3d-c2a76bce1f86";
+  const sessionId = "00000000-0000-4000-8000-000000000006";
 
   // Transcript lives under the real project directory.
   const transcriptDir = path.join(projRoot, projectKey);

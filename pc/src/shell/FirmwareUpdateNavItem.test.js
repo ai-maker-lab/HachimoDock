@@ -1,4 +1,10 @@
-
+/**
+ * [Input] FirmwareUpdateNavItem.jsx and App.jsx source.
+ * [Output] Static coverage for sidebar placement, version-gated Update/Up-to-date
+ *          states, bundled OTA command, progress, and no detail-page routing.
+ * [Pos] test node in pc/src/shell.
+ * [Sync] If this file changes, update `pc/src/shell/.folder.md` and `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -19,13 +25,14 @@ test("firmware module sits directly below API configuration without a page route
 });
 
 test("firmware module exposes Update only for older devices and Up to date otherwise", () => {
-  assert.match(source, /firmwareUpdateDisposition\(currentVersion, bundledFirmware\?\.version \|\| currentCompletion\?\.version\)/);
+  assert.match(source, /bundledFirmware\?\.firmwareDisposition \|\| "unknown"/);
+  assert.doesNotMatch(source, /firmwareUpdateDisposition|parseFirmwareRevision/);
   assert.match(source, /disposition === "update"[\s\S]*"更新"/);
   assert.match(source, /disposition === "latest"[\s\S]*已最新/);
   assert.match(source, /usb_get_bundled_firmware_info/);
-  assert.match(source, /usb_update_bundled_firmware/);
+  assert.match(source, /updateDeviceFirmware\(target, \{ source: "bundled" \}, confirmedBoardModel\)/);
   assert.match(source, /const progress = useFirmwareProgress\(\)/);
-  assert.match(source, /runFirmwareUpdate\(wifiUpdate, updateId => wifiUpdate/);
+  assert.doesNotMatch(source, /invoke\("(usb|lan)_update_/);
 });
 
 
@@ -35,10 +42,11 @@ test("a validated OTA closes a stale board-choice prompt", () => {
 });
 
 test("Wi-Fi shares the firmware comparison and suppresses the action when already current", () => {
-  assert.match(source, /firmwareUpdateDisposition\(wifiVersion, wifi\.bundledFirmwareVersion\)/);
-  assert.match(source, /wifiUpdate = !usb\.connected && wifi\?\.wirelessOta && wifiDisposition === "update"/);
+  assert.match(source, /wifi\.firmwareDisposition \|\| "unknown"/);
+  assert.match(source, /wifiUpdate = !usb\.connected && wifi\?\.wirelessOta && !wifiRollback/);
+  assert.match(source, /wifiDisposition !== "update" \|\| !wifi\.boardDeviceId/);
   assert.match(source, /wifiDisposition === "latest"[\s\S]*?已最新/);
-  assert.match(source, /invoke\("lan_update_bundled_firmware", \{\s*expectedBoardDeviceId: wifiScope.boardDeviceId,\s*expectedBootId: wifiScope.previousBootId/);
+  assert.match(source, /const target = wifiUpdate \? wifiWriteTarget\(wifi\) : directWriteTarget\(usb\)/);
   assert.match(source, /progress\.label[\s\S]*?progress\.elapsed/);
   assert.doesNotMatch(source, /Wi-Fi 升级/);
 });

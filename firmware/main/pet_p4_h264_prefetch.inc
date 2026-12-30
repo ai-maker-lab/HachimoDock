@@ -17,6 +17,8 @@ static bool g_h264_appearance_queued_early;
 static uint64_t g_h264_selection_ms;
 static bool g_h264_tail_confirmed;
 static uint64_t g_h264_tail_lcd_ms;
+// Single-slot timestamp published under the same descriptor lock as READY.
+static int64_t g_h264_ready_at_us;
 #if PET_P4_CONVERSATION_VIDEO
 static uint64_t g_h264_last_ptt_offer_us;
 #define PET_P4_PTT_VIDEO_INTERVAL_US 125000ULL
@@ -176,13 +178,13 @@ static bool h264_prefetch_offer(pet_p4_asset_cache_entry_t *source,const char *p
 }
 
 #if PET_P4_H264_WORKER_PACK
-/* Called after the complete frame record, also on every render error path.
+/* Flush once the current pixels are independent, or at the render boundary.
  * Cache release/free is render-mutex owned. Keep the pin through validation;
  * cancellation may revoke it but cannot free it. The ordinary offer rechecks
  * epoch under the same mux before publishing QUEUED. */
-static void h264_frame_offer_end(bool submit){
+static bool h264_frame_offer_end(bool submit){
   g_h264_frame_offer.active=false;
-  if(!g_h264_frame_offer.pending)return;
+  if(!g_h264_frame_offer.pending)return false;
   pet_p4_asset_cache_entry_t *source=g_h264_frame_offer.source;
   bool authority=!source||pet_resources_device_current(source->buffer_lease);
   portENTER_CRITICAL(&g_asset_prepare_mux);
@@ -196,7 +198,7 @@ static void h264_frame_offer_end(bool submit){
   if(current){
     int64_t started=esp_timer_get_time();
     g_h264_frame_offer.flushing=true;
-    (void)h264_prefetch_offer(source,g_h264_frame_offer.path,g_h264_frame_offer.width,
+    current=h264_prefetch_offer(source,g_h264_frame_offer.path,g_h264_frame_offer.width,
       g_h264_frame_offer.height,g_h264_frame_offer.restart,g_h264_frame_offer.frame);
     g_h264_frame_offer.flushing=false;
     uint32_t elapsed=elapsed_us_clamped(started,esp_timer_get_time());
@@ -205,12 +207,13 @@ static void h264_frame_offer_end(bool submit){
     if(elapsed>g_metrics.prefetch.max_offer_us)g_metrics.prefetch.max_offer_us=elapsed;
     portEXIT_CRITICAL(&g_metrics_lock);
   }
+  return current;
 }
 #endif
 
 /* Main only. Never touches codec memory while a worker/consumer is active.
  * Returning false means retirement/cleanup pending, NOT decoder failure. */
-static bool h264_prefetch_reset(void){
+static bool h264_prefetch_reset_for(bool replacing){
   g_h264_rgb_cached = false;
   g_h264_packed_current=(pet_h264_packed_view_t){0};g_h264_presented_frame=-1;
   g_h264_first_presented_ms=0;g_h264_presented_path[0]=0;
@@ -225,16 +228,20 @@ static bool h264_prefetch_reset(void){
   h264_prefetch_cancel_locked();
   pet_resource_owner_t owner=g_h264_prefetch_job.owner;
   bool retired=!g_h264_prefetch_lifetime.self||pet_prefetch_retire(&g_h264_prefetch_lifetime);
-  if(retired)g_h264_prefetch_job=(pet_h264_prefetch_job_t){0};
+  if(retired){
+    g_h264_prefetch_job=(pet_h264_prefetch_job_t){0};
+    if(!g_h264_decoder||replacing)g_h264_reset_requested=false;
+  }
   portEXIT_CRITICAL(&g_asset_prepare_mux);
   pet_resources_device_revoke(owner);
   if(!retired)return false;
   /* No worker can start without an explicit offer from this main parent. */
-  if(g_h264_decoder){(void)h264_prefetch_offer(NULL,NULL,0,0,true,-1);return false;}
-  portENTER_CRITICAL(&g_asset_prepare_mux);
-  g_h264_reset_requested=false;
-  portEXIT_CRITICAL(&g_asset_prepare_mux);
+  if(g_h264_decoder&&!replacing){(void)h264_prefetch_offer(NULL,NULL,0,0,true,-1);return false;}
   return true;
+}
+
+static bool h264_prefetch_reset(void){
+  return h264_prefetch_reset_for(false);
 }
 
 static bool h264_prefetch_worker(void){
@@ -253,6 +260,7 @@ static bool h264_prefetch_worker(void){
 #endif
   if(ok&&job.restart)ok=start_h264_decoder_role(job.path,source.bytes,source.size,&trace,&source);
   if(ok)ok=decode_next_h264_frame_role(job.width,job.height,false,&job.decode_us,&source);
+  const uint32_t decode_core=ok?(uint32_t)xPortGetCoreID():0;
   bool authority=job.source&&asset_prepare_current(&source);
   ok=ok&&authority;
   if(ok){job.output=g_h264_output;job.output_size=g_h264_output_size;ok=g_h264_decoded_frame==job.frame;}
@@ -274,7 +282,8 @@ static bool h264_prefetch_worker(void){
   ok=lease_finished_current&&ok;
   pet_resources_device_revoke(job.owner);
   uint32_t free_bytes=(uint32_t)uxTaskGetStackHighWaterMark(NULL);
-  job.wall_us=elapsed_us_clamped(started_us,esp_timer_get_time());
+  int64_t finished_us=esp_timer_get_time();
+  job.wall_us=elapsed_us_clamped(started_us,finished_us);
   portENTER_CRITICAL(&g_asset_prepare_mux);
   if(job.source&&job.source->decoder_readers)job.source->decoder_readers--;
   job.success=ok;
@@ -284,12 +293,19 @@ static bool h264_prefetch_worker(void){
   }
   (void)pet_prefetch_complete(job.ticket,ok);
   bool delivered=g_h264_prefetch_lifetime.phase==PET_PREFETCH_READY;
+  if(delivered)g_h264_ready_at_us=finished_us;
   portEXIT_CRITICAL(&g_asset_prepare_mux);
   /* Publication permits descriptor reuse: every value below is job-local. */
   portENTER_CRITICAL(&g_metrics_lock);
   pet_render_counter_increment(&g_metrics.prefetch.completed);
   if(!delivered)pet_render_counter_increment(&g_metrics.prefetch.cancelled);
-  if(ok)pet_render_counter_increment(&g_metrics.prefetch.decoded_frames);
+  if(ok){
+    pet_render_counter_increment(&g_metrics.prefetch.decoded_frames);
+    g_metrics.prefetch.last_decode_core=decode_core;
+    g_metrics.prefetch.last_source_bytes=(uint32_t)source.size;
+    g_metrics.prefetch.last_queue_us=elapsed_us_clamped((int64_t)job.enqueued_us,started_us);
+    if(job.restart)g_metrics.prefetch.last_restart_us=job.wall_us;
+  }
   g_metrics.prefetch.last_worker_us=job.wall_us;g_metrics.prefetch.last_decode_us=job.decode_us;
   if(job.wall_us>g_metrics.prefetch.max_worker_us)g_metrics.prefetch.max_worker_us=job.wall_us;
   if(job.decode_us>g_metrics.prefetch.max_decode_us)g_metrics.prefetch.max_decode_us=job.decode_us;
@@ -317,8 +333,16 @@ bool pet_p4_renderer_appearance_animating(void) {
 }
 bool pet_p4_renderer_appearance_frame_pending(void) {
 #if PET_H264_OVERLAP_APPEARANCE
-  return g_h264_appearance_queued_early &&
-    g_h264_playback_last_frame == g_h264_presented_frame;
+  if (!g_h264_appearance_queued_early || g_h264_playback_last_frame != g_h264_presented_frame) return false;
+  // An accepted job can still be cancelled or discarded before the next tick.
+  portENTER_CRITICAL(&g_asset_prepare_mux);
+  const pet_prefetch_phase_t phase = g_h264_prefetch_lifetime.phase;
+  // Frame zero starts the timeline. Once ready it needs no timestamp check.
+  const bool pending = !g_h264_prefetch_lifetime.cancelled &&
+    phase >= PET_PREFETCH_QUEUED && phase <= PET_PREFETCH_READY &&
+    (phase != PET_PREFETCH_READY || g_h264_presented_frame >= 0);
+  portEXIT_CRITICAL(&g_asset_prepare_mux);
+  return pending;
 #else
   return false;
 #endif
@@ -357,9 +381,18 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
   portENTER_CRITICAL(&g_asset_prepare_mux);
   bool reset=g_h264_reset_requested;
   portEXIT_CRITICAL(&g_asset_prepare_mux);
+  bool replacing=false;
   if(reset||strcmp(path,g_h264_presented_path)
       ||(asset->play_once&&g_h264_selection_ms!=asset->selection_ms)){
-    if(!h264_prefetch_reset()){g_asset_cache_pending=true;return false;}
+#if PET_H264_OVERLAP_APPEARANCE && PET_P4_CONVERSATION_VIDEO && PET_P4_SYSTEM_WIFI && PET_P4_H264_SERIAL_DECODE && !PET_P4_H264_EARLY_OFFER
+    /* An admitted restart closes the old codec before decoding the new IDR.
+     * Avoid a cleanup-only job and a second render tick during a live call.
+     * Never transfer a codec still owned by a worker or output reader. */
+    replacing=overlap&&g_h264_frame_offer.active&&!g_h264_frame_offer.pending
+      &&pet_p4_audio_conversation_video_ready();
+#endif
+    if(!h264_prefetch_reset_for(replacing)){g_asset_cache_pending=true;return false;}
+    replacing=replacing&&g_h264_decoder;
     snprintf(g_h264_presented_path,sizeof(g_h264_presented_path),"%s",path);
     g_h264_selection_ms=asset->selection_ms;
     g_h264_playback_duration_ms=(uint32_t)duration_ms;
@@ -375,6 +408,7 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
   const bool wrap = at_tail && !asset->play_once && elapsed >= duration_ms && g_h264_tail_confirmed;
   const int next_frame = wrap ? 0 : g_h264_presented_frame + 1;
   pet_h264_prefetch_job_t ready={0};bool taken=false,failed=false;
+  int64_t ready_at_us=0;
   bool front_confirmed = !overlap || g_h264_playback_last_frame == g_h264_presented_frame;
 #if PET_H264_OVERLAP_APPEARANCE
   // Keep the previous packed front frame until the LCD confirms it.
@@ -391,11 +425,13 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
       &&next_frame<=target
       &&!strcmp(g_h264_prefetch_job.path,path)){
     ready=g_h264_prefetch_job;taken=pet_prefetch_take(ready.ticket,ready.cancel_epoch+1);
+    if(taken)ready_at_us=g_h264_ready_at_us;
   }
   portEXIT_CRITICAL(&g_asset_prepare_mux);
   if(failed){portENTER_CRITICAL(&g_asset_prepare_mux);g_h264_reset_requested=true;portEXIT_CRITICAL(&g_asset_prepare_mux);return false;}
   bool direct_cpu=false;
   if(taken){
+    const uint32_t ready_wait=elapsed_us_clamped(ready_at_us,esp_timer_get_time());
 #if PET_H264_OVERLAP_APPEARANCE
     g_h264_appearance_queued_early=false;
 #endif
@@ -442,6 +478,8 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
     uint32_t latency=elapsed_us_clamped((int64_t)ready.enqueued_us,esp_timer_get_time());
     portENTER_CRITICAL(&g_metrics_lock);
     pet_render_counter_increment(&g_metrics.prefetch.presented_frames);
+    g_metrics.prefetch.last_take_us=latency;
+    g_metrics.prefetch.last_ready_wait_us=ready_wait;
     if(latency>g_metrics.prefetch.max_ready_latency_us)g_metrics.prefetch.max_ready_latency_us=latency;
     portEXIT_CRITICAL(&g_metrics_lock);
   }
@@ -453,21 +491,25 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
     (void)h264_prefetch_offer(source,path,asset->width,asset->height,true,0);
   }
   if(direct_cpu)return true;
-  if(!g_h264_packed_current.data){g_asset_cache_pending=true;return false;}
   bool retain_packed = false;
 #if PET_H264_OVERLAP_APPEARANCE
   /* The front packed buffer is already owned by the renderer. The worker
-   * decodes and packs into the other buffer while PPA reads this one. */
+   * decodes and packs into the other buffer while PPA reads this one.
+   * At startup there is no front to protect. Start frame zero before HUD
+   * composition and scanout, subject to the same audio and lease checks. */
   const bool worker_front = g_h264_packed_current.data == g_h264_worker_packed[0] ||
     g_h264_packed_current.data == g_h264_worker_packed[1];
   retain_packed = overlap && worker_front;
-  if (retain_packed && g_h264_frame_offer.pending) {
-    g_h264_appearance_queued_early = true;
-    h264_frame_offer_end(true);
+  if (overlap && (worker_front || g_h264_presented_frame < 0) && g_h264_frame_offer.pending) {
+    g_h264_appearance_queued_early = h264_frame_offer_end(true);
   }
+  /* The source, storage epoch or audio grant may have changed while staging.
+   * Revert to ordinary retirement if no worker took responsibility. */
+  if (replacing && !g_h264_appearance_queued_early) (void)h264_prefetch_reset();
 #else
   (void)overlap;
 #endif
+  if(!g_h264_packed_current.data){g_asset_cache_pending=true;return false;}
   int64_t scale_started=esp_timer_get_time();
   const size_t rgb_bytes = (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t);
   if (g_h264_rgb_cached) {
@@ -486,6 +528,13 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
     }
   }
   pet_p4_render_trace_add(&g_render_trace.scale_us,elapsed_us_clamped(scale_started,esp_timer_get_time()));
+#if PET_H264_OVERLAP_APPEARANCE
+  // The render-thread pack fallback must finish conversion before publishing
+  // the next offer. Its cached RGB front is now safe through LCD retry.
+  if (overlap && g_h264_rgb_cached && g_h264_frame_offer.pending) {
+    g_h264_appearance_queued_early = h264_frame_offer_end(true);
+  }
+#endif
   return true;
 }
 #endif

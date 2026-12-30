@@ -1,4 +1,17 @@
-
+/*
+ * [Input] A board and appearance selection, a local persona document,
+ *         global volume, profile updates, continuous 16 kHz PCM frames from the board's `audio/chunk` stream while a
+ *         session is live, `realtime_chat` button events, and stop requests.
+ * [Output] The realtime persona conversation loop: energy VAD → Doubao streaming ASR → persona LLM
+ *          (streamed) → Doubao TTS sentences → paced `audio/play_*` playback on the board, plus
+ *          `ui/conversation` HUD updates, `realtime-chat-state` events for the UI, and the
+ *          native board-scoped persona resolution on hardware activation. AEC/VAD-capable boards stay listening during replies;
+ *          candidate speech is checked by streaming ASR before barge-in cancels generation,
+ *          TTS and queued playback. Empty/noise candidates leave the reply intact. Global gain applies once at the output boundary.
+ * [Pos] Tauri-side orchestrator for 实时对话, with current-window Codex delegation,
+ *       bounded session-local handoff history and isolated result announcements.
+ * [Sync] Update `pc/.folder.md` and `pc/docs/realtime-chat.md`; wire changes also update `firmware/protocol.md`.
+ */
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -28,11 +41,15 @@ pub(crate) mod lan_audio;
 #[path = "realtime_chat/wifi.rs"]
 mod wifi;
 
+pub(crate) mod hardware;
+pub(crate) mod native_persona;
+mod opening;
+
 pub const STATE_EVENT: &str = "realtime-chat-state";
-pub const REQUEST_EVENT: &str = "realtime-chat-request";
 pub const ACTION_ID: &str = "realtime_chat";
 
 const FRAME_BYTES: usize = 640; // 20 ms @ 16 kHz mono s16le
+const CAPTURE_JUMP_FRAMES: u64 = 50; // One second missing requires a second sequence number.
 const PREROLL_FRAMES: usize = 30; // 600 ms, includes device VAD debounce and PC confirmation
 const SPEECH_START_FRAMES: usize = 3; // 60 ms above threshold
 const SPEECH_END_FRAMES: usize = 35; // 700 ms of silence
@@ -56,6 +73,8 @@ const BARGE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 const BARGE_CONFIRM_MAX_FRAMES: usize = 150; // bounded even when Windows delivers queued frames in a burst
 const LISTENING_VAD_ABS_MIN: f32 = 96.0;
 const LISTENING_SPEECH_START_FRAMES: usize = 5; // 100 ms; reject isolated low-energy hints
+const ONSET_SOFT_GAPS: usize = 2;
+const LISTENING_ONSET_MASK: u8 = (1 << (LISTENING_SPEECH_START_FRAMES + ONSET_SOFT_GAPS)) - 1;
 const PREVIEW_MAX_SECONDS: u64 = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -80,6 +99,15 @@ impl VoiceSpec {
     fn volume(&self) -> f32 {
         if self.volume.is_finite() && self.volume > 0.0 { self.volume } else { voice_chat_settings::DEFAULT_REALTIME_VOLUME }
     }
+}
+
+// JS may still send the historical full payload. Only identity crosses this
+// boundary now. The profile is resolved in Rust after the start guard.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeChatSelection {
+    board_device_id: String,
+    appearance_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -179,7 +207,7 @@ struct Session {
     board_device_id: String,
     transport: Option<CaptureTransport>,
     wifi: Option<wifi::Link>,
-    capture_stream: Mutex<Option<String>>,
+    capture_stream: Mutex<Option<CaptureStream>>,
     audio_requests: Arc<Mutex<audio_ack::Requests>>,
     audio_egress: Mutex<()>,
     cancelled: AtomicBool,
@@ -239,32 +267,31 @@ fn retire_stop_after_device_reboot(session: &Session, previous_boot: &str, curre
     true
 }
 
-fn retire_stop_after_reconnect_idle(
-    session: &Session,
-    scope: &CaptureTransport,
-    current: &UsbConnectionStatus,
-) -> bool {
-    let Ok(prev_conn_id) = scope.connection.parse::<u64>() else { return false; };
-    let Ok(curr_conn_id) = current.connection_id.parse::<u64>() else { return false; };
-    if prev_conn_id == 0
-        || curr_conn_id <= prev_conn_id
-        || !current.connected
-        || current.board_device_id != session.board_device_id
-        || current.runtime != "esp-p4"
-        || current.boot_id.len() != 16
-        || !current.capabilities.is_object()
-        || scope.usb.is_capture_active()
-        || !session.cancelled.load(Ordering::Acquire)
-    {
+// Never perform a blocking diagnostic exchange on the serial reader. Both
+// the original and replacement connection use the same read-only proof.
+fn observe_usb_idle(session: &Session, scope: &CaptureTransport, current: &UsbConnectionStatus,
+    manual: bool) -> bool {
+    let Ok(previous) = scope.connection.parse::<u64>() else { return false; };
+    let Ok(generation) = current.connection_id.parse::<u64>() else { return false; };
+    if previous == 0 || generation < previous || !current.connected || current.runtime != "esp-p4"
+        || current.board_device_id != session.board_device_id || current.boot_id != scope.boot
+        || current.boot_id.len() != 16 || !session.cancelled.load(Ordering::Acquire) {
         return false;
     }
-    let Ok(mut status) = session.status.lock() else { return false; };
-    if !status.active || status.state != "stop_unconfirmed" { return false; }
-    status.active = false;
-    status.state = "ended".into();
-    status.device_stop_state = "usb_reconnected_idle_verified".into();
-    status.error.clear();
-    true
+    let epoch = {
+        let Ok(mut requests) = session.audio_requests.lock() else { return false; };
+        if generation == previous && !requests.probe_confirmed() { return false; }
+        if requests.snapshot_idle(generation) { return true; }
+        let Some(epoch) = requests.claim_snapshot(generation, manual) else { return false; };
+        epoch
+    };
+    let requests = session.audio_requests.clone();
+    let (usb, board, boot) = (scope.usb.clone(), session.board_device_id.clone(), scope.boot.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let idle = usb.realtime_audio_idle(&board, &boot, generation);
+        if let Ok(mut state) = requests.lock() { state.finish_snapshot(epoch, idle); }
+    });
+    false
 }
 
 fn refresh_device_stop_metadata(session: &Session) {
@@ -282,9 +309,10 @@ fn refresh_device_stop_metadata(session: &Session) {
     let confirmed = session.audio_requests.lock().is_ok_and(|r| r.stopped());
     if confirmed {
         if let Ok(mut status) = session.status.lock() {
-            if status.active {
+            if status.active || status.device_stop_state == "user_dismissed_unconfirmed" {
                 status.active = false;
                 status.state = "ended".into();
+                if status.error == "设备停止尚未确认。" { status.error.clear(); }
                 status.device_stop_state = "acknowledged_idle_observed".into();
             }
         }
@@ -293,8 +321,17 @@ fn refresh_device_stop_metadata(session: &Session) {
             let current_usb = scope.usb.status();
             if retire_stop_after_device_reboot(session, &scope.boot, &current_usb) {
                 diagnostics::record(&session.id, "device_reboot_recovered", json!({"ok": true}));
-            } else if retire_stop_after_reconnect_idle(session, scope, &current_usb) {
-                diagnostics::record(&session.id, "usb_reconnect_idle_recovered", json!({"ok": true}));
+            } else if observe_usb_idle(session, scope, &current_usb, false) {
+                if let Ok(mut status) = session.status.lock() {
+                    if status.active && status.state == "stop_unconfirmed" {
+                        status.active = false;
+                        status.state = "ended".into();
+                        status.device_stop_state = if current_usb.connection_id == scope.connection {
+                            "acknowledged_idle_observed"
+                        } else { "usb_reconnected_idle_verified" }.into();
+                        if status.error.starts_with("设备停止尚未确认。") { status.error.clear(); }
+                    }
+                }
             }
         }
     }
@@ -331,8 +368,7 @@ fn publish(app: &AppHandle, session: &Session, update: impl FnOnce(&mut Realtime
                 let ended=!next.active&&next.state=="ended";
                 let stopping=next.active&&matches!(next.state.as_str(),"stopping"|"stop_unconfirmed");
                 if !ended&&!stopping { return; }
-                if stopping && matches!(status.device_stop_state.as_str(),
-                    "acknowledged_idle_observed" | "device_reboot_verified") { return; }
+                if stopping && !status.active { return; }
                 next.reason = status.reason.clone();
                 next.error = status.error.clone();
             }
@@ -462,7 +498,24 @@ fn send_player_board(usb: &UsbSerialManager, session: &Session, turn: &str, fram
     }
 }
 
+fn check_button_owner(board: &str, capture: Option<(&str, crate::VoiceSwitchBlock)>) -> Result<(), String> {
+    if capture.is_some_and(|(owner, _)| owner == board) {
+        return Err("按键语音正在录音、识别或写入草稿，请稍后再开始实时对话。".into());
+    }
+    Ok(())
+}
+
+fn require_idle_button_voice(board: &str) -> Result<(), String> {
+    let capture = crate::incoming_voice_capture();
+    check_button_owner(board, capture.as_ref().and_then(|context| {
+        crate::current_voice_switch_block(context).map(|block| (context.board_device_id.as_str(), block))
+    }))
+}
+
 async fn begin_capture(usb: &UsbSerialManager, session: &Arc<Session>, duplex: bool) -> Result<(), String> {
+    // A key can be pressed while the provider initializes. Check before
+    // arming so failed starts never issue a stop for a button recording.
+    require_idle_button_voice(&session.board_device_id)?;
     session.capture_ready.store(false, Ordering::SeqCst);
     session.capture_armed.store(true, Ordering::SeqCst);
     if session.wifi.is_some() {
@@ -559,6 +612,207 @@ fn skip_corrupt_capture_frame(session: &Session, reason: &'static str) {
     }
 }
 
+// One USB recording belongs to one live conversation. An observed field is
+// required on subsequent frames from that recording; older firmware that
+// never emitted it can keep using the legacy format.
+#[derive(Default)]
+struct CaptureStream {
+    id: String,
+    next_seq: Option<u64>,
+    pending_jump: Option<CaptureJump>,
+    checked_bytes: bool,
+    checked_checksum: bool,
+    missing: u64,
+    duplicates: u64,
+}
+
+struct CaptureJump {
+    seq: u64,
+    // Never retain microphone audio discarded during half-duplex playback.
+    frame: Option<Input>,
+}
+
+enum CaptureDecision {
+    Duplicate,
+    Pending,
+    Accepted { previous: Option<Input>, current: Input },
+}
+
+impl CaptureStream {
+    fn decode(&mut self, payload: &Value, hint: Option<bool>, gated: bool) -> Result<CaptureDecision, &'static str> {
+        use crate::usb_audio::{fnv1a64_update, FNV1A64_OFFSET};
+
+        let seq = match payload.get("seq") {
+            Some(n) => Some(
+                n.as_u64()
+                    .filter(|n| *n <= u32::MAX as u64)
+                    .ok_or("frame_sequence")?,
+            ),
+            None if self.next_seq.is_some_and(|n| n > 0) || self.pending_jump.is_some() => return Err("frame_sequence"),
+            None => None,
+        };
+        if let Some((seq, expected)) = seq.zip(self.next_seq) {
+            if seq < expected || self.pending_jump.as_ref().is_some_and(|jump| jump.seq == seq) {
+                self.duplicates = self.duplicates.saturating_add(1);
+                return Ok(CaptureDecision::Duplicate);
+            }
+        }
+        let bytes = payload.get("bytes");
+        if (self.checked_bytes || bytes.is_some())
+            && bytes.and_then(Value::as_u64) != Some(FRAME_BYTES as u64)
+        {
+            return Err("frame_length");
+        }
+        let data = payload["data"].as_str().ok_or("base64_decode")?;
+        let pcm = BASE64.decode(data).map_err(|_| "base64_decode")?;
+        if pcm.len() != FRAME_BYTES {
+            return Err("frame_length");
+        }
+        let checksum = payload.get("checksum");
+        if self.checked_checksum || checksum.is_some() {
+            let hex = checksum.and_then(Value::as_str).ok_or("frame_checksum")?;
+            if hex.len() != 16
+                || !hex
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                || u64::from_str_radix(hex, 16).ok() != Some(fnv1a64_update(FNV1A64_OFFSET, &pcm))
+            {
+                return Err("frame_checksum");
+            }
+        }
+        // The checksum covers PCM, not seq. A single bad digit must not
+        // turn all following frames into duplicates. Hold at most one frame
+        // until a verified, consecutive successor confirms a large jump.
+        let current = Input::Pcm(pcm, hint);
+        let mut previous = None;
+        if let Some(seq) = seq {
+            let mut gap = seq - self.next_seq.unwrap_or(seq);
+            let pending = self.pending_jump.take();
+            if gap >= CAPTURE_JUMP_FRAMES {
+                if let Some(jump) = pending.filter(|jump| jump.seq + 1 == seq) {
+                    gap -= 1;
+                    previous = jump.frame;
+                } else {
+                    self.pending_jump = Some(CaptureJump { seq, frame: (!gated).then_some(current) });
+                    return Ok(CaptureDecision::Pending);
+                }
+            }
+            self.missing += gap;
+            self.next_seq = Some(seq + 1);
+        }
+        self.checked_bytes = bytes.is_some();
+        self.checked_checksum = checksum.is_some();
+        Ok(CaptureDecision::Accepted { previous, current })
+    }
+}
+
+fn route_capture_chunk(session: &Session, payload: &Value) {
+    let Ok(mut active) = session.capture_stream.lock() else {
+        request_failure(
+            session,
+            "capture_frame_invalid",
+            Some("设备录音状态不可用，本轮对话已停止"),
+        );
+        return;
+    };
+    let id = match payload.get("sessionId") {
+        Some(Value::String(id)) if !id.is_empty() => id.as_str(),
+        _ if session.transport.is_some() => {
+            drop(active);
+            request_failure(
+                session,
+                "capture_frame_invalid",
+                Some("设备音频帧缺少录音身份，本轮对话已停止"),
+            );
+            return;
+        }
+        None if active.as_ref().is_none_or(|s| s.id.is_empty()) => "",
+        _ => {
+            drop(active);
+            skip_corrupt_capture_frame(session, "capture_identity");
+            return;
+        }
+    };
+    if active.as_ref().is_some_and(|s| s.id != id) {
+        return;
+    }
+    let processed = payload["aec"] == true && payload["vadSpeech"].is_boolean();
+    let duplex = session.duplex.load(Ordering::SeqCst);
+    if duplex && !processed {
+        // Legacy firmware can still have pre-entry PTT frames queued.
+        if !session.capture_ready.load(Ordering::SeqCst)
+            && payload.get("conversationSessionId").is_none()
+        {
+            return;
+        }
+        drop(active);
+        aec_unavailable(session, "audio/chunk", payload);
+        return;
+    }
+    // The USB microphone keeps the same sequence through thinking, playback
+    // and the echo guard. Validate frames even while ASR delivery is gated.
+    let gated = !duplex
+        && !session
+            .status
+            .lock()
+            .map(|s| s.state == "listening")
+            .unwrap_or(false);
+    let hint = if duplex { payload["vadSpeech"].as_bool() } else { None };
+
+    // Without a begin (e.g. takeover of a running capture), the first verified
+    // packet establishes the identity and baseline. Never bind to a bad packet.
+    let mut unbound = CaptureStream::default();
+    let stream = active.as_mut().unwrap_or(&mut unbound);
+    let before = stream.missing;
+    let (previous, current) = match stream.decode(payload, hint, gated) {
+        Ok(CaptureDecision::Accepted { previous, current }) => (previous, current),
+        Ok(CaptureDecision::Pending) => return,
+        Ok(CaptureDecision::Duplicate) => {
+            let count = stream.duplicates;
+            drop(active);
+            if count.is_power_of_two() {
+                diagnostics::record(&session.id, "capture_duplicate", json!({"count":count}));
+            }
+            return;
+        }
+        Err(reason) => {
+            drop(active);
+            skip_corrupt_capture_frame(session, reason);
+            return;
+        }
+    };
+    let gap = stream.missing - before;
+    if active.is_none() {
+        unbound.id = id.to_owned();
+        *active = Some(unbound);
+    }
+    if processed && !gated {
+        session.capture_ready.store(true, Ordering::SeqCst);
+    }
+    session.corrupt_capture_streak.store(0, Ordering::Relaxed);
+    let sent = if gated {
+        Ok(())
+    } else {
+        previous.into_iter().chain(std::iter::once(current))
+            .try_for_each(|frame| session.input.try_send(frame))
+    };
+    drop(active);
+    if gap > 0 {
+        diagnostics::record(
+            &session.id,
+            "capture_sequence_gap",
+            json!({"seq":payload["seq"],"count":gap}),
+        );
+    }
+    if sent.is_err() {
+        request_failure(
+            session,
+            "capture_overflow",
+            Some("收音处理队列繁忙，请重新开始对话"),
+        );
+    }
+}
+
 fn route_session_audio(session: &Session, topic: &str, payload: &Value) -> bool {
     if session.wifi.is_some() { return false; } // Wi-Fi audio owns a separate authenticated socket.
     if let Some(scope) = &session.transport {
@@ -599,7 +853,7 @@ fn route_session_audio(session: &Session, topic: &str, payload: &Value) -> bool 
                 return true;
             },
             audio_ack::Receipt::Probe=>{
-                if let Ok(mut requests)=session.audio_requests.lock(){requests.probe_receipt(!invalid_session_metadata&&payload["ok"].is_boolean(),payload["ok"]==true);}
+                if let Ok(mut requests)=session.audio_requests.lock(){requests.probe_receipt(payload["requestId"].as_str().unwrap_or(""), !invalid_session_metadata&&payload["ok"].is_boolean(),payload["ok"]==true);}
                 return true;
             },
             audio_ack::Receipt::Current=>{},
@@ -637,24 +891,46 @@ fn route_session_audio(session: &Session, topic: &str, payload: &Value) -> bool 
         // Same admitted native scope was checked above. Only a post-ACK,
         // single-probe idle observation can confirm device quiescence.
         if topic=="audio/status"{
-            let idle=["active","conversation","playbackActive","streamActive"].iter().all(|k|payload[*k]==false)
+            let idle=["active","capturePending","conversation","playbackActive","streamActive"].iter().all(|k|payload[*k]==false)
                 &&payload["conversationSessionId"].as_str().is_some_and(|id|id.is_empty()||id==session.id);
-            if let Ok(mut requests)=session.audio_requests.lock(){requests.observe_status(idle);}
+            if let Ok(mut requests)=session.audio_requests.lock() {
+                requests.observe_status(payload["requestId"].as_str().unwrap_or(""),
+                    payload["querySessionId"].as_str().unwrap_or(""), idle);
+            }
         }
         return true;
     }
     // Ignore pre-entry PTT frames, previous capture timelines and stale status.
     // New firmware echoes the control session independently of capture sessionId.
     if payload.get("conversationSessionId").is_some_and(|id| id.as_str() != Some(session.id.as_str())) { return true; }
-    // Device end/error may omit conversationSessionId. Only the capture ID
-    // learned from a current-timeline begin can bind such a terminal packet.
-    let capture_terminal = matches!(topic, "audio/end" | "audio/error")
-        && payload["sessionId"].as_str().is_some_and(|id| !id.is_empty()
-            && session.capture_stream.lock().ok().is_some_and(|capture| capture.as_deref() == Some(id)));
+    // Firmware may stamp an old recording's terminal error with the current
+    // conversation. Match the bound mic independently. Playback failures use
+    // the conversation/turn ID and must still stop the live owner.
+    let mut capture_terminal = false;
+    if matches!(topic, "audio/end" | "audio/error") {
+        if let Some(id) = payload["sessionId"].as_str().filter(|id| !id.is_empty()) {
+            if let Ok(active) = session.capture_stream.lock() {
+                if let Some(stream) = active.as_ref().filter(|s| !s.id.is_empty()) {
+                    capture_terminal = stream.id == id;
+                    if !capture_terminal && id != session.id
+                        && !id.strip_prefix(&session.id).is_some_and(|tail| tail.starts_with('-'))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     if !capture_payload_matches(&session, payload) && !capture_terminal { return true; }
     if topic == "audio/begin" {
         if let Some(id) = payload["sessionId"].as_str().filter(|id| !id.is_empty()) {
-            if let Ok(mut capture) = session.capture_stream.lock() { *capture = Some(id.to_owned()); }
+            if let Ok(mut capture) = session.capture_stream.lock() {
+                // Duplicated or delayed begin packets cannot rewind the sequence
+                // or replace the owner of an already established recording.
+                capture.get_or_insert_with(|| CaptureStream {
+                    id: id.to_owned(), next_seq: Some(0), ..Default::default()
+                });
+            }
         }
         return true;
     }
@@ -668,45 +944,7 @@ fn route_session_audio(session: &Session, topic: &str, payload: &Value) -> bool 
         return true;
     }
     if topic == "audio/chunk" {
-        if let Some(id) = payload["sessionId"].as_str() {
-            if session.capture_stream.lock().ok().is_some_and(|capture| capture.as_deref().is_some_and(|current| current != id)) {
-                return true;
-            }
-        }
-        let processed = payload["aec"] == true && payload["vadSpeech"].is_boolean();
-        let duplex = session.duplex.load(Ordering::SeqCst);
-        if duplex && !processed {
-            // Legacy firmware lacks timeline IDs: ignore its queued PTT frames
-            // until explicit conversation readiness, bounded by begin_capture.
-            if !session.capture_ready.load(Ordering::SeqCst) && payload.get("conversationSessionId").is_none() { return true; }
-            // Never route raw speaker echo into ASR/tool calls after an AFE failure.
-            aec_unavailable(&session, topic, payload);
-            return true;
-        }
-        if processed { session.capture_ready.store(true, Ordering::SeqCst); }
-        if !duplex && !session.status.lock().map(|s| s.state == "listening").unwrap_or(false) { return true; }
-        if let Some(data) = payload.get("data").and_then(Value::as_str) {
-            if let Ok(pcm) = BASE64.decode(data) {
-                if pcm.len() != FRAME_BYTES {
-                    skip_corrupt_capture_frame(session, "frame_length");
-                    return true;
-                }
-                if let Some(id) = payload["sessionId"].as_str().filter(|id| !id.is_empty()) {
-                    if let Ok(mut capture) = session.capture_stream.lock() {
-                        if capture.is_none() { *capture = Some(id.to_owned()); }
-                    }
-                } else if session.transport.is_some() {
-                    request_failure(session, "capture_frame_invalid", Some("设备音频帧缺少录音身份，本轮对话已停止"));
-                    return true;
-                }
-                session.corrupt_capture_streak.store(0, Ordering::Relaxed);
-                if session.input.try_send(Input::Pcm(pcm, if duplex {payload["vadSpeech"].as_bool()} else {None})).is_err() {
-                    request_failure(session, "capture_overflow", Some("收音处理队列繁忙，请重新开始对话"));
-                }
-                return true;
-            }
-        }
-        skip_corrupt_capture_frame(session, "base64_decode");
+        route_capture_chunk(session, payload);
         return true;
     }
     if topic == "audio/error" {
@@ -722,8 +960,29 @@ fn route_session_audio(session: &Session, topic: &str, payload: &Value) -> bool 
 
 /// Called from the USB message dispatcher for `input/event`. Handles the `realtime_chat` action:
 /// a live session stops; otherwise the UI is asked to start one for the current appearance.
-fn realtime_entry_context(context: &str) -> bool {
-    matches!(context, "main" | "app" | "components")
+pub(crate) const HOME_REQUIRED: &str = "请先返回设备的宠物主页，再启动实时对话。";
+
+fn realtime_entry_context(payload: &Value) -> bool {
+    payload["context"].as_str() == Some("main")
+        && payload["handledLocally"] == false
+        && payload.get("stopOnly").is_none_or(|flag| flag == false)
+        && payload.get("stopSessionId").is_none()
+}
+
+// Check again after persona resolution, before preempting component audio.
+// Legacy USB full diagnostics lack bootId. Only the connection-scoped USB
+// receipt can use that fallback, with a second live identity check below.
+fn require_pet_home(report: &Value, board: &str, boot: &str, usb: bool) -> Result<(), String> {
+    if board.is_empty() || boot.len() != 16 || report["ok"] != true
+        || report["boardDeviceId"].as_str() != Some(board)
+        || !(report["bootId"].as_str() == Some(boot) || (usb && report.get("bootId").is_none()))
+    {
+        return Err("设备连接已变化，无法确认宠物主页。".into());
+    }
+    if report["runtime"]["screenPage"].as_str() != Some("main") {
+        return Err(HOME_REQUIRED.into());
+    }
+    Ok(())
 }
 
 fn realtime_usb_input_matches(board: &str, connection: &str, boot: &str, payload: &Value) -> bool {
@@ -738,13 +997,21 @@ fn realtime_usb_input_matches(board: &str, connection: &str, boot: &str, payload
 
 pub fn handle_input_event(app: &AppHandle, payload: &Value) -> bool {
     let realtime_action = payload["action"].as_str() == Some(ACTION_ID);
+    if realtime_action { hardware::key_log("received"); }
     // Capture only once: an input for an ended session must not stop its successor.
     if let Some(session) = active_session() {
         if payload.get("boardDeviceId").and_then(Value::as_str) == Some(session.board_device_id.as_str()) {
-            if realtime_action && session.transport.as_ref().is_some_and(|scope|
+            if realtime_action && payload["handledLocally"] == false
+                && payload.get("stopSessionId").is_none_or(|id| id.as_str() == Some(session.id.as_str()))
+                && session.transport.as_ref().is_some_and(|scope|
                 transport_current(&session) && realtime_usb_input_matches(
                     &session.board_device_id, &scope.connection, &scope.boot, payload)) {
-                request_stop(&session, "key");
+                let status=app.state::<UsbSerialManager>().status();
+                if status.connected && realtime_usb_input_matches(
+                    &status.board_device_id,&status.connection_id,&status.boot_id,payload)
+                    && hardware::admit_key(&hardware::UsbOrigin::new(&status),payload,false).is_some() {
+                    request_stop(&session, "key");
+                }
             }
             return true; // No Agent/session navigation or submission while realtime owns this board.
         }
@@ -753,37 +1020,86 @@ pub fn handle_input_event(app: &AppHandle, payload: &Value) -> bool {
     if !realtime_action {
         return false;
     }
-    let status = app.state::<UsbSerialManager>().status();
-    if !status.connected || !realtime_usb_input_matches(
-        &status.board_device_id, &status.connection_id, &status.boot_id, payload) { return true; }
-    let board = status.board_device_id;
-    let context = payload.get("context").and_then(Value::as_str).unwrap_or("main").to_string();
-    if !realtime_entry_context(&context) {
-        // Global realtime input works on all supported device pages. Unknown
-        // contexts still fail closed, rather than dispatching an Agent action.
+    // Consume stale or component-local RTC events instead of forwarding to an Agent.
+    if !realtime_entry_context(payload) {
+        hardware::key_log("rejected_context");
         return true;
     }
-    let _ = app.emit(REQUEST_EVENT, json!({ "boardDeviceId": board, "context": context, "at": now_ms() }));
+    let status = app.state::<UsbSerialManager>().status();
+    if !status.connected || !realtime_usb_input_matches(
+        &status.board_device_id, &status.connection_id, &status.boot_id, payload) {
+        hardware::key_log("rejected_origin");
+        return true;
+    }
+    let origin=hardware::UsbOrigin::new(&status);
+    // Serialize the last pending-key check and slot publication. If the
+    // first key just crossed that boundary, cancel that exact owner instead.
+    let Ok(slot) = active_slot().lock() else { return true; };
+    if let Some(current) = slot.as_ref().filter(|s| s.status.lock().is_ok_and(|st| st.active)).cloned() {
+        drop(slot);
+        if current.board_device_id == status.board_device_id && current.transport.as_ref()
+            .is_some_and(|scope| scope.connection == status.connection_id && scope.boot == status.boot_id)
+            && hardware::admit_key(&origin, payload, false).is_some() {
+            request_stop(&current, "key");
+        }
+        return true;
+    }
+    let admitted = hardware::admit_key(&origin, payload, true);
+    drop(slot);
+    if let Some(sequence) = admitted {
+        hardware::usb_key(app, origin, sequence);
+    }
     true
 }
 
-pub fn stop(reason: &str) -> RealtimeChatStatus {
-    if let Some(session) = active_session() {
-        if reason == "user" && session.cancelled.load(Ordering::Acquire) {
-            if let Ok(mut status) = session.status.lock() {
-                if status.active && status.state == "stop_unconfirmed" {
-                    status.active = false;
-                    status.state = "ended".into();
-                    status.device_stop_state = "user_dismissed_unconfirmed".into();
-                    status.error.clear();
-                    return status.clone();
-                }
-            }
-        }
-        request_stop(&session, reason);
-        return session.status.lock().map(|s| s.clone()).unwrap_or_default();
+fn dismiss_unconfirmed(session: &Session, expected: &str) -> bool {
+    if expected.is_empty() || expected != session.id || !session.cancelled.load(Ordering::Acquire) {
+        return false;
     }
-    RealtimeChatStatus::default()
+    let Ok(mut status) = session.status.lock() else { return false; };
+    if !status.active || status.state != "stop_unconfirmed" { return false; }
+    status.active = false;
+    status.state = "ended".into();
+    status.device_stop_state = "user_dismissed_unconfirmed".into();
+    if status.error == "设备停止尚未确认。" { status.error.clear(); }
+    true
+}
+
+// Starting on another transport or board cannot stand in for a stop
+// receipt or the user's explicit local-only dismissal.
+fn require_previous_stop(previous: &Session) -> Result<(), String> {
+    if previous.cancelled.load(Ordering::Acquire) {
+        if let Some(link) = &previous.wifi { link.observe_idle(); }
+        refresh_device_stop_metadata(previous);
+    }
+    let status = previous.status.lock().map_err(|_| "无法核对上一轮实时对话状态")?;
+    if !status.active { return Ok(()); }
+    if status.state == "stop_unconfirmed" {
+        return Err("上一轮对话的设备停止尚未确认，请重新检查或仅释放本地会话。".into());
+    }
+    Err("已有实时对话，请先结束后再开始".into())
+}
+
+fn recheck_stop(session: &Session) {
+    if !session.cancelled.load(Ordering::Acquire)
+        || !session.status.lock().is_ok_and(|s| s.active && s.state == "stop_unconfirmed") {
+        return;
+    }
+    if let Some(link) = &session.wifi {
+        link.observe_idle();
+        return;
+    }
+    let Some(scope) = &session.transport else { return; };
+    let current = scope.usb.status();
+    if current.connection_id != scope.connection {
+        observe_usb_idle(session, scope, &current, true);
+        return;
+    }
+    let Some(id) = session.audio_requests.lock().ok().and_then(|mut requests| requests.recheck_idle()) else { return; };
+    let ok = send_bound_session_payload(&scope.usb, session, "audio/query", &json!({"requestId":id, "sessionId":session.id})).is_ok();
+    if let Ok(mut requests) = session.audio_requests.lock() {
+        requests.mark_recheck(&id, ok);
+    }
 }
 
 fn request_stop(session: &Session, reason: &str) {
@@ -813,9 +1129,6 @@ fn start_guard() -> &'static Mutex<()> {
     START_GUARD.get_or_init(|| Mutex::new(()))
 }
 
-pub fn start(app: &AppHandle, input: RealtimeChatStartInput) -> Result<RealtimeChatStatus, String> {
-    start_with_target(app, input, None)
-}
 pub(crate) fn stop_wifi_bound(board: &str, boot: &str, session_id: &str) -> Result<RealtimeChatStatus, String> {
     let session = active_session().ok_or("Wi-Fi 对话已结束")?;
     if session.id != session_id || session.board_device_id != board || session.transport.is_some()
@@ -827,10 +1140,19 @@ pub(crate) fn stop_wifi_bound(board: &str, boot: &str, session_id: &str) -> Resu
     result
 }
 pub(crate) fn start_wifi_bound(app: &AppHandle, input: RealtimeChatStartInput, target: crate::lan_agent::realtime::AudioTarget) -> Result<RealtimeChatStatus, String> {
-    start_with_target(app, input, Some(target))
+    start_with_target(app, &input.board_device_id, &input.appearance_id, Some(target), None)
 }
-fn start_with_target(app: &AppHandle, mut input: RealtimeChatStartInput, lan_target: Option<crate::lan_agent::realtime::AudioTarget>) -> Result<RealtimeChatStatus, String> {
+fn start_with_target(app: &AppHandle, requested_board: &str, appearance_id: &str,
+    lan_target: Option<crate::lan_agent::realtime::AudioTarget>, usb_origin: Option<(&hardware::UsbOrigin, u32, Instant)>
+) -> Result<RealtimeChatStatus, String> {
+    let _update_permit = crate::desktop_update::begin_work()?;
     let _guard = start_guard().lock().map_err(|_| "实时对话启动锁异常")?;
+    if usb_origin.is_some_and(|(origin, seq, end)| Instant::now() >= end || !hardware::pending(origin, seq)) {
+        return Err(hardware::EXPIRED.into());
+    }
+    // Reload after the start barrier. A save racing a key admission cannot
+    // restore stale instructions, credentials or an outdated voice.
+    let mut input = native_persona::load(app, requested_board, appearance_id)?;
     let mut board = input.board_device_id.trim().to_string();
     if input.system_prompt.trim().is_empty() {
         return Err("这个形象还没有人设，先在画廊里点「人设与声音」设置".to_string());
@@ -847,6 +1169,9 @@ fn start_with_target(app: &AppHandle, mut input: RealtimeChatStartInput, lan_tar
     }
     let usb = app.state::<UsbSerialManager>().inner().clone();
     let usb_status = usb.status();
+    if usb_origin.is_some_and(|(scope, seq, _)| !scope.current(&usb_status) || !hardware::pending(scope, seq)) {
+        return Err("USB 会话已切换，未执行旧设备按键".into());
+    }
     if let Some(ref target) = lan_target {
         if usb_status.connected
             && (usb_status.board_device_id.is_empty() || usb_status.board_device_id == target.board_id())
@@ -855,22 +1180,7 @@ fn start_with_target(app: &AppHandle, mut input: RealtimeChatStartInput, lan_tar
         }
     }
     if let Some(previous) = active_session() {
-        let stopped_wifi = previous.cancelled.load(Ordering::Acquire)
-            && previous.wifi.as_ref().is_some_and(wifi::Link::observe_idle);
-        let superseded_unconfirmed = previous.cancelled.load(Ordering::Acquire)
-            && previous.status.lock().is_ok_and(|s| s.active && s.state == "stop_unconfirmed")
-            && (!usb_status.connected || usb_status.board_device_id != previous.board_device_id);
-        if superseded_unconfirmed {
-            if let Ok(mut status) = previous.status.lock() {
-                status.active = false;
-                status.state = "ended".into();
-                status.device_stop_state = "superseded_after_disconnect".into();
-                status.error.clear();
-            }
-        } else if !stopped_wifi {
-            return Err("已有实时对话，请先结束后再开始".into());
-        }
-        refresh_device_stop_metadata(&previous);
+        require_previous_stop(&previous)?;
     }
     if usb_status.connected && !board.is_empty() && usb_status.board_device_id != board {
         return Err("USB 已连接另一台设备，请从当前设备发起实时对话。".into());
@@ -881,6 +1191,12 @@ fn start_with_target(app: &AppHandle, mut input: RealtimeChatStartInput, lan_tar
             || usb_status.boot_id.len() != 16 {
             return Err("设备连接身份尚未确认，请等待 USB 重新连接后进入对话".into());
         }
+        let generation = usb_status.connection_id.parse().map_err(|_| "USB 连接已变化")?;
+        let report = usb.realtime_page(&board, generation)?;
+        if !hardware::UsbOrigin::new(&usb_status).current(&usb.status()) {
+            return Err("USB 会话已切换，未启动实时对话".into());
+        }
+        require_pet_home(&report, &board, &usb_status.boot_id, true)?;
         let duplex = usb_status.capabilities["features"]["audioAecRecovery"] == true
             || ["audioAec","audioVad","audioFullDuplex"].iter().all(|key| usb_status.capabilities["features"][*key] == true);
         (Some(CaptureTransport { usb:usb.clone(), connection:usb_status.connection_id.clone(), boot:usb_status.boot_id.clone() }), None, duplex)
@@ -900,8 +1216,21 @@ fn start_with_target(app: &AppHandle, mut input: RealtimeChatStartInput, lan_tar
             })?,
         };
         board = target.board_id().to_owned();
+        let (report, boot) = target.realtime_page()?;
+        if crate::lan_agent::usb_preempts_board(&usb, Some(&board)) {
+            return Err("USB 已接管，未启动 Wi-Fi 实时对话".into());
+        }
+        require_pet_home(&report, &board, boot, false)?;
         (None, Some(wifi::Link::new(target)), true)
     };
+    // The page response and settings lookup consume the same key budget.
+    // Do not preempt audio for a stale press or a replaced connection.
+    if let Some((origin, sequence, deadline)) = usb_origin {
+        if !hardware::pending(origin, sequence) || Instant::now() >= deadline { return Err(hardware::EXPIRED.into()); }
+        if !origin.current(&usb.status()) { return Err("USB 会话已切换，未启动实时对话".into()); }
+    }
+    require_idle_button_voice(&board)?;
+    let _audio_start = crate::usb_serial::component_install_audio::acquire_conversation(&board)?;
     crate::component_notes::stop_recording_all();
     crate::component_audio::stop(None);
     // The native global setting is authoritative; ignore legacy per-pet gain
@@ -938,7 +1267,11 @@ fn start_with_target(app: &AppHandle, mut input: RealtimeChatStartInput, lan_tar
             ..RealtimeChatStatus::default()
         }),
     });
-    if let Ok(mut slot) = active_slot().lock() {
+    {
+        let mut slot = active_slot().lock().map_err(|_| "实时对话状态不可用")?;
+        if usb_origin.is_some_and(|(origin, seq, end)| Instant::now() >= end || !hardware::pending(origin, seq)) {
+            return Err(hardware::EXPIRED.into());
+        }
         *slot = Some(session.clone());
     }
     let snapshot = session.status.lock().map(|s| s.clone()).unwrap_or_default();
@@ -985,6 +1318,8 @@ struct Vad {
     preroll: Vec<Vec<u8>>,
     speech_started: Option<Instant>,
     soft_gap: usize,
+    listening_onset: u8,
+    onset_context: Option<VadContext>,
     metrics: VadMetrics,
     diagnostic_session: String,
     reply_tail_until: Option<Instant>,
@@ -1018,7 +1353,7 @@ impl AsrCaptureStats {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum VadContext { Listening, Reply }
 
 enum VadStep {
@@ -1030,7 +1365,7 @@ enum VadStep {
 
 impl Vad {
     fn new() -> Self {
-        Self { noise: 200.0, processed_noise: 16.0, speech_run: 0, silence_run: 0, in_speech: false, preroll: Vec::new(), speech_started: None, soft_gap: 0, metrics: VadMetrics::default(), diagnostic_session: String::new(), reply_tail_until: None, session: None, previous_user: String::new(), turn_started: None, awaiting_fresh_silence:false, fresh_silence_run:0 }
+        Self { noise: 200.0, processed_noise: 16.0, speech_run: 0, silence_run: 0, in_speech: false, preroll: Vec::new(), speech_started: None, soft_gap: 0, listening_onset: 0, onset_context: None, metrics: VadMetrics::default(), diagnostic_session: String::new(), reply_tail_until: None, session: None, previous_user: String::new(), turn_started: None, awaiting_fresh_silence:false, fresh_silence_run:0 }
     }
 
     fn rms(frame: &[u8]) -> f32 {
@@ -1092,16 +1427,33 @@ impl Vad {
             return VadStep::Idle;
         }
         if !self.in_speech {
+            // The effective context includes the speaker tail. Keep the
+            // original PCM, but never borrow evidence across thresholds.
+            if self.onset_context != Some(context) {
+                self.onset_context = Some(context);
+                self.speech_run = 0;
+                self.soft_gap = 0;
+                self.listening_onset = 0;
+            }
             self.preroll.push(frame.to_vec());
             if self.preroll.len() > PREROLL_FRAMES {
                 self.preroll.remove(0);
             }
+            // A weak lead-in must not consume the next word's dip allowance.
+            // Keep the last seven consecutive listening hints so a third dip
+            // can discard an old gap without discarding newer credible frames.
+            // Never carry this evidence across playback, tail or a false hint.
+            self.listening_onset = if matches!(context, VadContext::Listening) && speech == Some(true) {
+                ((self.listening_onset << 1) | u8::from(voiced)) & LISTENING_ONSET_MASK
+            } else { 0 };
             if voiced {
                 self.speech_run += 1;
                 let start_frames = if speech.is_none() { SPEECH_START_FRAMES }
                     else if matches!(context, VadContext::Listening) { LISTENING_SPEECH_START_FRAMES }
                     else { PROCESSED_SPEECH_START_FRAMES };
-                if self.speech_run >= start_frames {
+                if self.speech_run >= start_frames || self.listening_onset.count_ones() as usize >= start_frames {
+                    self.speech_run = self.speech_run.max(start_frames);
+                    self.listening_onset = 0;
                     self.metrics.starts += 1;
                     self.in_speech = true;
                     self.silence_run = 0;
@@ -1114,7 +1466,7 @@ impl Vad {
                 // counting them as evidence. A false device VAD immediately
                 // breaks the run, preserving onset-echo rejection during playback.
                 self.soft_gap += 1;
-                if speech != Some(true) || self.soft_gap > 2 {
+                if speech != Some(true) || self.soft_gap > ONSET_SOFT_GAPS {
                     self.speech_run = 0;
                     self.soft_gap = 0;
                 }
@@ -1145,6 +1497,8 @@ impl Vad {
         self.in_speech = false;
         self.speech_run = 0;
         self.soft_gap = 0;
+        self.listening_onset = 0;
+        self.onset_context = None;
         self.silence_run = 0;
         self.preroll.clear();
         self.speech_started = None;
@@ -1417,6 +1771,12 @@ fn spawn_player(usb: UsbSerialManager, _board: String, session: Arc<Session>) ->
 
 // ---- session loop ---------------------------------------------------------------------------
 
+fn announce_listening(app: &AppHandle, usb: &UsbSerialManager, session: &Session, name: &str, started: Instant) {
+    publish(app, session, |s| s.state = "listening".into());
+    hud(usb, &session.board_device_id, &session.id, "listening", name, "");
+    diagnostics::record(&session.id, "listening_ready", json!({"elapsedMs":started.elapsed().as_millis()}));
+}
+
 async fn run_session(
     app: AppHandle,
     usb: UsbSerialManager,
@@ -1454,38 +1814,67 @@ async fn run_session(
 
     hud(&usb, &board, &session.id, "preparing", &name, "准备中");
 
-    // Validate TTS with the actual greeting before enabling continuous microphone capture.
-    let greeting = input.greeting.trim().to_string();
+    let greeting = input.greeting.trim();
+    let mut first_turn = None;
+    // A confirmed full-duplex session can listen before the remote greeting
+    // returns. Never advertise listening before the board has acknowledged it.
+    let listen_now = duplex || greeting.is_empty();
+    let start_time = Instant::now();
+    if listen_now {
+        if let Err(error) = begin_capture(&usb, &session, duplex).await {
+            finish(&app, &usb, &session, "audio", &error).await; return;
+        }
+        if !duplex { drain_pending(&mut rx); }
+        announce_listening(&app, &usb, &session, &name, start_time);
+    }
     if !greeting.is_empty() {
-        publish(&app, &session, |s| { s.state = "synthesizing".into(); s.reply = greeting.clone(); });
-        match listen_with_verified_barge_in(async {
-            speak_one_logged(&mut tts, &player, &greeting, &session.id, async {
-                if duplex {
-                    begin_capture(&usb, &session, true).await.map_err(|e| format!("设备收音启动失败：{e}"))?;
-                }
+        if !duplex {
+            publish(&app, &session, |s| { s.state = "synthesizing".into(); s.reply = greeting.into(); });
+        }
+        let key = opening::key(&board, &input.appearance_id, greeting, tts.config());
+        let began = AtomicBool::new(false);
+        let result = opening::listen(async {
+            speak_with_cache(&mut tts, &player, greeting, &session.id, async {
                 player.send(PlayerCmd::Begin(format!("{}-greeting", session.id))).map_err(|_| "设备播放队列不可用".to_string())
-            }, || speaking(&app, &session)).await?;
+            }, || {
+                began.store(true, Ordering::Release);
+                publish(&app, &session, |s| { s.state = "speaking".into(); s.reply = greeting.into(); });
+            }, Some(key)).await?;
             wait_playback(&player).await
-        }, &mut rx, &mut deferred_audio, &mut vad, duplex).await {
-            Ok(frames) => pending_speech = frames,
+        }, &began, &mut rx, &mut deferred_audio, &mut vad, duplex).await;
+        match result {
+            Ok(opening::Outcome::UserFirst(frames)) => {
+                // The synthesis future has been dropped. No speaker command
+                // was enqueued and no second request may replay this greeting.
+                tts.interrupt();
+                first_turn = Some(frames);
+                diagnostics::record(&session.id, "greeting_skipped", json!({"elapsedMs":start_time.elapsed().as_millis()}));
+            }
+            Ok(opening::Outcome::Played(frames)) => {
+                pending_speech = frames;
+                if pending_speech.as_ref().is_some_and(|speech| !speech.reply_completed) {
+                    let _ = player.send(PlayerCmd::Flush); tts.interrupt();
+                }
+                if !duplex {
+                    if let Err(error) = begin_capture(&usb, &session, false).await {
+                        finish(&app, &usb, &session, "audio", &error).await; return;
+                    }
+                    drain_pending(&mut rx);
+                }
+                if !listen_now {
+                    announce_listening(&app, &usb, &session, &name, start_time);
+                } else {
+                    publish(&app, &session, |s| s.state = "listening".into());
+                    hud(&usb, &board, &session.id, "listening", &name, "");
+                }
+            }
             Err(error) => {
                 let stage = if error.starts_with("[TTS") { "tts" }
                     else if error.starts_with(ASR_USER_ACTION_PREFIX) { "asr" } else { "audio" };
                 finish(&app, &usb, &session, stage, &error).await; return;
             }
         }
-        if pending_speech.as_ref().is_some_and(|speech| !speech.reply_completed) {
-            let _ = player.send(PlayerCmd::Flush); tts.interrupt();
-        }
     }
-    if !duplex || greeting.is_empty() {
-        if let Err(error) = begin_capture(&usb, &session, duplex).await {
-            finish(&app, &usb, &session, "audio", &error).await; return;
-        }
-    }
-    if !duplex { drain_pending(&mut rx); }
-    publish(&app, &session, |s| s.state = "listening".into());
-    hud(&usb, &board, &session.id, "listening", &name, "");
 
     let mut recognizer: Option<StreamingSpeechRecognizer> = None;
     let mut capture_stats = AsrCaptureStats::default();
@@ -1647,7 +2036,7 @@ async fn run_session(
         // Terminal dispatch carries no PCM at all. The single empty control
         // step below is never pushed, counted as audio, padded or sent to ASR.
         let terminal_step = recognizer_terminal && recognizer.is_some();
-        let next = if terminal_step {
+        let next = if terminal_step || first_turn.is_some() {
             None
         } else if let Some(item) = deferred_audio.pop_front() { Some(item) } else { match timeout(Duration::from_millis(500), rx.recv()).await {
             Ok(Some(item)) => Some(item),
@@ -1655,8 +2044,9 @@ async fn run_session(
             Err(_) => continue,
         }};
         let (pcm, speech) = match next { Some(Input::Pcm(pcm, speech)) => (pcm, speech), None => (Vec::new(), None) };
-                for frame in pcm.chunks(FRAME_BYTES).chain(terminal_step.then_some(&[][..])) {
-                    let step = if terminal_step { vad.reset(); VadStep::End }
+                for frame in pcm.chunks(FRAME_BYTES).chain((terminal_step || first_turn.is_some()).then_some(&[][..])) {
+                    let step = if let Some(preroll) = first_turn.take() { VadStep::Start(preroll) }
+                        else if terminal_step { vad.reset(); VadStep::End }
                         else { vad.step_in_context(frame, speech, VadContext::Listening) };
                     match step {
                         VadStep::Idle => {}
@@ -1748,6 +2138,20 @@ async fn run_session(
                                 continue;
                             }
                             turns += 1;
+                            // A renderer can disappear between saving a profile and sending
+                            // its update notification. Recheck at the next turn, not per frame.
+                            let owner=session.clone();
+                            let profile_app=app.clone();
+                            let id=input.appearance_id.clone();
+                            let reload=tauri::async_runtime::spawn_blocking(move||{
+                                let _guard=start_guard().lock().map_err(|_|"实时对话启动锁异常")?;
+                                let next=native_persona::load(&profile_app,&owner.board_device_id,&id)?;
+                                queue_persona_update(&owner,next)
+                            }).await.unwrap_or_else(|_|Err("无法读取人设".into()));
+                            if let Err(error)=reload {
+                                finish(&app,&usb,&session,"config",&error).await;
+                                return;
+                            }
                             if let Err(error) = apply_pending_persona(&session, &mut input, &mut tts, true).await {
                                 finish(&app, &usb, &session, "config", &error).await; return;
                             }
@@ -2064,8 +2468,13 @@ async fn apply_pending_persona_with(session: &Session, current: &mut RealtimeCha
 }
 
 #[tauri::command]
-pub fn realtime_chat_update_persona(input: RealtimeChatStartInput) -> Result<bool, String> {
-    match active_session() { Some(session) => queue_persona_update(&session, input), None => Ok(false) }
+pub async fn realtime_chat_update_persona(app:AppHandle,input: RealtimeChatSelection) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move||{
+        let _guard=start_guard().lock().map_err(|_|"实时对话启动锁异常")?;
+        let Some(session)=active_session() else{return Ok(false);};
+        let fresh=native_persona::load(&app,&session.board_device_id,&input.appearance_id)?;
+        queue_persona_update(&session,fresh)
+    }).await.map_err(|_|"人设更新任务异常")?
 }
 
 #[tauri::command]
@@ -2385,10 +2794,19 @@ async fn speak_one(tts: &mut DoubaoTtsClient, player: &Player, text: &str) -> Re
 
 async fn speak_one_logged(tts: &mut DoubaoTtsClient, sender: &Player, text: &str, session_id: &str,
     ready: impl std::future::Future<Output = Result<(), String>>, accepted: impl FnOnce()) -> Result<(), String> {
+    speak_with_cache(tts, sender, text, session_id, ready, accepted, None).await
+}
+
+async fn speak_with_cache(tts: &mut DoubaoTtsClient, sender: &Player, text: &str, session_id: &str,
+    ready: impl std::future::Future<Output = Result<(), String>>, accepted: impl FnOnce(),
+    key: Option<opening::Key>) -> Result<(), String> {
     let started = Instant::now();
     let mut first = Some((ready, accepted));
     let epoch = sender.epoch.load(Ordering::SeqCst);
-    let result = tts.synthesize_paced(text, |pcm| {
+    let hit = key.as_ref().and_then(opening::lookup);
+    let mut recording = key.filter(|_| hit.is_none()).map(|_| opening::Buffer::default());
+    let mut enqueue = |pcm: &[u8]| {
+        opening::Buffer::append(&mut recording, pcm);
         let first = if pcm.is_empty() { None } else { first.take() };
         let bytes = pcm.to_vec();
         async move {
@@ -2409,7 +2827,17 @@ async fn speak_one_logged(tts: &mut DoubaoTtsClient, sender: &Player, text: &str
                 sender.pcm_chunk(epoch, bytes).await
             } else { sender.pcm(epoch, &bytes).await }
         }
-    }).await;
+    };
+    let result = if let Some(pcm) = hit {
+        diagnostics::record(session_id, "greeting_cache_hit", json!({"bytes":pcm.len()}));
+        enqueue(&pcm).await.map(|_| pcm.len())
+    } else {
+        let result = tts.synthesize_paced(text, enqueue).await;
+        if let (Some(key), Some(buffer), Ok(written)) = (key, recording, &result) {
+            buffer.save(key, *written);
+        }
+        result
+    };
     result.and_then(|n| if n > 0 { Ok(()) } else { Err("语音合成没有返回音频".into()) }).map_err(|error| {
         diagnostics::record(session_id,"tts_turn_failed",json!({"errorKind":diagnostics::error_kind(&error)}));
         match error.as_str() {
@@ -2508,6 +2936,8 @@ async fn finish(app:&AppHandle,usb:&UsbSerialManager,session:&Arc<Session>,reaso
         send_bound_session_payload(usb,session,kind.topic(),&payload)
     });
     let deadline=Instant::now()+Duration::from_secs(3);
+    let mut snapshot_idle = false;
+    let mut fallback_after = None;
     loop{
         let (stopped,failed,probe)=match session.audio_requests.lock(){
             Ok(mut requests)=>(requests.stopped(),requests.terminal_failed(),requests.claim_probe()),
@@ -2518,14 +2948,27 @@ async fn finish(app:&AppHandle,usb:&UsbSerialManager,session:&Arc<Session>,reaso
             // Separate, bounded, once-only read-only observation; no ordinary
             // ACK-window allocation, no flush/retry and no firmware gate change.
             let result=send_bound_session_payload(usb,session,"audio/query",
-                &json!({"requestId":format!("{}-stop-observe",session.id)}));
+                &json!({"requestId":format!("{}-stop-observe",session.id),"sessionId":session.id}));
             if let Ok(mut requests)=session.audio_requests.lock(){requests.probe_written(result.is_ok());}
+            fallback_after = Some(Instant::now() + Duration::from_millis(200));
+        }
+        // Older boards send an untagged audio/status. It cannot settle this
+        // query. A new request-bound resource snapshot may do so after ACK.
+        if fallback_after.is_some_and(|t| Instant::now() >= t) {
+            if let Some(scope) = &session.transport {
+                let current = scope.usb.status();
+                if current.connection_id == scope.connection && observe_usb_idle(session, scope, &current, false) {
+                    snapshot_idle = true;
+                    break;
+                }
+            }
         }
         if Instant::now()>=deadline{break;}
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     crate::smart_home::clear_voice_pending(&session.id).await;
     let (stopped,stop_state)=session.audio_requests.lock().map(|r|(r.stopped(),r.stop_state())).unwrap_or((false,"state_unavailable"));
+    let (stopped, stop_state) = if snapshot_idle { (true, "acknowledged_idle_observed") } else { (stopped, stop_state) };
     if !stopped{
         let connection_changed = !transport_current(session);
         if let Ok(mut status) = session.status.lock() {
@@ -2591,14 +3034,35 @@ pub fn cancel_persona_voice_preview(preview_id: String) {
 // ---- tauri commands --------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn realtime_chat_start(app: AppHandle, input: RealtimeChatStartInput) -> Result<RealtimeChatStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || start(&app, input))
+pub async fn realtime_chat_start(app: AppHandle, input: RealtimeChatSelection) -> Result<RealtimeChatStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if input.board_device_id.trim().is_empty() { return Err("请先连接设备".into()); }
+        start_with_target(&app, &input.board_device_id, &input.appearance_id, None, None)
+    })
         .await.map_err(|_| "实时对话启动任务异常")?
 }
 
 #[tauri::command]
-pub async fn realtime_chat_stop(reason: Option<String>) -> Result<RealtimeChatStatus, String> {
-    Ok(stop(reason.as_deref().unwrap_or("ui")))
+pub async fn realtime_chat_stop(reason: Option<String>, expected_session_id: Option<String>) -> Result<RealtimeChatStatus, String> {
+    let reason = reason.as_deref().unwrap_or("ui");
+    if let Some(session) = active_session() {
+        if expected_session_id.as_ref().is_some_and(|id| id != &session.id) {
+            return Ok(status());
+        }
+        match reason {
+            "dismiss_unconfirmed" => {
+                dismiss_unconfirmed(&session, expected_session_id.as_deref().unwrap_or_default());
+            }
+            "recheck_stop" => {
+                if expected_session_id.is_some() {
+                    tauri::async_runtime::spawn_blocking(move || recheck_stop(&session))
+                        .await.map_err(|_| "查询设备停止状态失败")?;
+                }
+            }
+            _ => request_stop(&session, reason),
+        }
+    }
+    Ok(status())
 }
 
 #[tauri::command]
@@ -2664,1526 +3128,4 @@ pub async fn clear_voice_chat_secret(which: String, scope: Option<String>) -> Re
 mod voice_timing_tests;
 
 #[cfg(test)]
-mod tests {
-    include!("realtime_aec_ingress_tests.rs");
-    #[test]
-    fn usb_realtime_input_rejects_foreign_or_retired_connection() {
-        use super::*;
-        let boot = "0123456789abcdef";
-        let event = json!({"boardDeviceId":"board-a", "_nativeUsbScope":{
-            "boardDeviceId":"board-a", "connectionId":"7", "bootId":boot, "runtime":"esp-p4"}});
-        assert!(realtime_usb_input_matches("board-a", "7", boot, &event));
-        assert!(!realtime_usb_input_matches("board-b", "7", boot, &event));
-        assert!(!realtime_usb_input_matches("board-a", "8", boot, &event));
-        assert!(!realtime_usb_input_matches("board-a", "7", "1123456789abcdef", &event));
-        assert!(!realtime_usb_input_matches("board-a", "7", boot, &json!({"boardDeviceId":"board-a"})));
-        let mut wrong = event.clone(); wrong["boardDeviceId"] = json!("board-b");
-        assert!(!realtime_usb_input_matches("board-a", "7", boot, &wrong));
-        assert!(!realtime_usb_input_matches("board-a", "0", boot, &event));
-    }
-    #[test]
-    fn interruption_keeps_displayed_question_without_claiming_it_was_completed() {
-        let mut history=Vec::new();
-        let mut conversation=crate::desktop_agent::Conversation::default();
-        super::remember_interrupted_reply(&mut history,&mut conversation,"安装Chrome","要交给桌面助手安装吗？");
-        assert_eq!(history[0].content,"安装Chrome");
-        assert!(history[1].content.contains("要交给桌面助手安装吗？"));
-        assert!(history[1].content.contains("不能据此推断执行结果"));
-        assert_eq!(history[2].role,crate::persona_llm::interruption_turn().role);
-        let mut empty=Vec::new();
-        super::remember_interrupted_reply(&mut empty,&mut conversation,"安装Chrome","");
-        assert_eq!(empty.len(),2);
-    }
-    #[test]
-    fn typed_pcm_preserves_usb_wire_contract() {
-        use super::*;
-        let (topic, body) = PlaybackFrame::Pcm { seq: 17, bytes: &[0, 128, 255, 127] }.usb_payload("turn");
-        assert_eq!(topic, "audio/play_chunk");
-        assert_eq!(body, json!({"sessionId":"turn","seq":17,"bytes":4,"data":"AID/fw=="}));
-    }
-
-    #[test]
-    fn output_gain_is_global_and_applies_once_even_to_already_queued_pcm() {
-        use super::*;
-        let (session, _) = routing_session();
-        let raw: Vec<u8> = [10000i16, -10000, 0].iter().flat_map(|s| s.to_le_bytes()).collect();
-        session.set_playback_volume(&VoiceSpec { volume:0.3, ..Default::default() });
-        let (quiet, gain) = playback_pcm(&session, &raw);
-        assert_eq!(gain,0.3);
-        assert_eq!(quiet, [3000i16,-3000,0].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>());
-        session.set_playback_volume(&VoiceSpec { volume:1.0, ..Default::default() });
-        assert_eq!(playback_pcm(&session,&raw).0,raw);
-        // An unrelated persona save must not restore its legacy per-pet gain.
-        let update = RealtimeChatStartInput { board_device_id:"board".into(),appearance_id:"".into(),
-            display_name:"pet".into(),system_prompt:"prompt".into(),greeting:"".into(),
-            voice:VoiceSpec {volume:1.5,..Default::default()} };
-        queue_persona_update(&session,update).unwrap();
-        assert_eq!(session.playback_volume(),1.0);
-    }
-    fn routing_session() -> (super::Session, tokio::sync::mpsc::Receiver<super::Input>) {
-        use super::*;
-        let (input, rx) = mpsc::channel(8);
-        (Session { id:"rtc-new".into(), board_device_id:"board".into(), transport:None, wifi:None, capture_stream:Mutex::new(None), audio_egress:Mutex::new(()), audio_requests:Arc::new(Mutex::new({let mut r=audio_ack::Requests::default();r.playback(Some("rtc-new-turn")).unwrap();r})),
-            cancelled:AtomicBool::new(false), duplex:AtomicBool::new(true),
-            capture_armed:AtomicBool::new(false), capture_ready:AtomicBool::new(false),
-            stop_notify:tokio::sync::Notify::new(), input,
-            status:Mutex::new(RealtimeChatStatus {active:true, ..Default::default()}),
-            completed_playback:Mutex::new(String::new()), pending_persona:Mutex::new(None), playback_volume:AtomicU32::new(1.0f32.to_bits()), corrupt_capture_streak: AtomicU32::new(0), }, rx)
-    }
-
-    #[test]
-    fn verified_reboot_releases_only_the_old_unconfirmed_session() {
-        use super::*;
-        let (session, _rx) = routing_session();
-        let boot = "0123456789abcdef";
-        let mut current: UsbConnectionStatus = serde_json::from_value(json!({
-            "connected": true, "boardDeviceId": session.board_device_id,
-            "runtime": "esp-p4", "connectionId": "2", "bootId": boot,
-            "portName": "", "transport": "usb", "deviceModel": "", "firmware": "",
-            "wireProtocol": "", "capabilities": null
-        })).unwrap();
-        session.cancelled.store(true, Ordering::Release);
-        {
-            let mut status = session.status.lock().unwrap();
-            status.state = "stop_unconfirmed".into();
-            status.error = "设备音频传输失败".into();
-        }
-        assert!(!retire_stop_after_device_reboot(&session, boot, &current)); // USB reopen alone.
-        current.boot_id = "fedcba9876543210".into();
-        current.connected = false;
-        assert!(!retire_stop_after_device_reboot(&session, boot, &current));
-        current.connected = true;
-        current.board_device_id = "other-board".into();
-        assert!(!retire_stop_after_device_reboot(&session, boot, &current));
-        current.board_device_id = session.board_device_id.clone();
-        session.status.lock().unwrap().state = "stopping".into();
-        assert!(!retire_stop_after_device_reboot(&session, boot, &current));
-        session.status.lock().unwrap().state = "stop_unconfirmed".into();
-        assert!(retire_stop_after_device_reboot(&session, boot, &current));
-        assert!(!retire_stop_after_device_reboot(&session, boot, &current));
-        let status = session.status.lock().unwrap();
-        assert!(!status.active);
-        assert_eq!(status.state, "ended");
-        assert_eq!(status.device_stop_state, "device_reboot_verified");
-        assert!(status.error.is_empty());
-        assert!(!session.audio_requests.lock().unwrap().stopped()); // Never fabricate an ACK.
-    }
-
-    #[test]
-    fn audio_egress_serializes_admitted_write_before_once_terminal_pair(){
-        use super::*;
-        let (session,_rx)=routing_session();let session=Arc::new(session);
-        let writes=Arc::new(Mutex::new(Vec::<String>::new()));
-        let (entered_tx,entered_rx)=std_mpsc::channel();let (resume_tx,resume_rx)=std_mpsc::channel();
-        let old=session.clone();let old_writes=writes.clone();
-        let ordinary=std::thread::spawn(move||with_ordinary_audio_egress(&old,||{
-            assert!(old.audio_requests.try_lock().is_ok());
-            entered_tx.send(()).unwrap();resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            old_writes.lock().unwrap().push("ordinary".into());Ok(())
-        }));
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(session.audio_egress.try_lock().is_err());session.cancelled.store(true,Ordering::SeqCst);
-        let terminal=session.clone();let terminal_writes=writes.clone();let (starting_tx,starting_rx)=std_mpsc::channel();
-        let finisher=std::thread::spawn(move||{
-            starting_tx.send(()).unwrap();
-            attempt_terminal_controls(&terminal,|kind,id|{
-                assert!(terminal.audio_requests.try_lock().is_ok()); // RX may acquire requests during TX.
-                terminal_writes.lock().unwrap().push(kind.topic().into());
-                route_session_audio(&terminal,"protocol/ack",&json!({"requestTopic":kind.topic(),"requestId":id,"ok":true}));
-                Ok(())
-            })
-        });
-        starting_rx.recv_timeout(Duration::from_secs(2)).unwrap();resume_tx.send(()).unwrap();
-        ordinary.join().unwrap().unwrap();assert!(finisher.join().unwrap().unwrap());
-        assert_eq!(*writes.lock().unwrap(),vec!["ordinary","audio/play_flush","audio/conversation"]);
-        assert!(session.audio_requests.lock().unwrap().terminal_acks());
-        assert!(!attempt_terminal_controls(&session,|_,_|panic!("terminal pair must stay once")).unwrap());
-    }
-    #[test]
-    fn audio_egress_rejects_pre_gate_old_sender_after_terminal_even_without_cancel_flag(){
-        use super::*;
-        for cancel in [false,true]{
-            let (session,_rx)=routing_session();let session=Arc::new(session);
-            let writes=Arc::new(Mutex::new(Vec::<String>::new()));
-            let (ready_tx,ready_rx)=std_mpsc::channel();let (resume_tx,resume_rx)=std_mpsc::channel();
-            let old=session.clone();let old_writes=writes.clone();
-            let ordinary=std::thread::spawn(move||{
-                ready_tx.send(()).unwrap();resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                with_ordinary_audio_egress(&old,||{old_writes.lock().unwrap().push("stale".into());Ok(())})
-            });
-            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();session.cancelled.store(cancel,Ordering::SeqCst);
-            assert!(attempt_terminal_controls(&session,|kind,_|{writes.lock().unwrap().push(kind.topic().into());Ok(())}).unwrap());
-            resume_tx.send(()).unwrap();assert!(ordinary.join().unwrap().is_err());
-            assert_eq!(*writes.lock().unwrap(),vec!["audio/play_flush","audio/conversation"]);
-        }
-    }
-    #[test]
-    fn terminal_writes_are_once_and_independent_of_full_normal_window_and_cancelled_ack_is_consumed(){
-        use super::*;
-        let (session,_rx)=routing_session();
-        for _ in 0..audio_ack::MAX_PENDING{session.audio_requests.lock().unwrap().issue(&session.id,"audio/play_chunk","rtc-new-turn").unwrap();}
-        session.cancelled.store(true,Ordering::SeqCst);session.status.lock().unwrap().error="first-cause".into();
-        let mut writes=Vec::new();
-        assert!(attempt_terminal_controls(&session,|kind,id|{
-            writes.push(kind);
-            // Real route ACK delivery interleaves before writer return, with
-            // cancellation already set and the ordinary table completely full.
-            route_session_audio(&session,"protocol/ack",&json!({"requestTopic":kind.topic(),"requestId":id,"ok":true}));Ok(())
-        }).unwrap());
-        assert_eq!(writes,vec![audio_ack::Terminal::Flush,audio_ack::Terminal::Disable]);
-        assert!(!attempt_terminal_controls(&session,|_,_|panic!("no second terminal TX")).unwrap());
-        assert!(session.audio_requests.lock().unwrap().terminal_acks());assert!(!session.audio_requests.lock().unwrap().stopped());
-        assert_eq!(session.status.lock().unwrap().error,"first-cause");
-        assert!(session.audio_requests.lock().unwrap().claim_probe());session.audio_requests.lock().unwrap().probe_written(true);
-        route_session_audio(&session,"audio/status",&json!({"active":false,"conversation":false,"playbackActive":false,"streamActive":false,"conversationSessionId":""}));
-        assert!(!session.audio_requests.lock().unwrap().stopped());
-        route_session_audio(&session,"protocol/ack",&json!({"requestTopic":"audio/query","requestId":format!("{}-stop-observe",session.id),"ok":true}));
-        assert!(session.audio_requests.lock().unwrap().stopped());
-    }
-    #[test]
-    fn player_begin_and_flush_retire_old_epoch_ack_before_replacement_utterance(){
-        use super::*;
-        let (session,_rx)=routing_session();session.capture_armed.store(true,Ordering::SeqCst);
-        let (player, _commands) = Player::channel(session.audio_requests.clone());
-        player.send(PlayerCmd::Begin("rtc-new-a".into())).unwrap();
-        let old=session.audio_requests.lock().unwrap().issue(&session.id,"audio/play_chunk","rtc-new-a").unwrap();
-        player.send(PlayerCmd::Flush).unwrap();player.send(PlayerCmd::Begin("rtc-new-b".into())).unwrap();
-        let current=session.audio_requests.lock().unwrap().issue(&session.id,"audio/play_chunk","rtc-new-b").unwrap();
-        route_session_audio(&session,"protocol/ack",&json!({"requestTopic":"audio/play_chunk","requestId":old,"ok":false,"code":"audio_chunk_rejected"}));
-        assert!(!session.cancelled.load(Ordering::SeqCst));
-        route_session_audio(&session,"protocol/ack",&json!({"requestTopic":"audio/play_chunk","requestId":current,"ok":false,"code":"audio_chunk_rejected"}));
-        assert!(session.cancelled.load(Ordering::SeqCst));assert_eq!(session.status.lock().unwrap().reason,"device_protocol_error");
-    }
-    #[test]
-    fn foreign_notes_stop_ack_cannot_cancel_new_realtime_session() {
-        use super::*;
-        let (session,_rx)=routing_session();session.capture_armed.store(true,Ordering::SeqCst);
-        let payload=json!({"requestTopic":"audio/control","requestId":"notes-old-stop","ok":false,"code":"audio_control_failed"});
-        route_session_audio(&session,"protocol/ack",&payload);
-        assert!(!session.cancelled.load(Ordering::SeqCst));
-        assert!(session.status.lock().unwrap().reason.is_empty());
-    }
-
-    #[test]
-    fn issued_malformed_optional_audio_ack_fails_closed_but_foreign_receipts_do_not_consume() {
-        use super::*;
-        for field in ["sessionId","conversationSessionId"] {
-            for invalid in [Value::Null,json!(true),json!(7),json!([]),json!({})] {
-                // Exact actual current-round request, not inferred from topic
-                // or prefix. Current ACKs may omit the fields; present bad
-                // types are not absence, for both success and failure ACKs.
-                for ok in [true,false] {
-                    let (session,_rx)=routing_session();session.capture_armed.store(true,Ordering::SeqCst);
-                    let id=session.audio_requests.lock().unwrap().issue(&session.id,"audio/play_chunk","rtc-new-turn").unwrap();
-                    let mut receipt=json!({"requestTopic":"audio/play_chunk","requestId":id,"ok":ok});
-                    receipt[field]=invalid.clone();
-                    assert!(route_session_audio(&session,"protocol/ack",&receipt));
-                    assert!(session.cancelled.load(Ordering::SeqCst),"current malformed {field} ok={ok}");
-                    assert_eq!(session.status.lock().unwrap().reason,"device_protocol_ack_invalid");
-                    assert_eq!(session.audio_requests.lock().unwrap().accept(&session.id,"audio/play_chunk",&id,None,None),audio_ack::Receipt::Unmatched);
-                    let saved=session.status.lock().unwrap().error.clone();
-                    route_session_audio(&session,"protocol/ack",&json!({"requestTopic":"audio/play_chunk","requestId":id,"ok":false,"code":"audio_chunk_rejected"}));
-                    assert_eq!(session.status.lock().unwrap().reason,"device_protocol_ack_invalid");
-                    assert_eq!(session.status.lock().unwrap().error,saved);
-                }
-                // A foreign ID and a mismatched issued topic with the same bad
-                // field cannot consume/kill the current round. A subsequent
-                // genuine current rejection must still take the fail-closed path.
-                let (session,_rx)=routing_session();session.capture_armed.store(true,Ordering::SeqCst);
-                let id=session.audio_requests.lock().unwrap().issue(&session.id,"audio/play_chunk","rtc-new-turn").unwrap();
-                for (topic,key) in [("audio/play_chunk","rtc-old-a1"),("audio/play_begin",id.as_str()),("audio/control",id.as_str())] {
-                    let mut receipt=json!({"requestTopic":topic,"requestId":key,"ok":false});receipt[field]=invalid.clone();
-                    route_session_audio(&session,"protocol/ack",&receipt);
-                    assert!(!session.cancelled.load(Ordering::SeqCst),"foreign malformed {field} topic={topic}");
-                }
-                route_session_audio(&session,"protocol/ack",&json!({"requestTopic":"audio/play_chunk","requestId":id,"ok":false,"code":"audio_chunk_rejected"}));
-                assert!(session.cancelled.load(Ordering::SeqCst));
-                assert_eq!(session.status.lock().unwrap().reason,"device_protocol_error");
-            }
-        }
-    }
-
-    #[test]
-    fn only_issued_current_audio_ack_fails_closed_and_success_cannot_be_replayed() {
-        use super::*;
-        let (session,_rx)=routing_session();session.capture_armed.store(true,Ordering::SeqCst);
-        let id=session.audio_requests.lock().unwrap().issue(&session.id,"audio/play_chunk","rtc-new-turn").unwrap();
-        for payload in [
-            json!({"requestTopic":"audio/play_chunk","requestId":"rtc-old-a1","ok":false}),
-            json!({"requestTopic":"audio/play_begin","requestId":id,"ok":false}),
-            json!({"requestTopic":"audio/play_chunk","requestId":id,"sessionId":"rtc-old-turn","ok":false}),
-        ] {route_session_audio(&session,"protocol/ack",&payload);assert!(!session.cancelled.load(Ordering::SeqCst));}
-        route_session_audio(&session,"protocol/ack",&json!({"requestTopic":"audio/play_chunk","requestId":id,"ok":true}));
-        route_session_audio(&session,"protocol/ack",&json!({"requestTopic":"audio/play_chunk","requestId":id,"ok":false}));
-        assert!(!session.cancelled.load(Ordering::SeqCst));
-        let current=session.audio_requests.lock().unwrap().issue(&session.id,"audio/play_chunk","rtc-new-turn").unwrap();
-        route_session_audio(&session,"protocol/ack",&json!({"requestTopic":"audio/play_chunk","requestId":current,"ok":false,"code":"audio_chunk_rejected"}));
-        assert!(session.cancelled.load(Ordering::SeqCst));
-        assert_eq!(session.status.lock().unwrap().reason,"device_protocol_error");
-        assert!(!session.status.lock().unwrap().error.is_empty());
-    }
-
-    #[test]
-    fn capture_routing_ignores_preentry_ptt_other_boards_and_old_timelines() {
-        use super::*;
-        let (session, mut rx) = routing_session();
-        assert!(route_session_audio(&session, "audio/chunk", &json!({"aec":false})));
-        assert!(!session.cancelled.load(Ordering::SeqCst));
-        session.capture_armed.store(true, Ordering::SeqCst);
-        assert!(!route_session_audio(&session, "audio/status", &json!({
-            "boardDeviceId":"other", "conversation":true, "audioAec":false})));
-        for payload in [json!({"conversationSessionId":"", "aec":false}),
-            json!({"conversationSessionId":"rtc-old", "aec":false}),
-            json!({"conversationSessionId":"rtc-old", "aec":true, "vadSpeech":true, "data":BASE64.encode(vec![0; FRAME_BYTES])})] {
-            assert!(route_session_audio(&session, "audio/chunk", &payload));
-        }
-        assert!(route_session_audio(&session, "audio/status", &json!({
-            "conversationSessionId":"rtc-old", "conversation":true, "audioAec":false})));
-        assert!(route_session_audio(&session, "audio/status", &json!({"conversation":false,"audioAec":false})));
-        assert!(!session.cancelled.load(Ordering::SeqCst));
-        assert!(!session.capture_ready.load(Ordering::SeqCst));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn aec_preparation_waits_then_routes_only_processed_current_audio() {
-        use super::*;
-        let (session, mut rx) = routing_session();
-        session.capture_armed.store(true, Ordering::SeqCst);
-        assert!(route_session_audio(&session, "audio/status", &json!({
-            "conversationSessionId":"rtc-new", "conversation":true,
-            "audioAec":false, "audioAecPreparing":true})));
-        assert!(!session.cancelled.load(Ordering::SeqCst));
-        assert!(!session.capture_ready.load(Ordering::SeqCst));
-        assert!(route_session_audio(&session, "audio/status", &json!({
-            "conversationSessionId":"rtc-new", "conversation":true,
-            "audioAec":true, "audioAecPreparing":false})));
-        assert!(session.capture_ready.load(Ordering::SeqCst));
-        let pcm=vec![0; FRAME_BYTES];
-        assert!(route_session_audio(&session, "audio/chunk", &json!({
-            "conversationSessionId":"rtc-new", "aec":true, "vadSpeech":false,"data":BASE64.encode(&pcm)})));
-        assert!(matches!(rx.try_recv(),Ok(Input::Pcm(data,Some(false))) if data==pcm));
-        assert!(route_session_audio(&session, "audio/chunk", &json!({
-            "conversationSessionId":"rtc-new", "aec":false,"data":BASE64.encode(&pcm)})));
-        assert!(session.cancelled.load(Ordering::SeqCst));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn aec_failures_are_explained_and_legacy_firmware_stays_fail_closed() {
-        use super::*;
-        for (reason, expected) in [("init_failed","初始化失败"),("stream_reset_failed","初始化失败"),
-            ("reference_overflow","参考缓冲溢出"),("processed_queue_overflow","处理缓冲溢出"),("dsp_too_slow","持续超时")] {
-            let (session, _) = routing_session();
-            session.capture_armed.store(true, Ordering::SeqCst);
-            route_session_audio(&session,"audio/status",&json!({"conversationSessionId":"rtc-new",
-                "conversation":true,"audioAec":false,"aecReason":reason}));
-            assert!(session.cancelled.load(Ordering::SeqCst));
-            assert!(session.status.lock().unwrap().error.contains(expected));
-        }
-        let (session, mut rx) = routing_session();
-        session.capture_armed.store(true, Ordering::SeqCst);
-        route_session_audio(&session,"audio/chunk",&json!({"aec":false}));
-        assert!(!session.cancelled.load(Ordering::SeqCst));
-        route_session_audio(&session,"audio/status",&json!({"conversation":true,"audioAec":true}));
-        assert!(session.capture_ready.load(Ordering::SeqCst));
-        route_session_audio(&session,"audio/chunk",&json!({"aec":true})); // Missing boolean VAD is invalid too.
-        assert!(session.cancelled.load(Ordering::SeqCst));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn search_status_resets_between_turns_and_on_failure() {
-        use super::*;
-        let mut status=RealtimeChatStatus::default();
-        update_search(&mut status,crate::web_search::Event::Started);
-        assert_eq!(status.search_state,"searching");
-        update_search(&mut status,crate::web_search::Event::Finished(crate::web_search::SearchResult{
-            provider:"豆包".into(), summary:"not sent to UI".into(), sources:vec![crate::web_search::Source{url:"https://example.com".into(),..Default::default()}],retrieved_at:"2026-09-22".into()
-        }));
-        assert_eq!(status.search_state,"completed");
-        let snapshot=serde_json::to_string(&status).unwrap();
-        assert!(!snapshot.contains("not sent to UI"));
-        assert!(snapshot.contains("https://example.com") && snapshot.contains("searchRetrievedAt"));
-        assert_eq!(status.search_sources.len(), 1);
-        assert_eq!(status.search_provider, "豆包");
-        clear_search(&mut status); assert!(status.search_state.is_empty());
-        assert!(status.search_sources.is_empty() && status.search_retrieved_at.is_empty());
-        update_search(&mut status,crate::web_search::Event::Failed("未授权".into()));
-        assert_eq!(status.search_state,"failed");
-        update_search(&mut status,crate::web_search::Event::Started); assert!(status.search_error.is_empty());
-    }
-    use super::*;
-
-    fn fake_barge_probe(frames: Vec<Vec<u8>>, texts: &[&str], keep_events_open: bool) -> (VerifiedSpeech, impl Sized) {
-        let (recognizer, sink) = StreamingSpeechRecognizer::test_sink();
-        let (tx, events) = mpsc::unbounded_channel();
-        for (revision, text) in texts.iter().enumerate() {
-            tx.send(StreamingSpeechEvent::Partial { revision: revision as u64, text: (*text).into(), confidence: None }).unwrap();
-        }
-        let mut stats = AsrCaptureStats::default();
-        for frame in frames { recognizer.push_pcm(&frame).unwrap(); stats.observe(&frame); }
-        (VerifiedSpeech { recognizer, events, stats, text: String::new(), reply_completed: false, terminal: false },
-            (sink, if keep_events_open { Some(tx) } else { None }))
-    }
-
-    #[test]
-    fn barge_in_needs_two_real_characters_or_explicit_stop() {
-        for text in ["", "  ", "……！", "嗯", "啊，！", "a", "🙂🙂"] { assert!(!has_barge_in_text(text), "{text}"); }
-        for text in ["停", " 停！ ", "停下", "等 一 下！", "你好", "OK", "换歌"] { assert!(has_barge_in_text(text), "{text}"); }
-        for text in ["停", " 停！ "] { assert!(is_explicit_stop(text)); }
-        for text in ["", "停下", "停止音乐", "等一下", "不停", "嗯"] { assert!(!is_explicit_stop(text)); }
-    }
-
-    #[test]
-    fn delayed_tail_asr_does_not_abort_the_pending_task() {
-        tauri::async_runtime::block_on(async {
-            let (_tx, mut rx) = mpsc::channel(1);
-            let mut deferred = (0..PROCESSED_SPEECH_START_FRAMES).map(|_| Input::Pcm(frame(180),Some(true))).collect();
-            let mut vad = Vad::new();
-            vad.previous_user = "帮我添加买火车票的待办".into();
-            vad.turn_started = Some(Instant::now());
-            let mut guards = Vec::new();
-            let completed = Arc::new(AtomicBool::new(false)); let flag = completed.clone();
-            let reply = async move {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
-                flag.store(true, Ordering::SeqCst); Ok(())
-            };
-            let result = verify_barge_in_with(reply,&mut rx,&mut deferred,&mut vad,true,|frames| {
-                let (mut probe, guard) = fake_barge_probe(frames,&[],true); guards.push(guard);
-                let (tx, events) = mpsc::unbounded_channel(); probe.events=events;
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(950)).await;
-                    let _ = tx.send(StreamingSpeechEvent::Final {revision:1,text:"的待办".into(),confidence:None});
-                });
-                Ok(probe)
-            }).await.unwrap();
-            assert!(result.is_none());
-            assert!(completed.load(Ordering::SeqCst));
-        });
-    }
-
-    #[test]
-    fn terminal_confirmation_is_handed_off_without_writing_a_closed_asr_stream() {
-        tauri::async_runtime::block_on(async {
-            for text in ["停", "换歌", "嗯", ""] {
-                let (_tx, mut rx) = mpsc::channel(1);
-                let mut deferred = (0..PROCESSED_SPEECH_START_FRAMES).map(|_| Input::Pcm(frame(180),Some(true))).collect();
-                let mut vad = Vad::new(); let mut guards = Vec::new();
-                let result = verify_barge_in_with(async { Ok(()) },&mut rx,&mut deferred,&mut vad,true,|frames| {
-                    let (mut probe, guard) = fake_barge_probe(frames,&[],false); guards.push(guard);
-                    let (tx, events) = mpsc::unbounded_channel(); probe.events=events;
-                    tx.send(StreamingSpeechEvent::Final {revision:1,text:text.into(),confidence:None}).unwrap();
-                    Ok(probe)
-                }).await.unwrap();
-                if has_barge_in_text(text) {
-                    let speech = result.unwrap(); assert!(speech.terminal); assert_eq!(speech.text,text);
-                } else { assert!(result.is_none()); }
-            }
-        });
-    }
-
-    #[test]
-    fn failed_or_timed_out_probe_keeps_the_original_reply_running() {
-        tauri::async_runtime::block_on(async {
-            for failure in ["start", "stream", "timeout"] {
-                let (_tx, mut rx) = mpsc::channel(1);
-                let mut deferred = (0..PROCESSED_SPEECH_START_FRAMES).map(|_| Input::Pcm(frame(180),Some(true))).collect();
-                let mut vad = Vad::new(); let mut guards = Vec::new();
-                let completed = Arc::new(AtomicBool::new(false)); let flag=completed.clone();
-                let reply = async move {flag.store(true,Ordering::SeqCst); Ok(())};
-                let result = timeout(BARGE_CONFIRM_TIMEOUT+Duration::from_secs(1), verify_barge_in_with(reply,&mut rx,&mut deferred,&mut vad,true,|frames| {
-                    if failure=="start" {return Err("test ASR unavailable".into());}
-                    let (mut probe, guard)=fake_barge_probe(frames,&[],true); guards.push(guard);
-                    if failure=="stream" {
-                        let (tx, events)=mpsc::unbounded_channel(); probe.events=events;
-                        tx.send(StreamingSpeechEvent::Error("test ASR closed".into())).unwrap();
-                    }
-                    Ok(probe)
-                })).await.expect("candidate must be bounded").unwrap();
-                assert!(result.is_none()); assert!(completed.load(Ordering::SeqCst));
-            }
-        });
-    }
-
-    #[tokio::test]
-    async fn delayed_final_backlog_survives_barge_probe_finish() {
-        let (mic, mut rx) = mpsc::channel(1);
-        let mut deferred: VecDeque<_> = (0..20).map(|_| Input::Pcm(frame(400), Some(true))).collect();
-        deferred.extend((0..800).map(|_| Input::Pcm(frame(0), Some(false))));
-        mic.send(Input::Pcm(frame(0), Some(false))).await.unwrap();
-        let mut guards = Vec::new();
-        let mut vad = Vad::new();
-        let result = verify_barge_in_with(std::future::pending(), &mut rx, &mut deferred, &mut vad, true, |frames| {
-            let (mut probe, guard) = fake_barge_probe(frames, &[], true);
-            guards.push(guard);
-            let (tx, events) = mpsc::unbounded_channel();
-            probe.events = events;
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                tx.send(StreamingSpeechEvent::Final { revision: 1, text: "停".into(), confidence: None }).unwrap();
-            });
-            Ok(probe)
-        }).await.unwrap().unwrap();
-        assert!(result.terminal);
-        assert!(deferred.len() > 576);
-        assert_eq!(mic.capacity(), 1);
-    }
-
-    #[test]
-    fn noise_and_one_character_do_not_cancel_the_reply() {
-        tauri::async_runtime::block_on(async {
-            for texts in [vec![], vec!["嗯", "嗯，！"]] {
-                let (_tx, mut rx) = mpsc::channel(32);
-                let mut deferred = (0..PROCESSED_SPEECH_START_FRAMES).map(|_| Input::Pcm(frame(2500),Some(true))).collect();
-                let mut vad = Vad::new(); let mut guards = Vec::new();
-                let completed = Arc::new(AtomicBool::new(false)); let flag = completed.clone();
-                let reply = async move { flag.store(true,Ordering::SeqCst); Ok(()) };
-                let result = verify_barge_in_with(reply,&mut rx,&mut deferred,&mut vad,true,|frames| {
-                    let (probe, guard) = fake_barge_probe(frames,&texts,false); guards.push(guard); Ok(probe)
-                }).await.unwrap();
-                assert!(result.is_none()); assert!(completed.load(Ordering::SeqCst));
-            }
-        });
-    }
-
-    #[test]
-    fn final_two_characters_confirm_and_reuse_the_existing_asr_stream() {
-        tauri::async_runtime::block_on(async {
-            let (_tx, mut rx) = mpsc::channel(32);
-            let mut deferred = (0..PREROLL_FRAMES).map(|_| Input::Pcm(frame(180),Some(true))).collect();
-            let mut vad = Vad::new(); let mut guards = Vec::new(); let mut starts = 0;
-            let reply = std::future::pending::<Result<(),String>>();
-            let speech = verify_barge_in_with(reply,&mut rx,&mut deferred,&mut vad,true,|frames| {
-                starts += 1;
-                let (mut probe, guard) = fake_barge_probe(frames,&[],true); guards.push(guard);
-                let (tx, events)=mpsc::unbounded_channel(); probe.events=events;
-                for text in ["等", "等，", "等下"] { tx.send(StreamingSpeechEvent::Partial{revision:1,text:text.into(),confidence:None}).unwrap(); }
-                tx.send(StreamingSpeechEvent::Final{revision:2,text:"等下".into(),confidence:None}).unwrap();
-                Ok(probe)
-            }).await.unwrap().unwrap();
-            assert_eq!(starts,1); assert_eq!(speech.text,"等下"); assert!(speech.terminal); assert!(!speech.reply_completed);
-            assert_eq!(speech.stats.frames,PROCESSED_SPEECH_START_FRAMES);
-            assert_eq!(deferred.len(),PREROLL_FRAMES-PROCESSED_SPEECH_START_FRAMES);
-            assert!(vad.in_speech); assert!(speech.recognizer.push_pcm(&frame(180)).is_ok());
-        });
-    }
-
-    #[test]
-    fn provisional_two_words_do_not_abort_waiting_tool_reply() {
-        tauri::async_runtime::block_on(async {
-            let (_tx, mut rx)=mpsc::channel(1);
-            let mut deferred=(0..PROCESSED_SPEECH_START_FRAMES).map(|_|Input::Pcm(frame(200),Some(true))).collect();
-            let mut vad=Vad::new(); let mut guards=Vec::new();
-            let completed=Arc::new(AtomicBool::new(false)); let flag=completed.clone();
-            let reply=async move { tokio::time::sleep(Duration::from_millis(30)).await; flag.store(true,Ordering::SeqCst); Ok(()) };
-            let result=verify_barge_in_with(reply,&mut rx,&mut deferred,&mut vad,true,|frames| {
-                let (probe,guard)=fake_barge_probe(frames,&["你好","谢谢"],false); guards.push(guard); Ok(probe)
-            }).await.unwrap();
-            assert!(result.is_none()); assert!(completed.load(Ordering::SeqCst));
-        });
-    }
-
-    #[test]
-    fn windows_style_audio_burst_without_text_does_not_cancel_or_grow_unbounded() {
-        tauri::async_runtime::block_on(async {
-            let (_tx, mut rx) = mpsc::channel(1);
-            let mut deferred = (0..(PROCESSED_SPEECH_START_FRAMES+BARGE_CONFIRM_MAX_FRAMES))
-                .map(|_| Input::Pcm(frame(2500),Some(true))).collect();
-            let mut vad = Vad::new(); let mut guards = Vec::new(); let mut starts = 0;
-            let result = verify_barge_in_with(async { Ok(()) },&mut rx,&mut deferred,&mut vad,true,|frames| {
-                starts += 1;
-                let (probe, guard) = fake_barge_probe(frames,&[],true); guards.push(guard); Ok(probe)
-            }).await.unwrap();
-            assert!(result.is_none()); assert_eq!(starts,1); assert!(deferred.is_empty());
-        });
-    }
-
-    #[test]
-    fn single_stop_interrupts_but_late_confirmation_does_not_recancel_a_finished_reply() {
-        tauri::async_runtime::block_on(async {
-            for finish_first in [false,true] {
-                let (_tx, mut rx) = mpsc::channel(1);
-                let mut deferred = (0..PROCESSED_SPEECH_START_FRAMES).map(|_| Input::Pcm(frame(180),Some(true))).collect();
-                let mut vad = Vad::new(); let mut guards = Vec::new();
-                let reply = async move { if !finish_first { std::future::pending::<()>().await; } Ok(()) };
-                let result = verify_barge_in_with(reply,&mut rx,&mut deferred,&mut vad,true,|frames| {
-                    let (mut probe, guard) = fake_barge_probe(frames,&[],true); guards.push(guard);
-                    let (tx, events) = mpsc::unbounded_channel(); probe.events = events;
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        tx.send(StreamingSpeechEvent::Partial {revision:1,text:"停！".into(),confidence:None}).unwrap();
-                    });
-                    Ok(probe)
-                }).await.unwrap().unwrap();
-                assert_eq!(result.text,"停！"); assert_eq!(result.reply_completed,finish_first);
-            }
-        });
-    }
-
-    #[test]
-    fn listening_accepts_short_soft_speech_without_weakening_playback_gate() {
-        let mut listening = Vad::new();
-        let mut replying = Vad::new();
-        for _ in 0..60 {
-            listening.step_in_context(&frame(15), Some(false), VadContext::Listening);
-            replying.step_with_hint(&frame(15), Some(false));
-        }
-        for _ in 0..(LISTENING_SPEECH_START_FRAMES-1) {
-            assert!(matches!(listening.step_in_context(&frame(100), Some(true), VadContext::Listening), VadStep::Idle));
-        }
-        let VadStep::Start(preroll) = listening.step_in_context(&frame(100), Some(true), VadContext::Listening) else { panic!("soft short words must trigger while listening") };
-        assert_eq!(preroll.len(), PREROLL_FRAMES);
-        for _ in 0..50 { assert!(matches!(replying.step_with_hint(&frame(100), Some(true)), VadStep::Idle)); }
-    }
-
-    #[test]
-    fn processed_vad_preserves_onset_and_tolerates_brief_consonant_dip() {
-        let mut vad = Vad::new();
-        for _ in 0..25 { vad.step_with_hint(&frame(20), Some(false)); }
-        for _ in 0..4 { assert!(matches!(vad.step_with_hint(&frame(200), Some(true)), VadStep::Idle)); }
-        for _ in 0..2 { assert!(matches!(vad.step_with_hint(&frame(65), Some(true)), VadStep::Idle)); }
-        for _ in 0..3 { assert!(matches!(vad.step_with_hint(&frame(200), Some(true)), VadStep::Idle)); }
-        let VadStep::Start(preroll) = vad.step_with_hint(&frame(200), Some(true)) else { panic!("speech-labelled energy dip must not reset the whole word") };
-        assert_eq!(preroll.len(), PREROLL_FRAMES);
-        assert_eq!(preroll[preroll.len()-10], frame(200));
-    }
-
-    #[test]
-    fn sparse_speech_hints_and_playback_tail_do_not_trigger_soft_gate() {
-        let mut vad = Vad::new();
-        for _ in 0..20 {
-            assert!(matches!(vad.step_with_hint(&frame(200), Some(true)), VadStep::Idle));
-            for _ in 0..2 { assert!(matches!(vad.step_with_hint(&frame(20), Some(true)), VadStep::Idle)); }
-        }
-        vad.reset();
-        vad.reply_tail_until = Some(Instant::now() + POST_SPEAK_GUARD);
-        for _ in 0..20 {
-            assert!(matches!(vad.step_in_context(&frame(100), Some(true), VadContext::Listening), VadStep::Idle));
-        }
-    }
-
-    #[test]
-    fn listening_rejects_low_level_hints_and_short_post_playback_noise() {
-        let mut vad=Vad::new();
-        for _ in 0..250 {
-            assert!(matches!(vad.step_in_context(&frame(85),Some(true),VadContext::Listening),VadStep::Idle));
-        }
-        for _ in 0..3 {
-            assert!(matches!(vad.step_in_context(&frame(114),Some(true),VadContext::Listening),VadStep::Idle));
-        }
-        assert!(matches!(vad.step_in_context(&frame(20),Some(false),VadContext::Listening),VadStep::Idle));
-        assert!(!vad.in_speech);
-    }
-
-    #[test]
-    fn processed_vad_rejects_quiet_speech_shaped_echo_but_accepts_near_speech() {
-        let mut vad = Vad::new();
-        for _ in 0..150 {assert!(matches!(vad.step_with_hint(&frame(15),Some(false)),VadStep::Idle));}
-        for _ in 0..50 {assert!(matches!(vad.step_with_hint(&frame(40),Some(true)),VadStep::Idle));}
-        let mut started = false;
-        for _ in 0..PROCESSED_SPEECH_START_FRAMES {
-            if matches!(vad.step_with_hint(&frame(180),Some(true)),VadStep::Start(_)) {started=true;}
-        }
-        assert!(started, "speech must remain interruptible, even at modest processed level");
-        assert!(matches!(vad.step_with_hint(&frame(45),Some(true)),VadStep::Speech));
-    }
-
-    #[test]
-    fn processed_vad_ignores_short_onset_bursts_without_muting_sustained_speech() {
-        let mut vad=Vad::new();
-        for _ in 0..3 {
-            for _ in 0..(PROCESSED_SPEECH_START_FRAMES-1) {
-                assert!(matches!(vad.step_with_hint(&frame(2500),Some(true)),VadStep::Idle));
-            }
-            assert!(matches!(vad.step_with_hint(&frame(20),Some(false)),VadStep::Idle));
-        }
-        for _ in 0..(PROCESSED_SPEECH_START_FRAMES-1) {
-            assert!(matches!(vad.step_with_hint(&frame(180),Some(true)),VadStep::Idle));
-        }
-        assert!(matches!(vad.step_with_hint(&frame(180),Some(true)),VadStep::Start(_)));
-    }
-
-    #[test]
-    fn duplex_uses_processed_vad_and_preserves_interruption_preroll() {
-        tauri::async_runtime::block_on(async {
-            let (tx, mut rx) = mpsc::channel(32);
-            let frame=vec![20; FRAME_BYTES];
-            for _ in 0..10 {tx.send(Input::Pcm(frame.clone(),Some(false))).await.unwrap();}
-            for _ in 0..(PROCESSED_SPEECH_START_FRAMES+1) {tx.send(Input::Pcm(frame.clone(),Some(true))).await.unwrap();}
-            let dropped=Arc::new(AtomicBool::new(false));
-            struct MarkDrop(Arc<AtomicBool>);
-            impl Drop for MarkDrop {fn drop(&mut self){self.0.store(true,Ordering::SeqCst);}}
-            let marker=MarkDrop(dropped.clone());
-            let response=async move {let _marker=marker; std::future::pending::<Result<(),String>>().await};
-            let mut vad=Vad::new();
-            let frames=listen_during_reply(response,&mut rx,&mut VecDeque::new(),&mut vad,true).await.unwrap().unwrap();
-            assert!(dropped.load(Ordering::SeqCst),"old generation must be cancelled");
-            assert_eq!(frames.len(),10+PROCESSED_SPEECH_START_FRAMES); assert!(vad.in_speech);
-            assert!(matches!(rx.try_recv(),Ok(Input::Pcm(_,Some(true)))),"new speech must not be drained");
-            assert!(matches!(vad.step_with_hint(&frame,Some(true)),VadStep::Speech));
-        });
-    }
-
-    #[test]
-    fn duplex_rejects_raw_pcm_and_keeps_preroll_when_reply_finishes() {
-        tauri::async_runtime::block_on(async {
-            let (tx,mut rx)=mpsc::channel(8); let mut vad=Vad::new();
-            tx.send(Input::Pcm(vec![0;FRAME_BYTES],None)).await.unwrap();
-            assert!(listen_during_reply(std::future::pending(),&mut rx,&mut VecDeque::new(),&mut vad,true).await.is_err());
-            vad.step_with_hint(&vec![0;FRAME_BYTES],Some(false));
-            assert!(listen_during_reply(async{Ok(())},&mut rx,&mut VecDeque::new(),&mut vad,true).await.unwrap().is_none());
-            assert_eq!(vad.preroll.len(),1);
-        });
-    }
-
-    #[test]
-    fn slow_asr_final_drains_live_queue_and_preserves_followup_speech() {
-        tauri::async_runtime::block_on(async {
-            let (tx, mut rx) = mpsc::channel(128);
-            let (done, finished) = tokio::sync::oneshot::channel();
-            let sender = tokio::spawn(async move {
-                // More than the ingress capacity; simulates a slow final reply.
-                for _ in 0..300 { tx.send(Input::Pcm(frame(15), Some(false))).await.unwrap(); }
-                for _ in 0..10 { tx.send(Input::Pcm(frame(800), Some(true))).await.unwrap(); }
-                // Wait for the consumer to collect every frame, without closing ingress.
-                while tx.capacity() != 128 { tokio::task::yield_now().await; }
-                let _ = done.send(());
-                tx
-            });
-            let mut deferred = VecDeque::new();
-            let text = await_with_capture(async {finished.await.unwrap(); Ok("first sentence")}, &mut rx, &mut deferred, true, FINAL_CAPTURE_LIMIT).await.unwrap();
-            let _tx = sender.await.unwrap();
-            assert_eq!(text, "first sentence"); assert_eq!(deferred.len(),310);
-            let mut vad = Vad::new();
-            let frames = listen_during_reply(async {panic!("resumed speech must be evaluated before generating a reply")}, &mut rx, &mut deferred, &mut vad, true).await.unwrap().unwrap();
-            assert_eq!(frames.len(),PREROLL_FRAMES);
-            assert_eq!(deferred.len(),10-PROCESSED_SPEECH_START_FRAMES);
-        });
-    }
-
-    #[test]
-    fn final_capture_backlog_is_bounded_and_rejects_raw_audio() {
-        tauri::async_runtime::block_on(async {
-            let (tx,mut rx)=mpsc::channel(2);
-            let mut deferred=VecDeque::new();
-            tx.send(Input::Pcm(frame(0),None)).await.unwrap();
-            assert!(await_with_capture(std::future::pending::<Result<(),String>>(),&mut rx,&mut deferred,true,FINAL_CAPTURE_LIMIT).await.is_err());
-            for _ in 0..FINAL_CAPTURE_LIMIT {deferred.push_back(Input::Pcm(frame(0),Some(false)));}
-            tx.send(Input::Pcm(frame(0),Some(false))).await.unwrap();
-            assert!(await_with_capture(std::future::pending::<Result<(),String>>(),&mut rx,&mut deferred,true,FINAL_CAPTURE_LIMIT).await.is_err());
-            assert_eq!(deferred.len(),FINAL_CAPTURE_LIMIT);
-        });
-    }
-
-    #[test]
-    fn player_moves_owned_pcm_and_preserves_queue_limits_and_epoch() {
-        let (player, rx) = Player::channel(Arc::new(Mutex::new(Default::default())));
-        tauri::async_runtime::block_on(async {
-            let bytes = vec![42u8; 8000];
-            let ptr = bytes.as_ptr();
-            player.pcm_chunk(0, bytes).await.unwrap();
-            assert_eq!(player.pcm_budget.available_permits(), 56000);
-            match rx.recv().unwrap() {
-                (0, PlayerCmd::Pcm(chunk, _permit)) => assert_eq!(chunk.as_ptr(), ptr),
-                _ => panic!("expected PCM"),
-            }
-            assert_eq!(player.pcm_budget.available_permits(), 64000);
-            player.pcm(0, &[1; 8002]).await.unwrap();
-            assert!(matches!(rx.recv().unwrap(), (0, PlayerCmd::Pcm(chunk, _)) if chunk.len() == 8000));
-            assert!(matches!(rx.recv().unwrap(), (0, PlayerCmd::Pcm(chunk, _)) if chunk.len() == 2));
-            player.send(PlayerCmd::Flush).unwrap();
-            assert!(player.pcm_chunk(0, vec![1u8; 640]).await.is_err());
-            assert_eq!(player.pcm_budget.available_permits(), 64000);
-        });
-    }
-
-    #[test]
-    fn playback_flush_invalidates_already_queued_pcm_and_subtitles() {
-        let (player, rx) = Player::channel(Arc::new(Mutex::new(Default::default())));
-        player.send(PlayerCmd::Begin("old".into())).unwrap();
-        tauri::async_runtime::block_on(player.pcm(0, &[1;640])).unwrap();
-        for _ in 1..PLAYER_CONTROL_LIMIT-2 { player.send(PlayerCmd::Subtitle("old".into())).unwrap(); }
-        assert!(player.send(PlayerCmd::Subtitle("overflow".into())).is_err());
-        player.send(PlayerCmd::Flush).unwrap();
-        player.send(PlayerCmd::Begin("new".into())).unwrap();
-        assert!(player.enqueue(Some(0), PlayerCmd::Subtitle("late".into())).is_err());
-        assert_eq!(player.pcm_budget.available_permits(), 64000);
-        assert!(matches!(rx.recv().unwrap(),(1,PlayerCmd::Flush)));
-        assert!(matches!(rx.recv().unwrap(),(1,PlayerCmd::Begin(id)) if id=="new"));
-    }
-
-    #[test]
-    fn saved_persona_is_targeted_latest_wins_and_survives_audio_drain() {
-        tauri::async_runtime::block_on(async {
-            let (tx, mut rx) = mpsc::channel(128);
-            let session = Session { id:"rtc-test".into(), board_device_id:"board".into(), transport:None, wifi:None, capture_stream:Mutex::new(None), audio_egress:Mutex::new(()), audio_requests:Arc::new(Mutex::new(Default::default())), cancelled:AtomicBool::new(false), duplex:AtomicBool::new(false),
-                capture_armed:AtomicBool::new(false), capture_ready:AtomicBool::new(false),
-                stop_notify:tokio::sync::Notify::new(), input:tx,
-                status:Mutex::new(RealtimeChatStatus { active:true, appearance_id:"pet-a".into(), ..Default::default() }),
-                completed_playback:Mutex::new(String::new()), pending_persona:Mutex::new(None), playback_volume:AtomicU32::new(1.0f32.to_bits()), corrupt_capture_streak: AtomicU32::new(0), };
-            let mut current = RealtimeChatStartInput { board_device_id:"board".into(), appearance_id:"pet-a".into(),
-                display_name:"old".into(), system_prompt:"old prompt".into(), greeting:"hello".into(), voice:VoiceSpec::default() };
-            let mut next = current.clone(); next.appearance_id = "pet-b".into();
-            assert!(!queue_persona_update(&session, next.clone()).unwrap());
-            next.appearance_id = "pet-a".into(); next.display_name = "new".into();
-            next.voice.speaker = "new-speaker".into(); next.voice.speed = 1.2; next.voice.volume = 0.8;
-            assert!(queue_persona_update(&session, next.clone()).unwrap());
-            next.system_prompt = "latest prompt".into(); next.board_device_id.clear();
-            assert!(queue_persona_update(&session, next).unwrap());
-            session.input.try_send(Input::Pcm(vec![0; FRAME_BYTES], None)).unwrap(); drain_pending(&mut rx);
-            let mut tts = DoubaoTtsClient::new(crate::doubao_tts::DoubaoTtsConfig::new("test", "old", "", 1.0, ""));
-            assert!(apply_pending_persona_with(&session, &mut current, &mut tts, false, |voice| {
-                assert_eq!(voice.speaker, "new-speaker"); assert_eq!(voice.speed, 1.2); assert_eq!(voice.volume, 0.8);
-                Ok(crate::doubao_tts::DoubaoTtsConfig::new("test", &voice.speaker, "", voice.speed(), ""))
-            }).await.unwrap());
-            assert_eq!(current.system_prompt, "latest prompt"); assert_eq!(current.display_name, "new");
-            assert_eq!(current.board_device_id, "board"); assert_eq!(current.appearance_id, "pet-a");
-            let mut prompt_only = current.clone(); prompt_only.system_prompt = "next prompt".into(); prompt_only.voice.volume = 0.6;
-            queue_persona_update(&session, prompt_only).unwrap();
-            assert!(apply_pending_persona_with(&session, &mut current, &mut tts, false, |_| panic!("unchanged voice must reuse TTS")).await.unwrap());
-            assert_eq!(current.voice.volume, 0.6);
-            assert!(!apply_pending_persona_with(&session, &mut current, &mut tts, false, |_| panic!("no pending update")).await.unwrap());
-            let mut changed_route = tts.config().clone();
-            changed_route.tts_provider = "mimo".into();
-            changed_route.tts_voice = "saved".into();
-            assert!(!apply_pending_persona_with(&session, &mut current, &mut tts, true, |_| Ok(changed_route)).await.unwrap());
-            assert_eq!(tts.config().tts_voice, "saved");
-            session.cancelled.store(true, Ordering::SeqCst);
-            assert!(!queue_persona_update(&session, current).unwrap());
-        });
-    }
-
-    #[test]
-    fn closed_stream_requires_terminal_but_empty_final_preserves_displayed_partial() {
-        tauri::async_runtime::block_on(async {
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            drop(tx);
-            assert!(await_final_text(&mut rx, "已经显示的语音".into()).await.is_err());
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            tx.send(StreamingSpeechEvent::Partial { revision: 1, text: " ".into(), confidence: None }).unwrap();
-            tx.send(StreamingSpeechEvent::Final { revision: 2, text: "".into(), confidence: None }).unwrap();
-            assert_eq!(await_final_text(&mut rx, "停下".into()).await.unwrap(), "停下");
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            tx.send(StreamingSpeechEvent::Error("service failed".into())).unwrap();
-            drop(tx);
-            assert!(await_final_text(&mut rx, "partial".into()).await.is_err());
-        });
-    }
-
-    #[test]
-    fn cancellation_survives_microphone_queue_drain() {
-        let (tx, mut rx) = mpsc::channel(128);
-        let session = Session { id:"rtc-test".into(), board_device_id:"test".into(), transport:None, wifi:None, capture_stream:Mutex::new(None), audio_egress:Mutex::new(()), audio_requests:Arc::new(Mutex::new(Default::default())), cancelled:AtomicBool::new(false), duplex:AtomicBool::new(false),
-            capture_armed:AtomicBool::new(false), capture_ready:AtomicBool::new(false),
-            stop_notify:tokio::sync::Notify::new(), input:tx, status:Mutex::new(RealtimeChatStatus::default()), completed_playback:Mutex::new(String::new()), pending_persona:Mutex::new(None), playback_volume:AtomicU32::new(1.0f32.to_bits()), corrupt_capture_streak: AtomicU32::new(0), };
-        session.input.try_send(Input::Pcm(vec![0; FRAME_BYTES], None)).unwrap();
-        request_stop(&session, "key");
-        drain_pending(&mut rx);
-        assert!(session.cancelled.load(Ordering::SeqCst));
-        tauri::async_runtime::block_on(async { timeout(Duration::from_millis(100), session.stop_notify.notified()).await.unwrap(); });
-    }
-
-    #[test]
-    fn asr_timeout_discards_incomplete_round_and_next_utterance_succeeds() {
-        tauri::async_runtime::block_on(async {
-            let (old_tx, mut old_rx)=mpsc::unbounded_channel();
-            old_tx.send(StreamingSpeechEvent::Partial {revision:1,text:"打开".into(),confidence:None}).unwrap();
-            let error=await_final_text_with_timeout(&mut old_rx,String::new(),Duration::from_millis(5)).await.unwrap_err();
-            assert!(recoverable_asr_error(&error));
-            drop(old_rx);
-            assert!(old_tx.send(StreamingSpeechEvent::Final {revision:2,text:"过期指令".into(),confidence:None}).is_err());
-            let mut vad=Vad::new(); vad.in_speech=true; vad.speech_run=10;
-            let mut latest="打开".to_string(); let mut displayed=latest.clone();
-            let mut final_text=Some("旧内容".into()); let mut terminal=true;
-            let mut pending=VecDeque::from([Input::Pcm(vec![0;FRAME_BYTES],None)]);
-            reset_timed_out_asr(&mut vad,&mut latest,&mut displayed,&mut final_text,&mut terminal,&mut pending);
-            assert!(!vad.in_speech && vad.speech_run==0 && pending.is_empty());
-            assert!(latest.is_empty() && displayed.is_empty() && final_text.is_none() && !terminal);
-            let (tx,mut rx)=mpsc::unbounded_channel();
-            tx.send(StreamingSpeechEvent::Final {revision:1,text:"帮我打开36kr".into(),confidence:None}).unwrap();
-            assert_eq!(await_final_text_with_timeout(&mut rx,String::new(),Duration::from_millis(50)).await.unwrap(),"帮我打开36kr");
-        });
-    }
-
-    #[test]
-    fn model_issue_asr_recovery_uses_status_without_retrying_configuration_denials() {
-        for error in ["[ASR] WebSocket HTTP 403 检查授权", "[ASR] WS 1008", "[ASR] code=invalid_api_key",
-            "[CREDENTIALS] 无法读取本地凭据", "[ASR] HTTP 429", "[ASR] [NETWORK] HTTPS 证书校验失败"] {
-            assert_eq!(asr_failure_cause(error),"configuration");
-            assert!(!recoverable_asr_error(error));
-        }
-        assert!(recoverable_asr_error("[ASR] code=45000081 等待音频超时"));
-        assert!(recoverable_asr_error("[ASR] WebSocket HTTP 503"));
-        assert!(!recoverable_asr_error("[ASR] code=unknown"));
-    }
-
-    #[test]
-    fn asr_recovery_never_masks_configuration_or_authentication_errors() {
-        assert!(recoverable_asr_error("语音识别结果超时"));
-        assert!(recoverable_asr_error("ASR connection timeout"));
-        for error in ["401 鉴权失败", "403 授权失败", "请配置 API Key", "协议错误", "401 request timeout"] {
-            assert!(!recoverable_asr_error(error),"{error}");
-        }
-    }
-
-    #[test]
-    fn terminal_lifecycle_transient_rounds_recover_but_user_action_errors_do_not() {
-        for error in ["cloud speech recognition input is closed", "ASR connection reset",
-            "火山引擎 ASR 接收失败", "云端 ASR 工作任务在最终结果前结束，请重新发声"] {
-            assert!(recoverable_asr_error(error), "{error}");
-        }
-        for error in ["429 quota timeout", "403 connection closed", "余额不足", "额度不足",
-            "未配置 API Key", "resource permission timeout", "协议错误"] {
-            assert!(!recoverable_asr_error(error), "{error}");
-        }
-    }
-
-    #[test]
-    fn terminal_lifecycle_stale_generation_never_matches_active_round() {
-        assert!(asr_generation_matches(2, 2));
-        assert!(!asr_generation_matches(2, 1));
-        assert!(!asr_generation_matches(0, 0));
-    }
-
-    #[test]
-    fn terminal_lifecycle_old_error_mailbox_cannot_replace_next_final() {
-        tauri::async_runtime::block_on(async {
-            let (old_tx, old_rx) = mpsc::unbounded_channel();
-            drop(old_rx);
-            let (next_tx, mut next_rx) = mpsc::unbounded_channel();
-            assert!(old_tx.send(StreamingSpeechEvent::Error("old round".into())).is_err());
-            next_tx.send(StreamingSpeechEvent::Final {revision:1,text:"synthetic next".into(),confidence:None}).unwrap();
-            assert_eq!(await_final_text(&mut next_rx, String::new()).await.unwrap(), "synthetic next");
-        });
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[ignore = "explicit cloud integration test; requires PET_REALTIME_SETTINGS_DIR"]
-    fn live_voice_pipeline() {
-        let dir = std::path::PathBuf::from(std::env::var("PET_REALTIME_SETTINGS_DIR").unwrap());
-        voice_chat_settings::configure_storage_dir(dir.clone()).unwrap();
-        crate::llm_network::configure_storage_dir(dir.clone()).unwrap();
-        crate::volcengine_asr::configure_storage_dir(dir).unwrap();
-        tauri::async_runtime::block_on(async {
-            let cfg = voice_chat_settings::tts_config("zh_female_vv_uranus_bigtts", "", 1.0).unwrap();
-            let mut tts = DoubaoTtsClient::new(cfg);
-            let mut history=Vec::new();
-            for turn in 0..3 {
-            let mut question = Vec::new();
-            tts.synthesize("你好，请告诉我你是谁。", |pcm| question.extend_from_slice(pcm)).await.unwrap();
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let rec = StreamingSpeechRecognizer::start(move |e| { let _ = tx.send(e); }).unwrap();
-            for chunk in question.chunks(FRAME_BYTES) {
-                rec.push_pcm(chunk).unwrap();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            rec.finish().unwrap();
-            let text = await_final_text(&mut rx, String::new()).await.unwrap();
-            assert!(text.contains("你") && text.contains("谁"), "ASR did not recognize the synthetic test sentence");
-            let reply = persona_llm::stream_chat(&voice_chat_settings::llm_config().unwrap(), "你是桌面宠物小西。用中文一句话回答，不超过二十字。", &history, &text, |_| {}).await.unwrap();
-            assert!(!reply.trim().is_empty());
-            let mut bytes = 0;
-            tts.synthesize(&reply, |pcm| bytes += pcm.len()).await.unwrap();
-            assert!(bytes > 6400);
-            history.push(ChatTurn{role:"user".into(),content:text.clone()});
-            history.push(ChatTurn{role:"assistant".into(),content:reply.clone()});
-            // Cancel an actual streaming TTS response after the first PCM arrives.
-            // Synthetic near-end PCM exercises the production VAD/cancellation
-            // boundary; the separate hardware test covers actual acoustic input.
-            let (tx,mut rx)=mpsc::channel(32);
-            let ready=Arc::new(tokio::sync::Notify::new());
-            let started=ready.clone();
-            let injection=tokio::spawn(async move {
-                started.notified().await;
-                for _ in 0..PROCESSED_SPEECH_START_FRAMES {
-                    tx.send(Input::Pcm(frame(1000),Some(true))).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                tx
-            });
-            let response=async {
-                tts.synthesize("这是一段用于检验打断的较长回复。用户可以在我说话的时候提出新的问题。我会停止旧的回复，继续倾听新的内容。", |_|ready.notify_one()).await?;
-                std::future::pending::<Result<(),String>>().await
-            };
-            let mut vad=Vad::new();
-            let interruption=timeout(Duration::from_secs(30),listen_during_reply(response,&mut rx,&mut VecDeque::new(),&mut vad,true)).await.unwrap().unwrap();
-            assert!(interruption.is_some());
-            tts.interrupt();
-            injection.await.unwrap();
-            // Reuse the client after interruption; stale audio must not poison it.
-            let mut resumed=0;
-            tts.synthesize("好的，请继续。", |pcm|resumed+=pcm.len()).await.unwrap();
-            assert!(resumed>6400);
-            println!("PASS cloud turn={}: TTS → ASR → LLM → TTS; interruption and next TTS recovered; ASR chars={}, reply chars={}, PCM bytes={bytes}",turn+1,text.chars().count(),reply.chars().count());
-            }
-            tts.reset().await;
-        });
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[ignore = "exclusive P4 port; Mac speaker emits synthetic speech into the real device microphone; cloud ASR only"]
-    fn live_device_near_end_asr() {
-        let dir = std::path::PathBuf::from(std::env::var("PET_REALTIME_SETTINGS_DIR").unwrap());
-        voice_chat_settings::configure_storage_dir(dir.clone()).unwrap();
-        crate::llm_network::configure_storage_dir(dir.clone()).unwrap();
-        crate::volcengine_asr::configure_storage_dir(dir).unwrap();
-        // Generated stimulus only. Microphone PCM is never written to disk.
-        let pcm = tauri::async_runtime::block_on(async {
-            let cfg = voice_chat_settings::tts_config("zh_female_vv_uranus_bigtts", "", 1.0).unwrap();
-            let mut tts = DoubaoTtsClient::new(cfg);
-            let mut pcm = Vec::new();
-            tts.synthesize("你好，请告诉我你是谁。", |data| pcm.extend_from_slice(data)).await.unwrap();
-            tts.reset().await;
-            pcm
-        });
-        let temp = tempfile::tempdir().unwrap();
-        let wav = temp.path().join("synthetic-near-end.wav");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RIFF"); bytes.extend_from_slice(&(36u32 + pcm.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt "); bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes()); bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&16000u32.to_le_bytes()); bytes.extend_from_slice(&32000u32.to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes()); bytes.extend_from_slice(&16u16.to_le_bytes());
-        bytes.extend_from_slice(b"data"); bytes.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&pcm); std::fs::write(&wav, bytes).unwrap();
-        let usb = UsbSerialManager::new();
-        let (tx, events) = std_mpsc::channel();
-        usb.connect(&std::env::var("P4_SERIAL_PORT").unwrap(), move |topic,payload| {let _=tx.send((topic,payload));}).unwrap();
-        let board = usb.status().board_device_id;
-        assert_eq!(board, std::env::var("P4_EXPECTED_BOARD_ID").unwrap());
-        assert_eq!(usb.status().capabilities["features"]["audioFullDuplex"], true);
-        struct Cleanup(UsbSerialManager, String, Option<std::process::Child>);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                if let Some(child)=self.2.as_mut() {let _=child.kill(); let _=child.wait();}
-                let _=self.0.send_to_board(&self.1,"audio/conversation",&json!({"enabled":false}));
-                self.0.disconnect();
-            }
-        }
-        let mut cleanup = Cleanup(usb.clone(), board.clone(), None);
-        usb.send_to_board(&board,"audio/conversation",&json!({"enabled":true,"halfDuplex":false,"sessionId":"rtc-near-test"})).unwrap();
-        let began = Instant::now();
-        let mut vad = Vad::new();
-        let mut rec: Option<StreamingSpeechRecognizer> = None;
-        let (asr_tx, mut asr_events) = mpsc::unbounded_channel();
-        let compare_cache = std::env::var("P4_COMPARE_CACHE").as_deref() == Ok("1");
-        let capture_all = std::env::var("P4_NEAR_CAPTURE_ALL").as_deref() == Ok("1");
-        let mut short_audio = Vec::new();
-        let mut ended = false;
-        let mut frames = 0;
-        let mut hints = 0;
-        let mut peak = 0f32;
-        while began.elapsed() < Duration::from_secs(18) {
-            if cleanup.2.is_none() && began.elapsed() > Duration::from_secs(2) {
-                if capture_all {
-                    let tx=asr_tx.clone();
-                    rec=Some(StreamingSpeechRecognizer::start(move |e| {let _=tx.send(e);}).unwrap());
-                }
-                cleanup.2=Some(std::process::Command::new("/usr/bin/afplay").arg(&wav).spawn().unwrap());
-            }
-            let Ok((topic,p))=events.recv_timeout(Duration::from_millis(30)) else {continue};
-            if topic=="audio/error" {panic!("device audio failure");}
-            if topic!="audio/chunk" {continue;}
-            assert_eq!(p["aec"],true);
-            let data=BASE64.decode(p["data"].as_str().unwrap()).unwrap();
-            frames+=1; hints+=usize::from(p["vadSpeech"]==true); peak=peak.max(Vad::rms(&data));
-            if capture_all {
-                if let Some(rec)=rec.as_ref() {
-                    rec.push_pcm(&data).unwrap();
-                    if began.elapsed()>Duration::from_millis(3000+pcm.len() as u64*1000/32000) {
-                        rec.finish().unwrap();ended=true;break;
-                    }
-                }
-                continue;
-            }
-            match vad.step_in_context(&data,p["vadSpeech"].as_bool(),VadContext::Listening) {
-                VadStep::Start(preroll) => {
-                    println!("near-end VAD start frame={frames} preroll={} rms={:.1}",preroll.len(),Vad::rms(&data));
-                    if compare_cache {
-                        for frame in preroll.iter().skip(preroll.len().saturating_sub(15)) {short_audio.extend_from_slice(frame);}
-                    }
-                    let asr_tx=asr_tx.clone();
-                    let next=StreamingSpeechRecognizer::start(move |e| {let _=asr_tx.send(e);}).unwrap();
-                    for frame in preroll {next.push_pcm(&frame).unwrap();}
-                    rec=Some(next);
-                }
-                VadStep::Speech => {
-                    if compare_cache {short_audio.extend_from_slice(&data);}
-                    if let Some(rec)=rec.as_ref() {rec.push_pcm(&data).unwrap();}
-                }
-                VadStep::End => {if let Some(rec)=rec.as_ref() {
-                    if compare_cache {short_audio.extend_from_slice(&data);}
-                    rec.push_pcm(&data).unwrap(); rec.finish().unwrap(); ended=true; break;
-                }}
-                VadStep::Idle => {}
-            }
-        }
-        // Stop capture before waiting for the cloud; this test never executes tools/LLM.
-        usb.send_to_board(&board,"audio/conversation",&json!({"enabled":false})).unwrap();
-        println!("near-end physical capture: frames={frames} hint_frames={hints} peak_rms={peak:.1} ended={ended}");
-        assert!(ended,"external test speech did not produce a complete utterance; inspect physical output route/level and VAD metrics");
-        let text=tauri::async_runtime::block_on(await_final_text(&mut asr_events,String::new())).unwrap();
-        println!("near-end ASR chars={} expected_phrase={}",text.chars().count(),text.contains("你是谁"));
-        if compare_cache {
-            let short = tauri::async_runtime::block_on(async {
-                let (tx,mut rx)=mpsc::unbounded_channel();
-                let rec=StreamingSpeechRecognizer::start(move |e| {let _=tx.send(e);}).unwrap();
-                for frame in short_audio.chunks(FRAME_BYTES) {
-                    rec.push_pcm(frame).unwrap();
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                rec.finish().unwrap();
-                await_final_text(&mut rx,String::new()).await.unwrap()
-            });
-            let normalized = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-            let expected = "你好请告诉我你是谁";
-            println!("cache paired same capture: ms=300 chars={} exact={} keyword={}; ms=600 chars={} exact={} keyword={}",
-                short.chars().count(),normalized(&short)==expected,short.contains("你是谁"),
-                text.chars().count(),normalized(&text)==expected,text.contains("你是谁"));
-        }
-        assert!(text.contains("你是谁"),"captured speech did not retain the expected synthetic phrase");
-        drop(rec);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[ignore = "requires exclusive P4_SERIAL_PORT, saved credentials; plays a short test sentence"]
-    fn live_device_audio() {
-        let dir = std::path::PathBuf::from(std::env::var("PET_REALTIME_SETTINGS_DIR").unwrap());
-        voice_chat_settings::configure_storage_dir(dir.clone()).unwrap();
-        crate::llm_network::configure_storage_dir(dir.clone()).unwrap();
-        crate::volcengine_asr::configure_storage_dir(dir.clone()).unwrap();
-        diagnostics::configure(&dir).unwrap();
-        let port = std::env::var("P4_SERIAL_PORT").unwrap();
-        let usb = UsbSerialManager::new();
-        let (events_tx, events_rx) = std_mpsc::channel();
-        usb.connect(&port, move |topic, payload| { let _ = events_tx.send((topic, payload)); }).unwrap();
-        let board = usb.status().board_device_id;
-        assert!(!board.is_empty());
-        assert_eq!(board,std::env::var("P4_EXPECTED_BOARD_ID").unwrap());
-        assert_eq!(usb.status().runtime, "esp-p4");
-        assert!(["audioAec","audioVad","audioFullDuplex"].iter().all(|key| usb.status().capabilities["features"][*key]==true));
-        struct Cleanup(UsbSerialManager, String);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = self.0.send_to_board(&self.1, "audio/conversation", &json!({"enabled":false}));
-                let _ = self.0.send_to_board(&self.1, "ui/conversation", &json!({"state":"ended"}));
-                self.0.disconnect();
-            }
-        }
-        let _cleanup = Cleanup(usb.clone(), board.clone());
-        let diag = usb.query_diagnostics(&board).unwrap();
-        assert_eq!(diag["runtime"]["audioReady"], true);
-        assert_eq!(diag["runtime"]["audioPlaybackReady"], true);
-        let id = format!("rtc-hil-{}", now_ms());
-        let (input, _) = mpsc::channel(128);
-        let session = Arc::new(Session { id:id.clone(), board_device_id:board.clone(), transport:None, wifi:None, capture_stream:Mutex::new(None), audio_egress:Mutex::new(()), audio_requests:Arc::new(Mutex::new(Default::default())), cancelled:AtomicBool::new(false), duplex:AtomicBool::new(true),
-            capture_armed:AtomicBool::new(true), capture_ready:AtomicBool::new(false),
-            stop_notify:tokio::sync::Notify::new(), input, status:Mutex::new(RealtimeChatStatus::default()), completed_playback:Mutex::new(String::new()), pending_persona:Mutex::new(None), playback_volume:AtomicU32::new(1.0f32.to_bits()), corrupt_capture_streak: AtomicU32::new(0), });
-        let player = spawn_player(usb.clone(), board.clone(), session.clone());
-        usb.send_to_board(&board,"audio/conversation",&json!({"enabled":true,"halfDuplex":false,"sessionId":id})).unwrap();
-        // Match begin_capture: playback must not race DSP handle recreation.
-        // Hardware tests written before the readiness handshake need the same
-        // gate as production, not a greeting sent immediately after enable.
-        let ready_until=Instant::now()+Duration::from_secs(3);
-        let mut prepared=false;
-        while Instant::now()<ready_until {
-            if let Ok((topic,payload))=events_rx.recv_timeout(Duration::from_millis(30)) {
-                if topic=="audio/status" && payload["conversationSessionId"]==id
-                    && payload["conversation"]==true && payload["audioAec"]==true
-                    && payload["audioAecPreparing"]==false {prepared=true;break;}
-            }
-        }
-        assert!(prepared,"DSP did not become ready before test playback");
-        tauri::async_runtime::block_on(async {
-            let cfg = voice_chat_settings::tts_config("zh_male_naiqimengwa_mars_bigtts", "", 1.05).unwrap();
-            let mut tts = DoubaoTtsClient::new(cfg);
-            hud(&usb, &board, &id, "preparing", "音频测试", "");
-            player.send(PlayerCmd::Begin(id.clone())).unwrap();
-            hud(&usb, &board, &id, "speaking", "音频测试", "");
-            speak_one(&mut tts, &player, "你好，设备语音播放测试。请稍等。" ).await.unwrap();
-            wait_playback(&player).await.unwrap();
-            tts.reset().await;
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut played = false;
-        let mut vad=Vad::new(); let mut false_starts=0; let mut duplex_frames=0;
-        while Instant::now() < deadline {
-            if let Ok((topic, payload)) = events_rx.recv_timeout(Duration::from_millis(100)) {
-                if topic=="audio/chunk" {
-                    assert_eq!(payload["aec"],true);
-                    let pcm=BASE64.decode(payload["data"].as_str().unwrap()).unwrap();
-                    duplex_frames+=1;
-                    // Match the production reply/barge-in gate explicitly.
-                    if matches!(vad.step_in_context(&pcm,payload["vadSpeech"].as_bool(),VadContext::Reply),VadStep::Start(_)) {
-                        false_starts+=1;
-                        println!("reply echo candidate frame={duplex_frames} rms={:.1}",Vad::rms(&pcm));
-                    }
-                }
-                if topic == "audio/diagnostic" {
-                    diagnostics::record(&id, "device", json!({"stage":payload["event"],"bytes":payload["bytes"],"ok":payload["ok"]}));
-                    if payload["event"] == "playback_completed" { played = true; break; }
-                }
-            }
-        }
-        assert!(played, "device did not confirm playback completion");
-        assert!(duplex_frames>50,"full-duplex capture missing during actual cloud TTS playback");
-        assert_eq!(false_starts,0,"actual cloud TTS echoed into production VAD");
-        usb.send_to_board(&board, "audio/query", &json!({})).unwrap();
-        hud(&usb, &board, &id, "listening", "收音测试", "");
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut bytes = 0;
-        let mut volume_confirmed = false;
-        let mut peak_rms = 0f32;
-        while Instant::now() < deadline {
-            if let Ok((topic, payload)) = events_rx.recv_timeout(Duration::from_millis(100)) {
-                if topic == "audio/chunk" {
-                    let pcm = BASE64.decode(payload["data"].as_str().unwrap()).unwrap();
-                    bytes += pcm.len();
-                    peak_rms = peak_rms.max(Vad::rms(&pcm));
-                } else if topic == "audio/diagnostic" || topic == "audio/status" || topic == "audio/error" || topic == "protocol/ack" {
-                    if topic == "audio/status" && payload["playbackVolume"] == 100 { volume_confirmed = true; }
-                    diagnostics::record(&id, "device", json!({"stage":payload["event"],"bytes":payload["bytes"],"ok":payload["ok"]}));
-                    println!("capture topic={topic} event={} active={} enabled={} conversation={} code={}", payload["event"], payload["active"], payload["enabled"], payload["conversation"], payload["code"]);
-                }
-            }
-            let _ = usb.send_to_board(&board, "system/heartbeat", &json!({}));
-        }
-        session.cancelled.store(true, Ordering::SeqCst);
-        assert!(volume_confirmed, "device codec output volume is not confirmed at 100");
-        assert!(bytes > 32_000, "device microphone did not provide sustained PCM: bytes={bytes}");
-        diagnostics::record(&id, "hardware_passed", json!({"bytes":bytes,"ok":true}));
-        println!("PASS actual cloud TTS device playback completed with {duplex_frames} duplex capture frames and zero echo-triggered starts; microphone bytes={bytes}, peak RMS={peak_rms:.1}");
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[ignore = "exclusive P4 port and internal cloud defaults; repeats actual duplex device playback three times"]
-    fn live_duplex_three_hardware_turns() {
-        for turn in 1..=3 {
-            live_device_audio();
-            println!("PASS actual duplex device round={turn}");
-        }
-    }
-
-    #[test]
-    #[ignore = "exclusive physical P4; metadata-only DSP throughput test with silent duplex playback"]
-    fn live_device_dsp_timing() {
-        let usb=UsbSerialManager::new();
-        let (tx,rx)=std_mpsc::channel();
-        usb.connect(&std::env::var("P4_SERIAL_PORT").unwrap(),move |topic,payload| {
-            if topic=="audio/chunk" {
-                let _=tx.send((topic,json!({"aec":payload["aec"],"seq":payload["seq"]})));
-            } else if matches!(topic.as_str(),"audio/status"|"audio/diagnostic") { let _=tx.send((topic,payload)); }
-        }).unwrap();
-        let board=usb.status().board_device_id;
-        assert_eq!(board,std::env::var("P4_EXPECTED_BOARD_ID").unwrap());
-        struct Cleanup(UsbSerialManager,String);
-        impl Drop for Cleanup {fn drop(&mut self) {
-            let _=self.0.send_to_board(&self.1,"audio/conversation",&json!({"enabled":false}));
-            self.0.disconnect();
-        }}
-        let _cleanup=Cleanup(usb.clone(),board.clone());
-        let id=format!("dsp-probe-{}",now_ms());
-        usb.send_to_board(&board,"audio/conversation",&json!({"enabled":true,"halfDuplex":false,"sessionId":id})).unwrap();
-        let duration=std::env::var("P4_DSP_TEST_SECONDS").ok().and_then(|s|s.parse::<u64>().ok()).unwrap_or(12).clamp(5,180);
-        let started=Instant::now();let mut frames=0;let mut failures=0;let mut ready=false;
-        let mut last_query=Instant::now();let mut next_play=Instant::now();let mut sequence=0;
-        let playback=std::env::var("P4_DSP_PLAYBACK").as_deref()==Ok("1");
-        let play_id=format!("{id}-play");let silence=BASE64.encode(vec![0u8;3200]);
-        while started.elapsed()<Duration::from_secs(duration) {
-            if let Ok((topic,payload))=rx.recv_timeout(Duration::from_millis(10)) {
-                if topic=="audio/chunk" {frames+=1;if payload["aec"]!=true {failures+=1;}}
-                else if payload["conversationSessionId"]==id {
-                    let available=payload["audioAec"]==true && payload["audioAecPreparing"]!=true;
-                    if topic=="audio/status" && available && !ready {
-                        ready=true;
-                        if playback {usb.send_to_board(&board,"audio/play_begin",&json!({"sessionId":play_id})).unwrap();}
-                    }
-                    if payload["event"]=="aec_fallback" {failures+=1;}
-                    let mut details=json!({"event":payload["event"],"available":available,"reason":payload["aecReason"]});
-                    for key in ["dspFrames","dspLastUs","dspMaxUs","dspAecUs","dspNsUs","dspVadUs","aecReferenceSamples","internalFreeBytes","internalLargestBytes","captureTxLastUs","captureTxMaxUs","captureStackMinBytes"] {details[key]=payload[key].clone();}
-                    eprintln!("DSP {}",details);
-                }
-            }
-            if ready && playback && Instant::now()>=next_play {
-                usb.send_to_board(&board,"audio/play_chunk",&json!({"sessionId":play_id,"seq":sequence,"bytes":3200,"data":silence})).unwrap();
-                sequence+=1;next_play+=Duration::from_millis(100);
-                if next_play+Duration::from_millis(500)<Instant::now() {next_play=Instant::now();}
-            }
-            if last_query.elapsed()>=Duration::from_secs(1) {
-                usb.send_to_board(&board,"audio/query",&json!({})).unwrap();
-                usb.send_to_board(&board,"system/heartbeat",&json!({})).unwrap();
-                last_query=Instant::now();
-            }
-            if failures>0 {break;}
-        }
-        eprintln!("DSP SUMMARY frames={frames} elapsedMs={} failures={failures} playback={playback}",started.elapsed().as_millis());
-        assert_eq!(failures,0,"device DSP failed");
-        assert!(frames>duration*40,"capture did not keep up with 20ms cadence");
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    #[ignore = "exclusive P4 and saved cloud credentials; actual TTS, microphone and production ASR-confirmed interruption path"]
-    fn live_device_verified_duplex() {
-        let dir=std::path::PathBuf::from(std::env::var("PET_REALTIME_SETTINGS_DIR").unwrap());
-        voice_chat_settings::configure_storage_dir(dir.clone()).unwrap();
-        crate::llm_network::configure_storage_dir(dir.clone()).unwrap();
-        crate::volcengine_asr::configure_storage_dir(dir.clone()).unwrap();
-        diagnostics::configure(&dir).unwrap();
-        let board=std::env::var("P4_EXPECTED_BOARD_ID").unwrap();
-        let id=format!("rtc-verified-hil-{}",now_ms());
-        let (input,mut rx)=mpsc::channel(128);
-        let session=Arc::new(Session{id:id.clone(),board_device_id:board.clone(), transport:None, wifi:None, capture_stream:Mutex::new(None), audio_egress:Mutex::new(()), audio_requests:Arc::new(Mutex::new(Default::default())),cancelled:AtomicBool::new(false),
-            duplex:AtomicBool::new(true),capture_armed:AtomicBool::new(false),capture_ready:AtomicBool::new(false),
-            stop_notify:tokio::sync::Notify::new(),input,status:Mutex::new(Default::default()),
-            completed_playback:Mutex::new(String::new()),pending_persona:Mutex::new(None), playback_volume:AtomicU32::new(1.0f32.to_bits()), corrupt_capture_streak: AtomicU32::new(0),});
-        let frames=Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let faults=Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let usb=UsbSerialManager::new();
-        let routed=session.clone();let counted=frames.clone();let failed=faults.clone();
-        usb.connect(&std::env::var("P4_SERIAL_PORT").unwrap(),move |topic,p| {
-            if topic=="audio/chunk" {counted.fetch_add(1,Ordering::Relaxed);}
-            if topic=="audio/diagnostic" {
-                if p["event"]=="aec_fallback" {failed.fetch_add(1,Ordering::Relaxed);}
-                if p["event"]=="playback_completed" {
-                    *routed.completed_playback.lock().unwrap()=p["sessionId"].as_str().unwrap_or("").into();
-                }
-            }
-            route_session_audio(&routed,&topic,&p);
-        }).unwrap();
-        assert_eq!(usb.status().board_device_id,board);
-        struct Cleanup(UsbSerialManager,Arc<Session>);
-        impl Drop for Cleanup {fn drop(&mut self) {
-            self.1.cancelled.store(true,Ordering::SeqCst);
-            let _=self.0.send_to_board(&self.1.board_device_id,"audio/play_flush",&json!({}));
-            let _=self.0.send_to_board(&self.1.board_device_id,"audio/conversation",&json!({"enabled":false}));
-            let _=self.0.send_to_board(&self.1.board_device_id,"ui/conversation",&json!({"state":"ended"}));
-            self.0.disconnect();
-        }}
-        let _cleanup=Cleanup(usb.clone(),session.clone());
-        let player=spawn_player(usb.clone(),board,session.clone());
-        tauri::async_runtime::block_on(async {
-            hud(&usb,&session.board_device_id,&id,"preparing","音频测试","");
-            begin_capture(&usb,&session,true).await.unwrap();
-            let mut tts=DoubaoTtsClient::new(voice_chat_settings::tts_config("zh_male_naiqimengwa_mars_bigtts","",1.05).unwrap());
-            let mut vad=Vad::new();vad.session=Some(session.clone());vad.diagnostic_session=id.clone();
-            let mut deferred=VecDeque::new();
-            let text="你好，现在正在检查双向实时对话。设备会继续播放，同时保持收音。测试结束后就可以正常聊天了。";
-            for turn in 1..=3 {
-                {let mut status=session.status.lock().unwrap();status.state="speaking".into();status.reply=text.into();}
-                hud(&usb,&session.board_device_id,&id,"speaking","音频测试","");
-                let reply=async {
-                    player.send(PlayerCmd::Begin(format!("{id}-{turn}"))).unwrap();
-                    speak_one(&mut tts,&player,text).await?;
-                    wait_playback(&player).await
-                };
-                let interruption=timeout(Duration::from_secs(40),listen_with_verified_barge_in(reply,&mut rx,&mut deferred,&mut vad,true)).await.unwrap().unwrap();
-                if let Some(speech)=interruption.as_ref() {
-                    let normalized=|s:&str|s.chars().filter(|c|c.is_alphanumeric()).collect::<String>();
-                    let candidate=normalized(&speech.text);
-                    eprintln!("VERIFIED candidate chars={} containedInSyntheticReply={}",candidate.chars().count(),normalized(text).contains(&candidate));
-                }
-                assert!(interruption.is_none(),"actual ASR confirmation interrupted test playback");
-                assert!(!session.cancelled.load(Ordering::SeqCst),"capture or playback stopped");
-                eprintln!("VERIFIED DUPLEX round={turn} frames={} aecFaults={} confirmedInterruptions=0",frames.load(Ordering::Relaxed),faults.load(Ordering::Relaxed));
-            }
-            tts.reset().await;
-        });
-        assert_eq!(faults.load(Ordering::Relaxed),0);
-        assert!(frames.load(Ordering::Relaxed)>600);
-    }
-
-    fn frame(amplitude: i16) -> Vec<u8> {
-        let mut out = Vec::with_capacity(FRAME_BYTES);
-        for i in 0..(FRAME_BYTES / 2) {
-            let v = if i % 2 == 0 { amplitude } else { -amplitude };
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-
-    #[test]
-    #[ignore = "exclusive P4 port; plays supplied test WAV and measures processed microphone metadata only"]
-    fn live_device_duplex_echo_probe() {
-        let wav=std::fs::read(std::env::var("P4_TEST_WAV").unwrap()).unwrap();
-        assert_eq!(&wav[..4], b"RIFF"); assert_eq!(&wav[8..12], b"WAVE");
-        let mut at=12; let mut pcm=None; let mut valid=false;
-        while at+8<=wav.len() {
-            let n=u32::from_le_bytes(wav[at+4..at+8].try_into().unwrap()) as usize;
-            assert!(at+8+n<=wav.len()); let chunk=&wav[at+8..at+8+n];
-            if &wav[at..at+4]==b"fmt " {
-                valid=chunk.len()>=16 && chunk[..4]==[1,0,1,0] && chunk[4..8]==16000u32.to_le_bytes() && chunk[14..16]==[16,0];
-            }
-            if &wav[at..at+4]==b"data" {pcm=Some(chunk.to_vec());}
-            at+=8+n+(n%2);
-        }
-        assert!(valid); let pcm=pcm.unwrap(); assert!(pcm.len()<=32_000*40 && pcm.len()>32_000);
-        let repeats=std::env::var("P4_ECHO_REPEAT").ok().map(|v|v.parse::<usize>().unwrap()).unwrap_or(1);
-        assert!((1..=2).contains(&repeats));
-        let pcm=pcm.repeat(repeats); assert!(pcm.len()<=32_000*40);
-        let usb=UsbSerialManager::new(); let (tx,events)=std_mpsc::channel();
-        usb.connect(&std::env::var("P4_SERIAL_PORT").unwrap(),move |topic,payload|{let _=tx.send((topic,payload));}).unwrap();
-        let board=usb.status().board_device_id;
-        assert_eq!(board,std::env::var("P4_EXPECTED_BOARD_ID").unwrap());
-        let caps=usb.status().capabilities;
-        println!("duplex capabilities aec={} vad={} duplex={}",caps["features"]["audioAec"],caps["features"]["audioVad"],caps["features"]["audioFullDuplex"]);
-        assert!(["audioAec","audioVad","audioFullDuplex"].iter().all(|k|caps["features"][*k]==true));
-        struct Cleanup(UsbSerialManager,String);
-        impl Drop for Cleanup {fn drop(&mut self){let _=self.0.send_to_board(&self.1,"audio/play_flush",&json!({})); let _=self.0.send_to_board(&self.1,"audio/conversation",&json!({"enabled":false}));self.0.disconnect();}}
-        let _cleanup=Cleanup(usb.clone(),board.clone());
-        let id=format!("rtc-echo-{}",now_ms()); let (input,_)=mpsc::channel(128);
-        let session=Arc::new(Session{id:id.clone(),board_device_id:board.clone(), transport:None, wifi:None, capture_stream:Mutex::new(None), audio_egress:Mutex::new(()), audio_requests:Arc::new(Mutex::new(Default::default())),cancelled:AtomicBool::new(false),duplex:AtomicBool::new(true),capture_armed:AtomicBool::new(true),capture_ready:AtomicBool::new(false),stop_notify:tokio::sync::Notify::new(),input,status:Mutex::new(Default::default()),completed_playback:Mutex::new(String::new()),pending_persona:Mutex::new(None), playback_volume:AtomicU32::new(1.0f32.to_bits()), corrupt_capture_streak: AtomicU32::new(0),});
-        let player=spawn_player(usb.clone(),board.clone(),session.clone());
-        let raw_calibration=std::env::var("P4_ECHO_RAW").as_deref()==Ok("1");
-        if raw_calibration {
-            usb.send_to_board(&board,"audio/control",&json!({"action":"start"})).unwrap();
-        } else {
-            usb.send_to_board(&board,"audio/conversation",&json!({"enabled":true,"halfDuplex":false,"sessionId":id})).unwrap();
-        }
-        let began=Instant::now(); let mut started=false; let mut playing=false; let mut completed=false;
-        let mut frames=[0usize;3]; let mut speech=[0usize;3]; let mut energy=[0f64;3];
-        let mut max_run=0; let mut run=0; let mut faults=0;
-        let mut production_vad=Vad::new(); let mut false_starts=0;
-        let barge_test=std::env::var("P4_ECHO_BARGE").as_deref()==Ok("1");
-        let mut barge_at: Option<Instant>=None;
-        let mut flush_latency=None;
-        let mut prompted=false;
-        let mut credible_run=0; let mut max_credible_run=0;
-        let mut voiced_levels: [Vec<f32>;3] = Default::default();
-        let mut raw_mic=Vec::<i16>::new(); let mut playback_start_sample=0usize;
-        let capture_only=std::env::var("P4_ECHO_CAPTURE_ONLY").as_deref()==Ok("1");
-        let duration=Duration::from_millis(pcm.len() as u64*1000/32000);
-        let deadline=Instant::now()+if capture_only {Duration::from_secs(5)} else {duration+Duration::from_secs(10)};
-        while Instant::now()<deadline {
-            if barge_test && !prompted && began.elapsed()>Duration::from_secs(7) {
-                hud(&usb,&board,&id,"speaking","打断测试","现在请说：停一下，我有一个新问题。");
-                println!("barge prompt: speak now while device continues playing"); prompted=true;
-            }
-            if flush_latency.is_some() && barge_at.map(|at|at.elapsed()>Duration::from_secs(3)).unwrap_or(false) {break;}
-            if !capture_only && !started && began.elapsed()>Duration::from_secs(3) {
-                println!("echo baseline frames={} (expected about 150 in 3 s)", frames[0]);
-                if frames[0]<110 || faults>0 {break;}
-                player.send(PlayerCmd::Begin(format!("{id}-play"))).unwrap();
-                tauri::async_runtime::block_on(player.pcm(player.epoch.load(Ordering::SeqCst), &pcm)).unwrap();
-                let (done,_)=std_mpsc::channel();player.send(PlayerCmd::End(done)).unwrap();started=true;
-            }
-            if let Ok((topic,p))=events.recv_timeout(Duration::from_millis(30)) {
-                if topic=="audio/diagnostic" {
-                    if p["event"]=="playback_started" {playing=true;playback_start_sample=raw_mic.len();}
-                    if p["event"]=="playback_completed" {
-                        playing=false;completed=true;
-                        production_vad.reply_tail_until=Some(Instant::now()+POST_SPEAK_GUARD);
-                    }
-                    if p["event"]=="playback_flushed" {
-                        if let Some(at)=barge_at {
-                            if flush_latency.is_none() {flush_latency=Some(at.elapsed());playing=false;}
-                        }
-                    }
-                    if p["event"]=="aec_fallback" || p["event"]=="playback_overflow" {faults+=1;}
-                    if p["ok"]==false {println!("device diagnostic event={}",p["event"]);}
-                }
-                if topic=="audio/error" {faults+=1;println!("audio error code={}",p["code"]);}
-                if topic=="audio/chunk" {
-                    if !raw_calibration && p["aec"]!=true {faults+=1;continue;}
-                    let data=BASE64.decode(p["data"].as_str().unwrap()).unwrap();
-                    if raw_calibration {raw_mic.extend(data.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])));}
-                    let phase=if playing{1}else if completed{2}else{0};
-                    frames[phase]+=1;energy[phase]+=Vad::rms(&data) as f64;
-                    if playing && p["vadSpeech"]==true && Vad::rms(&data)>=PROCESSED_VAD_ABS_MIN {
-                        credible_run+=1;max_credible_run=max_credible_run.max(credible_run);
-                    } else {credible_run=0;}
-                    let context = if started && !completed && flush_latency.is_none() { VadContext::Reply } else { VadContext::Listening };
-                    if let VadStep::Start(_) = production_vad.step_in_context(&data,p["vadSpeech"].as_bool(),context) {
-                        if barge_test && prompted && barge_at.is_none() {
-                            barge_at=Some(Instant::now());
-                            player.send(PlayerCmd::Flush).unwrap();
-                        } else if !barge_test || !prompted {false_starts+=1;}
-                        println!("echo vad_start phase={phase} at_ms={} rms={:.1}",began.elapsed().as_millis(),Vad::rms(&data));
-                    }
-                    if p["vadSpeech"]==true {voiced_levels[phase].push(Vad::rms(&data));}
-                    if p["vadSpeech"]==true {speech[phase]+=1;if playing {run+=1;max_run=max_run.max(run);}} else {run=0;}
-                }
-            }
-        }
-        session.cancelled.store(true,Ordering::SeqCst);
-        if barge_test {hud(&usb,&board,&id,"ended","","");}
-        for i in 0..3 {
-            voiced_levels[i].sort_by(|a,b|a.total_cmp(b));
-            let levels=&voiced_levels[i];
-            println!("echo phase={i} frames={} voiced={} mean_rms={:.1} voiced_p95={:.1} voiced_max={:.1}",frames[i],speech[i],energy[i]/frames[i].max(1) as f64,
-                levels.get(levels.len()*95/100).copied().unwrap_or(0.0),levels.last().copied().unwrap_or(0.0));
-        }
-        println!("echo production_vad_starts={false_starts} max_credible_ms={}",max_credible_run*20);
-        println!("echo longest_voiced_ms={} playback_completed={completed} faults={faults}",max_run*20);
-        if barge_test {
-            assert_eq!(false_starts,0,"speaker echo interrupted before the speak prompt");
-            let latency=flush_latency.expect("no near-end speech / device flush acknowledgement");
-            println!("barge VAD-to-device-flush={} ms (codec DMA tail up to 30 ms; not mouth-to-stop latency)",latency.as_millis());
-            assert!(latency<Duration::from_millis(300) && faults==0,"barge-in transport latency/fault");
-            return;
-        }
-        if raw_calibration {
-            let reference:Vec<f64>=pcm.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]]) as f64).collect();
-            let mut best=(0isize,0f64);
-            for lag in (-4096isize..8192).step_by(8) {
-                let mut dot=0f64;let mut x2=0f64;let mut y2=0f64;
-                for i in (16000..reference.len().min(64000)).step_by(8) {
-                    let j=playback_start_sample as isize+i as isize+lag;
-                    if j<0 || j as usize>=raw_mic.len(){continue;}
-                    let x=reference[i];let y=raw_mic[j as usize] as f64;
-                    dot+=x*y;x2+=x*x;y2+=y*y;
-                }
-                let score=dot.abs()/(x2*y2).sqrt().max(1.0);
-                if score>best.1 {best=(lag,score);}
-            }
-            println!("acoustic alignment mic_lag_samples={} mic_lag_ms={:.2} correlation={:.3} clipped={}/{}",best.0,best.0 as f64/16.0,best.1,raw_mic.iter().filter(|s|s.unsigned_abs()>32000).count(),raw_mic.len());
-            assert!(completed && frames[1]>50 && faults==0,"raw calibration stream failed");
-            return;
-        }
-        if capture_only {
-            assert!(frames[0]>=200 && faults==0,"capture alone cannot keep real-time cadence");
-            return;
-        }
-        assert!(completed && frames[1]>50 && faults==0,"full-duplex stream/codec failed");
-        assert_eq!(false_starts,0,"speaker-only playback would trigger the production VAD; needs acoustic tuning");
-    }
-
-    #[test]
-    fn vad_starts_on_sustained_speech_and_ends_after_silence() {
-        let mut vad = Vad::new();
-        for _ in 0..20 {
-            assert!(matches!(vad.step(&frame(50)), VadStep::Idle));
-        }
-        let mut started = false;
-        for _ in 0..SPEECH_START_FRAMES {
-            if let VadStep::Start(preroll) = vad.step(&frame(6000)) {
-                started = true;
-                assert!(!preroll.is_empty());
-            }
-        }
-        assert!(started);
-        for _ in 0..5 {
-            assert!(matches!(vad.step(&frame(6000)), VadStep::Speech));
-        }
-        let mut ended = false;
-        for _ in 0..SPEECH_END_FRAMES {
-            if let VadStep::End = vad.step(&frame(40)) {
-                ended = true;
-            }
-        }
-        assert!(ended);
-    }
-
-    #[test]
-    fn realtime_key_events_are_recognized_by_action_id() {
-        let payload = json!({ "action": "realtime_chat", "context": "main", "boardDeviceId": "b1" });
-        assert_eq!(payload.get("action").and_then(Value::as_str), Some(ACTION_ID));
-        for page in ["main", "app", "components"] { assert!(realtime_entry_context(page)); }
-        for page in ["", "unknown", "settings"] { assert!(!realtime_entry_context(page)); }
-    }
-}
+mod tests;

@@ -45,8 +45,40 @@ static inline void pet_rgb565_blend_prepare(pet_rgb565_blend_t *table,
     }
   }
 }
+/* The size-optimized P4 build otherwise calls out once per changed
+ * pixel. Keep this three-lookup operation local to each scanline loop. */
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
 static inline uint16_t pet_rgb565_blend_pixel(const pet_rgb565_blend_t *table,uint16_t pixel){
   return (uint16_t)((table->red[pixel>>11]<<11)|(table->green[(pixel>>5)&63]<<5)|table->blue[pixel&31]);
+}
+/* Renderer-only, fully visible live panel. The antialiased corners stay
+ * owned by blend_round_rect. Reads the current frame, never the previous
+ * composited card. When saving a clean band, copy the entire scanline
+ * (including margins and AA corners) while it is still unmodified. */
+static inline void pet_rgb565_live_panel(uint16_t *row, size_t stride, int width,
+    int height, int radius, const pet_rgb565_blend_t *table,
+    uint16_t *save, size_t left) {
+  /* Flat areas often quantize to long runs of one RGB565 value. Reuse only
+   * the exact input/output pair for this panel's constant color and alpha. */
+  uint32_t previous = 65536u; /* Outside the pixel range, including black. */
+  uint16_t mixed = 0;
+  for (int y = 0; y < height; ++y) {
+    if (save) memcpy(save + y * stride, row - left, stride * sizeof(*row));
+    int inset = y < radius || y >= height - radius ? radius : 0;
+    // Direct halfword access also handles an odd left inset. Avoid tiny
+    // memcpy calls here: P4 -Oz emits library calls for unaligned words.
+    for (int x = inset; x < width - inset; ++x) {
+      const uint16_t pixel = row[x];
+      if (pixel != previous) {
+        previous = pixel;
+        mixed = pet_rgb565_blend_pixel(table, pixel);
+      }
+      row[x] = mixed;
+    }
+    if (y + 1 < height) row += stride;
+  }
 }
 static inline void pet_rgb565_blend_rows(uint16_t *row,size_t stride,
     size_t columns,size_t rows,const pet_rgb565_blend_t *table){

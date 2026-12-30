@@ -1,10 +1,12 @@
 // Keep reviewed community packages and factory/desktop built-ins byte-identical.
-// Only these three build-owned directories are managed; never user's library.
+// Only copy reviewed packages still present in the desktop catalog.
 import {cpSync, existsSync, readdirSync, readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
+import {checkDesktopComponents, desktopComponentIds} from './desktop-component-catalog.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
-const ids = ['decision-capsule', 'answer-book', 'hope-train'];
+const desktopIds = desktopComponentIds(join(root, '..'));
+const ids = ['decision-capsule', 'answer-book', 'hope-train'].filter(id => desktopIds.includes(id));
 function files(dir) {
   return readdirSync(dir, {withFileTypes:true}).flatMap(entry => {
     if (entry.isSymbolicLink()) throw Error(`Unexpected symlink: ${entry.name}`);
@@ -20,4 +22,5 @@ for (const id of ids) {
     throw Error(`Built-in ${id} differs from reviewed source; regenerate before packaging`);
   }
 }
-console.log('Three local-delights built-ins match reviewed packages byte-for-byte.');
+checkDesktopComponents(join(root, 'builtin-clawpkgs'), desktopIds);
+console.log(`${ids.length} local-delights built-ins match reviewed packages byte-for-byte.`);

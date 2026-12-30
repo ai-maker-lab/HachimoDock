@@ -6,6 +6,52 @@ const { EventEmitter } = require("node:events");
 
 const { HookHttpServer } = require("../packages/clawd-backend-service/src/headless-mqtt");
 
+test("managed membership accepts only control-authorized complete normalized snapshots", () => {
+  const applied = [];
+  const server = new HookHttpServer({
+    capability: { authorize(req, roles) { return roles.includes(req.headers.role); } },
+    onFollowMembership(data) { applied.push(data); },
+  });
+  const profile = { enabledAgents: ["codex", "workbuddy"], selectedAgentId: "codex", antigravityEnabled: false };
+  function post(payload, role = "control", origin) {
+    const req = Object.assign(new EventEmitter(), {
+      method: "POST", url: "/follow-membership",
+      headers: { host: "127.0.0.1:23333", role, origin },
+      socket: { remoteAddress: "127.0.0.1", localPort: 23333 },
+    });
+    let status, result;
+    server.handleRequest(req, {
+      writeHead(code) { status = code; },
+      end(data) { result = JSON.parse(data); },
+    });
+    req.emit("data", Buffer.from(JSON.stringify(payload)));
+    req.emit("end");
+    return { status, result };
+  }
+  for (const role of ["read", "hook", ""]) assert.equal(post(profile, role).status, 401);
+  assert.equal(post(profile, "control", "https://example.org").status, 403);
+  for (const invalid of [
+    { enabledAgents: [] }, { enabledAgents: ["codex", "codex"] },
+    { enabledAgents: ["codex", "cursor"] }, { enabledAgents: ["codex", "../other"] },
+    { enabledAgents: ["codex", "workbuddy", "qoder", "kiro"] },
+    { selectedAgentId: "work-buddy" }, { antigravityEnabled: "yes" },
+    { antigravityEnabled: true }, { extra: true }, { extra: "x".repeat(1024) },
+  ]) assert.equal(post({ ...profile, ...invalid }).status, 400);
+  assert.equal(applied.length, 0);
+  assert.deepEqual(post(profile), { status: 200, result: {
+    ok: true, enabledAgents: profile.enabledAgents, selectedAgentId: profile.selectedAgentId,
+  } });
+  assert.deepEqual(applied, [profile]);
+  const followHealth = { ready: false, entries: [{ id: "syncWorkBuddy", phase: "starting" }] };
+  server.config.onFollowMembership = () => followHealth;
+  assert.deepEqual(post(profile), { status: 202, result: { ok: false, followHealth,
+    enabledAgents: profile.enabledAgents, selectedAgentId: profile.selectedAgentId } });
+  server.config.onFollowMembership = () => { throw Error("internal details"); };
+  assert.deepEqual(post(profile), { status: 503, result: { ok: false, code: "FOLLOW_MONITOR_UNAVAILABLE" } });
+  delete server.config.onFollowMembership;
+  assert.equal(post(profile).status, 404);
+});
+
 test("HookHttpServer.readRequestJson preserves split multi-byte UTF-8 chunks without corruption", () => {
   const server = new HookHttpServer({});
   const req = new EventEmitter();

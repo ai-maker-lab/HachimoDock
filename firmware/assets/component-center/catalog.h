@@ -2,32 +2,31 @@
 #include <stdbool.h>
 #include <stdint.h>
 static const struct { const char *id, *caption; bool art; uint32_t offset; uint16_t length; } center_art_catalog[] = {
-  {"city-radio", "连接电脑使用", true, 0, 1244}, /* ba76ab072eb25c4a996e8d6bb7de3f12bf44f50c5ede7a8d9ff8c2c755e23110 */
-  {"inkline-gomoku", "开始一场小游戏", true, 1244, 918}, /* 2e83836d766f3319a0e304f444fcc4e5755fcede979e227135fc410af3b2ea58 */
-  {"wooden-fish", "随时打开体验", true, 2162, 654}, /* c3c82abac262e25bc39b1f22ec4735f4f52310efa8deef2a05883ae369037ed3 */
-  {"stock-watchlist", "连接电脑使用", true, 2816, 460}, /* 8e7702997520429bee609d9269bba789749dba0bbeccd1f6e6733dc34973672a */
-  {"wasm-piano", "随时打开体验", true, 3276, 918}, /* 088530991697fe09b2b10d1f17615813e84b6904320e55e9c1344556767f4cb4 */
-  {"cozy-pop-stars", "开始一场小游戏", true, 4194, 1096}, /* 768544dcb34832c120ad7c29aca2c7743508206e6cd8e1fba4389713a760f37f */
-  {"xiangqi", "开始一场小游戏", true, 5290, 1234}, /* 05bdea655e02c086c86cd1374e1dde6eefa17bb5acfd88b94c1e24a0498e4a34 */
-  {"snake-turn", "开始一场小游戏", true, 6524, 993}, /* fce291c363a16ad6c5ee994b89bdafc219e136d0afdef18847bdb3adf7faa4ff */
-  {"wasm-2046", "开始一场小游戏", true, 7517, 819}, /* f25e6cf93ac3d3b44ae2078a8644b66f0ad0cd91072e155975e2c33fcfb53596 */
-  {"cloud-hop", "开始一场小游戏", true, 8336, 801}, /* f7e0627deaf0314687c913d230cb32bb6a399ba65778e334019e6a57261c412d */
-  {"today-meal-menu", "随时打开体验", true, 9137, 894}, /* 265c6598dca27d80d986df217c0bf7e89a6d5582e6ff02ad83fd90a5f08f692a */
-  {"chengyu-jian", "开始一场小游戏", true, 10031, 689}, /* 7a7e5c22462d8c8aa048566cf6d921bd71105d8786bfe60139274a7e71825684 */
-  {"fresh-fruit-slice", "开始一场小游戏", true, 10720, 813}, /* cd16bede08e8198a3946add1c07b5c3cebeb554628935a861701292eddcf5eb6 */
-  {"book-pocket", "连接电脑使用", true, 11533, 1143}, /* 8940741c88437f97402e5aa34bcb4024c517532c5622b73133d9a4514f759a0a */
-  {"block-combo", "开始一场小游戏", true, 12676, 1084}, /* 4de973cee4f632e2ecd7bf262dc544a3eaa7cad3244d23989e52401f694e21db */
-  {"tomato-clock", "随时打开体验", true, 13760, 1004}, /* 1d5c15c0577d748321074be3c81fff649f4e91671c0a3a68c1a68164c5758e05 */
-  {"flappy-bird", "开始一场小游戏", true, 14764, 822}, /* 4068e106f3e9c60cc87b107e056d638c819569d5108505e5293377b782183263 */
-  {"hachimi-learn", "连接电脑使用", true, 15586, 1073}, /* bfe817d08e103a1459ee00533e161013a8254370c2f3f47831f4cd1fb461912a */
-  {"hachimi-sounds", "连接电脑使用", true, 16659, 1126}, /* f86fc93d0ae1a8449a0b75f87951d7bc2342282623f26ef3cad4ecb4c712aff4 */
-  {"two-key-pong", "开始一场小游戏", true, 17785, 982}, /* 4bdba7fb4928cee2a333e1b2a9d5ea8c24bebcce0df53e364a7a17f67842d848 */
-  {"computer-status", "连接电脑使用", true, 18767, 789}, /* dfbbf76fb5be1412eb33c439f96d49092ea74e0b83f4712ca5c3a41e6b8d17e9 */
-  {"drink-reminder", "随时打开体验", true, 19556, 1213}, /* 3abb18cc15ed26fe5c207223d69b0af28dc1038363dee437d0cf26136f325320 */
-  {"hachimi-notes", "连接电脑使用", true, 20769, 540}, /* 051672102c10df70c3368524bf04d4ddb6dcd7601b2d5bd0cde730e9aa66c7d8 */
-  {"token-usage", "随时打开体验", true, 21309, 978}, /* 8dc8c83fc7aa6bc70a2f81318d3addb818463ca8bd99fcfccafd6a6e89562e09 */
-  {"decision-capsule", "随时打开体验", true, 22287, 1113}, /* 61922358f626504c5d4a0b15584a8cfb21532d60856107ab63872ed636f9fc9d */
-  {"answer-book", "随时打开体验", true, 23400, 1158}, /* 73f9eeedbfbf1fee449a956fd22fcc6688c39e935634a2906b453f4f7e4f632e */
-  {"hope-train", "随时打开体验", true, 24558, 906}, /* 4f2e73803ceda44a0f85d5960fb3791089e7ce4818c860a0bae3f1aec6fa4bcc */
+  {"city-radio", "连接电脑使用", true, 0, 1226}, /* ba76ab072eb25c4a996e8d6bb7de3f12bf44f50c5ede7a8d9ff8c2c755e23110 */
+  {"qiaoqiao-typing-cat", "随时打开体验", true, 1226, 1054}, /* 9f36fa0b09c9b8429ed922812143b48eb6b8746dc6196ba71ad8e8ba85726df0 */
+  {"yuzu-onsen", "随时打开体验", true, 2280, 1159}, /* 9239bb674c043f496219b7321034d279f2a76441679ce2e804c7b724ec2a4c4b */
+  {"wooden-fish", "随时打开体验", true, 3439, 640}, /* c3c82abac262e25bc39b1f22ec4735f4f52310efa8deef2a05883ae369037ed3 */
+  {"stock-watchlist", "连接电脑使用", true, 4079, 447}, /* 8e7702997520429bee609d9269bba789749dba0bbeccd1f6e6733dc34973672a */
+  {"inkline-gomoku", "开始一场小游戏", true, 4526, 900}, /* 2e83836d766f3319a0e304f444fcc4e5755fcede979e227135fc410af3b2ea58 */
+  {"wasm-piano", "随时打开体验", true, 5426, 882}, /* 088530991697fe09b2b10d1f17615813e84b6904320e55e9c1344556767f4cb4 */
+  {"cozy-pop-stars", "开始一场小游戏", true, 6308, 1084}, /* 768544dcb34832c120ad7c29aca2c7743508206e6cd8e1fba4389713a760f37f */
+  {"xiangqi", "开始一场小游戏", true, 7392, 1221}, /* 05bdea655e02c086c86cd1374e1dde6eefa17bb5acfd88b94c1e24a0498e4a34 */
+  {"snake-turn", "开始一场小游戏", true, 8613, 954}, /* fce291c363a16ad6c5ee994b89bdafc219e136d0afdef18847bdb3adf7faa4ff */
+  {"wasm-2046", "开始一场小游戏", true, 9567, 807}, /* f25e6cf93ac3d3b44ae2078a8644b66f0ad0cd91072e155975e2c33fcfb53596 */
+  {"cloud-hop", "开始一场小游戏", true, 10374, 780}, /* f7e0627deaf0314687c913d230cb32bb6a399ba65778e334019e6a57261c412d */
+  {"today-meal-menu", "随时打开体验", true, 11154, 868}, /* 265c6598dca27d80d986df217c0bf7e89a6d5582e6ff02ad83fd90a5f08f692a */
+  {"chengyu-jian", "开始一场小游戏", true, 12022, 674}, /* 7a7e5c22462d8c8aa048566cf6d921bd71105d8786bfe60139274a7e71825684 */
+  {"fresh-fruit-slice", "开始一场小游戏", true, 12696, 789}, /* cd16bede08e8198a3946add1c07b5c3cebeb554628935a861701292eddcf5eb6 */
+  {"book-pocket", "连接电脑使用", true, 13485, 1125}, /* 8940741c88437f97402e5aa34bcb4024c517532c5622b73133d9a4514f759a0a */
+  {"block-combo", "开始一场小游戏", true, 14610, 1064}, /* 4de973cee4f632e2ecd7bf262dc544a3eaa7cad3244d23989e52401f694e21db */
+  {"tomato-clock", "随时打开体验", true, 15674, 982}, /* 1d5c15c0577d748321074be3c81fff649f4e91671c0a3a68c1a68164c5758e05 */
+  {"flappy-bird", "开始一场小游戏", true, 16656, 789}, /* 4068e106f3e9c60cc87b107e056d638c819569d5108505e5293377b782183263 */
+  {"hachimi-learn", "连接电脑使用", true, 17445, 1053}, /* bfe817d08e103a1459ee00533e161013a8254370c2f3f47831f4cd1fb461912a */
+  {"hachimi-sounds", "连接电脑使用", true, 18498, 1101}, /* f86fc93d0ae1a8449a0b75f87951d7bc2342282623f26ef3cad4ecb4c712aff4 */
+  {"two-key-pong", "开始一场小游戏", true, 19599, 959}, /* 4bdba7fb4928cee2a333e1b2a9d5ea8c24bebcce0df53e364a7a17f67842d848 */
+  {"computer-status", "连接电脑使用", true, 20558, 761}, /* dfbbf76fb5be1412eb33c439f96d49092ea74e0b83f4712ca5c3a41e6b8d17e9 */
+  {"hachimi-notes", "连接电脑使用", true, 21319, 515}, /* 051672102c10df70c3368524bf04d4ddb6dcd7601b2d5bd0cde730e9aa66c7d8 */
+  {"decision-capsule", "随时打开体验", true, 21834, 1093}, /* 61922358f626504c5d4a0b15584a8cfb21532d60856107ab63872ed636f9fc9d */
+  {"answer-book", "随时打开体验", true, 22927, 1145}, /* 73f9eeedbfbf1fee449a956fd22fcc6688c39e935634a2906b453f4f7e4f632e */
 };
 #define CENTER_ART_COUNT (sizeof(center_art_catalog)/sizeof(center_art_catalog[0]))

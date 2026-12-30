@@ -50,19 +50,25 @@ static bool realtime_blocks_video(const pet_resource_broker_t *broker) {
 }
 pet_resource_result_t pet_resources_realtime_begin(pet_resource_broker_t *broker,
     pet_resource_realtime_t *out) {
+  return pet_resources_playback_begin(broker, out, NULL);
+}
+pet_resource_result_t pet_resources_playback_begin(pet_resource_broker_t *broker,
+    pet_resource_realtime_t *out, const pet_resource_realtime_t *conversation) {
   if (!broker || !out || out->serial) return PET_RESOURCE_INVALID;
   if (broker->next_realtime_serial == UINT64_MAX) return PET_RESOURCE_EXHAUSTED;
   unsigned slot = PET_RESOURCE_REALTIME_SLOTS;
   for (unsigned i = 0; i < PET_RESOURCE_REALTIME_SLOTS; i++)
     if (!broker->realtime[i]) { slot = i; break; }
   if (slot == PET_RESOURCE_REALTIME_SLOTS) return PET_RESOURCE_BUSY;
+  uint32_t revoke = PET_RESOURCE_BACKGROUND_MASK;
+  if (!conversation || !pet_resources_realtime_current(broker, *conversation) || realtime_blocks_video(broker))
+    revoke |= PET_RESOURCE_MASK(PET_RESOURCE_CACHED_VIDEO);
   broker->realtime[slot] = ++broker->next_realtime_serial;
   broker->realtime_video_ready[slot] = false;
   *out = (pet_resource_realtime_t){broker, broker->realtime[slot], (uint8_t)slot};
   for (unsigned i = 0; i < PET_RESOURCE_LEASE_SLOTS; i++) {
     if (broker->leases[i].occupied
-        && ((PET_RESOURCE_BACKGROUND_MASK | PET_RESOURCE_MASK(PET_RESOURCE_CACHED_VIDEO))
-          & PET_RESOURCE_MASK(broker->leases[i].ticket.kind)))
+        && (revoke & PET_RESOURCE_MASK(broker->leases[i].ticket.kind)))
       (void)pet_resources_owner_revoke(broker, broker->leases[i].ticket.owner);
   }
   return PET_RESOURCE_OK;

@@ -1,0 +1,224 @@
+.desktop-theme-picker {
+  container-type: inline-size;
+}
+
+.desktop-theme-picker__choices {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.desktop-theme-choice {
+  position: relative;
+  cursor: pointer;
+}
+
+.desktop-theme-choice input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.desktop-theme-choice__body {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font: var(--font-weight-semibold) var(--font-size-md)/1.4 var(--font-sans);
+}
+
+.desktop-theme-choice:hover .desktop-theme-choice__body {
+  border-color: var(--line-strong);
+}
+
+/* WebKit may keep :focus alone when arrow keys follow a pointer selection. */
+.desktop-theme-choice input:focus + .desktop-theme-choice__body {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+
+.desktop-theme-choice input:focus-visible + .desktop-theme-choice__body {
+  outline-color: var(--text);
+}
+
+.desktop-theme-choice__tick {
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  margin-left: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+}
+
+.desktop-theme-choice input:checked + .desktop-theme-choice__body {
+  border-color: var(--accent-action);
+  box-shadow: inset 0 0 0 1px var(--accent-action);
+}
+
+.desktop-theme-choice input:checked + .desktop-theme-choice__body .desktop-theme-choice__tick {
+  background: var(--accent-action);
+  border-color: var(--accent-action);
+  color: var(--text-on-accent);
+}
+
+/* Each thumbnail keeps its own colors when the surrounding theme changes. */
+.desktop-theme-choice__preview {
+  --sample-sidebar: #fff0d6;
+  --sample-bg: #fcf6ea;
+  --sample-action: #b1442b;
+  --sample-ink: #795641;
+  --sample-art: linear-gradient(145deg, transparent 54%, #638778 55%) 38% 22% / 29% 42%,
+    radial-gradient(circle at 32% 36%, #f6ad59 20%, #ffe3bd 22%) 38% 22% / 29% 42%;
+  display: block;
+  width: 78px;
+  aspect-ratio: 13 / 8;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px rgb(55 42 18 / 10%);
+  background:
+    linear-gradient(var(--sample-action) 0 0) 80% 54% / 21% 9%,
+    linear-gradient(var(--sample-ink) 0 0) 84% 23% / 24% 5%,
+    linear-gradient(var(--sample-ink) 0 0) 76% 36% / 16% 4%,
+    var(--sample-art),
+    linear-gradient(var(--sample-ink) 0 0) 73% 76% / 63% 2%,
+    linear-gradient(var(--sample-ink) 0 0) 73% 87% / 63% 2%,
+    linear-gradient(to right, var(--sample-sidebar) 20%, var(--sample-bg) 20%);
+  background-repeat: no-repeat;
+}
+
+.desktop-theme-choice__preview[data-preview="strawberry"] {
+  --sample-sidebar: #ffefd1;
+  --sample-bg: #fffdf8;
+  --sample-action: #e42119;
+  --sample-ink: #50342c;
+  --sample-art: linear-gradient(#e41e15 0 0) 3% 18% / 15% 9%,
+    radial-gradient(circle at 62% 27%, #fa4232 16%, transparent 19%) 38% 22% / 29% 42%,
+    linear-gradient(#ffd3b8, #ffefbb) 38% 22% / 29% 42%;
+}
+
+.desktop-theme-choice__preview[data-preview="pine"] {
+  --sample-sidebar: #104637;
+  --sample-bg: #fffef9;
+  --sample-action: #e64a3c;
+  --sample-ink: #153f33;
+  --sample-art: url("./assets/theme/pine-tree.svg") 36% 19% / 34% 48%;
+}
+
+.desktop-theme-choice__preview[data-preview="classic"] {
+  --sample-sidebar: #f0efec;
+  --sample-bg: #fff;
+  --sample-action: #ff6700;
+  --sample-ink: #606060;
+  --sample-art: linear-gradient(#272727 0 0) 38% 22% / 29% 42%;
+}
+
+.desktop-theme-picker p {
+  margin: var(--space-2) 0 0;
+  color: var(--text-soft);
+  font-size: var(--font-size-sm);
+}
+
+@container (max-width: 850px) {
+  .desktop-theme-picker__choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container (max-width: 650px) {
+  .desktop-theme-choice__body { gap: var(--space-2); padding: var(--space-2); }
+  .desktop-theme-choice__preview { width: 52px; }
+}
+
+@container (max-width: 385px) {
+  .desktop-theme-picker__choices { grid-template-columns: 1fr; gap: var(--space-2); }
+}
+
+/* The compact navigation already has access to Other Settings. */
+.sidebar-theme { display: none; }
+@media (min-width: 1081px) {
+  .sidebar-theme {
+    display: block;
+    flex: none;
+    padding: 19px 0 10px;
+    color: var(--hd-nav-ink, var(--text));
+  }
+  .sidebar-theme__toggle {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    padding: 0 11px 0 13px;
+    min-height: 42px;
+    background: rgb(255 255 255 / 40%);
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+    color: inherit;
+    font-size: 14px;
+    font-weight: 500;
+  }
+  .sidebar-theme__toggle span { margin-left: auto; font-size: 12px; }
+  .sidebar-theme__toggle svg:last-child { margin-left: -6px; }
+  .sidebar-theme__toggle[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+  .app-sidebar .sidebar-theme__toggle:is(:hover, [aria-expanded="true"]):not(:disabled) {
+    background: var(--hd-nav-hover, var(--surface));
+    color: inherit;
+  }
+  .app-shell .app-sidebar .sidebar-theme__toggle:focus-visible { outline-color: currentColor; }
+  .sidebar-theme .desktop-theme-picker__choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 12px 3px 4px;
+    gap: 8px;
+  }
+  .sidebar-theme .desktop-theme-choice__body {
+    flex-direction: column;
+    padding: 0;
+    gap: 6px;
+    background: none;
+    color: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    border: none;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  .sidebar-theme .desktop-theme-choice__preview { width: 100%; max-width: 65px; aspect-ratio: 13 / 8; }
+  .sidebar-theme .desktop-theme-choice__tick {
+    display: none;
+    position: absolute;
+    top: 0;
+    right: -2px;
+    transform: translateY(-3px);
+    pointer-events: none;
+  }
+  .sidebar-theme .desktop-theme-choice input { z-index: 1; }
+  .sidebar-theme .desktop-theme-choice input:checked + .desktop-theme-choice__body {
+    box-shadow: none;
+    color: var(--hd-nav-selected, var(--accent-strong));
+  }
+  .sidebar-theme .desktop-theme-choice input:checked + .desktop-theme-choice__body .desktop-theme-choice__preview {
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
+  }
+  .sidebar-theme input:checked + .desktop-theme-choice__body .desktop-theme-choice__tick { display: grid; }
+  .sidebar-theme .desktop-theme-choice input:focus + .desktop-theme-choice__body { outline: none; }
+  .sidebar-theme .desktop-theme-choice input:focus-visible + .desktop-theme-choice__body {
+    outline: 1px dashed currentColor;
+    outline-offset: 3px;
+  }
+  .sidebar-theme .desktop-theme-choice:hover .desktop-theme-choice__preview { box-shadow: 0 0 0 1px currentColor; }
+  .sidebar-theme .desktop-theme-picker p { color: inherit; }
+  :root[data-desktop-theme="pine"] .sidebar-theme {
+    --hd-nav-selected: #ffdfa3;
+    --accent-action: var(--hd-nav-selected);
+    --text-on-accent: #183a2d;
+  }
+  :root[data-desktop-theme="pine"] .sidebar-theme__toggle:not(:hover):not([aria-expanded="true"]) {
+    background: rgb(255 255 255 / 6%);
+  }
+}

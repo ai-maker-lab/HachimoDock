@@ -1,4 +1,9 @@
-
+/*
+ * [Input] Build identity values injected by the top-level CMake project.
+ * [Output] Safe fallback build identity macros for standalone source tooling.
+ * [Pos] Shared compile-time build identity contract for the ESP32-P4 runtime.
+ * [Sync] If this file changes, update firmware/.folder.md.
+ */
 
 #pragma once
 

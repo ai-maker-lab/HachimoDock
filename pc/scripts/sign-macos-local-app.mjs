@@ -1,4 +1,9 @@
-
+/**
+ * [Input] A locally bundled macOS Hachimodock.app, optionally supplied as a positional argument, plus optional --verify-only.
+ * [Output] A fixed Developer ID signed app with certificate-bound default DR and verified receipts.
+ * [Pos] Local macOS signing only; no notarization, timestamp service or ad-hoc fallback.
+ * [Sync] If this file changes, update `scripts/.folder.md`.
+ */
 
 import { existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
@@ -42,8 +47,9 @@ if (!existsSync(appPath)) {
 // Verify install-relative service code/dependencies before either sign or verify.
 console.log(JSON.stringify({voiceRuntime:verifyVoiceBundle(resolve(appPath,"Contents/Resources"),{target:"macos",arch:process.arch})}));
 
+// Resolve the signing configuration outside the source checkout.
 // -B prevents writing Python bytecode during signing or verification.
-const resolvedConfig = spawnSync('python3', ['-B', resolve(repositoryRoot, 'pc/scripts/signing-config.py'), '--source', repositoryRoot],
+const resolvedConfig = spawnSync('python3', ['-B', resolve(repositoryRoot, 'scripts/build/local_config.py'), '--source', repositoryRoot],
   {encoding:'utf8', timeout:10000, env:process.env});
 if (resolvedConfig.error || resolvedConfig.status !== 0) throw Error('Cannot resolve local signing workspace/config');
 const {configPath} = JSON.parse(resolvedConfig.stdout);

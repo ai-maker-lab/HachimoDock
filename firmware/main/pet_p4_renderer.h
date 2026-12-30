@@ -1,4 +1,9 @@
-
+/*
+ * [Input] Runtime/view state and bulk-transfer activity supplied by main.
+ * [Output] Normal pet frames plus asset-independent transfer-status frames.
+ * [Pos] Public renderer contract for the ESP32-P4 runtime.
+ * [Sync] If this file changes, update `firmware/.folder.md` and tests.
+ */
 
 #pragma once
 
@@ -28,6 +33,8 @@ typedef struct {
   pet_render_lifetime_t lifetime;
 #if PET_P4_H264_PREFETCH
   struct {uint32_t jobs,completed,cancelled,decoded_frames,presented_frames;
+    uint32_t last_decode_core,last_source_bytes;
+    uint32_t last_queue_us,last_take_us,last_ready_wait_us,last_restart_us;
     uint32_t last_worker_us,max_worker_us,last_decode_us,max_decode_us;
 #if PET_P4_H264_WORKER_PACK
     uint32_t last_offer_us,max_offer_us;

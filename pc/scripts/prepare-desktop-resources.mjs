@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Target desktop platform, relocatable target-compatible Node executable, audited LGPL-only FFmpeg runtime/notices, bridge runtime lock, built-in pet media, and release P4 application image.
+ * [Output] Install-relative Node/FFmpeg/bridge resources plus a validated, preconverted built-in P4 ready pack and version-matched bundled firmware.
+ * [Pos] Desktop packaging preflight shared by local builds and CI.
+ * [Sync] If this file changes, update `scripts/.folder.md`.
+ */
 
 import { createHash } from "node:crypto";
 import {
@@ -310,7 +315,11 @@ function ensureBundledFfmpeg(target, arch) {
     );
   }
   const actualBinaryHash = sha256(readFileSync(targetRuntime));
-  if (actualBinaryHash !== expectedBinaryHash) {
+  // Developer ID signing changes the executable hash. Pin the exact copy in
+  // the public v0.1.372 arm64 DMG in addition to the original build.
+  const signedRelease = targetKey === "macos-arm64"
+    && actualBinaryHash === "d6467cf361e801c99920b3bd288f0185a08774fe897bd7a41920ff717aac64c0";
+  if (actualBinaryHash !== expectedBinaryHash && !signedRelease) {
     throw new Error(
       `FFmpeg 二进制不是已审计构建：期望 ${expectedBinaryHash}，实际 ${actualBinaryHash}`,
     );
@@ -424,6 +433,23 @@ copyNodeRuntimeLicense(targetRuntime, join(repositoryRoot, "licenses"), generate
 if (target === "windows") {
   const result = spawnSync(process.execPath, [join(scriptDir, "build-windows-acl.mjs")], { stdio: "inherit" });
   if (result.error || result.status !== 0) throw new Error("Windows ACL 校验工具构建失败");
+  const library = join(generatedRuntime, "Hachimodock.VoiceUIA.dll");
+  const shell = process.platform === "win32"
+    ? join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    : process.env.HACHIMODOCK_PWSH || "pwsh";
+  const build = spawnSync(shell, [
+    "-NoProfile", "-NonInteractive", "-File", join(scriptDir, "build-voice-uia.ps1"),
+    "-Source", join(tauriRoot, "src", "codex_composer.rs"), "-Output", library,
+  ], { encoding: "utf8", timeout: 90000 });
+  if (build.error || build.status !== 0) {
+    throw new Error("Windows 语音辅助库编译失败 " + (build.error || build.stderr || build.stdout));
+  }
+  const { sourceSha256, dllSha256 } = JSON.parse(build.stdout);
+  if (!/^[a-f0-9]{64}$/.test(sourceSha256) ||
+      dllSha256 !== createHash("sha256").update(readFileSync(library)).digest("hex")) {
+    throw new Error("Windows 语音辅助库摘要不匹配");
+  }
+  writeFileSync(join(generatedRuntime, "Hachimodock.VoiceUIA.sha256"), sourceSha256 + " " + dllSha256 + "\n");
 }
 
 // Debian resolves and updates FFmpeg as an OS package dependency.

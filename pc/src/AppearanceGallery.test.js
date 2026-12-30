@@ -1,4 +1,13 @@
-
+/**
+ * [Input] Appearance gallery source and shared stylesheet.
+ * [Output] Node test coverage for live trial and batch progress, motion recovery consent, gallery-only creation/import/detail management,
+ *          the source chooser behind 新建自定义形象, video drafts and save protection,
+ *          filled card preview media, full Codex import previews, conditional generation history and gallery spacing,
+ *          first-visit onboarding, and removal of desktop-pet assignment
+ *          controls from the gallery, plus device-aware custom-appearance deletion.
+ * [Pos] test node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -10,6 +19,8 @@ import { transformSync } from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
+import { generationProgress } from "./lib/generation-progress.js";
+import { formatDuration } from "./lib/appearance-transfer-progress.js";
 
 const srcDir = dirname(fileURLToPath(import.meta.url));
 
@@ -19,7 +30,7 @@ function readSource(fileName) {
 
 test("motion recovery confirms only the displayed families and never offers duplicate first-frame generation", () => {
   const gallery = readSource("AppearanceGallery.jsx");
-  const helpers = gallery.slice(gallery.indexOf("function confirmUnknownFrames("), gallery.indexOf("export function RunningTaskCard("));
+  const helpers = gallery.slice(gallery.indexOf("function confirmAccount("), gallery.indexOf("export function RunningTaskCard("));
   const calls = [], prompts = [];
   let consent = false;
   const render = runInNewContext(transformSync(helpers, {loader: "jsx"}).code + "\nGenerationRecoveryActions", {
@@ -78,6 +89,35 @@ function extractCssRule(css, selector) {
   assert.ok(match, `Expected to find ${selector} CSS rule`);
   return match.groups.body;
 }
+
+test("generation history takes no space without records and only expands real tasks", () => {
+  const gallery = readSource("AppearanceGallery.jsx");
+  const source = gallery.slice(gallery.indexOf("function GenerationHistory("), gallery.indexOf("function hasMotionRecovery("));
+  const code = transformSync(source, { loader: "jsx" }).code + "\nGenerationHistory";
+  function render(rows, { error = "", open = false } = {}) {
+    const History = runInNewContext(code, {
+      React, useEffect() {},
+      useState(initial) {
+        const value = Array.isArray(initial) ? rows : initial === "" ? error : initial === false ? open : initial;
+        return [value, () => {}];
+      },
+    });
+    return renderToStaticMarkup(React.createElement(History));
+  }
+  assert.equal(render([]), "");
+  const failed = render([], { error: "读取失败" });
+  assert.match(failed, /role="alert".*读取失败.*重新读取/);
+  assert.doesNotMatch(failed, /<details/);
+  const records = [{ key: "archive:example", appearanceName: "示例形象", finished: true }];
+  const collapsed = render(records);
+  assert.match(collapsed, /<summary>生成历史（1）<\/summary>/);
+  assert.doesNotMatch(collapsed, /示例形象|旧任务已保留/);
+  assert.match(render(records, { open: true }), /旧任务已保留.*示例形象/);
+  assert.equal(render([], { open: true }), "");
+  const css = readSource("appearance-community.css");
+  assert.match(extractCssRule(css, '.page-shell__body:has(> .appearance-toolbar[data-gallery-tab="local"])'), /row-gap: 12px/);
+  assert.match(extractCssRule(css, ".appearance-history > summary"), /padding: 11px 16px/);
+});
 
 test("gallery renders inside PageShell with refresh plus a four-source creation chooser", () => {
   const gallery = readSource("AppearanceGallery.jsx");
@@ -141,6 +181,60 @@ test("gallery can create a custom appearance from an uploaded MP4 state video", 
   assert.match(css, /\.video-upload-modal__drop\s*\{/);
 });
 
+test("video creation protects only edited drafts and holds a separate reason until the save finishes", async () => {
+  const gallery = readSource("AppearanceGallery.jsx");
+  const code = gallery.slice(gallery.indexOf("function isMp4Upload("), gallery.indexOf("function CodexImportModal("));
+  const state = [], tasks = new Map(), inputs = {};
+  let index, reason, finish;
+  const render = runInNewContext(transformSync(code, { loader: "jsx" }).code + "\nVideoUploadModal", {
+    React: {
+      createElement(tag, props) {
+        if (props?.className === "btn-primary") inputs.save = props.onClick;
+        if (props?.onChange) inputs[props.type || tag] = props.onChange;
+      },
+    },
+    X: "i", UploadCloud: "i", AlertCircle: "i", Loader: "i",
+    FAMILIES: [{ family: "welcome" }, { family: "working" }], appearanceStateLabel,
+    useDialogFocus() {}, useCallback: fn => fn,
+    useState(initial) {
+      const i = index++;
+      if (!(i in state)) state[i] = initial;
+      return [state[i], value => { state[i] = value; }];
+    },
+    useExitProtection(value) { reason = value; },
+    setExitReason(id, value) { if (value) tasks.set(id, value); else tasks.delete(id); },
+    readFileAsBytes: async () => new Uint8Array([1]),
+    saveUploadedVideoAppearance: () => new Promise(resolve => { finish = resolve; }),
+  });
+  function fields() {
+    index = 0;
+    render({});
+    return inputs;
+  }
+  fields();
+  assert.equal(reason, "");
+  for (const [name, value, initial] of [["input", "小黑猫", ""], ["textarea", "描述", ""], ["select", "working", "welcome"]]) {
+    fields()[name]({ target: { value } });
+    fields();
+    assert.match(reason, /尚未保存/);
+    fields()[name]({ target: { value: initial } });
+    fields();
+    assert.equal(reason, "");
+  }
+  fields().file({ target: { files: [{ name: "cat.mp4" }] } });
+  fields().input({ target: { value: "" } });
+  const form = fields();
+  assert.match(reason, /尚未保存/);
+  const pending = form.save();
+  await new Promise(setImmediate);
+  fields();
+  assert.equal(reason, "");
+  assert.deepEqual([...tasks.values()], ["形象视频仍在保存"]);
+  finish({});
+  await pending;
+  assert.equal(tasks.size, 0);
+});
+
 test("gallery keeps desktop-pet assignment controls out of cards", () => {
   const gallery = readSource("AppearanceGallery.jsx");
   const css = readSource("styles.css");
@@ -175,7 +269,10 @@ test("gallery reads shared current-device state for active badges and safe delet
 
   assert.match(gallery, /useDeviceContext\(\)/);
   assert.match(gallery, /currentDisplay,[\s\S]*deviceConnected,[\s\S]*applyDesktopPet,[\s\S]*refreshAppearances,[\s\S]*= useDeviceContext\(\)/);
-  assert.match(gallery, /const activeAppearanceId = currentDisplay\.appearance\?\.id \|\| "";/);
+  assert.match(gallery, /const activeAppearanceId = currentDisplay\.appearanceUnverified \? "" : currentDisplay\.appearance\?\.id \|\| "";/);
+  assert.match(gallery, /deleteDisabled=\{!currentDisplay\.appearanceProof\}/);
+  assert.match(gallery, /await verifyAppearanceForDeletion\(activeAppearanceId, deleteTarget\.appearanceProof\)[\s\S]*await applyDesktopPet\(builtinAppearance,\s*\{\s*expectedTarget,/);
+  assert.match(gallery, /refreshAppearances\(\{ throwOnError: true \}\), reconcileAppearanceFromDevice\(\)/);
   assert.doesNotMatch(gallery, /invoke\("usb_get_status"\)/);
   assert.doesNotMatch(gallery, /invoke\("usb_scan_devices"\)/);
   assert.doesNotMatch(gallery, /invoke\("check_device_availability"\)/);
@@ -190,7 +287,7 @@ test("custom appearance cards offer device-only or PC-and-device deletion", () =
   assert.match(gallery, /function AppearanceDeleteModal\(/);
   assert.match(gallery, /仅删除设备端/);
   assert.match(gallery, /PC 和设备都删除/);
-  assert.match(gallery, /if \(isActiveOnDevice\) \{[\s\S]*await applyDesktopPet\([\s\S]*await deleteAppearance\(deleteTarget\.id\)/);
+  assert.match(gallery, /if \(isActiveOnDevice\) \{[\s\S]*await applyDesktopPet\([\s\S]*await deleteAppearance\(deleteTarget\.id, deletion\)/);
   assert.match(gallery, /row\.type === "builtin"/);
   assert.match(gallery, /!isBuiltin && \([\s\S]*aria-label=\{`删除形象 \$\{row\.name\}`\}/);
   assert.match(css, /\.appearance-card-actions\s*\{/);
@@ -328,4 +425,64 @@ test("generation task card remains visible through terminal state until it is ac
   assert.match(gallery, /onDismiss=\{\(\) => acknowledgeGenerationTask\(task\.completionEpoch\)\}/);
   assert.match(gallery, /task\?\.status === "completed"/);
   assert.match(gallery, /task\?\.status === "failed"/);
+});
+
+const gallery = readSource("AppearanceGallery.jsx");
+const card = gallery.slice(gallery.indexOf("function hasMotionRecovery("), gallery.indexOf("const previewObservers"))
+  .replace("export function RunningTaskCard", "function RunningTaskCard");
+const noOp = () => null;
+const RunningTaskCard = runInNewContext(transformSync(card, { loader: "jsx" }).code + "\nRunningTaskCard", {
+  React, useState: React.useState, useEffect: React.useEffect, Date: { now: () => 200_000 },
+  generationProgress, formatDuration, confirmGenerationStage: noOp,
+  Loader: noOp, CheckCircle: noOp, CheckCircle2: noOp, AlertCircle: noOp, X: noOp, GenerationDiagnostics: noOp,
+});
+function renderTask(progress, overrides = {}) {
+  const task = { status: "running", automatic: true, startedAt: 70_000, progress, ...overrides };
+  return renderToStaticMarkup(React.createElement(RunningTaskCard, { task }));
+}
+
+test("the first clip shows the actual trial, timing and motion replacement without claiming an unknown queue state", () => {
+  const welcome = { status: "polling", providerState: "unknown", startedAt: 125_000,
+    attempt: 7, taskId: "raw-task", error: "raw-error", motionAttempt: 1 };
+  const progress = { stage: "generating", trialFamily: "welcome", total: 11, completed: 0,
+    message: "raw-provider-response", families: { welcome, working: {status: "pending"} } };
+  const trial = renderTask(progress);
+  assert.match(trial, /共 11 个动作.*试片通过检查后.*本次已用 2 分 10 秒.*试片 · 欢迎.*已查询云端状态 7 次.*补做 · 等待云端状态.*1 分 15 秒.*取消生成/);
+  assert.doesNotMatch(trial, /0\/11|排队中|生成中|raw-|working|工作|welcome/);
+  const reference = renderTask({ ...progress, stage: "processing", imageStage: "cloud_downloading" });
+  assert.match(reference, /正在下载参考图/);
+  assert.doesNotMatch(reference, /raw-|试片|补做/);
+  welcome.status = "checking";
+  assert.match(renderTask({ ...progress, stage: "trial_review" }), /试片 · 欢迎.*补做 · 检查中/);
+  const confirmation = renderTask(progress, { awaiting: { kind: "trial" }, automatic: false });
+  assert.match(confirmation, /等待确认.*试片满意，生成剩余动作/);
+  assert.doesNotMatch(confirmation, /本次已用|检查中|补做/);
+});
+
+test("batch progress distinguishes prepared frames and simultaneous video stages from saved or failed actions", () => {
+  const progress = { stage: "generating", concurrency: 3, preparing: 1, completed: 3, families: {
+    welcome: { status: "done", warning: "raw-advisory" },
+    working: { status: "polling", providerState: "queued", elapsedMs: 9000 },
+    "idle.wandering": { status: "polling", providerState: "running" },
+    "touch.lick": { status: "downloading" },
+    "idle.playing": { status: "failed", error: "raw-error" },
+    "idle.default": { status: "failed", skipped: true },
+    "touch.right": { status: "preparing_frame" },
+    "touch.left": { status: "frame_ready" },
+    "idle.jumping": { status: "deferred", providerState: "running", pressure: "overloaded" },
+  }};
+  const html = renderTask(progress);
+  assert.match(html, /已完成 1\/9.*aria-valuenow="1".*并发上限 3 个动作.*正在准备 1 个首帧.*1 个首帧已就绪/);
+  assert.match(html, /工作.*排队中.*9 秒.*散步.*生成中.*亲近回应.*下载中.*触碰右侧.*准备首帧/);
+  assert.match(html, /轻微偏差.*欢迎.*待恢复查询 1 个 · 跳跃.*失败 1 个 · 玩耍.*已跳过 1 个 · 静候/);
+  assert.doesNotMatch(html, /raw-|试片|云端繁忙/);
+  progress.families.working.pressure = "rate_limited";
+  const throttled = renderTask(progress);
+  assert.match(throttled, /云端限流/);
+  assert.doesNotMatch(throttled, /排队中/);
+  for (const status of ["completed", "paused", "failed"]) {
+    const result = renderTask({ ...progress, completed: 1 }, { status });
+    assert.match(result, /已保存 1\/9.*轻微偏差.*欢迎.*待恢复查询 1 个 · 跳跃.*关闭提示/);
+    assert.doesNotMatch(result, /本次已用|云端限流|下载中|准备首帧|raw-/);
+  }
 });

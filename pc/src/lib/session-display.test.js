@@ -1,6 +1,13 @@
-
+/**
+ * [Input] Ordered Agent lifecycle events and periodic snapshots.
+ * [Output] Regression coverage for adjacent-snapshot active admission,
+ *          transient visual-identity dedupe, and 60-second done/error retention.
+ * [Pos] test node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import {
   DEVICE_SESSION_SNAPSHOT_MISSING_GRACE_MS,
@@ -378,9 +385,22 @@ test("collapses transient duplicate identities from event and snapshot feeds", (
     nowMs + 2,
   );
 
-  assert.equal(terminal.length, 1);
-  assert.equal(terminal[0].id, "event-id");
-  assert.equal(terminal[0].state, "done");
+  assert.deepEqual(Object.fromEntries(terminal.map(row => [row.id, row.state])),
+    { "snapshot-id": "working", "event-id": "done" });
+});
+
+test("same-text session cards match the native projection across snapshots and replay", () => {
+  const cases = JSON.parse(readFileSync(new URL("../../src-tauri/test-fixtures/session-card-dedup.json", import.meta.url)));
+  const rows = states => states.map((state, i) => ({
+    id: i ? "b" : "a", state, name: "任务", displayContent: "同文", statusUpdatedAt: i ? 1000 : 1100,
+  }));
+  for (const { states, ids } of cases) {
+    let cards = reconcileDeviceSessionQueue([], rows(["waiting_user", "waiting_user"]), 1100);
+    for (const now of [1200, 1300]) {
+      cards = reconcileDeviceSessionQueue(cards, rows(states), now);
+      assert.deepEqual(cards.map(row => row.id).sort(), ids, states.join(","));
+    }
+  }
 });
 
 test("collapses one visible Session even when event and snapshot metadata paths differ", () => {

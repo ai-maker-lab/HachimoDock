@@ -1,4 +1,10 @@
-
+/*
+ * [Input] P4 voice_ptt input events when the board has no microphone codec.
+ * [Output] Windows default-input PCM normalized to 16 kHz mono S16LE for UDP
+ *          relay and bounded local zh-CN speech recognition with retryable
+ *          capability-probe caching.
+ * [Pos] Tauri-side capture/STT fallback for P4 boards without ES7210 hardware.
+ */
 
 #![allow(dead_code)]
 
@@ -750,16 +756,31 @@ pub fn transcribe_pcm_s16le(_pcm: &[u8]) -> Result<String, String> {
 
 pub use crate::volcengine_asr::{StreamingSpeechEvent, StreamingSpeechRecognizer};
 
+pub(crate) fn physical_hold(payload: &Value) -> bool {
+    let control = match payload["event"].as_str() {
+        Some("button.sw1.hold") => "key.1",
+        Some("button.sw2.hold") => "key.2",
+        Some("button.sw3.hold") => "key.3",
+        Some("button.encoder.hold") => "encoder.press",
+        _ => return false,
+    };
+    payload["control"] == control
+}
+
 pub fn fallback_gesture(topic: &str, payload: &Value) -> Option<&'static str> {
-    if topic != "input/event"
-        || payload.get("action").and_then(Value::as_str) != Some("voice_ptt")
-        || payload.get("handledLocally").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
+    if topic != "input/event" { return None; }
+    let legacy = matches!(payload["_nativeUsbScope"]["runtime"].as_str(),
+        Some("linux" | "linux-board" | "raspberry-pi" | "raspberry" | "radxa"));
+    if !physical_hold(payload) && !(legacy && payload["action"]=="voice_ptt"
+        && payload.get("event").is_none() && payload.get("control").is_none()) { return None; }
+    let home = payload["context"] == "main" || (legacy && payload.get("context").is_none());
+    let unhandled = payload["handledLocally"] == false || (legacy && payload.get("handledLocally").is_none());
+    let eligible = home && unhandled && payload["action"] == "voice_ptt";
     match payload.get("gesture").and_then(Value::as_str) {
-        Some("hold_start") => Some("start"),
-        Some("hold_end") => Some("stop"),
+        Some("hold_start") if eligible => Some("start"),
+        // A page change may consume or remap the release. The binding checks
+        // the original physical key, capture and USB owner before stopping.
+        Some("hold_end") => Some(if eligible { "stop" } else { "cancel" }),
         _ => None,
     }
 }
@@ -775,7 +796,11 @@ pub fn fallback_gesture_for_board(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    if expected.is_empty() || actual != expected {
+    let scope = &payload["_nativeUsbScope"];
+    if expected.is_empty() || actual != expected || scope["boardDeviceId"] != expected
+        || !scope["connectionId"].as_str().and_then(|s|s.parse::<u64>().ok()).is_some_and(|n| n != 0)
+        || (scope["runtime"] == "esp-p4" && !scope["bootId"].as_str().is_some_and(|s|s.len() == 16))
+    {
         return None;
     }
     fallback_gesture(topic, payload)
@@ -1001,15 +1026,15 @@ try {
     fn fallback_only_handles_unserved_voice_hold_events() {
         let start = json!({
             "boardDeviceId": "p4-board-a",
+            "context":"main","event":"button.sw1.hold","control":"key.1",
+            "_nativeUsbScope":{"boardDeviceId":"p4-board-a","runtime":"esp-p4",
+                "connectionId":"7","bootId":"0123456789abcdef"},
             "action": "voice_ptt",
             "gesture": "hold_start",
             "handledLocally": false,
         });
-        let local = json!({
-            "action": "voice_ptt",
-            "gesture": "hold_start",
-            "handledLocally": true,
-        });
+        let mut local=start.clone();
+        local["handledLocally"]=true.into();
         assert_eq!(fallback_gesture("input/event", &start), Some("start"));
         assert_eq!(fallback_gesture("input/event", &local), None);
         assert_eq!(fallback_gesture("hello", &start), None);
@@ -1022,6 +1047,24 @@ try {
             None
         );
         assert_eq!(fallback_gesture_for_board("input/event", &start, ""), None);
+        for (key,value) in [("context",json!("app")),("context",Value::Null),
+            ("control",json!("key.2")),("event",json!("button.sw1.short_press")),
+            ("handledLocally",Value::Null),("_nativeUsbScope",Value::Null)] {
+            let mut invalid=start.clone();
+            invalid[key]=value;
+            assert_eq!(fallback_gesture_for_board("input/event",&invalid,"p4-board-a"),None);
+        }
+        local["gesture"]="hold_end".into();
+        local["context"]="app".into();
+        local["action"]="disabled".into();
+        assert_eq!(fallback_gesture_for_board("input/event",&local,"p4-board-a"),Some("cancel"));
+        let mut old=json!({"action":"voice_ptt","gesture":"hold_start","boardDeviceId":"linux",
+            "_nativeUsbScope":{"boardDeviceId":"linux","runtime":"linux","connectionId":"8"}});
+        assert_eq!(fallback_gesture_for_board("input/event",&old,"linux"),Some("start"));
+        old["gesture"]="hold_end".into();
+        assert_eq!(fallback_gesture_for_board("input/event",&old,"linux"),Some("stop"));
+        old["context"]="app".into();
+        assert_eq!(fallback_gesture_for_board("input/event",&old,"linux"),Some("cancel"));
     }
 
     #[test]

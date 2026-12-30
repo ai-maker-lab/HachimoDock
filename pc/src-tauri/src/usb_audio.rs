@@ -1,9 +1,15 @@
-
+/*
+ * [Input] ESP32-P4 audio/begin, audio/chunk, audio/end, audio/error, and audio/status messages.
+ * [Output] Validated 16 kHz mono PCM for local recognition, optional legacy UDP relay, and UI diagnostics.
+ * [Pos] Tauri-side P4 USB microphone transport.
+ */
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::net::UdpSocket;
+
+mod ptt_repair;
 
 pub const DEFAULT_PCM_RELAY_PORT: u16 = 50_001;
 
@@ -12,7 +18,7 @@ const AUDIO_SAMPLE_RATE: u64 = 16_000;
 const AUDIO_CHANNELS: u64 = 1;
 const AUDIO_BITS_PER_SAMPLE: u64 = 16;
 const MAX_CAPTURE_BYTES: usize = AUDIO_SAMPLE_RATE as usize * 2 * 30;
-const FNV1A64_OFFSET: u64 = 0xcbf29ce484222325;
+pub(crate) const FNV1A64_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV1A64_PRIME: u64 = 0x00000100000001b3;
 const MAX_RETIRED_CAPTURES: usize = 8;
 
@@ -35,12 +41,12 @@ struct RetiredCapture {
 struct UsbAudioSession {
     capture_id: String,
     scope: Option<TransportScope>,
+    ordinary_ptt: bool,
     id: String,
     board_device_id: String,
     next_sequence: u64,
     total_bytes: u64,
     checksum: u64,
-    pcm: Vec<u8>,
 }
 
 pub struct CompletedUsbAudio {
@@ -49,7 +55,7 @@ pub struct CompletedUsbAudio {
     pub boot_id: String,
     pub session_id: String,
     pub board_device_id: String,
-    pub pcm: Vec<u8>,
+    pub total_bytes: u64,
 }
 
 pub struct ValidatedUsbAudioChunk {
@@ -269,12 +275,14 @@ impl UsbAudioRelay {
             "audio/error" => {
                 let current = self.session.as_ref()?;
                 if !frame_matches(current, payload) { return None; }
+                let cancelled = current.scope.is_some() && self.capture_owner.is_none()
+                    && payload["code"] == "ptt_cancelled";
                 let event = json!({
-                    "phase": "error",
+                    "phase": if cancelled { "cancelled" } else { "error" },
                     "ok": false,
                     "sessionId": string_field(payload, "sessionId"),
                     "code": string_field(payload, "code"),
-                    "error": string_field(payload, "error"),
+                    "error": if cancelled { "录音已取消，原草稿已保留。" } else { string_field(payload, "error") },
                 });
                 let session = self.session.take()?;
                 self.completed = None;
@@ -357,12 +365,16 @@ impl UsbAudioRelay {
         self.session = Some(UsbAudioSession {
             capture_id: uuid::Uuid::new_v4().to_string(),
             scope: self.scope.clone(),
+            ordinary_ptt: self.capture_owner.is_none()
+                && payload["voiceFeedbackToken"].as_u64().is_some_and(|n| (1..=u32::MAX as u64).contains(&n))
+                && payload["captureOwner"] == "" && payload["conversation"] == false
+                && payload["conversationSessionId"] == ""
+                && payload["transport"] == "usb-jsonl-pcm-v1",
             id: session_id.to_string(),
             board_device_id: board_device_id.to_string(),
             next_sequence: 0,
             total_bytes: 0,
             checksum: FNV1A64_OFFSET,
-            pcm: Vec::with_capacity(64 * 1024),
         });
         session_event(self.session.as_ref().expect("new capture"), json!({
             "phase": "begin",
@@ -408,7 +420,19 @@ impl UsbAudioRelay {
         }
 
         let encoded = string_field(payload, "data");
-        let decoded = match STANDARD.decode(encoded) {
+        let declared_bytes = u64_field(payload, "bytes");
+        // A deletion need not be a multiple of four. Repair before attempting
+        // Base64 decode, but never inspect parity on a full-length frame.
+        let repaired = if encoded.len() < ptt_repair::WIRE_BYTES
+            && declared_bytes == Some(ptt_repair::PCM_BYTES as u64)
+            && current.ordinary_ptt
+        {
+            ptt_repair::recover(payload, encoded)
+        } else {
+            None
+        };
+        let recovered = repaired.is_some();
+        let decoded = match repaired.map(Ok).unwrap_or_else(|| STANDARD.decode(encoded)) {
             Ok(decoded) => decoded,
             Err(_) => {
                 crate::realtime_chat_log::record("", "usb_audio_chunk_rejected", json!({
@@ -423,7 +447,6 @@ impl UsbAudioRelay {
                 ));
             }
         };
-        let declared_bytes = u64_field(payload, "bytes");
         if declared_bytes != Some(decoded.len() as u64) {
             let (error_kind, error) = match payload.get("bytes") {
                 None => ("audio_bytes_missing", "audio byte count field is missing"),
@@ -464,7 +487,7 @@ impl UsbAudioRelay {
                 &session_id,
             ));
         }
-        if current.pcm.len().saturating_add(decoded.len()) > MAX_CAPTURE_BYTES {
+        if current.total_bytes.saturating_add(decoded.len() as u64) > MAX_CAPTURE_BYTES as u64 {
             return Some(self.fail_current(
                 "chunk",
                 "device microphone recording exceeds 30 seconds",
@@ -493,7 +516,13 @@ impl UsbAudioRelay {
         session.next_sequence += 1;
         session.total_bytes += decoded.len() as u64;
         session.checksum = fnv1a64_update(session.checksum, &decoded);
-        session.pcm.extend_from_slice(&decoded);
+        if recovered {
+            crate::realtime_chat_log::record("", "usb_audio_chunk_recovered", json!({
+                "stage": "usb_audio_chunk_recovered", "seq": sequence,
+                "chars": ptt_repair::WIRE_BYTES - encoded.len(), "bytes": decoded.len(),
+            }));
+        }
+        // Send each validated chunk directly to ASR. Completion needs counts only.
         self.validated_chunk = Some(ValidatedUsbAudioChunk {
             capture_id: session.capture_id.clone(),
             connection_id: session.scope.as_ref().map(|s| s.connection.clone()).unwrap_or_default(),
@@ -527,7 +556,7 @@ impl UsbAudioRelay {
         if !frame_matches(current, payload) {
             return stale_event("end", &session_id);
         }
-        let mut session = self.session.take().expect("matching capture");
+        let session = self.session.take().expect("matching capture");
         self.completed = None;
         let error = if u64_field(payload, "chunks") != Some(session.next_sequence) {
             Some("audio chunk total mismatch")
@@ -547,7 +576,7 @@ impl UsbAudioRelay {
             boot_id: session.scope.as_ref().map(|s| s.boot.clone()).unwrap_or_default(),
             session_id: session.id.clone(),
             board_device_id: session.board_device_id.clone(),
-            pcm: std::mem::take(&mut session.pcm),
+            total_bytes: session.total_bytes,
         });
         let event = json!({
             "phase": "end", "ok": true, "sessionId": session_id,
@@ -619,7 +648,7 @@ fn u64_field(payload: &Value, key: &str) -> Option<u64> {
     payload.get(key).and_then(Value::as_u64)
 }
 
-fn fnv1a64_update(mut checksum: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64_update(mut checksum: u64, bytes: &[u8]) -> u64 {
     for byte in bytes {
         checksum ^= u64::from(*byte);
         checksum = checksum.wrapping_mul(FNV1A64_PRIME);
@@ -751,7 +780,7 @@ mod tests {
         let end = relay.handle("audio/end", &json!({"sessionId":"new-capture", "chunks":1,
             "bytes":pcm.len(), "checksum":checksum})).unwrap();
         assert_eq!(end["ok"], true);
-        assert_eq!(relay.take_completed().unwrap().pcm, pcm);
+        assert_eq!(relay.take_completed().unwrap().total_bytes, pcm.len() as u64);
     }
 
     #[test]
@@ -825,7 +854,7 @@ mod tests {
         assert_eq!(end["bytes"], pcm.len());
         let completed = relay.take_completed().unwrap();
         assert_eq!(completed.board_device_id, "board-p4");
-        assert_eq!(completed.pcm, pcm);
+        assert_eq!(completed.total_bytes, pcm.len() as u64);
     }
 
     #[test]
@@ -915,13 +944,38 @@ mod tests {
             .unwrap();
         assert_eq!(end["ok"], true);
         assert_eq!(
-            relay.take_completed().unwrap().pcm,
-            [first.as_slice(), second.as_slice()].concat()
+            relay.take_completed().unwrap().total_bytes,
+            (first.len()+second.len()) as u64
         );
     }
 
     #[test]
-    fn retains_device_pcm_without_opening_the_legacy_udp_relay() {
+    fn streaming_budget_is_exactly_thirty_seconds_without_pcm_retention() {
+        let mut relay = UsbAudioRelay::default();
+        relay.configure(true, DEFAULT_PCM_RELAY_PORT, false);
+        relay.handle("audio/begin", &begin_payload("limit"));
+        let pcm=[0u8; 640];
+        let checksum=format!("{:016x}",fnv1a64_update(FNV1A64_OFFSET,&pcm));
+        let mut chunk=json!({"sessionId":"limit","bytes":pcm.len(),
+            "data":STANDARD.encode(pcm),"checksum":checksum});
+        let count=MAX_CAPTURE_BYTES/pcm.len();
+        for seq in 0..count {
+            chunk["seq"]=json!(seq);
+            relay.handle("audio/chunk",&chunk);
+            let accepted=relay.take_validated_chunk().unwrap();
+            assert_eq!(accepted.sequence,seq as u64);
+            assert_eq!(accepted.pcm,pcm);
+        }
+        assert_eq!(relay.session.as_ref().unwrap().total_bytes,MAX_CAPTURE_BYTES as u64);
+        chunk["seq"]=json!(count);
+        let failure=relay.handle("audio/chunk",&chunk).unwrap();
+        assert_eq!(failure["ok"],false);
+        assert!(failure["error"].as_str().unwrap().contains("30 seconds"));
+        assert!(relay.take_validated_chunk().is_none() && relay.take_completed().is_none());
+    }
+
+    #[test]
+    fn streams_device_pcm_without_opening_the_legacy_udp_relay() {
         let mut relay = UsbAudioRelay::default();
         let configured = relay.configure(true, DEFAULT_PCM_RELAY_PORT, false);
         assert_eq!(configured["forwardUdp"], false);
@@ -945,6 +999,7 @@ mod tests {
                 "data": STANDARD.encode(pcm),
             }),
         );
+        assert_eq!(relay.take_validated_chunk().unwrap().pcm, pcm);
         let end = relay.handle(
             "audio/end",
             &json!({
@@ -957,6 +1012,6 @@ mod tests {
             }),
         );
         assert_eq!(end.unwrap()["ok"], true);
-        assert_eq!(relay.take_completed().unwrap().pcm, pcm);
+        assert_eq!(relay.take_completed().unwrap().total_bytes, pcm.len() as u64);
     }
 }

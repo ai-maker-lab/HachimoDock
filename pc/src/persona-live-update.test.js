@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { normalizePersonaVoice, buildRealtimeChatStartInput, withAppearancePersona } from "./lib/persona-voice.js";
+import { normalizePersonaVoice, withAppearancePersona } from "./lib/persona-voice.js";
 const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
 
 test("saving persists first, refreshes consumers, then applies the saved voice to the live session", async () => {
@@ -15,19 +15,25 @@ test("saving persists first, refreshes consumers, then applies the saved voice t
     writeTextFile: async (_, value) => events.push(["persist", JSON.parse(value)]),
     clearPersonaSetupPending: () => {}, invalidateAppearanceCache: () => events.push(["invalidate"]),
     emitPersonaVoiceUpdated: (id, value) => events.push(["refresh", id, value]),
-    buildRealtimeChatStartInput,
     invoke: async (command, args) => { events.push(["apply", command, args]); },
   };
   const save = new Function(...Object.keys(deps), `${body.replace("export async", "async")}; return savePersonaVoice;`)(...Object.values(deps));
   const saved = await save("terrier", { persona: { display_name: "新名字", style: "简短回答" }, voice: { speaker: "new-speaker", speed: 1.2, volume: 0.8 } });
   assert.deepEqual(events.map(([event]) => event), ["persist", "invalidate", "refresh", "apply"]);
   assert.equal(events[3][1], "realtime_chat_update_persona");
-  assert.equal(events[3][2].input.voice.speaker, "new-speaker");
-  assert.equal(events[3][2].input.voice.speed, 1.2);
-  assert.equal(events[3][2].input.voice.volume, 0.8);
-  assert.equal(events[3][2].input.appearanceId, "terrier");
+  assert.equal(events[0][1].voice.speaker, "new-speaker");
+  assert.equal(events[0][1].voice.speed, 1.2);
+  assert.equal(saved.voice.volume, 0.8);
+  assert.deepEqual(events[3][2].input, { boardDeviceId: "", appearanceId: "terrier" });
   assert.equal(saved.configured, true);
   assert.equal("volume" in events[0][1].voice, false, "global volume must not be saved per appearance");
+});
+
+test("Rust reloads the saved profile at the reply boundary even without renderer notification", () => {
+  const runtime = read("../src-tauri/src/realtime_chat.rs");
+  const beforeReply = runtime.slice(runtime.indexOf("turns += 1;"), runtime.indexOf("let user_text = text.clone();"));
+  assert.match(beforeReply, /native_persona::load\(&profile_app,&owner.board_device_id,&id\)[\s\S]*queue_persona_update\(&owner,next\)[\s\S]*apply_pending_persona\(/);
+  assert.match(runtime, /status\.appearance_id != input\.appearance_id/);
 });
 
 test("the voice modal loads and saves a shared volume and factory persona reset preserves it", () => {
@@ -41,7 +47,8 @@ test("the voice modal loads and saves a shared volume and factory persona reset 
   const runtime = read("../src-tauri/src/realtime_chat.rs");
   assert.match(runtime, /input.voice.volume = voice_chat_settings::realtime_volume\(\)\?/);
   assert.match(runtime, /playback_volume: AtomicU32::new\(input.voice.volume\(\).to_bits\(\)\)/);
-  assert.match(runtime, /BASE64.encode\(&pcm\)/);
+  assert.match(runtime, /PlaybackFrame::Pcm \{ seq: \*seq, bytes: &pcm \}/);
+  assert.match(runtime, /PlaybackFrame::Pcm \{ seq, bytes \} => \("audio\/play_chunk",.*BASE64\.encode\(bytes\)/);
   const synthesis = runtime.slice(runtime.indexOf("async fn speak_one_logged"), runtime.indexOf("async fn wait_playback"));
   assert.doesNotMatch(synthesis, /scale_pcm16/);
   assert.match(synthesis, /sender\.pcm\(epoch, &bytes\)\.await/);

@@ -9,6 +9,14 @@ generated-runtime
 .runtime-cache/
 .pio/
 build/
+!/scripts/build/
+/scripts/build/*
+!/scripts/build/local_config.py
+/server/
+/scripts/release/
+/integration-evidence/
+/private/
+.folder.md
 managed_components/
 src-tauri/gen/
 pc/src-tauri/gen/

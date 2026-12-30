@@ -13,6 +13,17 @@ export function canRepairClip(action) {
     !!action.taskId && !action.deferred;
 }
 
+// An ungraded legacy rejection or an inconclusive review keeps the original
+// clip available for a manual decision. Neither authorizes a new paid request.
+export function canAutoRepairClip(action) {
+  if (!canRepairClip(action)) return false;
+  const {issues, localFailure, motionAssessment, motionOnly} = action.motionQuality;
+  if (!Array.isArray(issues) || !issues.length || issues.some(s => typeof s !== "string" || !s.trim())) return false;
+  if (localFailure === true) return motionAssessment === undefined && motionOnly === undefined;
+  return (motionAssessment === "missing" && motionOnly === true) ||
+    (motionAssessment === "defect" && motionOnly === false);
+}
+
 export function motionRepairFamilies(session) {
   if (!canDriveFromReference(session) || session.finished || session.dismissed ||
       ["converting", "conversion_failed"].includes(session.phase)) return [];

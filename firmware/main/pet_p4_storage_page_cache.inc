@@ -12,9 +12,9 @@ static unsigned page_set(uint32_t address){
    * Keep the 4KiB-strided working set in two ways without random hot-set
    * collisions; other pages remain exact-address keys and may evict normally.
    * Correctness does not depend on geometry; only hit rate can change. */
-  return ((address>>12)+((address>>9)&7U)*257U)&(PAGE_CACHE_SETS-1);
+  return ((address>>12)+((address>>9)&7U)*257U)%PAGE_CACHE_SETS;
 #else
-  uint32_t x=address>>9;x^=x>>11;x*=UINT32_C(0x9e3779b1);x^=x>>16;return x&(PAGE_CACHE_SETS-1);
+  uint32_t x=address>>9;x^=x>>11;x*=UINT32_C(0x9e3779b1);x^=x>>16;return x%PAGE_CACHE_SETS;
 #endif
 }
 static bool page_eligible(io_ticket_t t,spiffs *fs,uint32_t address,uint32_t size,const void *buffer){

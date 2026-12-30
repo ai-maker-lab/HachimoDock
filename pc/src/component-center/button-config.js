@@ -1,4 +1,12 @@
-
+/**
+ * [Input] Per-component buttons.json bindings and install-time control-label overrides.
+ * [Output] Shared screen/SW1-SW3/joystick option catalog, label resolution,
+ *          exact shipped-v7 board-default migration, authoritative optional
+ *          global-exit event resolution, and button-config model-v9 signaling.
+ *          Current installs keep bindings package-owned.
+ * [Pos] component-center contract helper in pc/src/component-center
+ * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
+ */
 
 export const COMPONENT_CONTROL_OPTIONS = [
   {
@@ -37,7 +45,7 @@ export const COMPONENT_CONTROL_OPTIONS = [
     shortLabel: "SW1 长按",
     control: "SW1",
     event: "button.sw1.long_press",
-    help: "长按设备 SW1 进入或退出歌词模式；全局实时对话或退出绑定优先。",
+    help: "长按设备 SW1 进入或退出歌词模式。全局退出绑定优先。",
   },
   {
     label: "摇杆中按短按",
@@ -129,19 +137,15 @@ const GLOBAL_EXIT_CONTROL_LABELS = {
 export const DEVICE_BUTTON_CONFIG_STORAGE_KEY = "pet-manager.board-voice-config";
 export const DEVICE_BUTTON_CONFIG_MODEL_VERSION = 10;
 
-export function resolveGlobalButtonEvents(response = {}, action = "page_back") {
+export function resolveGlobalExitEvents(response = {}) {
   const boardConfig = response?.config && typeof response.config === "object"
     ? response.config
     : response;
   const bindings = Array.isArray(boardConfig?.bindings) ? boardConfig.bindings : [];
   return [...new Set(bindings
-    .filter((binding) => String(binding?.action || "").trim() === action)
+    .filter((binding) => String(binding?.action || "").trim() === "page_back")
     .map((binding) => String(binding?.event || "").trim())
     .filter((event) => P4_GLOBAL_BUTTON_EVENTS.has(event)))];
-}
-
-export function resolveGlobalExitEvents(response) {
-  return resolveGlobalButtonEvents(response);
 }
 
 export function globalExitControlLabel(event) {

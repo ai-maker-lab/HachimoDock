@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""
+[Input] Canonical built-in component manifests, runtime/button JSON, and bounded PNG sprites under pc/.
+[Output] Deterministic firmware-embedded component bundle with compiled P4 sprites, or a stale-bundle check.
+[Pos] ESP32-P4 build-time generator used by main/CMakeLists.txt.
+[Sync] If this file changes, update firmware/.folder.md and protocol.md.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +23,9 @@ from p4_component_sprites import compile_component_sprites, sprite_pack_checksum
 
 
 RUNTIME_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RUNTIME_ROOT.parent / "pc/skills/petui/scripts"))
+from pack_hachiapp import AUDIO_ASSET, validate_audio, validate_audio_ownership, wasm_profile
+
 BUNDLE_PATH = RUNTIME_ROOT / "main" / "pet_p4_builtin_components.json"
 DATA_SOURCE_PATH = RUNTIME_ROOT / "main" / "pet_p4_builtin_components_data.c"
 # One ordered catalog for factory resources and OTA bootstrap metadata.
@@ -69,6 +78,24 @@ def read_component_wasm(package: Path, widget: dict) -> bytes | None:
     return data
 
 
+def read_component_audio(package: Path, widget: dict, wasm: bytes | None) -> bytes | None:
+    """Use the PetUI packer's import and sound bank checks for factory assets."""
+    path = package / AUDIO_ASSET
+    profile = wasm_profile(wasm)[2] if wasm is not None else None
+    if not profile:
+        if "hachiAudio" in widget or "hachiAudioSha256" in widget or path.exists():
+            raise ValueError(f"unused built-in WASM audio: {path}")
+        return None
+    if widget.get("hachiAudio") != profile or not path.is_file():
+        raise ValueError(f"missing built-in WASM audio or profile mismatch: {path}")
+    bank = path.read_bytes()
+    if hashlib.sha256(bank).hexdigest() != widget.get("hachiAudioSha256"):
+        raise ValueError(f"built-in WASM audio SHA-256 mismatch: {path}")
+    validate_audio_ownership(widget)
+    validate_audio(bank)
+    return bank
+
+
 def render_bundle() -> str:
     if not FACTORY_WASM_IDS.issubset(BUILTIN_IDS):
         raise ValueError("factoryWasmIds must refer to built-in packages")
@@ -82,6 +109,9 @@ def render_bundle() -> str:
         wasm = read_component_wasm(package, widget)
         if component_id in FACTORY_WASM_IDS and wasm is None:
             raise ValueError(f"factory WASM package has no module: {component_id}")
+        # Bootstrap installs have no staging channel for separate audio banks.
+        if read_component_audio(package, widget, wasm) is not None and component_id not in FACTORY_WASM_IDS:
+            raise ValueError(f"WASM audio requires factoryWasmIds: {component_id}")
         sprites = compile_component_sprites(package, widget)
         components.append(
             {
@@ -171,9 +201,16 @@ def render_data_source(bundle: str, previous=None, encoder=None) -> str:
         rows.append("  " + ", ".join(f"0x{value:02x}" for value in chunk) + ",")
     # Identify legacy image-free bootstraps without inflating the bundle at boot
     # or misclassifying legitimate text-only third-party components.
-    # Daily News 1.0.1 remains a known image-free bootstrap after adding
-    # the optional WiFi headline projection to 1.0.2.
-    checks = ['  if (checksum == 0x953a8906U && strcmp(id, "daily-news") == 0) return true;']
+    # Historical checks are independent of the current packages and never seed
+    # a catalog entry. Freeze them even when an optional package later changes.
+    checks = []
+    for identifier, hashes in COMPONENT_CONFIG.get("legacyBootstrapChecksums", {}).items():
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,46}", identifier):
+            raise ValueError("invalid historical bootstrap id")
+        for digest in hashes:
+            if not re.fullmatch(r"[0-9a-f]{8}", digest):
+                raise ValueError("invalid historical bootstrap checksum")
+            checks.append(f'  if (checksum == 0x{digest}U && strcmp(id, "{identifier}") == 0) return true;')
     modules, lookup = [], []
     for package in json.loads(bundle)["components"]:
         if package["widget"].get("hachiWasm"):
@@ -201,6 +238,13 @@ def render_data_source(bundle: str, previous=None, encoder=None) -> str:
         checks.append(f'  if (checksum == 0x{value:08x}U && strcmp(id, "{package["id"]}") == 0) return true;')
     return "\n".join(
         [
+            "/*",
+            " * [Input] Generated deterministic JSON from pc/builtin-clawpkgs.",
+            " * [Output] Zlib-compressed bounded bootstrap bundle; full art stays in resource packages.",
+            " * [Pos] Generated data source linked into the ESP32-P4 application image.",
+            " * [Sync] Regenerate with tools/build_builtin_bundle.py; do not edit manually.",
+            " */",
+            "",
             "#include <stddef.h>",
             "#include <stdint.h>",
             "#include <stdbool.h>",

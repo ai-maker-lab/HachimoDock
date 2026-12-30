@@ -2,7 +2,24 @@
 #include "pet_component_network_device.h"
 #include "pet_component_usb_tunnel.h"
 #include "pet_component_vault.h"
-
+/*
+ * [Input] JSON-line control/state envelopes from USB-UART and native USB.
+ * [Output] validated runtime updates, ACK/NACK responses, persisted input
+ *          configuration snapshots, transfer routing, deterministic appearance
+ *          pack discovery/reactivation across both flash slots, compatible
+ *          v3/v4 component capabilities with bounded sprite limits, restart-safe
+ *          slot cleanup, idle-transfer recovery and legacy-pack migration, 60-second per-session
+ *          terminal conversation visibility across active-queue refreshes,
+ *          stable first-seen card ordering, selected-card lifecycle authority for
+ *          appearance playback, and exact retained-card selection preservation
+ *          after host refreshes; queue resets preserve physical voice-hold feedback;
+ *          DSH R5 approval pending state with fail-closed expiry and one-decision
+ *          idempotency; actual chip revision for safe firmware selection;
+ *          explicit wired PTT opt-in, bounded capture replay, read-only
+ *          sleep schedule diagnostics and optional post-ACK reevaluation.
+ * [Pos] shared ESP32-P4 protocol dispatcher.
+ * [Sync] If this file changes, update firmware/protocol.md and .folder.md.
+ */
 
 #include "pet_p4_protocol.h"
 #include "pet_p4_usb_native.h"
@@ -15,6 +32,7 @@
 #include "pet_p4_transport_config.h"
 #include "pet_p4_control_integrity.h"
 #include "pet_p4_control_session.h"
+#include "pet_p4_ptt_transport.h"
 #include "pet_p4_screenshot_close.h"
 #include "pet_p4_evidence_identity.h"
 #include "pet_p4_component_program.h"
@@ -77,6 +95,8 @@
 #include "pet_p4_component_ext.h"
 #include "pet_p4_wifi_data.h"
 #include "pet_p4_mqtt_feed.h"
+#include "pet_p4_sleep_schedule_wire.inc"
+#include "pet_p4_boot_target_wire.inc"
 
 #define PET_P4_WIRE_PROTOCOL "pet-usb-jsonl-v3"
 #define PET_P4_SPIFFS_PREFIX "/spiffs"
@@ -156,6 +176,10 @@ bool pet_p4_appearance_claim(pet_p4_send_line_fn send,void *ctx,const char *id,u
 bool pet_p4_appearance_owned(pet_p4_send_line_fn send,void *ctx,const char *id,unsigned kind){return pet_appearance_matches(&g_appearance_session,send,ctx,id,kind);}
 bool pet_p4_appearance_end(pet_p4_send_line_fn send,void *ctx,const char *id,unsigned kind){return pet_appearance_release(&g_appearance_session,send,ctx,id,kind);}
 bool pet_p4_appearance_active(void){return g_appearance_session.active;}
+bool pet_p4_serial_appearance_on_route(pet_p4_send_line_fn send, void *ctx) {
+  return g_appearance_session.active && g_appearance_session.kind == PET_APPEARANCE_SERIAL
+    && g_appearance_session.sender == send && g_appearance_session.route == ctx;
+}
 
 bool pet_p4_appearance_native_active(void){return g_appearance_session.active&&g_appearance_session.kind==PET_APPEARANCE_NATIVE;}
 static _Atomic bool g_asset_cleanup_due;
@@ -214,6 +238,10 @@ static void copy_text(char *dest, size_t dest_size, const char *src) {
 }
 
 static esp_err_t run_spiffs_gc_yielding(void) {
+  /* Keep the same small recovery targets for a fragmented volume. The
+   * SDK can satisfy them without any flash IO when pages are free. Yield
+   * on elapsed work rather than sleeping after every such no-op. */
+  int64_t since_yield = esp_timer_get_time();
   for (
     size_t target = PET_P4_ASSET_BEGIN_GC_SLICE_BYTES;
     target <= PET_P4_ASSET_BEGIN_GC_BYTES;
@@ -221,7 +249,10 @@ static esp_err_t run_spiffs_gc_yielding(void) {
   ) {
     esp_err_t err = esp_spiffs_gc("storage", target);
     if (err != ESP_OK) return err;
-    vTaskDelay(pdMS_TO_TICKS(2));
+    if (target < PET_P4_ASSET_BEGIN_GC_BYTES && esp_timer_get_time() - since_yield >= 2000) {
+      vTaskDelay(pdMS_TO_TICKS(2));
+      since_yield = esp_timer_get_time();
+    }
   }
   return ESP_OK;
 }
@@ -268,11 +299,23 @@ static bool lifecycle_is_active(const char *value) {
 static bool session_ids_match(const char *left, const char *right) {
   if (!left || !right || !left[0] || !right[0]) return false;
   if (strcmp(left, right) == 0) return true;
-  const char *left_short = strchr(left, ':');
-  const char *right_short = strchr(right, ':');
-  left_short = left_short && left_short[1] ? left_short + 1 : left;
-  right_short = right_short && right_short[1] ? right_short + 1 : right;
-  return strcmp(left_short, right_short) == 0;
+  /* A relay can add the same agent prefix twice. Remove repeated copies
+   * only, preserving nested task ids and distinct explicit namespaces. */
+  const char *ids[] = {left, right};
+  const char *prefix = NULL;
+  size_t width = 0;
+  for (unsigned i = 0; i < 2; ++i) {
+    const char *colon = strchr(ids[i], ':');
+    if (!colon || colon == ids[i] || !colon[1]) continue;
+    size_t len = (size_t)(colon + 1 - ids[i]);
+    if (prefix && (width != len || memcmp(prefix, ids[i], len))) return false;
+    prefix = ids[i];
+    width = len;
+    do {
+      ids[i] += len;
+    } while (!strncmp(ids[i], prefix, len) && ids[i][len]);
+  }
+  return strcmp(ids[0], ids[1]) == 0;
 }
 
 static pet_p4_session_queue_item_t *find_session_queue_item(
@@ -442,7 +485,7 @@ static pet_p4_query_reply_t *g_deferred_reply;
 static TaskHandle_t g_deferred_reply_owner;
 static bool deferrable_topic(const char *topic){
   if(!topic)return false;
-  if(!strcmp(topic,"widget-install-ack"))return true;
+  if(!strcmp(topic,"widget-install-ack") || !strcmp(topic,"component/input-result"))return true;
 #if PET_P4_SYSTEM_WIFI
   if(!strcmp(topic,"lan/trust-status"))return true;
 #endif
@@ -506,13 +549,12 @@ static unsigned long long approval_deadline_ms(
 static void send_topic_payload(pet_p4_send_line_fn send_line, void *ctx, const char *topic, cJSON *payload) {
   cJSON *root = cJSON_CreateObject();
   char *line;
-  if (!root || !payload) {
+  if (!root || !payload || !cJSON_AddStringToObject(root, "topic", topic) ||
+      !cJSON_AddItemToObject(root, "payload", payload)) {
     cJSON_Delete(root);
     cJSON_Delete(payload);
     return;
   }
-  cJSON_AddStringToObject(root, "topic", topic);
-  cJSON_AddItemToObject(root, "payload", payload);
   line = cJSON_PrintUnformatted(root);
 #if PET_P4_MUTATION_ACK_DEFERRED
   if(line&&send_line&&g_deferred_reply&&g_deferred_reply_owner==xTaskGetCurrentTaskHandle()){
@@ -692,6 +734,9 @@ static void send_wifi_status(const cJSON *request, pet_p4_send_line_fn send_line
     cJSON_AddNumberToObject(reply, "scanFound", link.scan_found);
     cJSON_AddNumberToObject(reply, "scanSampled", link.scan_sampled);
     cJSON_AddNumberToObject(reply, "scanListed", link.scan_listed);
+    cJSON_AddBoolToObject(reply, "scanActive", link.scan_active);
+    cJSON_AddNumberToObject(reply, "scanElapsedMs", link.scan_elapsed_ms);
+    cJSON_AddNumberToObject(reply, "scanError", link.scan_error);
   }
   send_topic_payload(send_line, ctx, "wifi/status", reply);
 }
@@ -716,6 +761,10 @@ static void send_protocol_ack(
   if (request_id) {
     cJSON *request_id_copy = cJSON_Duplicate(request_id, true);
     if (request_id_copy) cJSON_AddItemToObject(payload, "requestId", request_id_copy);
+  }
+  if (request_id && request_topic && !strcmp(request_topic, "audio/query")) {
+    const char *id = json_string(request_payload, "sessionId");
+    if (*id && strlen(id) < 64) cJSON_AddStringToObject(payload, "sessionId", id);
   }
   if (code && code[0]) cJSON_AddStringToObject(payload, "code", code);
   if (error && error[0]) cJSON_AddStringToObject(payload, "error", error);
@@ -849,45 +898,60 @@ int pet_p4_asset_inactive_slot(void) {
   return PET_P4_RAW_APPEARANCE_SLOT;
 }
 
-static bool clear_slot_files(int slot) {
-  if (!slot_is_valid(slot)) return false;
+/* Never retain a SPIFFS iterator across a delete. Capture a small batch
+ * of names first and always rescan to confirm the namespace is empty.
+ * The storage owner excludes competing staging writers. Under heap pressure
+ * fall back to the old single-name pass without increasing the task stack. */
+bool pet_p4_appearance_clear_staging_files(int slot) {
+  if (slot != PET_P4_RAW_APPEARANCE_SLOT) return false;
   pet_p4_renderer_set_asset_preparation_suspended(true);
   char prefix[8];
   snprintf(prefix, sizeof(prefix), "s%d_", slot);
-  while (true) {
+  const char base[] = PET_P4_SPIFFS_PREFIX "/";
+  typedef char slot_path_t[96];
+  slot_path_t one;
+  enum { BATCH = 8 };
+  slot_path_t *batch = malloc(BATCH * sizeof(slot_path_t));
+  slot_path_t *paths = batch ? batch : &one;
+  const unsigned limit = batch ? BATCH : 1;
+  bool ok = true, retried_end = false;
+  while (ok) {
     DIR *dir = opendir(PET_P4_SPIFFS_PREFIX);
-    struct dirent *entry;
-    char fs_path[PET_P4_FS_PATH_MAX];
-    bool found = false;
-    if (!dir) return false;
-    while ((entry = readdir(dir)) != NULL) {
-      if (strncmp(entry->d_name, prefix, strlen(prefix)) != 0) continue;
-      size_t name_size = strlen(entry->d_name);
-      const char base[] = PET_P4_SPIFFS_PREFIX "/";
-      if (name_size >= sizeof(fs_path) - (sizeof(base)-1U)) { closedir(dir); return false; }
-      memcpy(fs_path, base, sizeof(base)-1U);
-      memcpy(fs_path+sizeof(base)-1U, entry->d_name, name_size+1U);
-      found = true;
-      break;
-    }
-    closedir(dir);
-    if (!found) {
-      if (slot == PET_P4_RAW_APPEARANCE_SLOT && pet_p4_raw_assets_available()) {
-        char error[96];
-        if (!pet_p4_raw_assets_invalidate(error, sizeof(error))) {
-          ESP_LOGE(TAG, "failed to invalidate raw appearance slot: %s", error);
-          return false;
-        }
+    if (!dir) { ok = false; break; }
+    unsigned count = 0;
+    while (count < limit) {
+      errno = 0;
+      struct dirent *entry = readdir(dir);
+      if (!entry) {
+        /* IDF 5.5.1 can surface a prior file EOF as EIO once at directory
+         * end. Discard that snapshot and require a successful fresh scan. */
+        if ((errno == ENOENT || errno == EIO) && !retried_end) { retried_end = true; count = 0; }
+        else { ok = errno == 0; retried_end = false; }
+        break;
       }
-      return true;
+      if (strncmp(entry->d_name, prefix, strlen(prefix)) != 0) continue;
+      size_t n = strlen(entry->d_name);
+      if (n >= sizeof(slot_path_t) - (sizeof(base)-1U) || strchr(entry->d_name, '/')) {
+        ok = false; break;
+      }
+      memcpy(paths[count], base, sizeof(base)-1U);
+      memcpy(paths[count++] + sizeof(base)-1U, entry->d_name, n+1U);
     }
-    errno = 0;
-    if (remove(fs_path) != 0 && errno != ENOENT) {
-      ESP_LOGE(TAG, "failed to clear appearance slot=%d path=%s error=%s",
-               slot, fs_path, errno ? strerror(errno) : "unknown");
-      return false;
+    if (closedir(dir) != 0) ok = false;
+    if (!ok || (!count && !retried_end)) break;
+    for (unsigned i = 0; i < count; ++i) {
+      if (remove(paths[i]) != 0 && errno != ENOENT) { ok = false; break; }
     }
   }
+  free(batch);
+  return ok;
+}
+
+/* Abort has no subsequent prepare, so it still invalidates the raw header. */
+static bool clear_slot_files(int slot) {
+  char error[96];
+  return pet_p4_appearance_clear_staging_files(slot)
+    && (!pet_p4_raw_assets_available() || pet_p4_raw_assets_invalidate(error, sizeof(error)));
 }
 
 static bool ensure_asset_transfer_slot(const char *id) {
@@ -918,7 +982,26 @@ static bool abort_serial_asset_transfer(pet_p4_runtime_state_t *state) {
   reset_raw_asset_chunk();reset_asset_chunk_tracking();pet_p4_raw_assets_reset_transfer();return true;
 }
 
+void pet_p4_appearance_upload_started(const pet_appearance_phase_t *phase) {
+  /* The phase owns this generation until phase_end. Never touch the display
+   * model, close a guest or wait for its save while borrowing the state lock. */
+  if (phase && phase->active)
+    atomic_store_explicit(&g_appearance_session.exit_component, true, memory_order_release);
+}
+
+static void appearance_leave_component(pet_p4_runtime_state_t *state) {
+  /* Same lifecycle as page_main. The next normal visibility tick takes care
+   * of foreground input, media and saves. Leave overlays and other pages alone. */
+  if (strcmp(state->screen_page, "app") || state->approval_active ||
+      state->session_voice_active || pet_p4_conversation_active(state)) return;
+  copy_text(state->screen_page, sizeof(state->screen_page), "main");
+  state->last_update_ms++;
+}
+
 void pet_p4_asset_transfer_process(pet_p4_runtime_state_t *state,unsigned long long now_ms) {
+  if (state && g_appearance_session.active && !g_appearance_session.recovery_blocked &&
+      atomic_exchange_explicit(&g_appearance_session.exit_component, false, memory_order_acq_rel))
+    appearance_leave_component(state);
   /* Main holds the state lock: latch only, no close/free/scan/erase/TX here.
    * Claims and standalone reads publish true synchronously before admission.
    * Only this complete lock-held retirement observation may publish false. */
@@ -1959,6 +2042,7 @@ static void handle_asset_activate(
   state->asset_catalog = next->catalog;
   state->asset_family_count = next->catalog.count;
   state->asset_revision++;
+  if (!same) appearance_leave_component(state);
   ok = true;
   goto done;
 relock:
@@ -2333,6 +2417,34 @@ static bool font_ble_current(void *owner, uint32_t generation) {
 #endif
 #include "pet_p4_protocol_audio_patch.inc"
 
+typedef struct {
+  const pet_appearance_phase_t *owner;
+  int64_t started_us;
+} asset_prepare_observer_t;
+
+/* Observations are optional and never stand in for an ACK. The synchronous
+ * callback borrows only the pinned phase; the model and flash locks are free.
+ * Do not emit on LAN (one reply), BLE, native USB or a retired route. */
+static void asset_prepare_report(const asset_prepare_observer_t *observer,
+    const char *stage, uint32_t done, uint32_t total) {
+  const pet_appearance_phase_t *op = observer->owner;
+  if (!op || !op->active || !pet_p4_ota_uart_route(op->sender, op->route)
+      || !pet_resources_device_current(op->lease)
+      || (op->io.current && !op->io.current(op->io.context))) return;
+  cJSON *event = cJSON_CreateObject();
+  if (event && cJSON_AddStringToObject(event, "transferId", op->id)
+      && cJSON_AddStringToObject(event, "stage", stage)
+      && cJSON_AddNumberToObject(event, "elapsedMs", (esp_timer_get_time() - observer->started_us) / 1000)
+      && (!total || (cJSON_AddNumberToObject(event, "doneBytes", done)
+                     && cJSON_AddNumberToObject(event, "totalBytes", total)))) {
+    send_topic_payload(op->sender, op->route, "asset/progress", event);
+  } else cJSON_Delete(event);
+}
+
+static void asset_erase_report(void *ctx, uint32_t done, uint32_t total) {
+  asset_prepare_report(ctx, "erasing_raw", done, total);
+}
+
 static __attribute__((optimize("Os"))) void handle_asset_topic(pet_p4_runtime_state_t *state,const char *topic,
     const cJSON *payload,pet_p4_send_line_fn send,void *route){
   if(!strncmp(topic,"asset/audio-",12)){handle_audio_patch_topic(state,topic,payload,send,route);return;}
@@ -2346,7 +2458,16 @@ static __attribute__((optimize("Os"))) void handle_asset_topic(pet_p4_runtime_st
   bool begin=!strcmp(topic,"asset/begin"),stat=!strcmp(topic,"asset/stat");
   bool abort=!strcmp(topic,"asset/abort"),raw=!strcmp(topic,"asset/raw-chunk");
   const char *phase=raw?"raw-ready":topic+6;
-  if(!strcmp(topic,"asset/slot-query")){send_asset_slot_query_ack(state,payload,send,route,id);return;}
+  if(!strcmp(topic,"asset/slot-query")){
+    /* The observation borrows the storage lane for both the snapshot and ACK.
+     * Retain all owner, boot, generation and busy checks. Never exempt an
+     * existing transfer, even when answering its busy refusal. */
+    if (state) state->asset_slot_read_only = !state->asset_transfer_active
+      && !pet_p4_appearance_active() && !pet_p4_appearance_mutation_blocked();
+    send_asset_slot_query_ack(state,payload,send,route,id);
+    if (state) state->asset_slot_read_only = false;
+    return;
+  }
   if(!strcmp(topic,"asset/activate")){handle_asset_activate(state,payload,send,route);return;}
   if(!strcmp(topic,"asset/commit")||!strcmp(topic,"asset/patch-commit")){
     if(pet_p4_appearance_mutation_blocked()||!asset_phase_send_current(send,route)
@@ -2411,9 +2532,25 @@ static __attribute__((optimize("Os"))) void handle_asset_topic(pet_p4_runtime_st
     if(ok){
       reset_raw_asset_chunk();ok=close_asset_chunk_file();
       if(ok){reset_asset_chunk_tracking();g_asset_phase_write_attempted=true;
-        ok=clear_slot_files(slot);
-        if(ok&&pet_p4_raw_assets_available())ok=pet_p4_raw_assets_prepare(raw_size,g_asset_chunk_error,sizeof(g_asset_chunk_error));
-        if(ok)ok=run_spiffs_gc_yielding()==ESP_OK;
+        if(raw_size)pet_p4_appearance_upload_started(&op);
+        asset_prepare_observer_t observer={0};
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload,"progressV1"))
+            && pet_p4_ota_uart_route(send,route)) {
+          observer.owner=&op;
+          observer.started_us=esp_timer_get_time();
+          asset_prepare_report(&observer,"clearing_slot",0,0);
+        }
+        /* Once the manifest and ready marker are gone and the namespace is
+         * verified empty, prepare invalidates the raw header in its first
+         * block. Do not erase the same sector twice. */
+        ok=pet_p4_appearance_clear_staging_files(slot);
+        if(ok&&pet_p4_raw_assets_available())
+          ok=pet_p4_raw_assets_prepare_progress(raw_size,g_asset_chunk_error,sizeof(g_asset_chunk_error),
+              observer.owner ? asset_erase_report : NULL,&observer);
+        if(ok){
+          asset_prepare_report(&observer,"reclaiming_storage",0,0);
+          ok=run_spiffs_gc_yielding()==ESP_OK;
+        }
       }
     }
     send_asset_ack(asset_phase_capture,&reply,id,"begin",NULL,ok,ok?NULL:"appearance preparation failed");
@@ -2846,6 +2983,10 @@ static void send_widget_ack(
   if (phase && !strcmp(phase, "status")) pet_p4_miniapp_install_status(request, payload);
   if (message && message[0]) {
     cJSON_AddStringToObject(payload, "msg", message);
+    if (!ok && phase && !strcmp(message, PET_P4_WIDGET_COMMIT_AUDIO_BUSY)) {
+      if (!strcmp(phase,"begin")) cJSON_AddStringToObject(payload,"errorCode","begin_audio_busy");
+      if (!strcmp(phase,"chunk")) cJSON_AddStringToObject(payload,"errorCode","chunk_audio_busy");
+    }
     if (!ok && phase && !strcmp(phase, "commit")) {
       const char *code = NULL;
       if (!strcmp(message, PET_P4_WIDGET_COMMIT_STORAGE_DEFERRED)) code = "commit_storage_deferred";
@@ -3298,6 +3439,9 @@ __attribute__((optimize("Oz"))) void pet_p4_add_component_capabilities(cJSON *ca
   cJSON_AddBoolToObject(capabilities, "widgetDeletePreserveSave", true);
   cJSON_AddBoolToObject(capabilities, "widgetInventory", true);
   pet_p4_add_bundle_capabilities(capabilities);
+  cJSON_AddStringToObject(capabilities, "widgetDesktopInput", "hachi-input-v1");
+  cJSON_AddStringToObject(capabilities, "widgetKeyboardView", PET_KEYBOARD_VIEW_PROFILE);
+  cJSON_AddNumberToObject(capabilities, "widgetKeyboardViewProfile", 4);
   cJSON_AddStringToObject(capabilities, "widgetCredentialStore", HACHI_CREDENTIALS_PROFILE);
   cJSON_AddStringToObject(capabilities, "widgetWasmConfig", "p4-wasm-config-v1");
 #if PET_COMPONENT_NETWORK_ENABLED
@@ -3688,6 +3832,8 @@ __attribute__((optimize("Oz"))) void pet_p4_send_hello_for_board(const char *boa
   cJSON_AddStringToObject(capabilities, "nativeUsbHidChords", "hid-usage-v1");
   cJSON_AddStringToObject(capabilities, "bubbleOpacity", "p4-bubble-opacity-v1");
   cJSON_AddNumberToObject(capabilities, "bubbleOpacityValue", pet_p4_bubble_opacity_get());
+  pet_sleep_schedule_add_capabilities(capabilities);
+  pet_boot_target_add_capabilities(capabilities);
 #if PET_P4_SYSTEM_WIFI && CONFIG_BT_NIMBLE_ENABLED
   if (pet_p4_is_wifi6_hardware() && pet_ble_shortcut_available() > 0)
 {
@@ -3720,6 +3866,8 @@ __attribute__((optimize("Oz"))) void pet_p4_send_hello_for_board(const char *boa
 #if PET_P4_SERIAL_CONTROL_INTEGRITY
 #if PET_P4_SERIAL_CONTROL_NEGOTIATED
   pet_control_session_capabilities(ctx,capabilities);
+  if (cJSON_GetObjectItemCaseSensitive(capabilities, "serialControlOffer"))
+    cJSON_AddStringToObject(capabilities, "usbPtt", PET_P4_PTT_ENGINE);
 #else
   cJSON_AddStringToObject(capabilities,"serialControlIntegrity",PET_CONTROL_INTEGRITY_ENGINE);
   cJSON_AddNumberToObject(capabilities,"serialControlMaxBytes",PET_CONTROL_INTEGRITY_MAX);
@@ -3773,6 +3921,11 @@ __attribute__((optimize("Oz"))) void pet_p4_send_hello_for_board(const char *boa
   cJSON_AddNumberToObject(firmware_update, "chunkBytes", 4 * 1024);
 #if PET_P4_SERIAL_CONTROL_NEGOTIATED
   if (pet_p4_ota_uart_route(send_line, ctx) && pet_control_session_framed(ctx)) {
+    if (g_boot_identity.ready && board_id && strcmp(board_id, "p4-unknown") &&
+        cJSON_IsString(cJSON_GetObjectItemCaseSensitive(capabilities, "serialControlNonce")) &&
+        cJSON_IsString(cJSON_GetObjectItemCaseSensitive(capabilities, "sleepSchedule")) &&
+        cJSON_AddStringToObject(capabilities, "sleepWake", "p4-sleep-wake-v1"))
+      cJSON_AddStringToObject(capabilities, "sleepScheduleApplyNow", "p4-sleep-apply-now-v1");
     cJSON_AddStringToObject(firmware_update, "binaryChunk", PET_OTA_BINARY_NAME);
     cJSON_AddStringToObject(firmware_update, "commitReceipt", "p4-receipt1");
 #ifdef PET_OTA_WINDOW_BYTES
@@ -3846,6 +3999,7 @@ __attribute__((optimize("Oz"))) void pet_p4_send_hello_for_board(const char *boa
   cJSON_AddNumberToObject(display, "physicalHeight", 640);
   cJSON_AddStringToObject(display, "pixelFormat", "rgb565");
   cJSON_AddItemToObject(capabilities, "display", display);
+  cJSON_AddStringToObject(capabilities, "widgetUsbHid", "p4-confirmed-navigation-v1");
   cJSON_AddItemToArray(asset_formats, cJSON_CreateString("p4-mjpeg-v1"));
   cJSON_AddItemToArray(asset_formats, cJSON_CreateString("p4-h264-v1"));
   cJSON_AddItemToArray(asset_formats, cJSON_CreateString("p4-pcm-wav-v1"));
@@ -3861,6 +4015,8 @@ __attribute__((optimize("Oz"))) void pet_p4_send_hello_for_board(const char *boa
   cJSON_AddBoolToObject(transport, "rawAssetChunks", true);
   cJSON_AddBoolToObject(transport, "rawAssetReadyAck", true);
   cJSON_AddNumberToObject(transport, "rawAssetChunkBytes", PET_P4_RAW_ASSET_CHUNK_LIMIT);
+  if (pet_p4_ota_uart_route(send_line, ctx))
+    cJSON_AddBoolToObject(transport, "rawAssetFastControl", true);
   cJSON_AddBoolToObject(transport, "nativeUsb", true);
   cJSON_AddBoolToObject(transport, "bulk", true);
   cJSON_AddStringToObject(transport, "nativeProtocol", "pet-usb-native-v1");
@@ -4161,12 +4317,16 @@ static void handle_session_current(pet_p4_runtime_state_t *state, const cJSON *p
     ? state->current_session_count
     : (unsigned int) index;
   memset(state->session_queue_staging, 0, sizeof(state->session_queue_staging));
+  bool retained[PET_P4_SESSION_QUEUE_MAX] = {false};
+  bool single_agent = agent_id[0] != '\0';
   unsigned int next_count = 0;
   if (display_enabled && cJSON_IsArray(sessions)) {
     const cJSON *session = NULL;
     cJSON_ArrayForEach(session, sessions) {
       if (next_count >= PET_P4_SESSION_QUEUE_MAX) break;
       if (!cJSON_IsObject(session)) continue;
+      const char *owner = json_string(session, "agentId");
+      if (owner[0] && strcmp(owner, agent_id)) single_agent = false;
       pet_p4_session_queue_item_t candidate = {0};
       copy_text(
         candidate.id,
@@ -4201,13 +4361,9 @@ static void handle_session_current(pet_p4_runtime_state_t *state, const cJSON *p
         0
       );
       if (!candidate.id[0] || !candidate.title[0]) continue;
-      if (find_session_queue_item(
-            state->session_queue_staging,
-            next_count,
-            candidate.id
-          )) {
-        continue;
-      }
+      pet_p4_session_queue_item_t *alias = find_session_queue_item(
+        state->session_queue_staging, next_count, candidate.id);
+      if (alias && (strcmp(candidate.id, session_id) || !strcmp(alias->id, session_id))) continue;
 
       pet_p4_session_queue_item_t *previous = agent_changed
         ? NULL
@@ -4278,23 +4434,16 @@ static void handle_session_current(pet_p4_runtime_state_t *state, const cJSON *p
       } else {
         continue;
       }
-      if (lifecycle_is(candidate.state, "stopped")
-          && (!previous || !lifecycle_is(previous->state, "stopped"))) {
-        bool already_played = g_last_stopped_cue_revision == candidate.transition_revision
-          && strcmp(g_last_stopped_cue_session, candidate.id) == 0;
-        if (!already_played) {
-          snprintf(
-            g_last_stopped_cue_session,
-            sizeof(g_last_stopped_cue_session),
-            "%s",
-            candidate.id
-          );
-          g_last_stopped_cue_revision = candidate.transition_revision;
-          (void) pet_p4_audio_play_event_cue("session_terminated");
+      if (alias) {
+        /* Keep the exact selected spelling for host-side navigation. */
+        if (alias->transition_revision > candidate.transition_revision) {
+          copy_text(alias->id, sizeof(alias->id), session_id);
+        } else {
+          *alias = candidate;
         }
+      } else {
+        state->session_queue_staging[next_count++] = candidate;
       }
-      state->session_queue_staging[next_count] = candidate;
-      next_count += 1;
     }
   }
   if (display_enabled && !agent_changed) {
@@ -4339,9 +4488,57 @@ static void handle_session_current(pet_p4_runtime_state_t *state, const cJSON *p
         );
       }
       state->session_queue_staging[ordered_count] = *previous;
+      /* Only the as-yet unordered suffix moves, so earlier flags stay put. */
+      retained[ordered_count] = true;
       next_count += 1;
       ordered_count += 1;
     }
+  }
+  /* Compare the final visible rows, including retained terminal cards.
+   * Never retarget a binding or combine independent requests for input. */
+  if (single_agent && next_count > 1) {
+    pet_p4_session_queue_item_t *rows = state->session_queue_staging;
+    pet_p4_session_queue_item_t *selected = find_session_queue_item(rows, next_count, session_id);
+    if (!selected && state->current_session_index && state->current_session_index <= next_count)
+      selected = &rows[state->current_session_index - 1];
+    unsigned visible = 0;
+    for (unsigned i = 0; i < next_count; ++i) {
+      pet_p4_session_queue_item_t *row = &rows[i];
+      unsigned slot = visible;
+      if (!lifecycle_is(row->state, "waiting_user")) {
+        for (unsigned j = 0; j < visible; ++j) {
+          if (!strcmp(rows[j].state, row->state) && !strcmp(rows[j].title, row->title)
+              && !strcmp(rows[j].content[0] ? rows[j].content : rows[j].state,
+                         row->content[0] ? row->content : row->state)) {
+            slot = j;
+            break;
+          }
+        }
+      }
+      if (slot == visible) ++visible;
+      else if (row != selected && (&rows[slot] == selected || !retained[slot] || retained[i])) continue;
+      if (row == selected) {
+        selected = &rows[slot];
+        state->current_session_index = slot + 1;
+      }
+      if (slot != i) rows[slot] = *row;
+      retained[slot] = retained[i];
+    }
+    memset(rows + visible, 0, sizeof(*rows) * (next_count - visible));
+    next_count = visible;
+  }
+  /* Play stop cues only for admitted cards, once per logical session. */
+  for (unsigned i = 0; i < next_count; ++i) {
+    pet_p4_session_queue_item_t *row = &state->session_queue_staging[i];
+    if (!lifecycle_is(row->state, "stopped")) continue;
+    pet_p4_session_queue_item_t *old = agent_changed ? NULL
+      : find_session_queue_item(state->session_queue, state->session_queue_count, row->id);
+    if (old && lifecycle_is(old->state, "stopped")) continue;
+    if (g_last_stopped_cue_revision == row->transition_revision
+        && session_ids_match(g_last_stopped_cue_session, row->id)) continue;
+    copy_text(g_last_stopped_cue_session, sizeof(g_last_stopped_cue_session), row->id);
+    g_last_stopped_cue_revision = row->transition_revision;
+    (void) pet_p4_audio_play_event_cue("session_terminated");
   }
   memcpy(state->session_queue, state->session_queue_staging, sizeof(state->session_queue));
   state->session_queue_count = next_count;
@@ -4523,6 +4720,89 @@ bool pet_p4_protocol_source_valid(const char *line){
   return pet_json_source_bounded_text(line);
 }
 
+cJSON *pet_p4_desktop_input_reply(const pet_p4_runtime_state_t *state, const cJSON *payload) {
+  if (!strcmp(state->screen_page, "app") && !state->approval_active &&
+      !state->asset_transfer_active && !pet_p4_conversation_active(state) &&
+      !pet_p4_ota_active() && !pet_p4_diagnostics_reboot_pending())
+    return pet_p4_wasm_desktop_input(payload);
+
+  /* A stale foreground must stop the sender without reflecting any text. */
+  const char *id = json_string(payload, "requestId");
+  if (!id[0] || strlen(id) > 64 ||
+      id[strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")]) return NULL;
+  cJSON *reply = cJSON_CreateObject();
+  if (reply && cJSON_AddStringToObject(reply, "requestId", id) &&
+      cJSON_AddBoolToObject(reply, "ok", false)) return reply;
+  cJSON_Delete(reply);
+  return NULL;
+}
+
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+/* Replay is a request for previously acquired samples, never a capture
+ * command. It cannot establish an owner or retarget any audio transport. */
+static bool ptt_retry(const cJSON *payload, const char *board,
+                      pet_p4_send_line_fn send, void *ctx) {
+  if (!pet_p4_ptt_epoch(send, ctx) || !board[0] ||
+      strcmp(board, json_string(payload, "boardDeviceId"))) return false;
+  const char *stream = json_string(payload, "pttStream");
+  if (strlen(stream) != 16 || strspn(stream, "0123456789abcdef") != 16 ||
+      !strcmp(stream, "0000000000000000")) return false;
+  const cJSON *end = cJSON_GetObjectItemCaseSensitive(payload, "end");
+  if (!cJSON_IsBool(end)) return false;
+  uint32_t seq = json_bounded_u64(payload, "seq", 2047, UINT32_MAX);
+  uint32_t count = json_bounded_u64(payload, "count", 8, UINT32_MAX);
+  if (cJSON_IsTrue(end)) {
+    if (seq || count) return false;
+  } else if (!count || count > 8 || seq > 2048 - count) return false;
+  return pet_p4_audio_ptt_retry(send, ctx, stream, seq, count, cJSON_IsTrue(end));
+}
+
+static bool ptt_opt_in(const cJSON *payload) {
+  if (strcmp(json_string(payload, "usbPtt"), PET_P4_PTT_ENGINE)) return false;
+  const cJSON *member; unsigned flags = 0, owners = 0;
+  cJSON_ArrayForEach(member, payload) {
+    if (member->string && !strcmp(member->string, "usbPtt")) ++flags;
+    if (member->string && !strcmp(member->string, "desktopDeviceId")) ++owners;
+  }
+  return flags == 1 && owners == 1 && json_string(payload, "desktopDeviceId")[0];
+}
+#endif
+
+pet_setting_gate_t pet_setting_asset_gate(bool transfer) {
+  if (transfer) return PET_SETTING_ASSET_TRANSFER;
+  if (pet_p4_appearance_active()) return PET_SETTING_APPEARANCE;
+  if (pet_p4_appearance_mutation_blocked()) return PET_SETTING_APPEARANCE_LOCKED;
+  return PET_SETTING_READY;
+}
+
+pet_setting_gate_t pet_setting_audio_gate(void) {
+  if (pet_p4_audio_active()) return PET_SETTING_RECORDING;
+  if (pet_p4_audio_conversation_active()) return PET_SETTING_CONVERSATION;
+  if (pet_p4_audio_playback_active()) return PET_SETTING_PLAYBACK;
+  if (pet_p4_audio_music_active()) return PET_SETTING_MUSIC;
+  return PET_SETTING_READY;
+}
+
+/* Read-only snapshot. Never cache this result across protocol requests. */
+static pet_setting_gate_t usb_setting_gate(const pet_p4_runtime_state_t *state,
+                                            pet_p4_send_line_fn send_line, void *ctx) {
+  if (!pet_p4_lan_trust_wired(send_line, ctx)) return PET_SETTING_TRANSPORT;
+  pet_setting_gate_t gate = pet_setting_asset_gate(state->asset_transfer_active);
+  if (gate != PET_SETTING_READY) return gate;
+  if (pet_p4_ota_active()) return PET_SETTING_OTA;
+  if (pet_p4_diagnostics_reboot_pending()) return PET_SETTING_REBOOT;
+  return pet_setting_audio_gate();
+}
+
+/* protocol/ack uses the immediate sender. On serialization failure the
+ * callback never runs and the ordinary 60-second recovery window remains. */
+typedef struct { pet_p4_send_line_fn send; void *ctx; } sleep_ack_route_t;
+static void send_sleep_apply_ack(const char *line, void *ctx) {
+  const sleep_ack_route_t *route = ctx;
+  route->send(line, route->ctx);
+  pet_sleep_schedule_recheck_after_ack();
+}
+
 bool pet_p4_handle_line_with_reply(
   pet_p4_runtime_state_t *state,
   const char *line,
@@ -4592,6 +4872,7 @@ bool pet_p4_handle_line_with_reply(
   bool ble_request = false;
 #endif
   if (ble_request && (!strncmp(topic, "firmware/", 9) || !strcmp(topic, "lan/trust")
+      || !strcmp(topic, PET_SLEEP_SCHEDULE_TOPIC) || !strcmp(topic, PET_BOOT_TARGET_TOPIC)
       || !strncmp(topic, "media/", 6) || !strcmp(topic, "asset/raw-chunk")
       || !strncmp(topic, "asset/audio-", 12) || !strcmp(topic, "debug/identity"))) {
     send_protocol_ack(send_line, ctx, topic, payload, false, "unsupported_over_ble", "USB required");
@@ -4605,6 +4886,13 @@ bool pet_p4_handle_line_with_reply(
     cJSON_Delete(root);
     return false;
   }
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+  if (!strcmp(topic, "audio/ptt-retry")) {
+    bool ok = !ble_request && ptt_retry(payload, state->board_device_id, send_line, ctx);
+    cJSON_Delete(root);
+    return ok; /* The original frame is the only reply. */
+  }
+#endif
   if (!ble_request
 #if PET_P4_HAS_BLE
       || !state->lan_client_connected
@@ -4624,9 +4912,11 @@ bool pet_p4_handle_line_with_reply(
     if (g_boot_identity.ready && !strcmp(json_string(payload, "bootId"), g_boot_identity.id)
         && !strcmp(json_string(payload, "boardDeviceId"), state->board_device_id)
         && revision != UINT64_MAX) {
-      pet_voice_feedback_update(&state->voice_feedback, token, json_string(payload, "captureId"),
+      const cJSON *outcome = cJSON_GetObjectItemCaseSensitive(payload, "draftOutcome");
+      pet_voice_feedback_update_outcome(&state->voice_feedback, token, json_string(payload, "captureId"),
         (uint32_t)revision, json_string(payload, "phase"), json_string(payload, "text"),
-        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "draftInserted")), now);
+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "draftInserted")),
+        cJSON_IsString(outcome) ? outcome->valuestring : (outcome ? "" : NULL), now);
     }
     cJSON_Delete(root);
     return true;
@@ -4644,6 +4934,10 @@ bool pet_p4_handle_line_with_reply(
     }
 #endif
     const char *desktop = json_string(payload, "desktopDeviceId");
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+    if (!ble_request) pet_p4_ptt_bind(send_line, ctx, ptt_opt_in(payload),
+                                      strcmp(desktop, state->desktop_device_id) != 0);
+#endif
     if (!strcmp(topic, "bind") || strcmp(desktop, state->desktop_device_id)
         || !pet_p4_state_usb_client_connected(state, state->host_last_seen_ms))
       pet_voice_feedback_clear(&state->voice_feedback);
@@ -4676,6 +4970,8 @@ bool pet_p4_handle_line_with_reply(
     if (identity) {
       cJSON_AddStringToObject(identity, "lcdPanel", pet_p4_lcd_panel_name());
       cJSON_AddStringToObject(identity, "lcdSelection", pet_p4_lcd_selection());
+      const int sleep_errors = pet_p4_lcd_last_sleep_errors();
+      if (sleep_errors >= 0) cJSON_AddNumberToObject(identity, "lcdSleepErrors", sleep_errors);
     }
     if (identity && pet_p4_lcd_panel_model() == PET_LCD_PANEL_NV3049)
       cJSON_AddBoolToObject(identity, "prepareDisplayForFlash", true);
@@ -4875,15 +5171,23 @@ bool pet_p4_handle_line_with_reply(
     cJSON_Delete(root);
     return volume_serialized && volume_ok;
   } else if (strcmp(topic, "audio/query") == 0) {
-    pet_p4_audio_send_status();
+    pet_p4_audio_send_query_status(json_string(payload, "requestId"), json_string(payload, "sessionId"));
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
   } else if (strcmp(topic, "audio/conversation") == 0) {
-    pet_p4_audio_set_transport(send_line, ctx);
     /* 实时对话：持续采集（不再等长按），半双工时播放期间不上行。 */
     const cJSON *enabled_item = cJSON_GetObjectItemCaseSensitive(payload, "enabled");
     const cJSON *half_item = cJSON_GetObjectItemCaseSensitive(payload, "halfDuplex");
     bool enabled = cJSON_IsBool(enabled_item) ? cJSON_IsTrue(enabled_item) : false;
     bool half_duplex = cJSON_IsBool(half_item) ? cJSON_IsTrue(half_item) : true;
+    /* Persona/transport preparation can outlive the page that requested it.
+     * Check under the state lock, before touching the microphone or its route. */
+    if (enabled && (state->approval_active || strcmp(state->screen_page, "main") != 0)) {
+      send_protocol_ack(send_line, ctx, topic, payload, false, "conversation_requires_home",
+                        "return to the pet home screen to start a conversation");
+      cJSON_Delete(root);
+      return false;
+    }
+    pet_p4_audio_set_transport(send_line, ctx);
     esp_err_t conv_err = pet_p4_audio_conversation_set(enabled, half_duplex, json_string(payload, "sessionId"));
     pet_p4_audio_diagnostic(enabled ? "conversation_start" : "conversation_end", json_string(payload, "sessionId"), 0, conv_err == ESP_OK);
     if (!enabled) {
@@ -4898,6 +5202,17 @@ bool pet_p4_handle_line_with_reply(
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
   } else if (strcmp(topic, "audio/play_begin") == 0) {
     const char *session_id = json_string(payload, "sessionId");
+    /* Half-duplex may play the greeting before capture. Component playback
+     * and ordinary voice replies do not use this realtime session namespace. */
+    size_t length = strlen(session_id);
+    if (!strncmp(session_id, "rtc-", 4) && length >= 13 &&
+        !strcmp(session_id + length - 9, "-greeting") &&
+        (state->approval_active || strcmp(state->screen_page, "main"))) {
+      send_protocol_ack(send_line, ctx, topic, payload, false, "conversation_requires_home",
+                        "return to the pet home screen to start a conversation");
+      cJSON_Delete(root);
+      return false;
+    }
     esp_err_t play_err = pet_p4_audio_stream_begin(session_id);
     if (play_err != ESP_OK) {
       pet_p4_audio_diagnostic("playback_rejected", session_id, 0, false);
@@ -4970,6 +5285,23 @@ bool pet_p4_handle_line_with_reply(
     }
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
 #endif
+  } else if (!strcmp(topic, PET_SLEEP_SCHEDULE_TOPIC) || !strcmp(topic, PET_BOOT_TARGET_TOPIC)) {
+    const pet_setting_gate_t gate = usb_setting_gate(state, send_line, ctx);
+    cJSON *reply = !strcmp(topic, PET_BOOT_TARGET_TOPIC)
+      ? pet_boot_target_reply(payload, state->board_device_id, pet_p4_boot_identity(), true,
+                              gate == PET_SETTING_READY && !pet_p4_miniapp_storage_busy())
+      : pet_sleep_schedule_reply(payload, state->board_device_id, pet_p4_boot_identity(), true, gate);
+    const bool saved = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply, "ok"));
+    if (saved && send_line && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply, "applyNow"))) {
+      sleep_ack_route_t route = {send_line, ctx};
+      send_topic_payload(send_sleep_apply_ack, &route, "protocol/ack", reply);
+    } else {
+      send_topic_payload(send_line, ctx, "protocol/ack", reply);
+    }
+    if (!saved) {
+      cJSON_Delete(root);
+      return false;
+    }
   } else if (strcmp(topic, "ui/bubble-opacity") == 0) {
     const cJSON *op = cJSON_GetObjectItemCaseSensitive(payload, "opacity");
     bool valid = cJSON_IsNumber(op) && isfinite(op->valuedouble)
@@ -5055,6 +5387,10 @@ bool pet_p4_handle_line_with_reply(
       send_topic_payload(send_line, ctx, setting ? "component/credential-result" : "component/network-status", result);
     }
 #endif
+  } else if (!strcmp(topic, "component/input") && !ble_request &&
+             pet_p4_lan_trust_wired(send_line, ctx) && strlen(line) <= 1280 &&
+             pet_p4_state_usb_client_connected(state, state->host_last_seen_ms)) {
+    send_topic_payload(send_line, ctx, "component/input-result", pet_p4_desktop_input_reply(state, payload));
   } else if ((!strcmp(topic, "component/config-set") ||
               !strcmp(topic, "component/config-get")) &&
              !ble_request && pet_p4_lan_trust_wired(send_line, ctx)) {
@@ -5129,7 +5465,9 @@ bool pet_p4_handle_line_with_reply(
     send_topic_payload(send_line, ctx, "lan/trust-status", pet_p4_lan_trust_usb(payload, send_line, ctx));
 #endif
   } else if (pet_p4_diagnostics_handle_topic_with_reply(topic, payload, state, send_line, ctx, reply)) {
-    state->last_update_ms += 1;
+    // Polling counters does not change the view. Keep a pending decode's
+    // display deadline intact instead of forcing another copy of its front.
+    if (strcmp(topic, "diagnostics/query") != 0) state->last_update_ms += 1;
   } else if (pet_p4_ota_handle_topic(topic, payload, send_line, ctx)) {
     state->last_update_ms += 1;
   } else if (strncmp(topic, "asset/", 6) == 0) {
@@ -5149,10 +5487,19 @@ bool pet_p4_handle_line_with_reply(
     state->last_update_ms += 1;
     send_protocol_ack_if_requested(send_line, ctx, topic, payload);
   } else if (strncmp(topic, "widget/", 7) == 0) {
+    /* Deleting a startup component can change the boot preference. Send
+     * the actual persisted value to the same USB link after the delete ACK. */
+    bool refresh_target = false;
+    if (!strcmp(topic, "widget/delete") && pet_p4_lan_trust_wired(send_line, ctx)) {
+      char startup_id[PET_P4_MINIAPP_WIDGET_ID_MAX];
+      pet_boot_target_get(startup_id, sizeof(startup_id));
+      refresh_target = startup_id[0] && !strcmp(startup_id, json_string(payload, "widgetId"));
+    }
     if (!handle_widget_topic(state, topic, payload, send_line, ctx)) {
       cJSON_Delete(root);
       return false;
     }
+    if (refresh_target) pet_p4_send_hello(state, send_line, ctx);
   } else if (strcmp(topic, "miniapp/event") == 0) {
     const char *action = json_string(payload, "action");
     // Input eligibility, host freshness, throttles and confirmations all use
@@ -5198,6 +5545,15 @@ static void storage_query_capture(const char *line, void *ctx) {
   reply->line = cJSON_malloc(bytes);
   if (reply->line) memcpy(reply->line, line, bytes);
 }
+
+void pet_p4_sleep_schedule_probe(cJSON *runtime, const pet_p4_runtime_state_t *state,
+                                 pet_p4_send_line_fn send_line, void *ctx) {
+  /* A detached storage query can answer while its owning command is still busy. */
+  const pet_setting_gate_t gate = pet_restart_frozen() ? PET_SETTING_CHECKPOINT :
+    send_line == storage_query_capture ? PET_SETTING_STORAGE : usb_setting_gate(state, send_line, ctx);
+  pet_sleep_schedule_add_readiness(runtime, state->board_device_id, pet_p4_boot_identity(), gate);
+}
+
 bool pet_p4_handle_storage_query_transport(pet_p4_runtime_state_t *state,
     bool ble_request, const char *line, pet_p4_query_reply_t *reply) {
   if (!state || !line || !reply || reply->line || strlen(line) > 1024

@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 "use strict";
 
-
+/*
+ * [Input] Local agent state monitors, cumulative/per-turn token metadata, bridge profile env, and local Agent injection requests.
+ * [Output] Parent-bound Bridge lifecycle with session-stable and current-day Agent token usage, hook/plugin-enriched Claude and MiMoCode session cards, atomically committed USB-forwarder state files, and agent-session injections with fresh-session recovery for stale Codex metadata.
+ * [Pos] Headless status bridge for the Tauri Pet Manager runtime, including immediate WorkBuddy progress bubbles.
+ * [Sync] If state-file, follow-source, or voice-injection recovery semantics change, update `pc/.folder.md`.
+ */
 
 const crypto = require("crypto");
-const { execFile } = require("node:child_process");
 const { createCapability, readManagedBootstrap } = require("../../agent-session-bus/src/local-capability");
 const fs = require("fs");
 const http = require("http");
@@ -22,7 +26,9 @@ const {
   readRuntimePort,
   writeRuntimeConfig,
 } = require("../../../hooks/server-config");
+const { isDshFollowEnabled } = require("../../../agents/dsh-follow-config");
 const { SessionMetricsTracker } = require("./status-metrics");
+const { validMembership, createMonitorSet } = require("./follow-membership");
 
 const APP_NAME = "clawd-status-bridge";
 const APP_VERSION = "0.1.0";
@@ -31,17 +37,7 @@ const SPEECH_EXPIRES_MS = 30000;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const STATUS_VALUES = new Set(["idle", "working", "speaking", "done", "reply_complete", "error", "waiting_user", "sleeping"]);
 const LEGACY_WORKING_STATUS_VALUES = new Set(["thinking", "tool_running"]);
-const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy", "devin", "deepseek-harness"];
-
-function requireOptional(name) {
-  try {
-    return require(name);
-  } catch (error) {
-    return null;
-  }
-}
-
-const WebSocket = requireOptional("ws");
+const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "minimax", "orca", "workbuddy", "devin", "deepseek-harness"];
 
 function getEnv(name, fallback = "") {
   const value = process.env[name];
@@ -605,6 +601,8 @@ class LocalStatePublisher {
     this.componentUsage = new ComponentTokenUsage(
       this.localStateDir,
       (targetPath, content) => writeSnapshotAtomicSync(targetPath, content, { durable: this._durableState }),
+      { nativeSummary: process.env.PET_MANAGER_MANAGED_BRIDGE === "1"
+          && process.env.PET_MANAGER_NATIVE_USAGE === "1" && path.isAbsolute(this.localStateDir) },
     );
   }
 
@@ -627,7 +625,8 @@ class LocalStatePublisher {
     if (sessionOnly) {
       try {
         fs.mkdirSync(this.localStateDir, { recursive: true });
-        this._writeLocalSessionPayload(normalizeAgentId(payload.source), payload, this.localStateDir);
+        const stem = this._writeLocalSessionPayload(normalizeAgentId(payload.source), payload, this.localStateDir);
+        if (stem) this.config.onCommit?.("state", [stem]);
       } catch { /* Same best-effort atomic session publication as the source path. */ }
       return;
     }
@@ -652,7 +651,8 @@ class LocalStatePublisher {
       fs.mkdirSync(this.localStateDir, { recursive: true });
       const filePath = path.join(this.localStateDir, `${source}.json`);
       writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n", { durable: this._durableState });
-      if (!sourceOnly) this._writeLocalSessionPayload(source, payload, this.localStateDir, this._durableState);
+      const session = !sourceOnly && this._writeLocalSessionPayload(source, payload, this.localStateDir, this._durableState);
+      this.config.onCommit?.("state", session ? [source, session] : [source]);
     } catch (e) {
       // Best-effort: the USB poller will use the next complete snapshot.
     }
@@ -664,6 +664,7 @@ class LocalStatePublisher {
     const sessionKey = crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 24);
     const filePath = path.join(directory, `${source}--session-${sessionKey}.json`);
     writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n", { durable });
+    return path.basename(filePath, ".json");
   }
 
   _writeLocalSpeech(source, payload, sourceOnly) {
@@ -674,7 +675,8 @@ class LocalStatePublisher {
       }
       const filePath = path.join(this._localSpeechDir, `${source}.json`);
       writeSnapshotAtomicSync(filePath, JSON.stringify(payload) + "\n", { durable: false });
-      if (!sourceOnly) this._writeLocalSessionPayload(source, payload, this._localSpeechDir, false);
+      const session = !sourceOnly && this._writeLocalSessionPayload(source, payload, this._localSpeechDir, false);
+      this.config.onCommit?.("speech", session ? [source, session] : [source]);
     } catch (e) {
       // Best-effort: the USB poller will use the next complete snapshot.
     }
@@ -840,8 +842,9 @@ class OpenClawStatusController {
 }
 
 class OpenClawGatewayBridge {
-  constructor(config) {
+  constructor(config, WebSocket) {
     this.config = config;
+    this.WebSocket = WebSocket;
     this.ws = null;
     this.closed = false;
     this.backoffMs = Math.max(500, config.reconnectMinMs);
@@ -888,7 +891,7 @@ class OpenClawGatewayBridge {
   connect() {
     if (this.closed) return;
 
-    const ws = new WebSocket(this.config.gatewayUrl, {
+    const ws = new this.WebSocket(this.config.gatewayUrl, {
       maxPayload: 25 * 1024 * 1024,
     });
     this.ws = ws;
@@ -1027,7 +1030,7 @@ class OpenClawGatewayBridge {
   }
 
   sendRequest(method, params, timeoutMs) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.ws || this.ws.readyState !== this.WebSocket.OPEN) {
       throw new Error(`socket not open for method ${method}`);
     }
 
@@ -1149,7 +1152,12 @@ class HookHttpServer {
     this.port = null;
   }
 
-  start() {
+  start(transport) {
+    if (transport) {
+      this.port = this.config.port;
+      writeRuntimeConfig(this.port);
+      return Promise.resolve(this.port);
+    }
     return new Promise((resolve, reject) => {
       const preferredPort = Number.isInteger(this.config.port) ? this.config.port : readRuntimePort() || DEFAULT_SERVER_PORT;
       const candidates = this.config.strictPort
@@ -1191,7 +1199,7 @@ class HookHttpServer {
   }
 
   stop() {
-    clearRuntimeConfig();
+    if (this.port && readRuntimePort() === this.port) clearRuntimeConfig();
     if (!this.server) return;
     try { this.server.close(); } catch {}
     this.server = null;
@@ -1290,8 +1298,34 @@ class HookHttpServer {
       return;
     }
 
+    // Only a managed bridge has this callback. Keep control distinct from
+    // hook credentials and never accept an executable, path or command here.
+    if (req.method === "POST" && req.url === "/follow-membership" && this.config.onFollowMembership) {
+      this.readRequestJson(req, 1024, (error, body) => {
+        if (res.destroyed) return;
+        if (error || !validMembership(body) || body.enabledAgents.some(id => normalizeAgentId(id) !== id)) {
+          this.sendJson(res, 400, { ok: false, code: "INVALID_FOLLOW_MEMBERSHIP" });
+          return;
+        }
+        try {
+          const health = this.config.onFollowMembership(body);
+          if (health) {
+            this.sendJson(res, health.ready ? 200 : 202, { ok: health.ready, followHealth: health,
+              enabledAgents: body.enabledAgents, selectedAgentId: body.selectedAgentId });
+            return;
+          }
+        } catch {
+          this.sendJson(res, 503, { ok: false, code: "FOLLOW_MONITOR_UNAVAILABLE" });
+          return;
+        }
+        this.sendJson(res, 200, { ok: true, enabledAgents: body.enabledAgents, selectedAgentId: body.selectedAgentId });
+      });
+      return;
+    }
+
     if (req.method === "POST" && req.url === "/state") {
       this.readRequestJson(req, 64 * 1024, (error, payload) => {
+        if (res.destroyed) return;
         if (error) {
           this.sendJson(res, 400, { ok: false, error: String(error.message || error) });
           return;
@@ -1305,6 +1339,7 @@ class HookHttpServer {
 
     if (req.method === "POST" && req.url === "/permission") {
       this.readRequestJson(req, 512 * 1024, (error, payload) => {
+        if (res.destroyed) return;
         if (error) {
           this.sendJson(res, 400, { ok: false, error: String(error.message || error) });
           return;
@@ -1319,6 +1354,7 @@ class HookHttpServer {
 
     if (req.method === "POST" && req.url === "/mock-button-inject") {
       this.readRequestJson(req, 64 * 1024, (error, payload) => {
+        if (res.destroyed) return;
         if (error) {
           this.sendJson(res, 400, { ok: false, error: String(error.message || error) });
           return;
@@ -1500,17 +1536,7 @@ function injectViaAgentBusOnce(agentBus, injectBody, options = {}) {
       else resolve(value);
     };
 
-    const req = http.request({
-      host: "127.0.0.1",
-      port,
-      method: "POST",
-      path: "/agent/inject",
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        Accept: "text/event-stream",
-        ...agentBus.authorizationHeaders("control"),
-      },
-    }, (res) => {
+    const onResponse = (res) => {
       const statusCode = Number.isFinite(res.statusCode) ? res.statusCode : 0;
       if (statusCode < 200 || statusCode >= 300) {
         const chunks = [];
@@ -1595,20 +1621,36 @@ function injectViaAgentBusOnce(agentBus, injectBody, options = {}) {
         error.statusCode = 502;
         finish(error);
       });
-    });
-
+    };
+    const onError = (error) => {
+      const wrapped = error || new Error("agent-session-bus request failed");
+      if (!wrapped.code) wrapped.code = "AGENT_BUS_REQUEST_FAILED";
+      if (!Number.isFinite(wrapped.statusCode)) wrapped.statusCode = 502;
+      finish(wrapped);
+    };
+    if (agentBus.managed) {
+      const { injectLocal } = require("../../agent-session-bus/src/managed-http");
+      injectLocal(agentBus, injectBody, timeoutMs, onResponse, onError);
+      return;
+    }
+    const req = http.request({
+      host: "127.0.0.1",
+      port,
+      method: "POST",
+      path: "/agent/inject",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        Accept: "text/event-stream",
+        ...agentBus.authorizationHeaders("control"),
+      },
+    }, onResponse);
     req.on("timeout", () => {
       const error = new Error(`agent-session-bus inject timeout after ${timeoutMs}ms`);
       error.code = "AGENT_BUS_INJECT_TIMEOUT";
       error.statusCode = 504;
       req.destroy(error);
     });
-    req.on("error", (error) => {
-      const wrapped = error || new Error("agent-session-bus request failed");
-      if (!wrapped.code) wrapped.code = "AGENT_BUS_REQUEST_FAILED";
-      if (!Number.isFinite(wrapped.statusCode)) wrapped.statusCode = 502;
-      finish(wrapped);
-    });
+    req.on("error", onError);
     req.setTimeout(timeoutMs);
     req.write(JSON.stringify(injectBody));
     req.end();
@@ -1707,7 +1749,9 @@ function publishClawdState(config, payload) {
   const clawdState = typeof payload.state === "string" ? payload.state : "";
   const event = typeof payload.event === "string" ? payload.event : "";
   const source = normalizeAgentId(payload.agent_id || "claude-code");
-  const status = normalizeStatus(clawdState) || mapClawdStateToStatus(clawdState, event) || "idle";
+  // Running WorkBuddy sessions may still invoke the previous hook executable.
+  const status = source === "workbuddy" && event === "PostToolUseFailure"
+    ? "working" : normalizeStatus(clawdState) || mapClawdStateToStatus(clawdState, event) || "idle";
   const tokenUsage = extractTokenUsageFromPayload(payload);
   const display = source === "claude-code"
     ? buildClaudeHookDisplay(payload, status, event)
@@ -1715,12 +1759,17 @@ function publishClawdState(config, payload) {
       ? buildCursorHookDisplay(payload, status, event)
     : source === "hermes"
       ? hermesDisplay(status, event)
+    : source === "minimax" || source === "orca"
+      ? { title: compactHookText(payload.session_title, 120) || (source === "orca" ? "Orca" : "MiniMax Code"),
+          status, event, content: compactHookText(payload.display_content, 320), updatedAtMs: Date.now() }
     : source === "trae" || source === "qoder" || source === "doubao-work" || source === "qianwen-work"
       ? { title: compactHookText(payload.session_title || payload.display_title, 120)
             || (source === "trae" ? "TRAE" : source === "qoder" ? "Qoder" : source === "doubao-work" ? "豆包工作" : "千问办公"),
           status, event,
           content: compactHookText(payload.display_content, 240) || ({working:"正在处理", speaking:"正在回复", waiting_user:"等待确认", done:"已完成", error:"出错了", idle:"等待任务", sleeping:"会话已结束"}[status] || ""),
           updatedAtMs: Date.now() }
+    : source === "pi"
+      ? { title: "Pi", status, event, content: PI_CAPTIONS[event] || "正在处理任务", updatedAtMs: Date.now() }
     : source === "mico"
       ? micoDisplay(payload, status, event)
     : source === "kiro"
@@ -1782,7 +1831,7 @@ function publishClawdState(config, payload) {
   const workbuddyContent = source === "workbuddy"
     && Boolean(require("../../../hooks/workbuddy-display").displayText(payload.display_content));
   const enriched = enrichPayloadMetrics(config.metricsTracker, out, workbuddyContent);
-  if (enriched.ignoredClosedSession) return;
+  if (enriched.ignoredLifecycleEvent) return;
   // The display tracker can reuse old counters. Attribute only this hook's
   // actual usage, and use a stable turn identity for per-message counters.
   const messageUsage = normalizeTokenUsage(payload.message?.usage);
@@ -1793,7 +1842,10 @@ function publishClawdState(config, payload) {
   // background-throttled WebView session poll after the completion chime plays.
   if (
     typeof config.publisher?.publishSpeech === "function"
-    && ["qianwen-work", "qoder", "doubao-work", "trae"].includes(source)
+    && ["workbuddy", "qianwen-work", "qoder", "doubao-work", "trae", "minimax", "orca"].includes(source)
+    // A late progress hook can retain a previous terminal state. Do not
+    // replay its answer as a new WorkBuddy bubble or publish unscoped text.
+    && (source !== "workbuddy" || (enriched.sessionId?.trim() && enriched.state === status))
     && enriched.display
     && (enriched.display.title || enriched.display.content)
     && enriched.state !== "idle"
@@ -1805,7 +1857,7 @@ function publishClawdState(config, payload) {
       status: enriched.state,
       event: enriched.event || undefined,
       sessionId: enriched.sessionId,
-      sessionTitle: enriched.sessionTitle,
+      sessionTitle: source === "workbuddy" ? enriched.display.title : enriched.sessionTitle,
       ts: enriched.ts,
       tsMs: enriched.tsMs,
       expiresAtMs: enriched.tsMs + SPEECH_EXPIRES_MS,
@@ -1819,12 +1871,13 @@ function publishClawdState(config, payload) {
 }
 
 function workBuddyInWindowsSession(output, ownPid = process.pid) {
+  const { isWorkBuddyWindowsImage } = require("../../../hooks/workbuddy-paths");
   const rows = output.split(/\r?\n/).map(line => (
     /^"([^"]+)","(\d+)","[^"]*","(\d+)"/.exec(line.trim())
   )).filter(Boolean);
   const ownProcess = rows.find(row => Number(row[2]) === ownPid);
   if (!ownProcess) return null;
-  return rows.some(row => row[3] === ownProcess[3] && row[1].toLowerCase() === "workbuddy.exe");
+  return rows.some(row => row[3] === ownProcess[3] && isWorkBuddyWindowsImage(row[1]));
 }
 
 function reconcileWorkBuddyDesktopExit(config, running, checkedAt) {
@@ -1842,6 +1895,7 @@ function reconcileWorkBuddyDesktopExit(config, running, checkedAt) {
 }
 
 function startWorkBuddyWindowsExitMonitor(config) {
+  const { execFile } = require("node:child_process");
   const tasklist = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "tasklist.exe");
   let pending = false;
   let stopped = false;
@@ -1899,7 +1953,22 @@ const MICO_CAPTIONS = Object.freeze({
   mico_claimed: "已领取任务", mico_task_started: "正在处理任务", mico_running: "正在处理任务", mico_done: "任务已完成",
   mico_failed: "任务执行失败", mico_cancelled: "任务已停止", mico_idle: "等待任务",
 });
+const PI_CAPTIONS = Object.freeze({
+  pi_user: "正在处理任务", pi_tool_call: "正在调用工具", pi_tool_result: "工具执行完成",
+  pi_tool_failed: "工具未成功，正在继续处理", pi_compaction: "正在整理上下文",
+  pi_error: "执行出错", pi_done: "回复已完成", pi_aborted: "任务已停止",
+  pi_reply: "正在回复", pi_idle: "等待任务",
+});
 function micoDisplay(payload, status, event) {
+  if (/^gui-[a-f0-9]{24}$/.test(payload.session_id) && payload.session_title_explicit === true) {
+    const reply = (event === "mico_reply" && status === "speaking") || (event === "mico_done" && status === "done");
+    // Use the same redaction, title rules and status fallbacks as WorkBuddy.
+    return buildWorkBuddyHookDisplay({
+      session_id: payload.session_id, session_title_explicit: true,
+      session_title: payload.session_title || "MiCo",
+      display_content: event === "mico_cancelled" ? "任务已停止" : reply ? payload.display_content : "",
+    }, status, event, "MiCo");
+  }
   // A MiCO issue can run several attempts back to back; the card shows which round this is.
   const round = Number.isInteger(payload?.round) && payload.round > 1 ? payload.round : 0;
   const content = (event === "mico_running" || event === "mico_task_started") && round ? `正在处理（第 ${round} 次）`
@@ -1925,7 +1994,7 @@ function buildKiroHookDisplay(payload, status, event) {
   else if (status === "idle" || status === "sleeping") content = "等待任务";
   return { title, content, status, event, updatedAtMs: Date.now() };
 }
-function buildWorkBuddyHookDisplay(payload, status, event) {
+function buildWorkBuddyHookDisplay(payload, status, event, defaultTitle = "WorkBuddy") {
   const { displayText } = require("../../../hooks/workbuddy-display");
   const sessionId = payload?.session_id;
   const title = payload?.session_title_explicit === true
@@ -1938,7 +2007,7 @@ function buildWorkBuddyHookDisplay(payload, status, event) {
     error: "执行失败", idle: "等待任务", sleeping: "会话已结束",
   }[status] || "正在处理";
   // Sanitized current-turn prose only; status is a fallback when unavailable.
-  return { title: title || "WorkBuddy", content, status, event, updatedAtMs: Date.now() };
+  return { title: title || defaultTitle, content, status, event, updatedAtMs: Date.now() };
 }
 
 function buildDevinCloudDisplay(payload, status, event) {
@@ -2008,6 +2077,7 @@ function shouldPublishHookState(config, agentId) {
   // through the same hook endpoint, and that working state has to reach the
   // device even when no other hook-based agent is selected.
   const normalized = normalizeAgentId(agentId);
+  if (normalized === "minimax" || normalized === "orca") return false; // Local runtime receipts only.
   return Boolean(
     config?.http?.syncHooks
     || config?.mimocode?.enabled
@@ -2101,13 +2171,26 @@ function createLatestHardwareInputQueue(options = {}) {
   };
 }
 
-function startAgentLogMonitorWorker(kind, onState) {
+function startAgentLogMonitorWorker(kind, onState, lifecycle) {
   const workerPath = path.resolve(__dirname, "../../../agents/log-monitor-worker.js");
-  const worker = new Worker(workerPath, { workerData: { kind } });
+  const nativeLog = process[Symbol.for("hachimi.nativeLog")];
+  const canRead = typeof nativeLog === "function" && ["codex", "claude", "antigravity"].includes(kind);
+  const worker = new Worker(workerPath, { workerData: { kind, nativeLog: canRead } });
+  lifecycle?.waitForReady();
   let stopped = false;
 
   worker.on("message", (message) => {
+    if (message?.type === "native-log-request" && !stopped && canRead) {
+      const { id, request } = message;
+      Promise.resolve().then(() => request?.kind === kind ? nativeLog(request) : null)
+        .catch(() => null).then(response => {
+          if (!stopped) worker.postMessage({ type: "native-log-response", id, response });
+        });
+      return;
+    }
     if (message?.type === "ready") {
+      if (stopped) return;
+      lifecycle?.ready();
       log("info", `${kind} log monitor ready`, {});
       return;
     }
@@ -2121,12 +2204,14 @@ function startAgentLogMonitorWorker(kind, onState) {
     }
   });
   worker.on("error", (error) => {
+    if (!stopped) lifecycle?.failed();
     log("warn", `${kind} log monitor worker failed`, {
       error: String(error?.message || error),
     });
   });
   worker.on("exit", (code) => {
-    if (!stopped && code !== 0) {
+    if (!stopped) {
+      lifecycle?.failed();
       log("warn", `${kind} log monitor worker exited`, { code });
     }
   });
@@ -2159,7 +2244,7 @@ function logHookSyncOutcomes(outcomes) {
   }
 }
 
-function startCodexMonitor(config) {
+function startCodexMonitor(config, lifecycle) {
   let monitor = null;
   const lastSpeechSignatureBySession = new Map();
   const visibleCodexEvents = new Set([
@@ -2248,11 +2333,12 @@ function startCodexMonitor(config) {
           });
         }
       }
-    });
+    }, lifecycle);
 
     log("info", "codex log monitor worker started", {});
   } catch (error) {
     log("warn", "codex log monitor not started", { error: String(error.message || error) });
+    return null;
   }
 
   return {
@@ -2264,7 +2350,7 @@ function startCodexMonitor(config) {
   };
 }
 
-function startClaudeLogMonitor(config) {
+function startClaudeLogMonitor(config, lifecycle) {
   let monitor = null;
   const lastSpeechSignatureBySession = new Map();
   const speechClaudeEvents = new Set([
@@ -2327,11 +2413,12 @@ function startClaudeLogMonitor(config) {
           });
         }
       }
-    });
+    }, lifecycle);
 
     log("info", "claude log monitor worker started", {});
   } catch (error) {
     log("warn", "claude log monitor not started", { error: String(error.message || error) });
+    return null;
   }
 
   return {
@@ -2440,12 +2527,16 @@ function resolveConfig() {
       enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("hermes")
         || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "hermes",
     },
+    pi: {
+      enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("pi")
+        || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "pi",
+    },
     mico: {
       enabled: parseCsvEnv("CLAWD_ENABLED_AGENTS", []).includes("mico")
         || getEnv("CLAWD_SELECTED_AGENT_ID", "") === "mico",
     },
     dsh: {
-      enabled: require("../../../agents/dsh-status-monitor").isDshFollowEnabled(),
+      enabled: isDshFollowEnabled(process.env),
     },
     workbuddy: {
       // Selected/enabled channel is authoritative in both direct and autostart launches.
@@ -2465,8 +2556,48 @@ function resolveConfig() {
   };
 }
 
-function ensureDependencies(config) {
-  if (config.openclaw.enabled && !WebSocket) {
+// Keep process startup flags for legacy launches. Once the desktop supplies a
+// committed selection it replaces those flags, including an initially disabled
+// monitor. No process.env changes leak into other adapters or their children.
+function monitorPlan(config, initialSources, selection) {
+  const ids = selection ? new Set(selection.enabledAgents) : initialSources;
+  const wants = (id, initial) => selection ? ids.has(id) : initial;
+  const monitors = {
+    codex: wants("codex", config.codex.enabled),
+    "claude-code": wants("claude-code", config.claude.enabledLogMonitor),
+    "doubao-work": ids.has("doubao-work"),
+    "qianwen-work": ids.has("qianwen-work"),
+    minimax: ids.has("minimax") && Boolean(selection || !config.localPublisher.enabledSources.length
+      || config.localPublisher.enabledSources.includes("minimax")),
+    orca: ids.has("orca") && Boolean(selection || !config.localPublisher.enabledSources.length
+      || config.localPublisher.enabledSources.includes("orca")),
+    qoder: ids.has("qoder"),
+    mimocode: wants("mimocode", config.mimocode.enabled),
+    antigravity: selection ? selection.antigravityEnabled : config.antigravity.enabled,
+    hermes: wants("hermes", config.hermes.enabled),
+    mico: wants("mico", config.mico.enabled),
+    pi: wants("pi", config.pi.enabled),
+    "deepseek-harness": wants("deepseek-harness", config.dsh.enabled),
+    openclaw: wants("openclaw", config.openclaw.enabled),
+  };
+  const hooks = {
+    ...(selection
+      ? { syncLegacyHooks: ids.has("claude-code"), syncWorkBuddy: ids.has("workbuddy") }
+      : { syncLegacyHooks: config.http.syncHooks, syncWorkBuddy: config.workbuddy.enabled }),
+    syncCursor: ids.has("cursor-agent"),
+    syncKiro: ids.has("kiro"),
+    syncTrae: ids.has("trae"),
+    syncQoder: ids.has("qoder"),
+    syncMiMoCode: monitors.mimocode,
+  };
+  return { monitors, hooks };
+}
+
+function loadOpenClawWebSocket(config) {
+  if (!config.openclaw.enabled) return null;
+  try {
+    return require("ws");
+  } catch {
     throw new Error('missing dependency "ws" while OPENCLAW_ENABLE=true. run: npm install ws');
   }
 }
@@ -2513,10 +2644,24 @@ function startParentProcessWatchdog(onParentExit) {
 }
 
 async function main() {
-  const managedBootstrap = process.argv.includes("--managed-stdio-capability")
-    ? await readManagedBootstrap(process.stdin) : null;
+  let transport = null;
+  const privateBootstrap = process.argv.includes("--managed-stdio-capability");
+  if (process.argv.includes("--managed-http-stdio")) {
+    const { ManagedHttp, reserveStdout } = require("../../agent-session-bus/src/managed-http");
+    transport = new ManagedHttp(process.stdin, reserveStdout());
+    process.stdout.on("error", () => transport.stop("pipe-write"));
+    process.stdout.once("close", () => transport.stop("pipe-closed"));
+    if (!privateBootstrap) throw new Error("missing private bootstrap");
+    const ports = [process.env.CLAWD_BRIDGE_PORT, process.env.AGENT_BUS_PORT];
+    if (ports[0] === ports[1] || !ports.every(p => /^[1-9][0-9]{0,4}$/.test(p) && Number(p) <= 65535)) {
+      throw new Error("invalid managed bridge ports");
+    }
+  }
+  const managedBootstrap = transport ? await transport.bootstrap()
+    : privateBootstrap ? await readManagedBootstrap(process.stdin) : null;
+  transport?.installLogReader();
   const config = resolveConfig();
-  ensureDependencies(config);
+  const WebSocket = loadOpenClawWebSocket(config);
 
   const metricsTracker = new SessionMetricsTracker();
   let agentBus = null;
@@ -2581,11 +2726,34 @@ async function main() {
     enabledSources: config.localPublisher.enabledSources,
     selectedSource: config.localPublisher.selectedSource,
     localStateDir: config.localPublisher.localStateDir,
+    onCommit: (kind, keys) => agentBus?.stateChanged(kind, keys),
   });
   publisher.start();
-  const stopWorkBuddyExitMonitor = process.platform === "win32"
-    ? startWorkBuddyWindowsExitMonitor({ publisher, metricsTracker })
-    : () => {};
+  let stopWorkBuddyExitMonitor = null;
+  let monitors;
+  let membership = null;
+
+  function updateFollowMembership(next) {
+    if (!monitors) throw new Error("monitor set not ready");
+    const plan = monitorPlan(config, null, next);
+    for (const id of ["minimax", "pi", "orca"]) {
+      if (!plan.monitors[id] && (publisher.enabledSources.has(id) || publisher.selectedSource === id)) {
+        metricsTracker.forgetSource(id);
+        publisher.latestStateBySource.delete(id);
+      }
+    }
+    membership = new Set(next.enabledAgents);
+    publisher.enabledSources = membership;
+    publisher.selectedSource = next.selectedAgentId;
+    config.http.syncHooks = plan.hooks.syncLegacyHooks;
+    config.workbuddy.enabled = plan.hooks.syncWorkBuddy;
+    config.mimocode.enabled = plan.monitors.mimocode;
+    if (!config.workbuddy.enabled && stopWorkBuddyExitMonitor) {
+      stopWorkBuddyExitMonitor();
+      stopWorkBuddyExitMonitor = null;
+    }
+    return monitors.apply(plan);
+  }
 
   const capability = createCapability(managedBootstrap);
   const server = new HookHttpServer({
@@ -2593,8 +2761,15 @@ async function main() {
     port: config.http.port,
     strictPort: config.http.strictPort,
     publisher,
+    onFollowMembership: managedBootstrap || getEnvBool("PET_MANAGER_MANAGED_BRIDGE", false)
+      ? updateFollowMembership : undefined,
     onState: (payload) => {
+      if (membership && !membership.has(normalizeAgentId(payload.agent_id))) return;
       if (shouldPublishHookState(config, payload.agent_id)) {
+        // Legacy hook profiles can accept WorkBuddy even without an explicit selection.
+        if (process.platform === "win32" && !stopWorkBuddyExitMonitor && normalizeAgentId(payload.agent_id) === "workbuddy") {
+          stopWorkBuddyExitMonitor = startWorkBuddyWindowsExitMonitor({ publisher, metricsTracker });
+        }
         publishClawdState({
           publisher,
           metricsTracker,
@@ -2602,16 +2777,11 @@ async function main() {
         }, payload);
       }
     },
-    onPermission: config.http.syncHooks
-      ? (payload) => {
-          publishPermissionRequest({
-            publisher,
-            metricsTracker,
-            includeRaw: config.includeRaw,
-          }, payload);
-          return resolvePermissionDecision(config.http, payload);
-        }
-      : () => null,
+    onPermission: (payload) => {
+      if (!config.http.syncHooks) return null;
+      publishPermissionRequest({ publisher, metricsTracker, includeRaw: config.includeRaw }, payload);
+      return resolvePermissionDecision(config.http, payload);
+    },
     onMockButtonInject: async (payload) => {
       if (!agentBus) {
         const error = new Error("agent-session-bus unavailable");
@@ -2669,7 +2839,7 @@ async function main() {
     },
   });
 
-  const port = await server.start();
+  const port = await server.start(transport);
   log("info", "http bridge server started", {
     port,
     statePath: "http://127.0.0.1:" + port + "/state",
@@ -2677,127 +2847,82 @@ async function main() {
     mockButtonInjectPath: "http://127.0.0.1:" + port + "/mock-button-inject",
   });
 
-  const syncTrae = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("trae");
-  const syncQoder = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources]
-    .some((source) => normalizeAgentId(source) === "qoder");
-  const syncKiro = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources]
-    .some((source) => normalizeAgentId(source) === "kiro");
-  const syncCursor = [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources]
-    .some((source) => normalizeAgentId(source) === "cursor-agent");
-  if (config.http.syncHooks || config.mimocode.enabled || config.workbuddy.enabled || syncCursor || syncKiro || syncTrae || syncQoder) {
-    syncHooks(port, config.http.autoStartHook, {
-      syncLegacyHooks: config.http.syncHooks,
-      syncCursor,
-      syncKiro,
-      syncTrae,
-      syncQoder,
-      syncMiMoCode: config.mimocode.enabled,
-      syncWorkBuddy: config.workbuddy.enabled,
-    });
-  } else {
-    log("info", "hook sync skipped", {
-      reason: "No enabled hook-based Agent",
-    });
-  }
-
-  const codexMonitor = config.codex.enabled
-    ? startCodexMonitor({ publisher, metricsTracker, includeRaw: config.includeRaw })
-    : { stop() {} };
-  const claudeLogMonitor = config.claude.enabledLogMonitor
-    ? startClaudeLogMonitor({ publisher, metricsTracker, includeRaw: config.includeRaw })
-    : { stop() {} };
-
-  const doubaoMonitor = require("../../../agents/doubao-work-monitor").startDoubaoWorkMonitor({
-    enabled: [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("doubao-work"),
-    onState: payload => publishClawdState({ publisher, metricsTracker, channel:"doubao-work" }, payload),
-  });
-  const qianwenMonitor = require("../../../agents/qianwen-work-monitor").startQianwenWorkMonitor({
-    enabled: [config.localPublisher.selectedSource, ...config.localPublisher.enabledSources].includes("qianwen-work"),
-    onState: payload => publishClawdState({ publisher, metricsTracker, channel:"qianwen-work" }, payload),
-  });
-  const qoderLogMonitor = require("../../../agents/qoder-log-monitor").startQoderLogMonitor({
-    enabled: syncQoder,
-    onState: payload => publishClawdState({ publisher, metricsTracker, channel: "qoder-log" }, payload),
-  });
-  let mimoDesktopMonitor = { stop() {} };
-  if (config.mimocode.enabled) {
-    try {
-      const { startMimoDesktopMonitor } = require("../../../agents/mimo-desktop-monitor");
-      mimoDesktopMonitor = startMimoDesktopMonitor({
-        onState: (payload) => publishClawdState({
-          publisher, metricsTracker, includeRaw: false, channel: "mimo-desktop",
-        }, payload),
-        onUnavailable: () => log("warn", "MiMo Desktop lifecycle metadata unavailable"),
-      });
-    } catch {
-      log("warn", "MiMo Desktop monitor requires a Node runtime with SQLite support");
-    }
-  }
-
-  let antigravityMonitor = { stop() {} };
-  if (config.antigravity.enabled) {
-    try {
-      antigravityMonitor = startAgentLogMonitorWorker("antigravity", (...args) => {
-        publishAntigravityState(publisher, ...args);
-      });
-    } catch (error) {
-      log("warn", "antigravity log monitor not started", { error: String(error.message || error) });
-    }
-  }
-
-  let hermesMonitor = { stop() {} };
-  if (config.hermes.enabled) {
-    try {
-      const { startHermesMonitor } = require("../../../agents/hermes-monitor");
-      hermesMonitor = startHermesMonitor({
-        onState: (payload) => publishClawdState({ publisher, metricsTracker, includeRaw: false }, payload),
-        onUnavailable: () => log("warn", "Hermes session database unavailable"),
-      });
-    } catch {
-      log("warn", "Hermes monitor requires a Node runtime with SQLite support");
-    }
-  }
-
-  let micoMonitor = { stop() {} };
-  if (config.mico.enabled) {
-    try {
-      micoMonitor = require("../../../agents/mico-monitor").startMicoMonitor({
-        onState: (payload) => publishClawdState({ publisher, metricsTracker, includeRaw: false }, payload),
-        onUnavailable: () => log("warn", "MiCO daemon log unavailable"),
-      });
-    } catch {
-      log("warn", "MiCO monitor not started");
-    }
-  }
-
-
-  const dshMonitor = require("../../../agents/dsh-status-monitor").startDshMonitor({
-    enabled: config.dsh.enabled,
-    onState: (payload, options) => publisher.publishSource(enrichPayloadMetrics(metricsTracker, payload), options),
-    onUnavailable: () => log("warn", "DSH follow snapshot unavailable"),
-  });
-
-  let openclawStatus = null;
-  let openclawBridge = null;
-
-  if (config.openclaw.enabled) {
-    openclawStatus = new OpenClawStatusController({
-      ...config.openclawState,
-      includeRaw: config.includeRaw,
-      publisher,
-      metricsTracker,
-    });
-    openclawStatus.start();
-
-    openclawBridge = new OpenClawGatewayBridge({
-      ...config.openclaw,
-      onEvent: (event, payload) => openclawStatus.consumeEvent(event, payload),
-      onConnectionState: (connected) => openclawStatus.setGatewayConnected(connected),
-    });
-    openclawBridge.start();
-  } else {
-    log("info", "openclaw bridge disabled", { reason: "OPENCLAW_ENABLE=false" });
-  }
+  const logConfig = { publisher, metricsTracker, includeRaw: config.includeRaw };
+  const state = (guard, channel) => guard(payload => publishClawdState({
+    publisher, metricsTracker, includeRaw: false, ...(channel ? { channel } : {}),
+  }, payload));
+  monitors = createMonitorSet({
+    codex: guard => startCodexMonitor(logConfig, guard),
+    "claude-code": guard => startClaudeLogMonitor(logConfig, guard),
+    "doubao-work": guard => require("../../../agents/doubao-work-monitor").startDoubaoWorkMonitor({
+      enabled: true, onState: state(guard, "doubao-work"),
+    }),
+    "qianwen-work": guard => require("../../../agents/qianwen-work-monitor").startQianwenWorkMonitor({
+      enabled: true, onState: state(guard, "qianwen-work"),
+    }),
+    minimax: guard => require("../../../agents/minimax-monitor").startMiniMaxMonitor({
+      enabled: true, onState: state(guard, "minimax-local"),
+      canDisplayReply: () => publisher.enabledSources.has("minimax")
+        || (!publisher.enabledSources.size && publisher.selectedSource === "minimax"),
+      onUnavailable: () => log("warn", "MiniMax Code local session data unavailable"),
+    }),
+    orca: guard => require("../../../agents/orca-monitor").startOrcaMonitor({
+      enabled: true, onState: state(guard, "orca-local"),
+      onUnavailable: () => log("warn", "Orca local session data unavailable"),
+    }),
+    qoder: guard => require("../../../agents/qoder-log-monitor").startQoderLogMonitor({
+      enabled: true, onState: state(guard, "qoder-log"),
+    }),
+    mimocode: guard => require("../../../agents/mimo-desktop-monitor").startMimoDesktopMonitor({
+      onState: state(guard, "mimo-desktop"),
+      canDisplayReply: () => publisher.enabledSources.has("mimocode")
+        || (!publisher.enabledSources.size && publisher.selectedSource === "mimocode"),
+      onUnavailable: () => log("warn", "MiMo Desktop lifecycle metadata unavailable"),
+    }),
+    antigravity: guard => startAgentLogMonitorWorker("antigravity",
+      guard((...args) => publishAntigravityState(publisher, ...args)), guard),
+    hermes: guard => require("../../../agents/hermes-monitor").startHermesMonitor({
+      onState: state(guard),
+      onUnavailable: () => log("warn", "Hermes session database unavailable"),
+    }),
+    pi: guard => require("../../../agents/pi-monitor").startPiMonitor({
+      onState: state(guard, "pi-local"),
+      onUsage: guard(event => publisher.componentUsage.observe(event)),
+      onUnavailable: () => log("warn", "Pi native session reader unavailable"),
+    }),
+    mico: guard => require("../../../agents/mico-monitor").startMicoMonitor({
+      onState: state(guard),
+      canDisplayReply: () => publisher.enabledSources.has("mico")
+        || (!publisher.enabledSources.size && publisher.selectedSource === "mico"),
+      onUnavailable: () => log("warn", "MiCO daemon log unavailable"),
+    }),
+    "deepseek-harness": guard => require("../../../agents/dsh-status-monitor").startDshMonitor({
+      enabled: true,
+      onState: guard((payload, options) => publisher.publishSource(enrichPayloadMetrics(metricsTracker, payload), options)),
+      onUnavailable: () => log("warn", "DSH follow snapshot unavailable"),
+    }),
+    openclaw: guard => {
+      const socket = WebSocket || loadOpenClawWebSocket({ openclaw: { enabled: true } });
+      const status = new OpenClawStatusController({ ...config.openclawState, ...logConfig });
+      const bridge = new OpenClawGatewayBridge({
+        ...config.openclaw, enabled: true,
+        onEvent: guard((event, payload) => status.consumeEvent(event, payload)),
+        onConnectionState: guard(connected => status.setGatewayConnected(connected)),
+      }, socket);
+      const stop = () => { bridge.stop(); status.stop(); };
+      try {
+        status.start();
+        bridge.start();
+        return { stop };
+      } catch (error) {
+        stop();
+        throw error;
+      }
+    },
+  }, added => syncHooks(port, config.http.autoStartHook, added),
+  id => log("warn", "follow monitor unavailable", { id }));
+  const initialSources = new Set([...publisher.enabledSources, publisher.selectedSource].filter(Boolean));
+  monitors.apply(monitorPlan(config, initialSources), true);
 
   // ── Agent Session Bus ────────────────────────────────────────────────
   // Voice service (voice-service-node) connects to the bus over HTTP+SSE
@@ -2809,54 +2934,21 @@ async function main() {
     if (!busModule) {
       throw new Error("agent-session-bus is required but could not be loaded");
     }
-    const {
-      createAgentSessionBus,
-      createDefaultAdapters,
-      ClaudeCodeAdapter,
-      CodexAdapter,
-      OpenClawAdapter,
-      MiMoCodeAdapter,
-      WorkBuddyAdapter,
-      DevinAdapter,
-      DshAdapter,
-      CursorAgentAdapter,
-      DesktopComposerAdapter,
-      KiroAdapter,
-      MicoAdapter,
-      OpenCodeAdapter,
-      HermesAdapter,
-    } = busModule;
+    const { createAgentSessionBus, createDefaultAdapters } = busModule;
     const busLog = (level, message, details) => log(level, `bus :: ${message}`, details);
-    const adapters = typeof createDefaultAdapters === "function"
-      ? createDefaultAdapters({ log: busLog })
-      : [
-          new ClaudeCodeAdapter({ log: busLog }),
-          new CodexAdapter({ log: busLog }),
-          new OpenClawAdapter({ log: busLog }),
-          new MiMoCodeAdapter({ log: busLog }),
-          new WorkBuddyAdapter({ log: busLog }),
-          new DevinAdapter({ log: busLog }),
-          new DshAdapter({ log: busLog }),
-          new CursorAgentAdapter({ log: busLog }),
-          new KiroAdapter({ log: busLog }),
-          new MicoAdapter({ log: busLog }),
-          new OpenCodeAdapter({ log: busLog }),
-          new HermesAdapter({ log: busLog }),
-          ...["trae", "qoder", "doubao-work", "qianwen-work", "antigravity"].map(
-            (agentId) => new DesktopComposerAdapter({ agentId, log: busLog }),
-          ),
-        ];
+    const adapters = createDefaultAdapters({ log: busLog, lazy: true });
     agentBus = createAgentSessionBus({
       capability,
       adapters,
       // DSH has authoritative live snapshots with epoch/revision. A slower
       // polling cache must never overlay a newer turn or plugin incarnation.
+      followHealthProvider: () => monitors.health(),
       sessionStatusProvider: (agentId) => agentId === "deepseek-harness" ? [] : metricsTracker.sessionStatuses(agentId),
       sessionEventProvider: (agentId, options) => metricsTracker.waitForSessionEvents(agentId, options),
       log: busLog,
     });
     try {
-      const port = await agentBus.start();
+      const port = await agentBus.start(transport);
       log("info", "agent-session-bus listening", {
         port,
         adapters: adapters.map((adapter) => adapter.agentId),
@@ -2874,7 +2966,7 @@ async function main() {
 
   const capabilityPorts = { hookPort: server.port, busPort: agentBus?.port_() || null };
   let stopCapabilityWorker = () => {};
-  if (managedBootstrap) {
+  if (managedBootstrap && (!transport || process.platform === "win32")) {
     // Desktop credentials arrived over its private pipe. External hooks still
     // require a verified descriptor, but their filesystem must not gate voice.
     stopCapabilityWorker = capability.publishInWorker(capabilityPorts, reason =>
@@ -2888,27 +2980,17 @@ async function main() {
   function shutdown(signal) {
     if (shuttingDown) return;
     shuttingDown = true;
+    transport?.stop();
     stopCapabilityWorker();
     capability.clear();
     log("info", "shutdown requested", { signal });
     parentWatchdog.stop();
-    stopWorkBuddyExitMonitor();
+    stopWorkBuddyExitMonitor?.();
     queuedHardwareInputs.stop();
     if (agentBus) {
       Promise.resolve(agentBus.stop()).catch(() => {});
     }
-    if (openclawBridge) openclawBridge.stop();
-    if (openclawStatus) openclawStatus.stop();
-    codexMonitor.stop();
-    claudeLogMonitor.stop();
-    doubaoMonitor.stop();
-    qianwenMonitor.stop();
-    qoderLogMonitor.stop();
-    mimoDesktopMonitor.stop();
-    antigravityMonitor.stop();
-    hermesMonitor.stop();
-    micoMonitor.stop();
-    dshMonitor.stop();
+    monitors.stop();
     server.stop();
     publisher.stop();
     setTimeout(() => process.exit(0), 50).unref?.();
@@ -2920,6 +3002,7 @@ async function main() {
     shutdown(`parent-exited:${parentPid}`);
   });
 
+  if (transport) void transport.start(server, agentBus, shutdown);
   log("info", "bridge boot complete", {
     app: APP_NAME,
     version: APP_VERSION,

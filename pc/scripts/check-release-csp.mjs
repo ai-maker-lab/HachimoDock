@@ -1,10 +1,16 @@
-
+/**
+ * [Input] HTML and JavaScript emitted by the production Vite build.
+ * [Output] Reject developer notes in entry pages and code incompatible with the release CSP.
+ * [Pos] Release build guard shared by desktop targets.
+ * [Sync] If this file changes, update scripts/.folder.md and pc/package.json.
+ */
 
 import { readdir, readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 
 const distRoot = resolve(process.cwd(), process.argv[2] || "dist");
 const executableExtensions = new Set([".js", ".mjs"]);
+const entryPages = [];
 const forbidden = [
   { label: "Function constructor", pattern: /(?:^|[^\w$])(?:new\s+)?Function\s*\(/g },
   { label: "eval", pattern: /(?:^|[^\w$])eval\s*\(/g },
@@ -16,6 +22,7 @@ async function collectExecutableAssets(directory) {
   for (const entry of entries) {
     const path = resolve(directory, entry.name);
     if (entry.isDirectory()) files.push(...await collectExecutableAssets(path));
+    else if (entry.isFile() && extname(entry.name) === ".html") entryPages.push(path);
     else if (entry.isFile() && executableExtensions.has(extname(entry.name))) files.push(path);
   }
   return files;
@@ -25,6 +32,10 @@ const assets = await collectExecutableAssets(distRoot);
 if (assets.length === 0) throw new Error(`No production JavaScript assets found under ${distRoot}`);
 
 const failures = [];
+for (const path of entryPages) {
+  const page = await readFile(path, "utf8");
+  if (/<!--|\.folder\.md/i.test(page)) failures.push(`Unexpected release HTML comment or development reference in ${path}`);
+}
 for (const path of assets) {
   const source = await readFile(path, "utf8");
   for (const rule of forbidden) {

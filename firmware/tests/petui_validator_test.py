@@ -1,3 +1,10 @@
+"""
+[Input] PetUI validator/simulator sources plus bounded game/tool fixtures and PNG assets.
+[Output] Regression coverage for structural validation, sprite contracts, playable games,
+and observable interaction across scene-based tools.
+[Pos] Host-side PetUI generation gate tests for the ESP32-P4 runtime.
+[Sync] If this file changes, update firmware/.folder.md and skills/.folder.md.
+"""
 
 from __future__ import annotations
 
@@ -428,11 +435,11 @@ class LiveDataTests(unittest.TestCase):
                 "transitions": [{"on": "previous", "from": "*", "inc": {"page": -1}}, {"on": "next", "from": "*", "inc": {"page": 1}}, {"on": "home", "from": "*", "set": {"page": 0}}],
                 "tick": [], "dashboard": dashboard}}
 
-    def run_values(self, values, capabilities=None):
+    def run_values(self, values, capabilities=None, **options):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             write_fixture(root, values)
-            return run_smoke_test(root, capabilities)
+            return run_smoke_test(root, capabilities, **options)
 
     def test_live_list_covers_all_row_counts_and_real_controls(self):
         result = self.run_values(self.fixture())
@@ -448,6 +455,7 @@ class LiveDataTests(unittest.TestCase):
         mapping = {"rows": "data.items", "id": "record.id", "label": "Name", "tone": "signal"}
         data.update(source="wifi.feed", url="https://feeds.example.org/today.json", response_map=mapping)
         caps = VALIDATOR.load_capabilities(None)
+        caps.pop("widgetWifiFeedMap", None)
         caps["widgetWifiFeed"] = "p4-wifi-feed-v1"
         result = self.run_values(values, caps)
         self.assertTrue(any("p4-wifi-feed-map-v1" in e for e in result["errors"]), result)
@@ -474,6 +482,7 @@ class LiveDataTests(unittest.TestCase):
         data.update(source="wifi.feed", url="https://feeds.example.org/today.json",
                     http={"accept": "application/geo+json", "revalidate": True, "cache": "last-good"})
         caps = VALIDATOR.load_capabilities(None)
+        caps.pop("widgetWifiFeedHttp", None)
         caps["widgetWifiFeed"] = "p4-wifi-feed-v1"
         result = self.run_values(values, caps)
         self.assertTrue(any("p4-wifi-feed-http-v1" in e for e in result["errors"]), result)
@@ -555,17 +564,25 @@ class LiveDataTests(unittest.TestCase):
             values["runtime/widget.json"][field] = None
             self.assertFalse(self.run_values(values)["ok"])
 
-    def test_dead_controls_and_unreachable_pages_produce_warnings(self):
+    def test_dead_controls_and_unreachable_pages_only_warn_in_community(self):
         values = self.fixture()
         values["runtime/widget.json"]["transitions"][1]["inc"]["page"] = 0
         result = self.run_values(values)
-        self.assertTrue(result["ok"])
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["smokeStatus"], "failed")
+        result = self.run_values(values, community_publication=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["smokeStatus"], "failed")
         self.assertTrue(any("next" in e for e in result["warnings"]), result)
         values = self.fixture()
         values["runtime/widget.json"]["transitions"][0]["inc"]["page"] = -2
         values["runtime/widget.json"]["transitions"][1]["inc"]["page"] = 2
         result = self.run_values(values)
-        self.assertTrue(result["ok"])
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["smokeStatus"], "failed")
+        result = self.run_values(values, community_publication=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["smokeStatus"], "failed")
         self.assertTrue(any("不可达" in e for e in result["warnings"]), result)
 
 
@@ -587,7 +604,7 @@ class GameplaySmokeTests(unittest.TestCase):
         self.assertTrue(result["resultReached"], result)
         self.assertTrue(result["restartPath"], result)
 
-    def test_velocity_only_input_warns_about_feedback(self) -> None:
+    def test_velocity_only_input_fails_feedback_check(self) -> None:
         values = shooter_fixture()
         runtime = values["runtime/widget.json"]
         assert isinstance(runtime, dict)
@@ -618,13 +635,13 @@ class GameplaySmokeTests(unittest.TestCase):
             }
         )
         result = self.smoke_values(values)
-        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["ok"], result)
         self.assertTrue(
-            any("即时可见反馈" in error and "play.jump" in error for error in result["warnings"]),
+            any("即时可见反馈" in error and "play.jump" in error for error in result["errors"]),
             result,
         )
 
-    def test_unreachable_score_rule_warns_about_score(self) -> None:
+    def test_unreachable_score_rule_fails(self) -> None:
         values = shooter_fixture()
         runtime = values["runtime/widget.json"]
         assert isinstance(runtime, dict)
@@ -638,8 +655,8 @@ class GameplaySmokeTests(unittest.TestCase):
         bullet["active"] = False
         enemy["active"] = False
         result = self.smoke_values(values)
-        self.assertTrue(result["ok"], result)
-        self.assertTrue(any("得分规则" in error for error in result["warnings"]), result)
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(any("得分规则" in error for error in result["errors"]), result)
 
     def test_interactive_tool_scene_exercises_every_action_and_tick(self) -> None:
         package = WORKSPACE_ROOT / "pc" / "optional-clawpkgs" / "bloomfrog_companion"
@@ -679,8 +696,8 @@ class GameplaySmokeTests(unittest.TestCase):
                 transition.pop("inc", None)
                 transition.pop("set", None)
         broken = self.smoke_values(values)
-        self.assertTrue(broken["ok"], broken)
-        self.assertTrue(any("feed_pet" in error for error in broken["warnings"]), broken)
+        self.assertFalse(broken["ok"], broken)
+        self.assertTrue(any("feed_pet" in error for error in broken["errors"]), broken)
 
 
 def test_verified_native_wasm_uses_its_canvas_and_input_abi(tmp_path):

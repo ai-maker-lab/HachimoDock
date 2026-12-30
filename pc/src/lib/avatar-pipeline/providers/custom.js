@@ -1,4 +1,9 @@
-
+/**
+ * [Input] per-family prompt + image bytes + user-defined OpenAI-style API config.
+ * [Output] submitted task ID, read-only polling and in-session download recovery.
+ * [Pos] provider node in pc/src/lib/avatar-pipeline/providers
+ * [Sync] If this file changes, update this header. Supports the M06.3 "custom provider" advanced settings.
+ */
 
 import { pipelineFetch, readJsonOrThrow, sleep } from "../http.js";
 import { downloadTaskVideo, pendingResult, queryVideoTask, videoUrlOrEmpty } from "./provider-transport.js";

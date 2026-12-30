@@ -7,6 +7,36 @@ function record(tracker, source, id, state) {
   tracker.apply({ source, sessionId: id, state });
 }
 
+test("only current MiMo Desktop replies carry an internal snapshot marker, never an event flag", () => {
+  const tracker = new SessionMetricsTracker();
+  const terminal = {
+    source: "mimocode", channel: "mimo-desktop", event: "mimo-desktop.done",
+    state: "done", sessionId: "one", display: { content: "正在处理并非最终结果。" },
+  };
+  const current = () => tracker.sessionStatuses("mimocode")[0];
+  tracker.apply(terminal);
+  assert.equal(current().mimoDesktopReply, true);
+  const { events } = tracker.sessionEvents("mimocode", { cursor: 0 });
+  assert.equal(events[0].session.displayContent, terminal.display.content);
+  assert.doesNotMatch(JSON.stringify(events), /mimoDesktopReply/);
+  // A stale idle heartbeat does not replace a terminal record.
+  record(tracker, "mimocode", "one", "idle");
+  assert.equal(current().mimoDesktopReply, true);
+  tracker.apply({ source: "mimocode", sessionId: "one", state: "working", event: "session.pre" });
+  assert.equal(current().mimoDesktopReply, undefined);
+  assert.equal(current().displayContent, undefined);
+
+  for (const override of [
+    { channel: "mimocode-plugin" }, { event: "session.done" },
+    { display: undefined }, { display: { content: "  " } }, { state: "error" },
+    { source: "workbuddy" },
+  ]) {
+    const row = { ...terminal, ...override, mimoDesktopReply: true };
+    tracker.apply(row);
+    assert.equal(tracker.sessionStatuses(row.source)[0].mimoDesktopReply, undefined);
+  }
+});
+
 test("waiting deliveries preserve source, deduplication and cursor order", async () => {
   const t = new SessionMetricsTracker();
   const first = t.sessionEvents("codex");

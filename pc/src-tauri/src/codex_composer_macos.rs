@@ -1,14 +1,42 @@
-
+/*
+ * [Input] A unique or current-visible ChatGPT（Codex）/Claude task, a pinned WorkBuddy composer, or a captured MiMoCode terminal caret, plus staged device speech and a later explicit Confirm action.
+ * [Output] Read-only active-Agent detection, native consent with activation-ordered Accessibility-pane routing,
+ *          activation-gated Chromium AX priming, scoped editor selection excluding diff panes, AX-only stable/rebindable
+ *          exact-session per-recording draft append with original-prefix preservation, including
+ *          no-op-safe Claude focus confirmation across CLI/desktop metadata aliases, plus
+ *          ID-deeplink-confirmed visible-composer recovery
+ *          when a Codex build omits both the active title and sidebar row,
+ *          nonempty-current-draft Confirm submission (Codex uses a unique native
+ *          Send/Queue/Steer action first, never retries an attempted submission), and clipboard-preserving
+ *          current-caret insertion separated from the later Return.
+ * [Pos] macOS foreground-input backend for codex_composer.rs; requests Apple's native consent alert first and routes the activated System Settings window only after the user chooses to open it.
+ * [Sync] If this file changes, update pc/.folder.md.
+ */
 
 #[cfg(test)]
 #[path = "codex_voice_receipt.rs"]
 mod voice_receipt;
+
+#[path = "antigravity_readback.rs"]
+mod antigravity_readback;
+
+#[path = "antigravity_editor.rs"]
+mod antigravity_editor;
 
 #[path = "composer_visibility.rs"]
 mod composer_visibility;
 
 #[path = "pasteboard_ownership.rs"]
 mod pasteboard_ownership;
+
+#[path = "composer_page.rs"]
+mod composer_page;
+
+#[path = "minimax_append.rs"]
+mod minimax_append;
+
+#[path = "orca_editor.rs"]
+mod orca_editor;
 
 #[path = "mimo_voice_target.rs"]
 mod mimo_voice_target;
@@ -115,13 +143,15 @@ pub(super) enum MacosAgent {
     Antigravity,
     DoubaoWork,
     QianwenWork,
+    MiniMax,
+    Orca,
     MimoDesktop,
     Trae,
     Qoder,
 }
 
 impl MacosAgent {
-    fn current_electron(self) -> bool { matches!(self, Self::WorkBuddy | Self::DeepSeekHarness | Self::Antigravity | Self::DoubaoWork | Self::QianwenWork | Self::Trae | Self::Qoder | Self::MimoDesktop) }
+    fn current_electron(self) -> bool { matches!(self, Self::WorkBuddy | Self::DeepSeekHarness | Self::Antigravity | Self::DoubaoWork | Self::QianwenWork | Self::MiniMax | Self::Orca | Self::Trae | Self::Qoder | Self::MimoDesktop) }
     fn label(self) -> &'static str {
         match self {
             Self::Codex => "ChatGPT（Codex）",
@@ -130,6 +160,8 @@ impl MacosAgent {
             Self::DeepSeekHarness => "DeepSeek Harness",
             Self::DoubaoWork => "豆包工作",
             Self::QianwenWork => "千问办公",
+            Self::MiniMax => "MiniMax Code",
+            Self::Orca => "Orca",
             Self::MimoDesktop => "MiMo Desktop",
             Self::Trae => "TRAE",
             Self::Qoder => "Qoder",
@@ -191,6 +223,9 @@ pub(super) fn wake_for_device_voice(agent: MacosAgent, current: impl Fn() -> boo
         if app.isHidden() { let _ = app.unhide(); }
         #[allow(deprecated)]
         let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        // MiniMax receives the activation first. Avoid synchronously waiting
+        // on a cold Electron renderer once the window server confirms it.
+        if matches!(agent, MacosAgent::MiniMax | MacosAgent::Orca) && foreground_pid_is(pid) { return current(); }
         if current() && unsafe { AXIsProcessTrusted() } {
             let _ = ax.set_frontmost(CFBoolean::true_value());
             if let Ok(window) = ax.main_window() { let _ = window.raise(); }
@@ -232,6 +267,8 @@ fn agent_bundle_identifiers(agent: MacosAgent) -> &'static [&'static str] {
         MacosAgent::DeepSeekHarness => &["com.deepseek.dsh"],
         MacosAgent::DoubaoWork => &["com.work.pc.doubao"],
         MacosAgent::QianwenWork => &["cn.qwenwork.desktop.mac", "ai.qwenwork.desktop.mac"],
+        MacosAgent::MiniMax => &["com.minimax.agent.cn", "com.minimax.agent"],
+        MacosAgent::Orca => &["com.stablyai.orca"],
         MacosAgent::MimoDesktop => &[mimo_voice_target::DESKTOP_BUNDLE_ID],
         MacosAgent::Trae => &["cn.trae.app", "com.trae.app"],
         MacosAgent::Qoder => &["com.qodercn.app", "com.qoder.app", "com.qodercn.app.canary", "com.qoder.app.canary"],
@@ -243,10 +280,12 @@ fn agent_application_names(agent: MacosAgent) -> &'static [&'static str] {
     match agent {
         MacosAgent::Codex => &["Codex", "ChatGPT"],
         MacosAgent::Claude => &["Claude"],
-        MacosAgent::WorkBuddy => &["WorkBuddy"],
+        MacosAgent::WorkBuddy => crate::workbuddy_paths::MAC_NAMES,
         MacosAgent::DeepSeekHarness => &["DeepSeek Harness"],
         MacosAgent::DoubaoWork => &["DoubaoWork", "豆包工作"],
         MacosAgent::QianwenWork => &["QwenWorkCN", "千问办公", "QwenWork"],
+        MacosAgent::MiniMax => &["MiniMax Code", "MiniMax Agent"],
+        MacosAgent::Orca => &["Orca"],
         MacosAgent::MimoDesktop => &["Xiaomi MiMo"],
         MacosAgent::Trae => &["Trae CN", "Trae"],
         MacosAgent::Qoder => &["Qoder CN", "Qoder", "Qoder CN App", "Qoder App"],
@@ -278,8 +317,10 @@ pub(super) fn agent_pid_count(agent: MacosAgent) -> usize {
 
 pub(super) struct MacosComposerState {
     current_task: bool,
+    orca: Option<orca_editor::Binding>,
     /// Text this writer last confirmed in the client's composer.
     pub(super) last_written_value: Option<String>,
+    antigravity_paste: antigravity_readback::Paste,
     agent: MacosAgent,
     session_id: String,
     session_title: String,
@@ -723,7 +764,7 @@ fn focused_text_target_matches(captured: &FocusedTextTarget, current: &FocusedTe
 fn mimo_error(code: &str) -> String {
     let hint = match code {
         "composer_missing" => "未找到可见输入框，请打开目标任务",
-        "composer_ambiguous" => "有多个可见输入框，请关闭多余面板后重试",
+        "composer_ambiguous" => "无法唯一确定 MiMo 对话输入框，请回到目标任务后重试",
         "window_ambiguous" => "有多个主窗口，请只保留目标窗口后重试",
         "window_missing" => "未找到可用主窗口，请打开目标任务",
         "modal_open" => "存在弹窗，请先处理弹窗",
@@ -742,18 +783,31 @@ fn mimo_window_is_current(window: &CodexWindow) -> bool {
         && !task_window_is_blocked(&window.window)
 }
 
-fn mimo_composer_candidates(window: &CodexWindow, current: &impl Fn() -> bool) -> Result<Vec<AXUIElement>, String> {
+fn mimo_composer_candidates(window: &CodexWindow, current: &impl Fn() -> bool)
+    -> Result<Vec<(composer_page::MimoEditor, AXUIElement)>, String> {
     let mut stack = vec![(window.window.clone(), 0usize)];
-    let mut seen = HashSet::new();
+    let mut seen = HashBucketSet::<AXUIElement>::new();
+    let mut visited = 0usize;
     let mut result = Vec::new();
     while let Some((element, depth)) = stack.pop() {
         if !current() { return Err(mimo_error("prepare_cancelled")); }
-        if !seen.insert(unsafe { CFHash(element.as_CFTypeRef()) }) { continue; }
-        if seen.len() > MAX_TREE_ELEMENTS || depth > MAX_TREE_DEPTH { return Err(mimo_error("tree_limit")); }
-        if is_composer_element(&element) && element_is_enabled(&element)
+        if !seen.insert(ax_element_hash(&element), element.clone()) { continue; }
+        visited += 1;
+        if visited > MAX_TREE_ELEMENTS || depth > MAX_TREE_DEPTH { return Err(mimo_error("tree_limit")); }
+        // WebContents in the side panel can contain thousands of unrelated
+        // nodes. Prune it here and independently verify each editor's owner
+        // because AXVisibleChildren can also expose descendants directly.
+        let role = element_role(&element);
+        if role == "AXWebArea" && !composer_page::web_url(&element).as_deref()
+            .is_some_and(composer_page::mimo_main) {
+            continue;
+        }
+        if role == "AXTextArea" && element_is_enabled(&element)
             && composer_is_visible(&element, window)
             && ax_element_attribute(&element, "AXWindow").as_ref() == Some(&window.window) {
-            result.push(element.clone());
+            if let Some(kind) = composer_page::mimo_editor(&element) {
+                result.push((kind, element.clone()));
+            }
         }
         for children in [element.children().ok(), element.visible_children().ok()].into_iter().flatten() {
             for child in children.iter() {
@@ -831,7 +885,7 @@ pub(super) fn prepare_mimo_text_target(still_current: impl Fn() -> bool) -> Resu
         if Instant::now() >= activation_deadline { return Err(mimo_error("activation_failed")); }
         thread::sleep(ACCESSIBILITY_TREE_RETRY_DELAY);
     }
-    let _ = enable_agent_accessibility(&app);
+    prime_agent_accessibility_once(&app, pid);
     let window_deadline = Instant::now() + AGENT_LAUNCH_WINDOW_TIMEOUT;
     let windows = loop {
         check()?;
@@ -853,51 +907,66 @@ pub(super) fn prepare_mimo_text_target(still_current: impl Fn() -> bool) -> Resu
         [] => return Err(mimo_error("window_missing")),
         _ => return Err(mimo_error("window_ambiguous")),
     };
-    // Once active, any focus change aborts this request.
+    // Do not disturb an already active editor by raising the window again.
     check()?;
     if !application.isActive() { return Err(mimo_error("focus_changed")); }
-    let _ = window.window.set_attribute(&AXAttribute::new(&CFString::new("AXMinimized")), CFBoolean::false_value().into_CFType());
-    let _ = window.window.raise();
+    if !mimo_window_is_current(&window) || window.window.minimized().map(bool::from).unwrap_or(false) {
+        let _ = window.window.set_attribute(&AXAttribute::new(&CFString::new("AXMinimized")), CFBoolean::false_value().into_CFType());
+        let _ = window.window.raise();
+    }
     let deadline = Instant::now() + AGENT_FRONTMOST_TIMEOUT;
     while !mimo_window_is_current(&window) {
         check()?;
         if Instant::now() >= deadline { return Err(mimo_error("activation_failed")); }
         thread::sleep(ACCESSIBILITY_TREE_RETRY_DELAY);
     }
-    let _ = enable_agent_accessibility(&app);
-    let old_focus = ax_element_attribute(&app, "AXFocusedUIElement");
-    let composer = mimo_voice_target::capture_when_ready(|| {
+    let focus = || ax_element_attribute(&app, "AXFocusedUIElement");
+    let initial_focus = focus();
+    let mut refreshed = false;
+    let (composer, resolved_focus) = mimo_voice_target::capture_when_ready(|| {
         let mut candidates = mimo_composer_candidates(&window, &current)?;
-        if !mimo_window_is_current(&window) || ax_element_attribute(&app, "AXFocusedUIElement") != old_focus {
-            return Err(mimo_error("focus_changed"));
+        if !mimo_window_is_current(&window) { return Err(mimo_error("focus_changed")); }
+        if candidates.is_empty() && !refreshed {
+            refreshed = true;
+            let _ = enable_agent_accessibility(&app);
         }
-        let index = mimo_voice_target::unique_candidate(candidates.len()).map_err(mimo_error)?;
-        Ok(candidates.remove(index))
-    }, || current() && mimo_window_is_current(&window)
-        && ax_element_attribute(&app, "AXFocusedUIElement") == old_focus,
+        // Choose without trusting focus. Activation can finish asynchronously
+        // while we enumerate AX nodes, including when the browser had focus.
+        let index = composer_page::choose_mimo(&candidates).map_err(mimo_error)?;
+        let editor = candidates.swap_remove(index).1;
+        let now = focus();
+        mimo_voice_target::editor_focused(initial_focus.as_ref(), now.as_ref(), &editor).map_err(mimo_error)?;
+        Ok((editor, now))
+    }, || current() && mimo_window_is_current(&window),
         || thread::sleep(ACCESSIBILITY_TREE_RETRY_DELAY))
         .map_err(|error| if current() { error } else { mimo_error("prepare_cancelled") })?;
     let original = current_electron_raw_value(&composer)?;
-    if !mimo_window_is_current(&window) || ax_element_attribute(&app, "AXFocusedUIElement") != old_focus {
-        return Err(mimo_error("focus_changed"));
-    }
     check()?;
-    composer.set_attribute(&AXAttribute::focused(), CFBoolean::true_value())
-        .map_err(|_| mimo_error("caret_unconfirmed"))?;
+    if !mimo_window_is_current(&window) { return Err(mimo_error("focus_changed")); }
+    let already_focused = mimo_voice_target::editor_focused(
+        resolved_focus.as_ref(), focus().as_ref(), &composer,
+    ).map_err(mimo_error)?;
+    if !already_focused {
+        composer.set_attribute(&AXAttribute::focused(), CFBoolean::true_value())
+            .map_err(|_| mimo_error("caret_unconfirmed"))?;
+    }
     let deadline = Instant::now() + CARET_READBACK_TIMEOUT;
     loop {
         check()?;
         if !mimo_window_is_current(&window) { return Err(mimo_error("focus_changed")); }
         if current_electron_raw_value(&composer)? != original { return Err(mimo_error("draft_changed")); }
-        let focused = ax_element_attribute(&app, "AXFocusedUIElement");
+        let focused = focus();
         if focused.as_ref() == Some(&composer) { break; }
-        if focused != old_focus { return Err(mimo_error("focus_changed")); }
+        if already_focused || focused != resolved_focus { return Err(mimo_error("focus_changed")); }
         if Instant::now() >= deadline { return Err(mimo_error("caret_unconfirmed")); }
         thread::sleep(ACCESSIBILITY_TREE_RETRY_DELAY);
     }
     check()?;
     let mut target = capture_focused_text_target_unchecked()?;
     if target.pid != pid || target.element_hash != unsafe { CFHash(composer.as_CFTypeRef()) } as usize {
+        return Err(mimo_error("focus_changed"));
+    }
+    if composer_page::mimo_editor(&composer).is_none() {
         return Err(mimo_error("focus_changed"));
     }
     target.desktop_draft = Some(original);
@@ -911,12 +980,27 @@ pub(super) fn capture_focused_text_target() -> Result<FocusedTextTarget, String>
     prepare_mimo_text_target(|| true)
 }
 
+fn checked_mimo_focus(captured: &FocusedTextTarget, app: &AXUIElement) -> Result<AXUIElement, String> {
+    let current = capture_focused_text_target_unchecked()?;
+    if !focused_text_target_matches(captured, &current) { return Err(mimo_error("focus_changed")); }
+    let editor = ax_element_attribute(app, "AXFocusedUIElement").ok_or_else(|| mimo_error("focus_changed"))?;
+    let window = ax_element_attribute(&editor, "AXWindow").ok_or_else(|| mimo_error("focus_changed"))?;
+    let scope = CodexWindow { app: app.clone(), window };
+    if ax_element_hash(&editor) != captured.element_hash
+        || Some(ax_element_hash(&scope.window)) != captured.window_hash
+        || !element_is_enabled(&editor) || !composer_is_visible(&editor, &scope)
+        || composer_page::mimo_editor(&editor).is_none()
+        || !mimo_window_is_current(&scope)
+        || ax_element_attribute(app, "AXFocusedUIElement").as_ref() != Some(&editor) {
+        return Err(mimo_error("focus_changed"));
+    }
+    Ok(editor)
+}
+
 fn mimo_desktop_append(captured: &FocusedTextTarget, text: &str, original: &str) -> Result<(), String> {
     let app = AXUIElement::application(captured.pid);
     let assert_target = || -> Result<AXUIElement, String> {
-        let current = capture_focused_text_target_unchecked()?;
-        if !focused_text_target_matches(captured, &current) { return Err(mimo_error("focus_changed")); }
-        let composer = ax_element_attribute(&app, "AXFocusedUIElement").ok_or_else(|| mimo_error("focus_changed"))?;
+        let composer = checked_mimo_focus(captured, &app)?;
         if current_electron_raw_value(&composer)? != original { return Err(mimo_error("draft_changed")); }
         Ok(composer)
     };
@@ -1007,6 +1091,12 @@ pub(super) fn insert_at_focused_text_target(
 
 pub(super) fn submit_at_focused_text_target(captured: &FocusedTextTarget) -> Result<(), String> {
     ensure_accessibility_permission()?;
+    if captured.desktop_draft.is_some() {
+        let app = AXUIElement::application(captured.pid);
+        checked_mimo_focus(captured, &app)?;
+        return post_workbuddy_key(&app, KeyCode::RETURN, CGEventFlags::CGEventFlagNull)
+            .map_err(|_| mimo_error("input_event_failed"));
+    }
     let current = capture_focused_text_target_unchecked()?;
     if !focused_text_target_matches(captured, &current) {
         return Err("MiMo Desktop / MiMoCode 语音草稿写入后前台窗口或文本光标已变化，未执行确认键".to_string());
@@ -1538,9 +1628,16 @@ fn agent_application_pids(agent: MacosAgent) -> Vec<i32> {
             }
         }
     }
-    if pids.is_empty() {
+    if pids.is_empty() && !matches!(agent, MacosAgent::MiniMax | MacosAgent::Orca) {
         for process_name in agent_application_names(agent) {
             for pid in pgrep_exact(process_name) {
+                // A name alone cannot authorize a WorkBuddy draft or wake.
+                if agent == MacosAgent::WorkBuddy && !NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                    .is_some_and(|app| !app.isTerminated() && app.bundleIdentifier().is_some_and(|id| {
+                        agent_bundle_identifiers(agent).contains(&id.to_string().as_str())
+                    })) {
+                    continue;
+                }
                 if !pids.contains(&pid) {
                     pids.push(pid);
                 }
@@ -1653,9 +1750,13 @@ fn is_agent_primary_window_title(agent: MacosAgent, title: &str) -> bool {
     match agent {
         MacosAgent::Codex => matches!(title.as_str(), "codex" | "chatgpt"),
         MacosAgent::Claude => title == "claude",
-        MacosAgent::WorkBuddy => title == "workbuddy",
+        MacosAgent::WorkBuddy => agent_application_names(agent).iter().any(|name| title.eq_ignore_ascii_case(name)),
         MacosAgent::DeepSeekHarness => title == "deepseek harness",
         MacosAgent::DoubaoWork => matches!(title.as_str(), "豆包工作" | "doubaowork"),
+        MacosAgent::Orca => title == "orca" || title.ends_with(" — orca") || title.ends_with(" - orca"),
+        MacosAgent::MiniMax => matches!(title.as_str(), "minimax code" | "minimax agent")
+            || [" - minimax code", " — minimax code", " - minimax agent", " — minimax agent"]
+                .iter().any(|suffix| title.ends_with(*suffix)),
         MacosAgent::QianwenWork => matches!(title.as_str(), "千问办公" | "qwenworkcn" | "qwenwork")
             || title.ends_with(" - 千问办公")
             || title.ends_with(" — 千问办公")
@@ -1686,7 +1787,19 @@ fn window_area(window: &AXUIElement) -> f64 {
 
 fn primary_agent_window(agent: MacosAgent) -> Result<CodexWindow, String> {
     let windows = agent_windows(agent)?;
-    if matches!(agent, MacosAgent::Trae | MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Qoder) {
+    if agent == MacosAgent::WorkBuddy {
+        let window = &windows[workbuddy_window_index(&windows)?];
+        // Keep the existing product-title requirement for editor lookup.
+        // A restored Electron window can briefly have no title during wake.
+        if !cf_string(window.window.title()).is_some_and(|title| is_agent_primary_window_title(agent, &title)) {
+            return Err("WorkBuddy 对话主窗口尚未就绪".into());
+        }
+        return Ok(window.clone());
+    }
+    if agent == MacosAgent::MiniMax {
+        return minimax_window(&windows);
+    }
+    if matches!(agent, MacosAgent::Trae | MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Qoder | MacosAgent::Orca) {
         let metadata = windows.iter().map(|w| (
             ax_string_attribute(&w.window, "AXSubrole"), task_window_is_blocked(&w.window)
         )).collect::<Vec<_>>();
@@ -1778,6 +1891,9 @@ fn launch_agent_application(agent: MacosAgent) -> Result<(), String> {
             Err(error) => errors.push(format!("{bundle_identifier}: {error}")),
         }
     }
+    if matches!(agent, MacosAgent::MiniMax | MacosAgent::Orca) {
+        return Err(format!("未找到可启动的 {} 桌面客户端。", agent.label()));
+    }
     for application_name in agent_application_names(agent) {
         match crate::command_for_host("open")
             .args(["-a", *application_name])
@@ -1795,7 +1911,7 @@ fn launch_agent_application(agent: MacosAgent) -> Result<(), String> {
     ))
 }
 
-fn primary_or_launch_agent_window(agent: MacosAgent) -> Result<CodexWindow, String> {
+fn primary_or_launch_agent_window(agent: MacosAgent, current: &dyn Fn() -> bool) -> Result<CodexWindow, String> {
     ensure_accessibility_permission()?;
     if let Ok(target) = primary_agent_window(agent) {
         return Ok(target);
@@ -1803,7 +1919,7 @@ fn primary_or_launch_agent_window(agent: MacosAgent) -> Result<CodexWindow, Stri
     // A running app with an unrecognized/temporarily unavailable window is
     // not a missing app. Never relaunch it as a window-selection fallback.
     let launched = agent_application_pids(agent).is_empty();
-    if launched { launch_agent_application(agent)?; }
+    if launched { check_workbuddy_round(agent, current)?; launch_agent_application(agent)?; }
 
     let deadline = Instant::now() + AGENT_LAUNCH_WINDOW_TIMEOUT;
     loop {
@@ -2188,7 +2304,8 @@ fn focused_codex_composer(agent: MacosAgent, window: &CodexWindow) -> Option<(AX
     if !focused_snapshot_eligible(agent,
         ax_element_attribute(&focus, "AXWindow").as_ref() == Some(&window.window),
         element_is_enabled(&focus), is_composer_element(&focus),
-        composer_is_visible(&focus, window)) { return None; }
+        composer_is_visible(&focus, window))
+        || !composer_page::allows(agent, &focus) { return None; }
     let value = composer_value(&focus);
     // Pin only an unchanged focus snapshot. A scan of thousands of nodes is
     // not a prerequisite for honoring the user's explicitly selected editor.
@@ -2264,6 +2381,7 @@ fn desktop_rich_editor_value_matches(agent: MacosAgent, actual: &str, expected: 
         MacosAgent::WorkBuddy
             | MacosAgent::DoubaoWork
             | MacosAgent::QianwenWork
+            | MacosAgent::MiniMax
             | MacosAgent::Trae
             | MacosAgent::Qoder
     ) {
@@ -2382,10 +2500,11 @@ fn workbuddy_selection_matches(selected: Option<&str>, expected: &str) -> bool {
     })
 }
 
-fn composer_candidates(window: &CodexWindow) -> Vec<(AXUIElement, String)> {
+fn composer_candidates(agent: MacosAgent, window: &CodexWindow) -> Vec<(AXUIElement, String)> {
     let mut composers = Vec::new();
     for composer in walk_elements(&window.window, is_composer_element) {
-        if !element_is_enabled(&composer) {
+        if !element_is_enabled(&composer) || !composer_is_visible(&composer, window)
+            || !composer_page::allows(agent, &composer) {
             continue;
         }
         let value = composer_value(&composer);
@@ -2407,7 +2526,8 @@ fn unique_composer(agent: MacosAgent, mut composers: Vec<(AXUIElement, String)>)
 
 fn antigravity_editor_label(role: &str, labels: &[String]) -> bool {
     role == "AXTextArea" && labels.iter().any(|label|
-        label.trim().eq_ignore_ascii_case("Message input") || label.trim() == "消息输入")
+        label.trim().eq_ignore_ascii_case("Message input")
+            || matches!(label.trim(), "消息输入" | "消息输入框" | "聊天输入框"))
 }
 
 fn read_desktop_editor_draft(editor: &AXUIElement) -> Result<String, String> {
@@ -2424,16 +2544,40 @@ fn read_desktop_editor_draft(editor: &AXUIElement) -> Result<String, String> {
     }
 }
 
-fn find_antigravity_composer(window: &CodexWindow) -> Result<(AXUIElement, String), String> {
+fn antigravity_message_editor(window: &CodexWindow) -> Result<AXUIElement, String> {
     let mut editors = walk_elements(&window.window, |element| {
         antigravity_editor_label(&element_role(element), &composer_metadata(element))
             && element_is_enabled(element) && composer_is_visible(element, window)
+            && antigravity_conversation(element).is_some()
     });
     if editors.len() != 1 {
         return Err("需要一个可见的 Antigravity 消息输入框，请关闭搜索或弹窗后重新长按。".into());
     }
-    let editor = editors.remove(0);
-    let draft = read_desktop_editor_draft(&editor)?;
+    Ok(editors.remove(0))
+}
+
+fn find_antigravity_composer(window: &CodexWindow) -> Result<(AXUIElement, String), String> {
+    let editor = antigravity_message_editor(window)?;
+    // Cold Chromium trees may expose the field but no text until focus.
+    // Only recover the single owned field in the same live conversation.
+    let draft = match antigravity_editor::draft(&editor, None) {
+        Ok(text) => text,
+        Err(error) => {
+            let conversation = antigravity_conversation(&editor).ok_or(error)?;
+            let pinned = ComposerTarget {
+                agent: MacosAgent::Antigravity, app: window.app.clone(), window: window.window.clone(),
+                composer: editor.clone(), value: String::new(),
+            };
+            assert_antigravity_target(&pinned, &conversation)?;
+            focus_composer(&pinned)?;
+            thread::sleep(COMPOSER_STABILITY_DELAY);
+            assert_antigravity_target(&pinned, &conversation)?;
+            assert_submission_focus(&pinned)?;
+            let recovered = antigravity_editor::draft(&editor, None)?;
+            assert_antigravity_target(&pinned, &conversation)?;
+            recovered
+        }
+    };
     Ok((editor, draft))
 }
 
@@ -2448,7 +2592,7 @@ fn valid_antigravity_conversation_url(url: &str) -> bool {
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
-fn antigravity_editor_web_area<T: Clone + PartialEq>(
+fn editor_web_area<T: Clone + PartialEq>(
     editor: &T,
     parent: impl Fn(&T) -> Option<T>,
     role: impl Fn(&T) -> String,
@@ -2469,11 +2613,9 @@ fn antigravity_editor_web_area<T: Clone + PartialEq>(
 }
 
 fn antigravity_conversation(editor: &AXUIElement) -> Option<String> {
-    let web = antigravity_editor_web_area(editor, |element| element.parent().ok(), element_role)?;
-    let attribute = AXAttribute::new(&CFString::new("AXURL"));
-    let value: CFType = web.attribute(&attribute).ok()?;
-    let url = value.downcast::<core_foundation::url::CFURL>().map(|url| url.get_string().to_string())
-        .or_else(|| value.downcast::<CFString>().map(|url| url.to_string()))?;
+    if !composer_page::editor_allowed(MacosAgent::Antigravity, editor) { return None; }
+    let web = editor_web_area(editor, |element| element.parent().ok(), element_role)?;
+    let url = composer_page::web_url(&web)?;
     valid_antigravity_conversation_url(&url).then_some(url)
 }
 
@@ -2482,6 +2624,9 @@ fn assert_antigravity_target(target: &ComposerTarget, conversation: &str) -> Res
         || task_window_is_blocked(&target.window)
         || ax_element_attribute(&target.app, "AXFocusedWindow").as_ref() != Some(&target.window)
         || ax_element_attribute(&target.composer, "AXWindow").as_ref() != Some(&target.window)
+        // The placeholder may disappear as soon as a character is inserted.
+        // Keep the captured AX object and check its role, never rebind by label.
+        || element_role(&target.composer) != "AXTextArea"
         || antigravity_conversation(&target.composer).as_deref() != Some(conversation)
     {
         return Err("Antigravity 当前会话已变化，请回到目标对话重新长按。".into());
@@ -2490,12 +2635,14 @@ fn assert_antigravity_target(target: &ComposerTarget, conversation: &str) -> Res
 }
 
 fn find_composer(agent: MacosAgent, window: &CodexWindow) -> Result<(AXUIElement, String), String> {
-    if matches!(agent, MacosAgent::MimoDesktop | MacosAgent::DoubaoWork | MacosAgent::QianwenWork) {
+    if agent == MacosAgent::Orca { return orca_editor::locate(window); }
+    if matches!(agent, MacosAgent::MimoDesktop | MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::MiniMax) {
         let mut editors = walk_elements(&window.window, |editor| {
             element_role(editor) == "AXTextArea" && element_is_enabled(editor)
                 && composer_is_visible(editor, window)
                 && element_in_window(editor, &window.window)
-                && desktop_editor_container(agent, editor).is_some()
+                && is_composer_element(editor) && composer_page::allows(agent, editor)
+                && (agent == MacosAgent::MiniMax || desktop_editor_container(agent, editor).is_some())
         });
         if editors.len() != 1 {
             return Err(format!("需要唯一的 {} macOS 输入框，实际找到 {} 个", agent.label(), editors.len()));
@@ -2506,7 +2653,7 @@ fn find_composer(agent: MacosAgent, window: &CodexWindow) -> Result<(AXUIElement
     }
     if agent == MacosAgent::Antigravity { return find_antigravity_composer(window); }
     if let Some(focused) = focused_codex_composer(agent, window) { return Ok(focused); }
-    select_window_composer(agent, window, composer_candidates(window))
+    select_window_composer(agent, window, composer_candidates(agent, window))
 }
 
 fn focused_composer_index(agent: MacosAgent, count: usize, focused: Option<usize>, owns_window: bool) -> Option<usize> {
@@ -2554,7 +2701,8 @@ fn select_window_composer(agent: MacosAgent, window: &CodexWindow, mut candidate
                 return composer_dom_metadata(element).iter().any(|token| token == "loop-rich-editor")
                     && desktop_editor_container(agent, element).is_some();
             }
-            let metadata = std::iter::once(element.clone()).chain(ancestors(element).into_iter().take(7))
+            let metadata = std::iter::once(element.clone()).chain(ancestors(element).into_iter().take(7)
+                .take_while(|node| element_role(node) != "AXWebArea"))
                 .flat_map(|el| composer_dom_metadata(&el)).collect::<Vec<_>>().join(" ").to_lowercase();
             if agent == MacosAgent::DoubaoWork {
                 metadata.contains("input-engine-container") || metadata.contains("guidance-input")
@@ -2666,7 +2814,7 @@ fn find_target(
 }
 
 fn find_current_visible_target(agent: MacosAgent) -> Result<ComposerTarget, String> {
-    find_stable_current_target(agent, false)
+    find_stable_current_target(agent, false, None, &|| true)
 }
 
 fn legacy_codex_window_index(windows: &[(bool, f64)]) -> Option<usize> {
@@ -2698,7 +2846,7 @@ impl Drop for ComposerEvidenceScope {
 }
 
 fn diagnostic_candidate_structure(window: &CodexWindow) -> serde_json::Value {
-    let candidates = composer_candidates(window).into_iter().map(|(element,_)| element).collect::<Vec<_>>();
+    let candidates = composer_candidates(MacosAgent::Codex, window).into_iter().map(|(element,_)| element).collect::<Vec<_>>();
     candidate_structure(window, &candidates)
 }
 
@@ -2847,19 +2995,37 @@ pub(super) fn diagnose_current_composer(agent: MacosAgent) -> Result<serde_json:
         "safety":{"draftWrites":0,"submissions":0,"microphone":false,"modelCalls":0,"forcedRecovery":false,"sessionNavigation":false}}))
 }
 
-fn find_stable_current_target(agent: MacosAgent, current_task: bool) -> Result<ComposerTarget, String> {
+fn find_stable_current_target(agent: MacosAgent, current_task: bool, prepared: Option<CodexWindow>, current: &dyn Fn() -> bool) -> Result<ComposerTarget, String> {
+    // For voice, the binding is the editor, window and conversation. Its AX
+    // text may be stale indefinitely. Task replacement still needs full text.
+    let direct_input = !current_task && agent == MacosAgent::Antigravity;
+    let locate = |window: &CodexWindow| {
+        if direct_input {
+            antigravity_message_editor(window).map(|editor| (editor, String::new()))
+        } else {
+            find_composer(agent, window)
+        }
+    };
     let current_task = current_task || matches!(agent, MacosAgent::DeepSeekHarness | MacosAgent::Antigravity);
     let _evidence_scope = ComposerEvidenceScope::begin(agent == MacosAgent::Codex);
     // Tasks share voice input's cold-webview recovery, but must never launch,
     // select another window, or bypass a modal while waiting for the editor.
-    let mut target = if current_task {
+    let workbuddy_prepared = prepared.is_some();
+    let mut target = if let Some(window) = prepared {
+        window
+    } else if current_task {
         current_task_window_for(agent)?
     } else {
-        primary_or_launch_agent_window(agent)?
+        primary_or_launch_agent_window(agent, current)?
     };
     let pinned_window = target.window.clone();
     // Activation completion is not editor-focus completion. The diagnostic
     // already waited here; voice input must use the same settling interval.
+    let check_prepared = |window: &CodexWindow| -> Result<(), String> {
+        if workbuddy_prepared { assert_workbuddy_window(&window.app, &window.window)?; }
+        check_workbuddy_round(agent, current)
+    };
+    check_prepared(&target)?;
     focus_window(&target)?;
     thread::sleep(COMPOSER_STABILITY_DELAY);
     let deadline = Instant::now() + COMPOSER_STABILITY_TIMEOUT;
@@ -2877,6 +3043,7 @@ fn find_stable_current_target(agent: MacosAgent, current_task: bool) -> Result<C
             }
             target = current;
         }
+        check_prepared(&target)?;
         let result = (|| {
             focus_window(&target)?;
             // Task handoff and push-to-talk choose the same editor: honor the
@@ -2884,12 +3051,24 @@ fn find_stable_current_target(agent: MacosAgent, current_task: bool) -> Result<C
             // chat composer. Task window/modal and pinned-target checks remain
             // independent of editor selection and must not be bypassed.
             let focused = focused_codex_composer(agent, &target);
-            let (composer, value) = if matches!(agent, MacosAgent::Antigravity | MacosAgent::MimoDesktop | MacosAgent::DoubaoWork | MacosAgent::QianwenWork) {
-                find_composer(agent, &target)?
+            let (composer, value) = if agent == MacosAgent::MiniMax {
+                // An existing Electron PID may now own a newly created renderer.
+                // Prime only an empty AX tree, once, and stay on the pinned window.
+                match locate(&target) {
+                    Err(error) if !recovery_attempted && agent_is_frontmost(agent)
+                        && walk_elements(&target.window, |e| element_role(e) == "AXWebArea").is_empty() => {
+                        recovery_attempted = true;
+                        let _ = enable_agent_accessibility(&target.app);
+                        return Err(error);
+                    }
+                    result => result?,
+                }
+            } else if matches!(agent, MacosAgent::Antigravity | MacosAgent::MimoDesktop | MacosAgent::DoubaoWork | MacosAgent::QianwenWork) {
+                locate(&target)?
             } else if let Some(focused) = focused {
                 focused
             } else {
-              let candidates = composer_candidates(&target);
+              let candidates = composer_candidates(agent, &target);
               if should_recover_workbuddy_tree(agent, candidates.len(), recovery_attempted) {
                 recovery_attempted = true;
                 // One foreground recovery per recording, not every scan: a
@@ -2910,6 +3089,7 @@ fn find_stable_current_target(agent: MacosAgent, current_task: bool) -> Result<C
                 composer: composer.clone(),
                 value,
             };
+            check_prepared(&target)?;
             focus_composer(&candidate)?;
             thread::sleep(COMPOSER_STABILITY_DELAY);
             let refreshed = if current_task {
@@ -2920,7 +3100,7 @@ fn find_stable_current_target(agent: MacosAgent, current_task: bool) -> Result<C
             if refreshed.window != target.window {
                 return Err(format!("{} macOS 主窗口仍在恢复", agent.label()));
             }
-            let (refreshed_composer, refreshed_value) = find_composer(agent, &refreshed)?;
+            let (refreshed_composer, refreshed_value) = locate(&refreshed)?;
             if refreshed_composer != composer {
                 return Err(format!("{} macOS 输入框仍在恢复", agent.label()));
             }
@@ -3042,13 +3222,19 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
         let conversation = state.task_identity.as_ref().and_then(|items| items.first())
             .ok_or("Antigravity 当前会话身份不可用。")?;
         assert_antigravity_target(pinned, conversation)?;
+        let before = (state.draft.last != state.draft.base || state.last_written_value.is_some())
+            .then_some(state.draft.base.as_str());
+        let value = antigravity_editor::draft(&pinned.composer, before)?;
         return Ok(ComposerTarget {
             agent: pinned.agent, app: pinned.app.clone(), window: pinned.window.clone(),
-            composer: pinned.composer.clone(), value: read_desktop_editor_draft(&pinned.composer)?,
+            composer: pinned.composer.clone(), value,
         });
     }
     let pinned_window = pinned.window.clone();
     let pinned_composer = pinned.composer.clone();
+    if !composer_page::allows(state.agent, &pinned_composer) {
+        return Err("输入框所属页面已变化，已保留草稿，请回到原对话重新长按".into());
+    }
     if let Some(identity) = &state.task_identity {
         let current = current_task_window_for(state.agent)?;
         if current.window != pinned_window || task_window_identity(&current.window) != *identity {
@@ -3060,7 +3246,11 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
      * made dictation feel slow. Focus/identity are verified before any write. */
     let window = CodexWindow { app: pinned.app.clone(), window: pinned_window };
     if state.agent.current_electron() {
-        if !agent_is_frontmost(state.agent) {
+        if state.agent == MacosAgent::WorkBuddy {
+            // Only Begin may restore WorkBuddy. Losing focus after the editor
+            // was pinned must not transfer an utterance to another window.
+            assert_workbuddy_window(&pinned.app, &pinned.window)?;
+        } else if !agent_is_frontmost(state.agent) {
             /* Device dictation always targets this client: re-activate it once
              * (cheap NSRunningApplication call) instead of aborting the utterance
              * because focus moved to another window between speaking and writing. */
@@ -3088,7 +3278,7 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
             Some(normalize_element_composer_value(&pinned_composer, &read_desktop_editor_draft(&pinned_composer)?))
         } else if state.agent == MacosAgent::DeepSeekHarness {
             LAST_DSH_WRITTEN.lock().ok().and_then(|v| v.clone())
-        } else if matches!(state.agent, MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Trae | MacosAgent::Qoder) {
+        } else if matches!(state.agent, MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::MiniMax | MacosAgent::Trae | MacosAgent::Qoder) {
             Some(current_electron_value(&pinned_composer)?)
         } else {
             state.last_written_value.clone()
@@ -3108,6 +3298,9 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
         if state.agent == MacosAgent::Codex {
             return Err("Codex 输入框已变化，已停止写入并保留草稿，请点击目标输入框后重新长按".into());
         }
+        if !composer_page::same_document(&pinned_composer, &composer) {
+            return Err("对话页面已变化，已停止写入并保留草稿".into());
+        }
         if let Some(pinned) = state.current_visible_target.as_mut() {
             pinned.app = window.app.clone();
             pinned.window = window.window.clone();
@@ -3125,6 +3318,9 @@ fn find_voice_target(state: &mut MacosComposerState) -> Result<ComposerTarget, S
 }
 
 fn focus_composer(target: &ComposerTarget) -> Result<(), String> {
+    if !composer_page::allows(target.agent, &target.composer) {
+        return Err("无法确认当前对话页面，未操作输入框".into());
+    }
     focus_window(&CodexWindow {
         app: target.app.clone(),
         window: target.window.clone(),
@@ -3167,6 +3363,10 @@ fn current_electron_value(composer: &AXUIElement) -> Result<String, String> {
 
 fn current_composer_selection(composer: &AXUIElement) -> Option<(isize, isize)> {
     let value: CFType = composer.attribute(&AXAttribute::new(&CFString::new("AXSelectedTextRange"))).ok()?;
+    composer_selection_range(&value)
+}
+
+fn composer_selection_range(value: &CFType) -> Option<(isize, isize)> {
     if value.type_of() != unsafe { AXValueGetTypeID() }
         || unsafe { AXValueGetType(value.as_CFTypeRef() as AXValueRef) } != kAXValueTypeCFRange {
         return None;
@@ -3345,9 +3545,24 @@ fn replace_current_electron_without_clipboard(target: &ComposerTarget, text: &st
     Ok(())
 }
 
-fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), String> {
+fn check_workbuddy_round(agent: MacosAgent, current: &dyn Fn() -> bool) -> Result<(), String> {
+    if agent == MacosAgent::WorkBuddy && !current() {
+        return Err("WorkBuddy 本轮录音已取消或目标已变更，已停止操作".into());
+    }
+    Ok(())
+}
+
+fn replace_composer_text(target: &ComposerTarget, text: &str, current: &dyn Fn() -> bool) -> Result<(), String> {
+    if target.agent == MacosAgent::Orca { return Err(orca_editor::DRAFT_ONLY.into()); }
     let text = text.replace("\r\n", "\n");
-    focus_composer(target)?;
+    if target.agent == MacosAgent::WorkBuddy {
+        assert_workbuddy_window(&target.app, &target.window)?;
+        if ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer) {
+            return Err("WorkBuddy 输入焦点已变化，已保留原草稿".into());
+        }
+    } else {
+        focus_composer(target)?;
+    }
     /* DeepSeek Harness: find_voice_target has just read this exact value through
      * AX; every extra read costs ~700 ms on Electron, so do not repeat it. */
     if target.agent != MacosAgent::DeepSeekHarness && composer_value(&target.composer) != target.value {
@@ -3355,12 +3570,16 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
     }
     if target.agent == MacosAgent::DeepSeekHarness {
         replace_current_electron_without_clipboard(target, &text)?;
-    } else if matches!(target.agent, MacosAgent::WorkBuddy | MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Trae | MacosAgent::Qoder) {
+    } else if matches!(target.agent, MacosAgent::WorkBuddy | MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::MiniMax | MacosAgent::Trae | MacosAgent::Qoder) {
         // Its rich-text editor can expose writable AXValue while bypassing the
         // editor's input events. Use a guarded native paste, never mutate AXValue.
         let mut snapshot = PasteboardSnapshot::capture()?;
         let result = (|| {
             let assert_focus = || -> Result<(), String> {
+                if target.agent == MacosAgent::WorkBuddy {
+                    check_workbuddy_round(target.agent, current)?;
+                    assert_workbuddy_window(&target.app, &target.window)?;
+                }
                 if !agent_is_frontmost(target.agent)
                     || ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer)
                     || composer_value(&target.composer) != target.value
@@ -3374,8 +3593,10 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
             // selecting/verifying the hint would either fail (no selectable
             // text) or paste over the hint node. Insert at the caret instead.
             if !target.value.is_empty() {
+            check_workbuddy_round(target.agent, current)?;
             let mut used_targeted_select = select_workbuddy_draft(&target.composer).is_err();
             if used_targeted_select {
+                check_workbuddy_round(target.agent, current)?;
                 post_workbuddy_key(&target.app, 0, CGEventFlags::CGEventFlagCommand)?;
             }
             // Verify the editor applied its AX selection before native paste.
@@ -3403,6 +3624,7 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
                     if !used_targeted_select {
                         // Slate sometimes ignores AX ranges for multiline/emoji
                         // drafts. Select inside this PID only, never via HID.
+                        check_workbuddy_round(target.agent, current)?;
                         post_workbuddy_key(&target.app, 0, CGEventFlags::CGEventFlagCommand)?;
                         used_targeted_select = true;
                         selection_stable_since = None;
@@ -3418,12 +3640,14 @@ fn replace_composer_text(target: &ComposerTarget, text: &str) -> Result<(), Stri
             }
             assert_focus()?;
             if text.is_empty() {
+                check_workbuddy_round(target.agent, current)?;
                 post_workbuddy_key(&target.app, 51, CGEventFlags::CGEventFlagNull)?;
                 thread::sleep(KEYBOARD_READBACK_DELAY);
             } else {
                 snapshot.set_text(&text)?;
                 assert_focus()?;
                 snapshot.verify_written()?;
+                check_workbuddy_round(target.agent, current)?;
                 post_workbuddy_key(&target.app, MAC_KEYCODE_V, CGEventFlags::CGEventFlagCommand)?;
                 thread::sleep(KEYBOARD_READBACK_DELAY);
             }
@@ -3646,10 +3870,7 @@ fn insert_codex_voice_once(state: &mut MacosComposerState, transcript: &str) -> 
     result
 }
 
-// Only explicit voice Begin calls this adapter. Observers, task lookup,
-// streaming updates, cancellation and readback must never wake an application.
-fn prepare_existing_workbuddy_for_voice_begin(agent: MacosAgent) -> Result<(), String> {
-    if agent != MacosAgent::WorkBuddy { return Ok(()); }
+fn existing_workbuddy_pid() -> Result<Option<i32>, String> {
     let bundle = agent_bundle_identifiers(MacosAgent::WorkBuddy)[0];
     let applications = NSRunningApplication::runningApplicationsWithBundleIdentifier(
         &NSString::from_str(bundle));
@@ -3658,93 +3879,181 @@ fn prepare_existing_workbuddy_for_voice_begin(agent: MacosAgent) -> Result<(), S
         application.bundleIdentifier().is_some_and(|id| id.to_string() == bundle),
         application.isTerminated(),
     )).collect::<Vec<_>>();
-    let Some(pid) = workbuddy_voice_wake::unique_existing_pid(&rows)? else {
-        // Preserve the existing first-launch policy; this helper never opens
-        // an app, creates a window/session, or accepts a process-name fallback.
-        return Ok(());
-    };
-    if !unsafe { AXIsProcessTrusted() } {
-        // Keep the existing ensure_accessibility_permission entry in control.
-        // This pre-wake helper neither activates nor prompts before consent.
-        return Ok(());
+    workbuddy_voice_wake::unique_existing_pid(&rows)
+}
+
+fn assert_workbuddy_window(app: &AXUIElement, window: &AXUIElement) -> Result<(), String> {
+    let mut pid = 0;
+    if unsafe { AXUIElementGetPid(app.as_concrete_TypeRef(), &mut pid) } != kAXErrorSuccess
+        || pid <= 0 || existing_workbuddy_pid()? != Some(pid)
+        || !foreground_pid_is(pid)
+        || current_foreground_pid().is_some_and(|owner| owner != pid)
+        || ax_element_attribute(app, "AXFocusedWindow").as_ref() != Some(window)
+        || task_window_is_blocked(window)
+    {
+        return Err("WorkBuddy 前台或对话窗口已变化，已停止写入并保留原草稿".into());
     }
+    Ok(())
+}
+
+fn workbuddy_window_index(windows: &[CodexWindow]) -> Result<usize, String> {
+    let metadata = windows.iter().map(|target| (
+        cf_string(target.window.title())
+            .is_some_and(|title| is_agent_primary_window_title(MacosAgent::WorkBuddy, &title)),
+        ax_string_attribute(&target.window, "AXSubrole"),
+        task_window_is_blocked(&target.window),
+    )).collect::<Vec<_>>();
+    codex_primary_window_index(&metadata)
+        .map_err(|_| "请在 WorkBuddy 保留一个对话主窗口，关闭弹窗后重试。".to_owned())
+}
+
+fn reopen_running_application(application: &NSRunningApplication) -> bool {
+    let Some(path) = application.bundleURL().and_then(|url| url.path()) else { return false; };
+    if application.isTerminated() { return false; }
+    // Use the live application's exact bundle path. No URL, document,
+    // new-instance flag or request to create a new conversation.
+    crate::command_for_host("/usr/bin/open")
+        .arg("-a").arg(path.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+// Only explicit voice Begin owns this operation. Nothing here writes a draft,
+// navigates, or submits. Carry the exact recovered window into editor lookup.
+fn prepare_existing_workbuddy_for_voice_begin(agent: MacosAgent, current: &dyn Fn() -> bool) -> Result<Option<CodexWindow>, String> {
+    use workbuddy_voice_wake::{Step, Wake, Window};
+
+    if agent != MacosAgent::WorkBuddy { return Ok(None); }
+    check_workbuddy_round(agent, current)?;
+    let Some(pid) = existing_workbuddy_pid()? else {
+        // Preserve the existing first-launch and accessibility consent paths.
+        return Ok(None);
+    };
+    if !unsafe { AXIsProcessTrusted() } { return Ok(None); }
     let application = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .ok_or_else(|| "WorkBuddy 原进程已退出，未转向其它实例".to_owned())?;
     let app = AXUIElement::application(pid);
-    let _ = app.set_messaging_timeout(1.5);
+    let _ = app.set_messaging_timeout(0.4);
     let still_same = || -> Result<(), String> {
-        if application.processIdentifier() != pid || application.isTerminated()
-            || !application.bundleIdentifier().is_some_and(|id| id.to_string() == bundle) {
+        if application.isTerminated() || existing_workbuddy_pid()? != Some(pid) {
             return Err("WorkBuddy 原进程已变化，未转向其它实例".into());
         }
-        Ok(())
+        check_workbuddy_round(agent, current)
     };
+    let started = Instant::now();
+    let mut wake = Wake::new(pid, foreground_process_id());
+    let mut pinned: Option<CodexWindow> = None;
     workbuddy_voice_wake::prepare_existing_once(Some(pid), |_| {
         still_same()?;
-        if application.isHidden() && !application.unhide() {
-            return Err("WorkBuddy 现有应用无法取消隐藏，未创建新窗口".into());
-        }
+        if application.isHidden() { let _ = application.unhide(); }
         if !foreground_pid_is(pid) {
-            let requested=application.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
-            // An explicit device voice press has no AppKit key event. Activate
-            // the exact existing AX application too, before asking for windows.
-            let ax_requested=app.set_frontmost(CFBoolean::true_value()).is_ok();
-            if !requested && !ax_requested {
-                return Err("WorkBuddy 现有应用激活请求未确认，未自动重试".into());
-            }
+            check_workbuddy_round(agent, current)?;
+            #[allow(deprecated)] // Also preserve the device-wake hint on older macOS versions.
+            let _ = application.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows
+                | NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            check_workbuddy_round(agent, current)?;
+            let _ = app.set_frontmost(CFBoolean::true_value());
         }
-        let deadline = Instant::now() + AGENT_FRONTMOST_TIMEOUT;
-        loop {
-            still_same()?;
-            if foreground_pid_is(pid) { return Ok(()); }
-            if Instant::now() >= deadline {
-                return Err("WorkBuddy 现有应用尚未确认激活，未重新打开应用".into());
-            }
-            thread::sleep(ACCESSIBILITY_TREE_RETRY_DELAY);
-        }
+        // The return values above acknowledge requests, not actual foreground.
+        Ok(())
     }, |_| {
-        still_same()?;
-        // Bypass only the old successful-set cache: a previous background
-        // opt-in did not prove any AX window existed. Do not cache this attempt
-        // until this exact active app exposes a real nonempty window array.
         let primed = enable_agent_accessibility(&app);
-        // Cold or minimized Electron windows can lag activation. This bounded
-        // wait is local to explicit WorkBuddy Begin, not observer polling.
-        let ready_started=Instant::now();
-        let deadline = ready_started + AGENT_FRONTMOST_TIMEOUT;
         loop {
             still_same()?;
-            if !foreground_pid_is(pid) {
-                return Err("WorkBuddy 准备期间前台已变化，未继续唤起".into());
-            }
-            let foreground = ax_element_attribute(&AXUIElement::system_wide(), "AXFocusedApplication");
-            let focused_pid=foreground.as_ref().and_then(|current| {
-                let mut value=0;
-                (unsafe { AXUIElementGetPid(current.as_concrete_TypeRef(),&mut value) }==kAXErrorSuccess)
-                    .then_some(value)
-            });
-            if focused_pid.is_some_and(|value|value>0 && value!=pid) {
-                return Err("WorkBuddy 准备期间目标前台已变化，未继续唤起".into());
-            }
-            let (window_count,window_read_ok)=match app.windows() {
-                Ok(windows)=>(windows.iter().count(),true),Err(_)=>(0,false),
+            wake.observe(foreground_process_id())?;
+            let window = match app.windows() {
+                Err(_) => Window::Unavailable,
+                Ok(list) if list.iter().next().is_none() => {
+                    if pinned.is_some() {
+                        return Err("WorkBuddy 原窗口已关闭，已停止本次语音输入".into());
+                    }
+                    Window::Empty
+                }
+                Ok(list) => {
+                    let windows = list.iter().map(|window| CodexWindow {
+                        app: app.clone(), window: window.clone(),
+                    }).collect::<Vec<_>>();
+                    let index = match workbuddy_window_index(&windows) {
+                        Ok(index) => index,
+                        Err(_) if windows.len() == 1 && !task_window_is_blocked(&windows[0].window)
+                            && matches!(ax_string_attribute(&windows[0].window, "AXSubrole").as_str(), "" | "AXUnknown")
+                            && started.elapsed() < AGENT_FRONTMOST_TIMEOUT => {
+                                // A newly restored Electron window can expose its title
+                                // and subrole one or two ticks after it appears.
+                                thread::sleep(ACCESSIBILITY_TREE_RETRY_DELAY);
+                                continue;
+                            }
+                        Err(error) => return Err(error),
+                    };
+                    let target = &windows[index];
+                    if pinned.as_ref().is_some_and(|old| old.window != target.window) {
+                        return Err("WorkBuddy 主窗口已变化，已停止本次语音输入".into());
+                    }
+                    let minimized = AXAttribute::new(&CFString::new("AXMinimized"));
+                    let is_minimized = target.window.attribute(&minimized).ok()
+                        .and_then(|value: CFType| value.downcast::<CFBoolean>()).is_some_and(bool::from);
+                    let focused = !is_minimized && ax_element_attribute(&app, "AXFocusedWindow")
+                        .as_ref() == Some(&target.window);
+                    if pinned.is_none() {
+                        pinned = Some(target.clone());
+                        if !focused || !foreground_pid_is(pid) {
+                            still_same()?;
+                            wake.observe(foreground_process_id())?;
+                            if is_minimized {
+                                let _ = target.window.set_attribute(&minimized, CFBoolean::false_value().into_CFType());
+                            }
+                            check_workbuddy_round(agent, current)?;
+                            let _ = target.window.raise();
+                        }
+                    }
+                    if is_minimized { Window::Minimized }
+                    else if focused { Window::Focused }
+                    else { Window::Restoring }
+                }
             };
-            let ready=workbuddy_voice_wake::windows_ready(pid,foreground_pid_is(pid),focused_pid,window_count);
-            if ready || Instant::now() >= deadline {
-                crate::realtime_chat_log::record("", "workbuddy_wake",serde_json::json!({
-                    "stage":"window_readiness","ok":ready,"elapsedMs":ready_started.elapsed().as_millis(),
-                    "count":window_count.min(32),
-                    "reason":if ready {"ready"} else if window_read_ok {"no_windows"} else {"ax_read_failed"},
+            let focused_pid = current_foreground_pid();
+            let front = foreground_process_id();
+            let elapsed = started.elapsed();
+            let step = wake.step(front, focused_pid, window, elapsed)?;
+            if step == Step::Ready || elapsed >= AGENT_FRONTMOST_TIMEOUT {
+                let ready = step == Step::Ready;
+                let reason = if ready { "ready" } else if front != Some(pid) { "not_frontmost" }
+                    else if window == Window::Empty { "no_windows" }
+                    else if window == Window::Unavailable { "ax_read_failed" }
+                    else { "window_not_focused" };
+                crate::realtime_chat_log::record("", "workbuddy_wake", serde_json::json!({
+                    "stage":"window_readiness", "ok":ready, "elapsedMs":elapsed.as_millis(),
+                    "count":usize::from(pinned.is_some()), "reason":reason,
                 }));
-            }
-            if ready {
-                // AppKit's exact pinned active PID is independent foreground
-                // proof when AXFocusedApplication is temporarily absent. Window
-                // restoration, unique editor and draft guards still run below.
+                if !ready {
+                    return Err("未能恢复 WorkBuddy 前台对话窗口，请打开目标对话后重新长按。".into());
+                }
+                still_same()?;
                 return Ok(primed);
             }
-            if Instant::now() >= deadline {
-                return Err("WorkBuddy 激活后窗口仍未就绪，尚未写入；请打开目标窗口后重新长按".into());
+            if step == Step::Reopen {
+                still_same()?;
+                let owner = foreground_process_id();
+                wake.observe(owner)?;
+                if owner.is_none() || (owner == Some(pid) && front != owner
+                    && !matches!(window, Window::Empty | Window::Minimized)) {
+                    // The activation finished between sampling and fallback.
+                    continue;
+                }
+                check_workbuddy_round(agent, current)?;
+                let requested = reopen_running_application(&application);
+                crate::realtime_chat_log::record("", "voice_window_reopen", serde_json::json!({
+                    "stage":"reopen", "ok":requested, "elapsedMs":started.elapsed().as_millis(),
+                    "reason":match window {
+                        Window::Empty => "no_windows",
+                        Window::Minimized => "minimized",
+                        _ => "not_frontmost",
+                    },
+                }));
+                // LaunchServices success is not proof of activation. Re-check
+                // the original PID, window and foreground on the next sample.
             }
             thread::sleep(ACCESSIBILITY_TREE_RETRY_DELAY);
         }
@@ -3754,7 +4063,9 @@ fn prepare_existing_workbuddy_for_voice_begin(agent: MacosAgent) -> Result<(), S
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             record_agent_accessibility_primed(&mut cache, pid, true);
         }
-    })
+    })?;
+    let _ = app.set_messaging_timeout(1.5);
+    Ok(pinned)
 }
 
 pub(super) fn begin_voice(
@@ -3766,7 +4077,8 @@ pub(super) fn begin_voice(
     require_session_match: bool,
 ) -> Result<MacosComposerState, String> {
     if agent == MacosAgent::DeepSeekHarness { return Err("DeepSeek Harness 仅支持当前可见输入框".into()); }
-    prepare_existing_workbuddy_for_voice_begin(agent)?;
+    if agent == MacosAgent::Orca { return Err(orca_editor::DRAFT_ONLY.into()); }
+    let prepared = prepare_existing_workbuddy_for_voice_begin(agent, &|| true)?;
     focus_session(agent, deep_link, session_id, session_title, workspace_label)?;
     let session_title = normalize_text(session_title);
     let deadline = Instant::now() + SESSION_CONFIRM_TIMEOUT;
@@ -3791,10 +4103,18 @@ pub(super) fn begin_voice(
         }
         Err(error) => return Err(error),
     };
+    if let Some(window) = prepared {
+        if window.app != target.app || window.window != target.window {
+            return Err("WorkBuddy 目标窗口已变化，已停止本次语音输入".into());
+        }
+        assert_workbuddy_window(&target.app, &target.window)?;
+    }
     focus_composer(&target)?;
     Ok(MacosComposerState {
+        orca: None,
         current_task: false,
         last_written_value: None,
+        antigravity_paste: antigravity_readback::Paste::Ready,
         agent,
         session_id: session_id.to_string(),
         session_title,
@@ -3809,7 +4129,9 @@ pub(super) fn begin_voice(
 // Only explicit dictation Begin may reopen the already selected app. If AX
 // had no window to pin, a fresh press must confirm the restored conversation.
 fn recover_window_after_failed_voice_begin(agent: MacosAgent) -> Option<String> {
-    if agent == MacosAgent::Antigravity || !agent.current_electron() || !unsafe { AXIsProcessTrusted() } {
+    // WorkBuddy owns its single restore attempt before editor lookup.
+    if matches!(agent, MacosAgent::Antigravity | MacosAgent::WorkBuddy)
+        || !agent.current_electron() || !unsafe { AXIsProcessTrusted() } {
         return None;
     }
     let bundle = agent_bundle_identifiers(agent)[0];
@@ -3822,7 +4144,6 @@ fn recover_window_after_failed_voice_begin(agent: MacosAgent) -> Option<String> 
     if live.next().is_some() || pid <= 0 || !foreground_pid_is(pid) {
         return None;
     }
-    let path = application.bundleURL()?.path()?.to_string();
     let ax = AXUIElement::application(pid);
     let _ = ax.set_messaging_timeout(1.5);
     if !matches!(ax.windows(), Ok(windows) if windows.iter().next().is_none())
@@ -3830,12 +4151,7 @@ fn recover_window_after_failed_voice_begin(agent: MacosAgent) -> Option<String> 
     {
         return None;
     }
-    let requested = crate::command_for_host("/usr/bin/open")
-        .args(["-a", path.as_str()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
+    let requested = reopen_running_application(&application);
     crate::realtime_chat_log::record("", "voice_window_reopen", serde_json::json!({
         "stage": "reopen", "ok": requested,
     }));
@@ -3846,22 +4162,45 @@ fn recover_window_after_failed_voice_begin(agent: MacosAgent) -> Option<String> 
     })
 }
 
-pub(super) fn begin_current_voice(agent: MacosAgent) -> Result<MacosComposerState, String> {
+pub(super) fn begin_current_voice(agent: MacosAgent, current: &dyn Fn() -> bool) -> Result<MacosComposerState, String> {
+    if agent == MacosAgent::Orca { return orca_editor::begin(current); }
     let recover = |error| recover_window_after_failed_voice_begin(agent).unwrap_or(error);
-    prepare_existing_workbuddy_for_voice_begin(agent).map_err(recover)?;
-    let target = find_current_visible_target(agent).map_err(recover)?;
+    let mut target = if agent == MacosAgent::WorkBuddy {
+        let window = prepare_existing_workbuddy_for_voice_begin(agent, current)?;
+        find_stable_current_target(agent, false, window, current)?
+    } else {
+        find_current_visible_target(agent).map_err(recover)?
+    };
+    if agent == MacosAgent::WorkBuddy {
+        assert_workbuddy_window(&target.app, &target.window)?;
+        check_workbuddy_round(agent, current)?;
+    }
     focus_composer(&target)?;
+    let mut antigravity_paste = antigravity_readback::Paste::Ready;
     let identity = if agent == MacosAgent::Antigravity {
         let conversation = antigravity_conversation(&target.composer)
             .ok_or("请打开可见的 Antigravity 对话后重新长按。")?;
         assert_antigravity_target(&target, &conversation)?;
+        // One optional snapshot during recording, exclusively for the later
+        // physical Confirm. A missing snapshot cannot veto a paste.
+        if let Some(snapshot) = antigravity_editor::read(&target.composer, None) {
+            target.value = snapshot.raw;
+        } else {
+            antigravity_paste = antigravity_readback::Paste::ReadyWithoutBaseline;
+        }
+        assert_antigravity_target(&target, &conversation)?;
         Some(vec![conversation])
+    } else if agent == MacosAgent::MiniMax {
+        target.value = minimax_read(&target.composer)?.value;
+        Some(task_window_identity(&target.window))
     } else {
         (agent == MacosAgent::DeepSeekHarness).then(|| task_window_identity(&target.window))
     };
     Ok(MacosComposerState {
+        orca: None,
         current_task: false,
         last_written_value: None,
+        antigravity_paste,
         agent,
         session_id: String::new(),
         session_title: String::new(),
@@ -3910,9 +4249,22 @@ fn task_window_is_blocked(window: &AXUIElement) -> bool {
 fn current_task_window() -> Result<CodexWindow, String> {
     current_task_window_for(MacosAgent::Codex)
 }
+fn minimax_window(windows: &[CodexWindow]) -> Result<CodexWindow, String> {
+    let metadata = windows.iter().map(|w| (
+        ax_string_attribute(&w.window, "AXSubrole"), task_window_is_blocked(&w.window)
+    )).collect::<Vec<_>>();
+    let index = current_task_window_index(&metadata).map_err(str::to_owned)?;
+    let target = &windows[index];
+    if !cf_string(target.window.title()).is_some_and(|title| is_agent_primary_window_title(MacosAgent::MiniMax, &title)) {
+        return Err("请打开 MiniMax Code 主窗口并进入目标对话。".into());
+    }
+    Ok(target.clone())
+}
+
 fn current_task_window_for(agent: MacosAgent) -> Result<CodexWindow, String> {
     // Never launch, navigate, or choose a most-recent thread/window here.
     let windows = agent_windows(agent)?;
+    if agent == MacosAgent::MiniMax { return minimax_window(&windows); }
     let metadata = windows.iter().map(|w| (
         ax_string_attribute(&w.window, "AXSubrole"), task_window_is_blocked(&w.window),
     )).collect::<Vec<_>>();
@@ -3925,7 +4277,8 @@ pub(super) fn begin_current_task() -> Result<MacosComposerState, String> {
     begin_current_task_for(MacosAgent::Codex)
 }
 pub(super) fn begin_current_task_for(agent: MacosAgent) -> Result<MacosComposerState, String> {
-    let target = find_stable_current_target(agent, true)?;
+    if agent == MacosAgent::Orca { return Err(orca_editor::DRAFT_ONLY.into()); }
+    let target = find_stable_current_target(agent, true, None, &|| true)?;
     let identity = if agent == MacosAgent::Antigravity {
         let conversation = antigravity_conversation(&target.composer).ok_or("DESKTOP_TASK_TARGET_CHANGED")?;
         assert_antigravity_target(&target, &conversation)?;
@@ -3933,7 +4286,8 @@ pub(super) fn begin_current_task_for(agent: MacosAgent) -> Result<MacosComposerS
     } else {
         task_window_identity(&target.window)
     };
-    Ok(MacosComposerState { current_task: true, last_written_value: None, agent, session_id: String::new(),
+    Ok(MacosComposerState { current_task: true, orca: None, last_written_value: None,
+        antigravity_paste: antigravity_readback::Paste::Ready, agent, session_id: String::new(),
         session_title: String::new(), draft: crate::voice_draft::VoiceDraft::new(target.value.clone()),
         current_visible_target: Some(target), task_identity: Some(identity), confirmation_identity: None, native_voice_text: String::new() })
 }
@@ -3950,72 +4304,325 @@ fn rebase_voice_draft(state: &mut MacosComposerState, current: &str, transcript:
     Some(desired)
 }
 
-fn append_antigravity_voice(state: &mut MacosComposerState, transcript: &str) -> Result<String, String> {
-    let target = find_voice_target(state)?;
-    let conversation = state.task_identity.as_ref().and_then(|items| items.first())
-        .ok_or("Antigravity 会话身份不可用。")?;
-    let draft = state.draft.desired(transcript);
-    let suffix = current_electron_append_suffix(&state.draft.last, &draft)
-        .filter(|suffix| !suffix.is_empty() && target.value == state.draft.last)
-        .ok_or("Antigravity 输入框已变化，语音草稿未追加。")?;
-    focus_composer(&target)?;
-    if !target.value.is_empty() {
-        let end = isize::try_from(target.value.encode_utf16().count())
-            .map_err(|_| "Antigravity 光标范围无效。")?;
-        let range = CFRange::init(end, 0);
-        let raw = unsafe { AXValueCreate(kAXValueTypeCFRange, &range as *const CFRange as *const c_void) };
-        if raw.is_null() { return Err("无法定位 Antigravity 草稿末尾。".into()); }
-        let selection = unsafe { CFType::wrap_under_create_rule(raw as _) };
-        target.composer.set_attribute(&AXAttribute::new(&CFString::new("AXSelectedTextRange")), selection)
-            .map_err(|_| "无法设置 Antigravity 草稿末尾光标。")?;
-        let deadline = Instant::now() + CARET_READBACK_TIMEOUT;
-        loop {
-            assert_antigravity_target(&target, conversation)?;
-            assert_submission_focus(&target)?;
-            if read_desktop_editor_draft(&target.composer)? != target.value {
-                return Err("Antigravity 输入框已变化，语音草稿未追加。".into());
-            }
-            if current_composer_selection(&target.composer) == Some((end, 0)) { break; }
-            if Instant::now() >= deadline { return Err("无法确认 Antigravity 草稿末尾光标。".into()); }
-            thread::sleep(Duration::from_millis(25));
+impl MacosComposerState {
+    pub(super) fn paste_receipt(&self) -> Option<&'static str> {
+        use antigravity_readback::Paste;
+        match self.antigravity_paste {
+            Paste::Posted => Some("posted"),
+            Paste::PostedWithoutBaseline => Some("manual"),
+            _ => None,
         }
     }
-    // This editor accepts native paste. Writing AXValue alone does not advance
-    // its UI state. Paste only the new text and restore the user's clipboard.
+}
+
+// An unobservable selection is not an empty selection. Keep direct paste for
+// editors without AX ranges, but never knowingly insert in the middle of text.
+fn caret_before_end(position: Option<(isize, isize)>, count: Option<usize>, base: Option<&str>) -> bool {
+    let Some((offset, length)) = position else { return false };
+    if length != 0 || offset < 0 { return true; }
+    let units = count.or_else(|| base.map(|text| text.trim_end_matches(['\n','\r','\u{200b}','\u{feff}']).encode_utf16().count()));
+    units.is_some_and(|n| (offset as usize) < n)
+}
+
+fn editor_units(editor: &AXUIElement) -> Option<usize> {
+    editor.attribute(&AXAttribute::new(&CFString::new("AXNumberOfCharacters")))
+        .ok().and_then(|v: CFType| v.downcast::<CFNumber>()).and_then(|v| v.to_i64())
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn antigravity_suffix(transcript: &str, position: Option<(isize, isize)>, base: Option<&str>) -> Result<String, String> {
+    if transcript.trim().is_empty() { return Err("没有识别到可写入的语音。".into()); }
+    if position.is_some_and(|(_, length)| length != 0) {
+        return Err("Antigravity 仍有选中的文字，已保留原稿。".into());
+    }
+    let needs_space = match (position, base) {
+        (Some((0, _)), _) => false,
+        (Some((offset, _)), Some(text)) if text.encode_utf16().count() == offset as usize =>
+            !text.ends_with(char::is_whitespace),
+        (Some(_), _) => true,
+        (None, Some(text)) => !text.is_empty() && !text.ends_with(char::is_whitespace),
+        (None, None) => false,
+    };
+    Ok(if needs_space { format!(" {transcript}") } else { transcript.to_owned() })
+}
+
+fn append_antigravity_voice(state: &mut MacosComposerState, transcript: &str) -> Result<String, String> {
+    use antigravity_readback::Paste;
+    if state.current_task || !matches!(state.antigravity_paste, Paste::Ready | Paste::ReadyWithoutBaseline) {
+        return Err(format!("{}，本次录音已尝试写入，未重复粘贴或发送。", crate::ANTIGRAVITY_DRAFT_UNCONFIRMED));
+    }
+    let target = state.current_visible_target.as_ref().ok_or("Antigravity 输入框不可用。")?;
+    let conversation = state.task_identity.as_ref().and_then(|items| items.first())
+        .ok_or("Antigravity 会话身份不可用。")?;
+    assert_antigravity_target(target, conversation)?;
+    focus_composer(target)?;
+    let deadline = Instant::now() + CARET_READBACK_TIMEOUT;
+    loop {
+        assert_antigravity_target(target, conversation)?;
+        if assert_submission_focus(target).is_ok() { break; }
+        if Instant::now() >= deadline { return Err("Antigravity 输入框未获得焦点，未执行粘贴。".into()); }
+        thread::sleep(Duration::from_millis(25));
+    }
+    // Let the native editor collapse the selection at document end. Never
+    // index into a possibly stale AXValue, select all or replace the draft.
+    const MAC_KEYCODE_DOWN: u16 = 125;
+    post_workbuddy_key(&target.app, MAC_KEYCODE_DOWN, CGEventFlags::CGEventFlagCommand)?;
+    thread::sleep(Duration::from_millis(35));
+    assert_antigravity_target(target, conversation)?;
+    assert_submission_focus(target)?;
+    let known = state.antigravity_paste == Paste::Ready;
+    let base = known.then_some(state.draft.base.as_str());
+    let mut position = current_composer_selection(&target.composer);
+    let mut count = editor_units(&target.composer);
+    if caret_before_end(position, count, base) {
+        // Reposition only. Never paste twice or use the length to select text.
+        post_workbuddy_key(&target.app, MAC_KEYCODE_DOWN, CGEventFlags::CGEventFlagCommand)?;
+        thread::sleep(KEYBOARD_READBACK_DELAY);
+        assert_antigravity_target(target, conversation)?;
+        assert_submission_focus(target)?;
+        position = current_composer_selection(&target.composer);
+        count = editor_units(&target.composer).or(count);
+        if position.is_none() || caret_before_end(position, count, base) {
+            return Err("Antigravity 光标未移至末尾，已保留原稿。".into());
+        }
+    }
+    let suffix = antigravity_suffix(transcript, position, base)?;
     let mut snapshot = PasteboardSnapshot::capture()?;
     let result = (|| -> Result<(), String> {
-        snapshot.set_text(suffix)?;
-        assert_antigravity_target(&target, conversation)?;
-        assert_submission_focus(&target)?;
-        if read_desktop_editor_draft(&target.composer)? != target.value
-            || (!target.value.is_empty() && !current_electron_append_guard(
-                &target.value, &target.value, current_composer_selection(&target.composer),
-                target.value.encode_utf16().count(),
-            )) {
-            return Err("Antigravity 草稿或光标已变化，语音草稿未追加。".into());
+        snapshot.set_text(&suffix)?;
+        assert_antigravity_target(target, conversation)?;
+        assert_submission_focus(target)?;
+        let final_position = current_composer_selection(&target.composer);
+        if caret_before_end(final_position, editor_units(&target.composer).or(count), base)
+            || (position.is_some() && final_position != position) {
+            return Err("Antigravity 光标已变化，已保留原稿。".into());
         }
         snapshot.verify_written()?;
-        post_workbuddy_key(&target.app, MAC_KEYCODE_V, CGEventFlags::CGEventFlagCommand)
-            .map_err(|_| "Antigravity 定向粘贴失败，未重试。".to_owned())?;
-        let deadline = Instant::now() + COMPOSER_READBACK_TIMEOUT;
-        loop {
-            assert_antigravity_target(&target, conversation)?;
-            let current = read_desktop_editor_draft(&target.composer)?;
-            if current == draft { return Ok(()); }
-            if current != target.value || Instant::now() >= deadline {
-                return Err("Antigravity 草稿写入未确认，未重复粘贴。".into());
-            }
-            thread::sleep(Duration::from_millis(25));
+        if !state.antigravity_paste.begin() {
+            return Err(crate::ANTIGRAVITY_DRAFT_UNCONFIRMED.to_owned());
         }
+        post_workbuddy_key(&target.app, MAC_KEYCODE_V, CGEventFlags::CGEventFlagCommand)
+            .map_err(|_| format!("{}，定向粘贴结果未知，未重试。", crate::ANTIGRAVITY_DRAFT_UNCONFIRMED))?;
+        // Allow the target process to consume the pasteboard before restoring
+        // it. No readback loop or second paste, regardless of the AX cache.
+        thread::sleep(KEYBOARD_READBACK_DELAY);
+        Ok(())
     })();
     snapshot.restore();
     result?;
-    state.draft.last = draft.clone();
-    Ok(draft)
+    state.antigravity_paste.posted(known);
+    state.draft.last = format!("{}{suffix}", state.draft.base);
+    Ok(state.draft.last.clone())
 }
 
-pub(super) fn update_voice(state: &mut MacosComposerState, text: &str) -> Result<String, String> {
+// Only a separate explicit confirmation can reach this point. A key event
+// alone proves neither delivery nor permission to send unseen prior text.
+fn verify_posted_antigravity_draft(state: &mut MacosComposerState) -> Result<(), String> {
+    use antigravity_readback::Paste;
+    if state.antigravity_paste == Paste::PostedWithoutBaseline {
+        return Err("无法核对原草稿，未发送。请在 Antigravity 中查看输入框。".into());
+    }
+    if state.antigravity_paste != Paste::Posted { return Ok(()); }
+    let target = state.current_visible_target.as_ref().ok_or("Antigravity 输入框不可用。")?;
+    let conversation = state.task_identity.as_ref().and_then(|items| items.first())
+        .ok_or("Antigravity 会话身份不可用。")?;
+    let started = Instant::now();
+    let deadline = started + antigravity_readback::BUDGET;
+    let receipt = antigravity_readback::verify(
+        &state.draft.base,
+        &state.draft.last,
+        || {
+            assert_antigravity_target(target, conversation).map_err(|_| ())?;
+            assert_submission_focus(target).map_err(|_| ())?;
+            let current = antigravity_editor::read(&target.composer, Some(&state.draft.base));
+            if Instant::now() > deadline { return Ok(None); }
+            Ok(current)
+        },
+        || {
+            let pause = Duration::from_millis(40);
+            if Instant::now() + pause >= deadline { return false; }
+            thread::sleep(pause);
+            true
+        },
+    ).and_then(|receipt| {
+        assert_antigravity_target(target, conversation).map_err(|_| "target_changed")?;
+        assert_submission_focus(target).map_err(|_| "target_changed")?;
+        Ok(receipt)
+    });
+    let outcome = match &receipt { Ok(r) => r.kind, Err(reason) => *reason };
+    crate::realtime_chat_log::record("", "voice_write_timing", serde_json::json!({
+        "stage": "antigravity_readback", "ok": receipt.is_ok(),
+        "source": receipt.as_ref().map(|r| r.reading.source.name()).unwrap_or("unknown"),
+        "state": outcome, "elapsedMs": started.elapsed().as_millis() as u64,
+    }));
+    let receipt = receipt.map_err(|_| "无法核对 Antigravity 原对话与完整草稿，未发送。".to_owned())?;
+    state.antigravity_paste = Paste::Verified(receipt.reading.source);
+    state.last_written_value = Some(receipt.reading.raw);
+    Ok(())
+}
+
+// Only MiniMax's own TipTap textarea is eligible. Keep the document and
+// draft captured at Begin; never rebase this utterance onto a different tab.
+fn minimax_read(editor: &AXUIElement) -> Result<minimax_append::Reading, String> {
+    let raw = read_desktop_editor_draft(editor)?;
+    let units = editor_units(editor);
+    let selection = if let Some(range) = current_composer_selection(editor) {
+        Some(range)
+    } else {
+        let ranges = editor.attribute(&AXAttribute::new(&CFString::new("AXSelectedTextRanges")))
+            .ok().and_then(|v: CFType| v.downcast::<CFArray>());
+        match ranges {
+            Some(all) if all.len() > 1 => return Err(minimax_append::CARET.into()),
+            Some(all) if all.len() == 1 => {
+                let raw_range = all.get_all_values()[0];
+                if raw_range.is_null() { return Err(minimax_append::CARET.into()); }
+                let range = unsafe { CFType::wrap_under_get_rule(raw_range) };
+                composer_selection_range(&range)
+            }
+            _ => None,
+        }
+    };
+    let description = cf_string(editor.description());
+    let hint = cf_string(editor.placeholder_value());
+    let empty_paragraph = editor.children().ok().is_some_and(|children| {
+        if children.len() != 1 { return false; }
+        let Some(child) = children.iter().next() else { return false; };
+        let classes = composer_dom_metadata(&child);
+        classes.iter().any(|s| s == "is-empty") && classes.iter().any(|s| s == "is-editor-empty")
+    });
+    Ok(minimax_append::Reading::from_editor(raw, units, selection, description.as_deref(),
+        empty_paragraph, hint.as_deref()))
+}
+
+fn append_minimax_voice(target: &ComposerTarget, identity: &[String], transcript: &str,
+    current: &dyn Fn() -> bool) -> Result<String, String> {
+    append_tiptap_voice(target, transcript, current,
+        || composer_page::allows(target.agent, &target.composer),
+        || task_window_identity(&target.window) == identity)
+}
+
+// Both desktop clients use TipTap. The candidate, document and conversation
+// checks remain specific to each host. Only the append/receipt path is shared.
+fn append_tiptap_voice(target: &ComposerTarget, transcript: &str, current: &dyn Fn() -> bool,
+    editor_matches: impl Fn() -> bool, identity_matches: impl Fn() -> bool) -> Result<String, String> {
+    let mut pid = 0;
+    if unsafe { AXUIElementGetPid(target.app.as_concrete_TypeRef(), &mut pid) } != kAXErrorSuccess || pid <= 0 {
+        return Err("无法确认 MiniMax Code 输入进程".into());
+    }
+    let verify = || {
+        if !current() || !agent_is_frontmost(target.agent)
+            || ax_element_attribute(&target.app, "AXFocusedWindow").as_ref() != Some(&target.window)
+            || ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer)
+            || !editor_matches() {
+            return Err(minimax_append::FOCUS.to_owned());
+        }
+        Ok(())
+    };
+    let verify_document = || {
+        if !identity_matches() { return Err(minimax_append::FOCUS.to_owned()); }
+        verify()
+    };
+    let started = Instant::now();
+    let ready = verify_document();
+    crate::realtime_chat_log::record("", "voice_write_timing", serde_json::json!({
+        "stage": "find_target", "elapsedMs": started.elapsed().as_millis() as u64,
+        "ok": ready.is_ok(),
+    }));
+    ready?;
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .map_err(|_| "MiniMax Code 定向输入不可用".to_owned())?;
+    let mut caret_state = "unknown";
+    let mut reposition = "none";
+    let result = minimax_append::append(&target.value, transcript,
+        |before_post| {
+            // Walk the window before taking the final value/selection pair;
+            // avoid a slow tree traversal between the guard and the key event.
+            if before_post { verify_document()?; } else { verify()?; }
+            let frame = minimax_read(&target.composer)?;
+            caret_state = match frame.selection {
+                _ if frame.placeholder => "placeholder",
+                None if frame.caret() == Some(0) => "empty",
+                None => "missing",
+                Some((_, len)) if len != 0 => "selection",
+                _ if frame.editable(false).is_some() => "end",
+                _ if frame.editable(true).is_some() => "terminal_break",
+                _ => "offset",
+            };
+            Ok(frame)
+        },
+        |prior, native| {
+            reposition = if native { "native_end" } else { "ax_range" };
+            verify_document()?;
+            let fresh = minimax_read(&target.composer)?;
+            if fresh.raw != prior.raw || fresh.value != prior.value || fresh.placeholder != prior.placeholder {
+                return Err(minimax_append::CHANGED.into());
+            }
+            if fresh.selection.is_some_and(|(_, length)| length != 0) {
+                return Err(minimax_append::CARET.into());
+            }
+            if fresh.editable(false).is_some() { return Ok(()); }
+            if fresh.selection.is_none() {
+                let selected = target.composer.attribute(&AXAttribute::new(&CFString::new("AXSelectedText")))
+                    .ok().and_then(|v: CFType| v.downcast::<CFString>());
+                if !selected.is_some_and(|s| s.to_string().is_empty()) {
+                    return Err(minimax_append::CARET.into());
+                }
+            }
+            verify()?;
+            if native {
+                // A single PID-targeted Cmd+Down moves the insertion point
+                // without selecting or replacing the existing draft.
+                const DOWN: u16 = 125;
+                return post_workbuddy_key(&target.app, DOWN, CGEventFlags::CGEventFlagCommand)
+                    .map_err(|_| minimax_append::CARET.to_owned());
+            }
+            let range = CFRange::init(isize::try_from(fresh.full_end()).map_err(|_| minimax_append::CARET)?, 0);
+            let ptr = unsafe { AXValueCreate(kAXValueTypeCFRange, &range as *const CFRange as *const c_void) };
+            if ptr.is_null() { return Err(minimax_append::CARET.into()); }
+            let value = unsafe { CFType::wrap_under_create_rule(ptr as _) };
+            target.composer.set_attribute(&AXAttribute::new(&CFString::new("AXSelectedTextRange")), value)
+                .map_err(|_| minimax_append::CARET.to_owned())
+        },
+        |part| {
+            let key = |down| {
+                let event = CGEvent::new_keyboard_event(source.clone(), 0, down)
+                    .map_err(|_| "MiniMax Code 定向输入不可用".to_owned())?;
+                event.set_flags(CGEventFlags::CGEventFlagNull);
+                event.set_string(part);
+                Ok::<_, String>(event)
+            };
+            let events = [key(true)?, key(false)?];
+            verify()?;
+            for event in events { event.post_to_pid(pid); }
+            Ok(())
+        },
+        || thread::sleep(Duration::from_millis(25)),
+    );
+    // Labels only, no draft, selection contents, window name or transcript.
+    crate::realtime_chat_log::record("", "voice_write_timing", serde_json::json!({
+        "stage": if target.agent == MacosAgent::Orca { "orca_caret" } else { "minimax_caret" },
+        "ok": result.is_ok(), "state": caret_state,
+        "source": reposition, "elapsedMs": started.elapsed().as_millis() as u64,
+    }));
+    result
+}
+
+pub(super) fn update_voice(state: &mut MacosComposerState, text: &str, current: &dyn Fn() -> bool) -> Result<String, String> {
+    if state.agent == MacosAgent::Orca { return orca_editor::update(state, text, current); }
+    check_workbuddy_round(state.agent, current)?;
     if state.agent == MacosAgent::Antigravity { return append_antigravity_voice(state, text); }
+    if state.agent == MacosAgent::MiniMax && !state.current_task {
+        // One final transcript only. Do not enter the generic Electron
+        // rebase/replace path, even if focus or the draft has changed.
+        let target = state.current_visible_target.as_ref().ok_or(minimax_append::FOCUS)?;
+        let identity = state.task_identity.as_deref().ok_or(minimax_append::FOCUS)?;
+        let actual = append_minimax_voice(target, identity, text, current)
+            .map_err(|e| format!("MiniMax Code macOS 前台语音更新失败: {e}"))?;
+        state.confirmation_identity = Some(identity.to_vec());
+        state.draft.last = actual.clone();
+        state.last_written_value = Some(actual.clone());
+        return Ok(actual);
+    }
     if state.agent == MacosAgent::Codex && state.draft.caret_after(text).is_some() {
         return insert_codex_voice_once(state, text);
     }
@@ -4076,7 +4683,7 @@ pub(super) fn update_voice(state: &mut MacosComposerState, text: &str) -> Result
                 }
             }
             if !desktop_rich_editor_value_matches(target.agent, &target.value, &text) {
-                match replace_composer_text(&target, &text) {
+                match replace_composer_text(&target, &text, current) {
                     Ok(()) => {}
                     Err(error) => {
                         if let Ok(mut cached) = LAST_DSH_WRITTEN.lock() { *cached = None; }
@@ -4126,6 +4733,11 @@ fn send_button_label_score(agent: MacosAgent, labels: &[String]) -> Option<u8> {
         .iter()
         .map(|label| label.to_lowercase())
         .collect::<Vec<_>>();
+    if agent == MacosAgent::MiniMax {
+        let mut visible = labels.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).peekable();
+        return (visible.peek().is_some() && visible.all(|label|
+            matches!(label, "send" | "send message" | "发送" | "发送消息"))).then_some(0);
+    }
     if agent == MacosAgent::DeepSeekHarness {
         if labels.iter().any(|label| matches!(label.as_str(), "stop" | "stop generating" | "停止" | "停止生成")) {
             return None;
@@ -4171,7 +4783,7 @@ fn desktop_editor_container(agent: MacosAgent, editor: &AXUIElement) -> Option<A
         MacosAgent::Qoder => "group/chat-composer",
         _ => return None,
     };
-    ancestors(editor).into_iter().find(|node| composer_dom_metadata(node).iter().any(|class| class == marker))
+    composer_page::container(editor, marker)
 }
 
 fn desktop_send_control(agent: MacosAgent, node: &AXUIElement) -> bool {
@@ -4284,7 +4896,8 @@ fn submission_kind(agent: MacosAgent, labels: &[String]) -> &'static str {
 }
 
 fn assert_submission_focus(target: &ComposerTarget) -> Result<(), String> {
-    if !agent_is_frontmost(target.agent)
+    if !composer_page::allows(target.agent, &target.composer)
+        || !agent_is_frontmost(target.agent)
         || ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer)
         || ax_element_attribute(&target.app, "AXFocusedWindow").as_ref() != Some(&target.window)
     {
@@ -4321,7 +4934,8 @@ fn press_native_submission(target: &ComposerTarget, allow_queue: bool, check_val
         let container = desktop_editor_container(target.agent, &target.composer)
             .ok_or("发送前无法确认当前对话输入区")?;
         let candidates = walk_elements(&container, |node|
-            desktop_send_control(target.agent, node) && element_is_enabled(node) && element_supports_press(node));
+            desktop_send_control(target.agent, node) && element_is_enabled(node) && element_supports_press(node)
+                && composer_page::same_document(&target.composer, node));
         let [button] = candidates.as_slice() else { return Err("当前对话的发送按钮不可用或无法唯一确认".into()); };
         if check_value { assert_submission_target(target)?; }
         else { assert_submission_focus(target)?; }
@@ -4334,6 +4948,7 @@ fn press_native_submission(target: &ComposerTarget, allow_queue: bool, check_val
             && element_supports_press(element)
             && send_button_score(target.agent, element).is_some()
             && send_button_matches_composer(element, &target.composer)
+            && composer_page::same_document(&target.composer, element)
     })
     .into_iter()
     .filter_map(|button| send_button_score(target.agent, &button).map(|score| (score, button)))
@@ -4356,6 +4971,8 @@ fn press_native_submission(target: &ComposerTarget, allow_queue: bool, check_val
             .press()
             .map_err(|error| format!("COMPOSER_SUBMIT_UNCONFIRMED: {} macOS 发送按钮执行失败: {error}", target.agent.label()))?;
         Ok(Some(mode))
+    } else if best.is_empty() && target.agent == MacosAgent::MiniMax {
+        return Err("未找到可确认的 MiniMax Code 发送按钮，请手动发送。".into());
     } else if best.is_empty() {
         Ok(None)
     } else {
@@ -4389,7 +5006,7 @@ fn submit_failure_diagnostic(state: &MacosComposerState, submitted_text: &str) -
         return "没有固定输入框".into();
     };
     let window = CodexWindow { app: pinned.app.clone(), window: pinned.window.clone() };
-    let candidates = composer_candidates(&window);
+    let candidates = composer_candidates(state.agent, &window);
     let focus = ax_element_attribute(&pinned.app, "AXFocusedUIElement");
     // A missing AX value must not be mistaken for a cleared editor. This is
     // diagnostic only; it does not rebind a target or attempt submission.
@@ -4416,7 +5033,7 @@ fn cleared_codex_submit_successor(state: &MacosComposerState, identity: &[String
     let window = agent_windows(state.agent)?.into_iter()
         .find(|window| window.window == pinned.window).ok_or("发送后原窗口已不存在")?;
     let same_identity = task_window_identity(&window.window) == identity;
-    let candidates = composer_candidates(&window);
+    let candidates = composer_candidates(state.agent, &window);
     let old_still_present = candidates.iter().any(|(element, _)| element == &pinned.composer);
     let focused = ax_element_attribute(&window.app, "AXFocusedUIElement");
     let (successor, _) = select_window_composer(state.agent, &window, candidates)?;
@@ -4472,7 +5089,7 @@ fn observe_submit_readback(target:&ComposerTarget, submitted:&str, identity:&[St
         && ax_element_attribute(&window.app,"AXFocusedWindow").as_ref()==Some(&window.window)
         && !task_window_is_blocked(&window.window);
     if !same_window || task_window_identity(&window.window)!=identity { return Err(PostSubmitError::ScopeChanged); }
-    let candidates=composer_candidates(&window).into_iter()
+    let candidates=composer_candidates(target.agent, &window).into_iter()
         .filter(|(element,_)|composer_is_visible(element,&window)).collect::<Vec<_>>();
     let old_present=candidates.iter().any(|(element,_)|element==&target.composer);
     let (editor,_)=if old_present {
@@ -4487,7 +5104,7 @@ fn observe_submit_readback(target:&ComposerTarget, submitted:&str, identity:&[St
     let raw=editor.value().ok().and_then(|v|v.downcast::<CFString>()).map(|v|v.to_string());
     let characters=editor.attribute(&AXAttribute::new(&CFString::new("AXNumberOfCharacters")))
         .ok().and_then(|v:CFType|v.downcast::<CFNumber>()).and_then(|v|v.to_i64());
-    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::Trae | MacosAgent::Qoder) {
+    if matches!(target.agent, MacosAgent::DoubaoWork | MacosAgent::QianwenWork | MacosAgent::MiniMax | MacosAgent::Trae | MacosAgent::Qoder) {
         let value = raw.as_deref().map(|text| normalize_element_composer_value(&editor, text));
         let status = match value.as_deref() {
             Some("") => PostSubmitValue::Clear,
@@ -4604,7 +5221,7 @@ fn replace_codex_task_text(target: &ComposerTarget, text: &str, conversation: Op
         if !agent_is_frontmost(target.agent)
             || ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer)
             || ax_element_attribute(&target.app, "AXFocusedWindow").as_ref() != Some(&target.window)
-            || (if target.agent == MacosAgent::Antigravity { read_desktop_editor_draft(&target.composer)? } else { composer_value(&target.composer) }) != target.value {
+            || (if target.agent == MacosAgent::Antigravity { antigravity_editor::draft(&target.composer, None)? } else { composer_value(&target.composer) }) != target.value {
             return Err("DESKTOP_TASK_READBACK_CHANGED".into());
         }
         Ok(())
@@ -4688,7 +5305,7 @@ pub(super) fn dispatch_task_from_draft(
     // old prefix again. Native replacement rechecks focus and current value.
     task_composer_stage("draft_write", || {
         if matches!(target.agent, MacosAgent::Codex | MacosAgent::Antigravity | MacosAgent::MimoDesktop) { replace_codex_task_text(&target, text, state.task_identity.as_ref().and_then(|ids| ids.first()).map(String::as_str)) }
-        else { replace_composer_text(&target, text) }
+        else { replace_composer_text(&target, text, &|| true) }
     }).map_err(|error| format!("DESKTOP_TASK_WRITE_NOT_CONFIRMED: {error}"))?;
     state.draft.last = text.to_string();
     task_composer_stage("confirm", || {
@@ -4703,7 +5320,7 @@ pub(super) fn dispatch_voice_task(state: &mut MacosComposerState, text: &str) ->
     if !matches!(state.agent, MacosAgent::Codex|MacosAgent::WorkBuddy|MacosAgent::DeepSeekHarness) || !state.draft.base.is_empty() || !target.value.is_empty() {
         return Err("DESKTOP_TASK_DRAFT_NOT_EMPTY".into());
     }
-    update_voice(state, text)?;
+    update_voice(state, text, &|| true)?;
     confirm_voice_inner(state, Some(text))
 }
 
@@ -4719,8 +5336,11 @@ fn antigravity_send_label(label: &str) -> bool {
 }
 
 fn confirm_antigravity_voice(state: &mut MacosComposerState) -> Result<String, String> {
+    verify_posted_antigravity_draft(state)?;
     let target = find_voice_target(state)?;
-    if target.value.is_empty() || target.value != state.draft.last || state.draft.last == state.draft.base {
+    let acknowledged = state.last_written_value.as_deref().unwrap_or(&state.draft.last);
+    if target.value.is_empty() || target.value != acknowledged || state.draft.last.is_empty()
+        || state.draft.last == state.draft.base {
         return Err("Antigravity 语音草稿已变化，未执行发送。".into());
     }
     let conversation = state.task_identity.as_ref().and_then(|items| items.first())
@@ -4736,24 +5356,34 @@ fn confirm_antigravity_voice(state: &mut MacosComposerState) -> Result<String, S
     };
     assert_antigravity_target(&target, conversation)?;
     assert_submission_focus(&target)?;
-    if read_desktop_editor_draft(&target.composer)? != target.value {
-        return Err("Antigravity 草稿已变化，未执行发送。".into());
-    }
+    let current = antigravity_editor::read(&target.composer, Some(&state.draft.base))
+        .ok_or("无法核实 Antigravity 草稿全文，未执行发送。")?;
+    let evidence = state.antigravity_paste.submit_evidence(&current, acknowledged, state.current_task)
+        .ok_or("Antigravity 草稿已变化，未执行发送。")?;
+    assert_antigravity_target(&target, conversation)?;
+    assert_submission_focus(&target)?;
     // Retire this draft before the one native attempt, even if its ACK is lost.
+    state.antigravity_paste = antigravity_readback::Paste::Retired;
     state.draft.last.clear();
+    state.last_written_value = None;
     button.press().map_err(|_| "COMPOSER_SUBMIT_UNCONFIRMED: Antigravity 未确认按钮操作，未重试。".to_owned())?;
     let deadline = Instant::now() + SUBMIT_CONFIRM_TIMEOUT;
+    let mut empty = false;
     while Instant::now() < deadline {
         if assert_antigravity_target(&target, conversation).is_err() { break; }
-        if read_desktop_editor_draft(&target.composer).is_ok_and(|value| value.is_empty()) {
+        let cleared = antigravity_editor::cleared(&target.composer, evidence);
+        if empty && cleared {
+            if assert_antigravity_target(&target, conversation).is_err() { break; }
             return Ok(String::new());
         }
+        empty = cleared;
         thread::sleep(Duration::from_millis(50));
     }
     Err("COMPOSER_SUBMIT_UNCONFIRMED: Antigravity 提交结果未确认，请查看当前对话。".into())
 }
 
 fn confirm_voice_inner(state: &mut MacosComposerState, expected: Option<&str>) -> Result<String, String> {
+    if state.agent == MacosAgent::Orca { return Err(orca_editor::DRAFT_ONLY.into()); }
     if state.agent == MacosAgent::Antigravity {
         if expected.is_some_and(|text| text != state.draft.last) { return Err("DESKTOP_TASK_READBACK_CHANGED".into()); }
         return confirm_antigravity_voice(state).map(|result| if expected.is_some() { "send".into() } else { result });
@@ -4768,6 +5398,10 @@ fn confirm_voice_inner(state: &mut MacosComposerState, expected: Option<&str>) -
         restore_exact_pinned_electron_from_current_client(state, &window, pinned, true)?;
     }
     let target = find_voice_target(state)?;
+    if state.agent == MacosAgent::MiniMax && !state.current_task
+        && state.last_written_value.as_deref() != Some(target.value.as_str()) {
+        return Err("MiniMax Code 原稿已变化，未执行发送。".into());
+    }
     if expected.is_some_and(|text| target.value != text)
         && expected.is_some_and(|text| !desktop_rich_editor_value_matches(state.agent, &target.value, text))
     {
@@ -4869,6 +5503,10 @@ fn confirm_voice_inner(state: &mut MacosComposerState, expected: Option<&str>) -
 }
 
 pub(super) fn cancel_voice(state: &mut MacosComposerState) {
+    if state.agent == MacosAgent::Orca {
+        state.orca = None;
+        return;
+    }
     if state.agent == MacosAgent::Antigravity { return; }
     if let Ok(target) = find_voice_target(state) {
         let current = if !state.draft.last.is_empty()
@@ -4879,7 +5517,7 @@ pub(super) fn cancel_voice(state: &mut MacosComposerState) {
             target.value.as_str()
         };
         if let Some(base) = state.draft.rollback(current) {
-            let _ = replace_composer_text(&target, base);
+            let _ = replace_composer_text(&target, base, &|| true);
         }
     }
     state.draft.last = state.draft.base.clone();
@@ -4975,6 +5613,16 @@ pub(super) fn debug_dump_codex_tree() -> Result<Vec<String>, String> {
 mod tests {
 
     #[test]
+    #[ignore = "Live MiniMax editor on macOS. Only locates, focuses and verifies the binding."]
+    fn minimax_live_locate_without_writing() {
+        use super::*;
+        let state = begin_current_voice(MacosAgent::MiniMax, &|| true)
+            .expect("MiniMax Code editor not available");
+        let pinned = state.current_visible_target.as_ref().expect("missing pinned editor");
+        assert!(composer_page::allows(MacosAgent::MiniMax, &pinned.composer));
+    }
+
+    #[test]
     #[ignore = "Read-only check against an open, accessible desktop conversation"]
     fn current_task_inspects_live_agent_without_sending() {
         let id = std::env::var("HACHIMI_LIVE_VOICE_AGENT").unwrap();
@@ -4994,14 +5642,15 @@ mod tests {
             Ok("trae") => MacosAgent::Trae,
             Ok("doubao-work") => MacosAgent::DoubaoWork,
             Ok("qianwen-work") => MacosAgent::QianwenWork,
+            Ok("minimax") => MacosAgent::MiniMax,
             Ok("qoder") => MacosAgent::Qoder,
             _ => panic!("Select a test Agent explicitly"),
         };
         assert!(wake_for_device_voice(agent, || true), "wake the target app");
-        let mut state = begin_current_voice(agent).expect("pin current chat input");
+        let mut state = begin_current_voice(agent, &|| true).expect("pin current chat input");
         assert!(state.draft.base.trim().is_empty(), "test requires an empty draft");
         let sample = "输入验证，请回复 OK。";
-        update_voice(&mut state, sample).expect("write transcript");
+        update_voice(&mut state, sample, &|| true).expect("write transcript");
         let target = find_voice_target(&mut state).expect("verify editor");
         assert_eq!(current_electron_value(&target.composer).unwrap(), sample);
         confirm_voice(&mut state, sample).expect("verify submission to the same conversation");
@@ -5027,9 +5676,34 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_direct_dictation_pastes_only_the_suffix_without_readback() {
+        use super::antigravity_suffix;
+        assert_eq!(antigravity_suffix("新句", Some((11, 0)), None).unwrap(), " 新句");
+        assert_eq!(antigravity_suffix("新句", Some((0, 0)), None).unwrap(), "新句");
+        assert_eq!(antigravity_suffix("新句", None, None).unwrap(), "新句");
+        assert_eq!(antigravity_suffix("新句", Some((4, 0)), Some("旧🙂\n")).unwrap(), "新句");
+        assert!(antigravity_suffix("新句", Some((0, 4)), None).is_err());
+        assert!(antigravity_suffix("", Some((1, 0)), None).is_err());
+        let src = include_str!("codex_composer_macos.rs");
+        let body = src.split("fn append_antigravity_voice(").nth(1).unwrap()
+            .split("fn verify_posted_antigravity_draft(").next().unwrap();
+        assert_eq!(body.matches("MAC_KEYCODE_V").count(), 1);
+        for forbidden in ["antigravity_editor::", "find_voice_target(", "replace_composer_text(",
+                          "submit_once(", "button.press(", "MAC_KEYCODE_RETURN", "antigravity_readback::verify("] {
+            assert!(!body.contains(forbidden), "{forbidden}");
+        }
+        assert!(body.find("antigravity_paste.begin()").unwrap() < body.find("MAC_KEYCODE_V").unwrap());
+    }
+
+    #[test]
     fn antigravity_voice_selects_only_the_owned_message_input_and_exact_send_control() {
         use super::{antigravity_editor_label, antigravity_send_label};
         assert!(antigravity_editor_label("AXTextArea", &["Message input".into()]));
+        for label in ["消息输入", "消息输入框", "聊天输入框", " Message input "] {
+            assert!(antigravity_editor_label("AXTextArea", &[label.into()]));
+            assert!(!antigravity_editor_label("AXTextField", &[label.into()]));
+        }
+        assert!(!antigravity_editor_label("AXTextArea", &["搜索消息输入框".into()]));
         assert!(!antigravity_editor_label("AXTextArea", &["Search conversations".into()]));
         assert!(!antigravity_editor_label("AXTextField", &["Message input".into()]));
         assert!(antigravity_send_label("Send message"));
@@ -5040,24 +5714,24 @@ mod tests {
 
     #[test]
     fn antigravity_uses_the_editors_nearest_web_area_even_in_a_deep_group_tree() {
-        use super::antigravity_editor_web_area;
+        use super::editor_web_area;
         let next = |n: &usize| Some(n + 1);
         let web_at = |n: &usize| match *n {
             26 | 33 => "AXWebArea",
             35 => "AXWindow",
             _ => "AXGroup",
         }.to_owned();
-        assert_eq!(antigravity_editor_web_area(&0, next, web_at), Some(26));
+        assert_eq!(editor_web_area(&0, next, web_at), Some(26));
         for depth in [64, 65] {
             let role = |n: &usize| if *n == depth { "AXWebArea" } else { "AXGroup" }.to_owned();
-            assert_eq!(antigravity_editor_web_area(&0, next, role), (depth == 64).then_some(depth));
+            assert_eq!(editor_web_area(&0, next, role), (depth == 64).then_some(depth));
         }
         for boundary in ["AXWindow", "AXApplication", ""] {
             let role = |n: &usize| if *n == 1 { boundary } else { "AXWebArea" }.to_owned();
-            assert_eq!(antigravity_editor_web_area(&0, next, role), None);
+            assert_eq!(editor_web_area(&0, next, role), None);
         }
-        assert_eq!(antigravity_editor_web_area(&0, |n| Some(1 - n), |_| "AXGroup".into()), None);
-        assert_eq!(antigravity_editor_web_area(&0, |_| None, |_| "AXGroup".into()), None);
+        assert_eq!(editor_web_area(&0, |n| Some(1 - n), |_| "AXGroup".into()), None);
+        assert_eq!(editor_web_area(&0, |_| None, |_| "AXGroup".into()), None);
     }
 
     #[test]
@@ -5454,7 +6128,7 @@ mod tests {
         let source = include_str!("codex_composer_macos.rs");
         let finder = source.split("fn find_composer(").nth(1).unwrap()
             .split("fn focused_composer_index(").next().unwrap();
-        assert!(finder.find("focused_codex_composer").unwrap() < finder.find("select_window_composer(agent, window, composer_candidates(window))").unwrap());
+        assert!(finder.find("focused_codex_composer").unwrap() < finder.find("select_window_composer(agent, window, composer_candidates(agent, window))").unwrap());
         let startup = source.split("fn find_stable_current_target(").nth(1).unwrap()
             .split("fn find_voice_target(").next().unwrap();
         assert!(startup.contains("let focused = focused_codex_composer(agent, &target);"));
@@ -5546,7 +6220,7 @@ mod tests {
         assert!(unsafe { AXIsProcessTrusted() });
         let target = current_task_window().expect("unique standard conversation window");
         assert_eq!(ax_string_attribute(&target.window, "AXSubrole"), "AXStandardWindow");
-        let composers = composer_candidates(&target);
+        let composers = composer_candidates(MacosAgent::Codex, &target);
         assert_eq!(composers.len(), 1, "one enabled composer in selected main window");
         let again = current_task_window().expect("stable current window");
         assert!(again.window == target.window);
@@ -5561,12 +6235,25 @@ mod tests {
         let agent = MacosAgent::WorkBuddy;
         assert!(!agent_is_frontmost(agent), "WorkBuddy must start in the background");
         let original = foreground_process_id().and_then(|pid| NSRunningApplication::runningApplicationWithProcessIdentifier(pid));
-        let result = wake_for_device_voice(agent, || true).then(|| begin_current_voice(agent));
+        let pid = existing_workbuddy_pid().expect("unique instance").expect("WorkBuddy must be running");
+        let started = Instant::now();
+        // Exercise the same single Begin as a hardware press. Do not activate
+        // through the generic wake path first or mask a failed first press.
+        let result = begin_current_voice(agent, &|| true).and_then(|state| {
+            let target = state.current_visible_target.as_ref().ok_or("missing pinned editor")?;
+            assert_workbuddy_window(&target.app, &target.window)?;
+            if existing_workbuddy_pid()? != Some(pid)
+                || ax_element_attribute(&target.app, "AXFocusedUIElement").as_ref() != Some(&target.composer)
+                || composer_value(&target.composer) != target.value {
+                return Err("pinned editor or draft changed".into());
+            }
+            Ok(())
+        });
         if let Some(app) = original {
             let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
         }
-        let state = result.expect("target must reach foreground").expect("first press should pin the editor");
-        assert!(state.current_visible_target.is_some());
+        result.expect("first press should pin the original process and a stable editor");
+        println!("workbuddy_ready=true elapsed_ms={} writes=0 sends=0", started.elapsed().as_millis());
     }
 
     #[test]
@@ -5574,12 +6261,19 @@ mod tests {
     fn workbuddy_current_task_live_readiness_probe() {
         assert!(unsafe { AXIsProcessTrusted() });
         let before = current_task_window_for(MacosAgent::WorkBuddy).expect("unique WorkBuddy window");
-        println!("before_composers={}", composer_candidates(&before).len());
+        println!("before_composers={}", composer_candidates(MacosAgent::WorkBuddy, &before).len());
         let mut state = begin_current_task_for(MacosAgent::WorkBuddy).expect("stable WorkBuddy editor");
         let target = find_voice_target(&mut state).expect("pinned editor still current");
         assert!(target.window == before.window);
         assert!(state.task_identity.is_some());
         println!("stable=true writes=0 sends=0");
+    }
+
+    #[test]
+    fn workbuddy_revocation_stops_begin_before_any_native_lookup() {
+        assert!(begin_current_voice(MacosAgent::WorkBuddy, &|| false).is_err());
+        assert!(check_workbuddy_round(MacosAgent::WorkBuddy, &|| true).is_ok());
+        assert!(check_workbuddy_round(MacosAgent::Codex, &|| panic!("unrelated agent")).is_ok());
     }
 
     #[test]
@@ -5613,8 +6307,11 @@ mod tests {
     #[test]
     fn workbuddy_identity_and_placeholder_are_isolated() {
         assert_eq!(agent_bundle_identifiers(MacosAgent::WorkBuddy), &["com.tencent.workbuddy.mac"]);
-        assert_eq!(agent_application_names(MacosAgent::WorkBuddy), &["WorkBuddy"]);
+        assert_eq!(agent_application_names(MacosAgent::WorkBuddy), &["WorkBuddy", "WorkBuddy-app"]);
         assert!(is_agent_primary_window_title(MacosAgent::WorkBuddy, "WorkBuddy"));
+        assert!(is_agent_primary_window_title(MacosAgent::WorkBuddy, "WorkBuddy-app"));
+        assert!(!is_agent_primary_window_title(MacosAgent::WorkBuddy, "WorkBuddy-app Helper"));
+        assert!(!is_agent_primary_window_title(MacosAgent::WorkBuddy, "Electron"));
         assert!(!is_agent_primary_window_title(MacosAgent::WorkBuddy, "CodeBuddy"));
         assert!(session_deeplink(MacosAgent::WorkBuddy, "id", "claude://code/id").is_err());
         assert_eq!(normalize_composer_value("\u{feff}\n今天帮你做些什么？ @ 引用对话文件，/ 调用技能与指令"), "");
@@ -5791,6 +6488,42 @@ mod tests {
     }
 
     #[test]
+    fn minimax_append_preserves_user_lines_and_has_no_clipboard_or_submit_action() {
+        // Actual caret, receipt and repeated append cases are exercised in minimax_append.
+        let source = include_str!("codex_composer_macos.rs");
+        let body = source.split_once("fn append_minimax_voice(").unwrap().1.split_once("pub(super) fn update_voice(").unwrap().0;
+        assert!(body.contains("post_to_pid(pid)"));
+        for forbidden in ["PasteboardSnapshot","select_workbuddy_draft","post_keyboard_event","confirm_voice","submit("] {
+            assert!(!body.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn minimax_recognizes_only_the_desktop_bundle_and_exact_send_labels() {
+        let agent = MacosAgent::MiniMax;
+        assert_eq!(agent_bundle_identifiers(agent), &["com.minimax.agent.cn", "com.minimax.agent"]);
+        assert_eq!(agent_application_names(agent), &["MiniMax Code", "MiniMax Agent"]);
+        assert!(agent.current_electron());
+        for title in ["MiniMax Code", "计划 — MiniMax Code", "MiniMax Agent"] {
+            assert!(is_agent_primary_window_title(agent, title));
+        }
+        for other in ["MiniMax", "MiniMax Code - Chrome", "Xiaomi MiMo", "MiniMax Code Help"] {
+            assert!(!is_agent_primary_window_title(agent, other));
+        }
+        for label in ["发送", "发送消息", "Send", "Send message"] {
+            assert_eq!(send_button_label_score(agent, &[label.into()]), Some(0));
+        }
+        for label in ["停止", "发送到手机", "queue", "approve", "cancel", ""] {
+            assert_eq!(send_button_label_score(agent, &[label.into()]), None);
+        }
+        assert_eq!(send_button_label_score(agent, &["send".into(), "stop".into()]), None);
+        assert!(desktop_rich_editor_value_matches(agent, "保留原文\n", "保留原文"));
+        assert!(!desktop_rich_editor_value_matches(agent, "已编辑", "保留原文"));
+        assert_eq!(current_electron_append_suffix("草稿", "草稿追加"), Some("追加"));
+        assert_eq!(current_electron_append_suffix("原文", "追加"), None);
+    }
+
+    #[test]
     fn current_voice_launch_ids_cover_latest_agent_clients() {
         assert_eq!(
             agent_bundle_identifiers(MacosAgent::Codex),
@@ -5929,8 +6662,8 @@ mod tests {
     #[test]
     fn codex_thread_deeplink_accepts_only_bounded_task_ids() {
         assert_eq!(
-            thread_deeplink("019f83c9-2faa-7eb3-bb5c-5938538b93f0").unwrap(),
-            "codex://threads/019f83c9-2faa-7eb3-bb5c-5938538b93f0"
+            thread_deeplink("00000000-0000-7000-8000-000000000010").unwrap(),
+            "codex://threads/00000000-0000-7000-8000-000000000010"
         );
         assert!(thread_deeplink("").is_err());
         assert!(thread_deeplink("../../settings").is_err());
@@ -6006,13 +6739,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let nested = root.path().join("account").join("workspace");
         fs::create_dir_all(&nested).unwrap();
-        let cli_session_id = "c7755ed6-cf18-45e9-b84b-980fad6c1070";
-        let mapped = nested.join("local_a7c981ce-c24d-4619-ae42-2c75e11e1f96.json");
+        let cli_session_id = "00000000-0000-4000-8000-000000000011";
+        let mapped = nested.join("local_00000000-0000-4000-8000-000000000012.json");
         fs::write(
             &mapped,
             serde_json::to_vec(&serde_json::json!({
                 "cliSessionId": cli_session_id,
-                "sessionId": "local_a7c981ce-c24d-4619-ae42-2c75e11e1f96",
+                "sessionId": "local_00000000-0000-4000-8000-000000000012",
                 "lastFocusedAt": 100,
                 "isArchived": false
             }))
@@ -6060,7 +6793,7 @@ mod tests {
 
         let mapped_only = claude_desktop_focus_snapshot_from_root(
             root.path(),
-            "a7c981ce-c24d-4619-ae42-2c75e11e1f96",
+            "00000000-0000-4000-8000-000000000012",
         );
         assert_eq!(mapped_only.target.unwrap().path, mapped);
         assert!(!mapped_only.target_is_latest);
@@ -6161,4 +6894,15 @@ mod tests {
         assert!(desktop_branch.contains("if check_value { assert_submission_target(target)?; }"));
         assert!(desktop_branch.contains("else { assert_submission_focus(target)?; }"));
     }
+}
+
+
+#[test]
+fn antigravity_direct_append_checks_only_observable_ranges_in_utf16() {
+    assert!(caret_before_end(Some((2,0)), Some(4), Some("abcd")));
+    assert!(caret_before_end(Some((0,0)), None, Some("旧🙂")));
+    assert!(caret_before_end(Some((0,2)), None, None));
+    assert!(!caret_before_end(None, Some(4), None));
+    assert!(!caret_before_end(Some((3,0)), None, Some("旧🙂")));
+    assert!(!caret_before_end(Some((0,0)), Some(0), Some("stale")));
 }

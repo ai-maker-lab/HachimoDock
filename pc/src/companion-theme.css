@@ -140,35 +140,13 @@ button,input,select,textarea {
 :is(.modal-card,.home-detail,.component-action-confirm) {
   background:var(--surface-elevated);
 }
-:is(.appearance-card,.channel-row,.home-device,.device-binding-card) {
+:is(.appearance-card,.home-device,.device-binding-card) {
   box-shadow:none;
 }
 .appearance-card {
   background:var(--surface);
   border-color:var(--line);
   border-radius:7px;
-}
-.channel-matrix__rows {
-  display:grid!important;
-  grid-template-columns:repeat(2,minmax(0,1fr));
-  column-gap:24px;
-  row-gap:0;
-}
-.channel-matrix__rows .channel-row {
-  display:grid;
-  grid-template-columns:1fr auto;
-  gap:5px 10px;
-  padding:10px 8px;
-  align-items:center;
-  min-width:0;
-  border:1px solid transparent;
-  border-radius:var(--radius-md);
-  background:transparent;
-  box-shadow:none;
-}
-.channel-matrix__rows .channel-row[aria-current="true"] {
-  background:var(--accent-soft, rgba(59, 130, 246, 0.08));
-  border-color:var(--accent-border, rgba(59, 130, 246, 0.28));
 }
 .channel-row__channel {
   grid-column:1;
@@ -195,13 +173,24 @@ button,input,select,textarea {
 }
 
 .channel-row:has(.channel-row__settings) {
+  container: agent-row / inline-size;
   grid-template-columns: minmax(0, 1fr) auto auto;
 }
 .channel-row__settings { grid-column:2; grid-row:1; }
 .channel-row__settings + .channel-row__follow { grid-column:3; }
+/* The sidebar changes the space available to a two-column list. */
+@container agent-row (max-width: 424px) {
+  .channel-row:has(.channel-row__target-button) .channel-row__settings .channel-row__change-inline {
+    width: var(--control-height-sm);
+    padding-inline: 0;
+  }
+  .channel-row:has(.channel-row__target-button) .channel-row__settings-label {
+    display: none;
+  }
+}
 .companion-hero {
   display:grid;
-  grid-template-columns:1fr minmax(220px,400px);
+  grid-template-columns:minmax(0,1fr) minmax(220px,352px);
   align-items:center;
   gap:28px;
   padding:22px 0 30px;
@@ -215,6 +204,7 @@ button,input,select,textarea {
   font:600 52px/1.25 var(--serif);
   letter-spacing:-.055em;
   margin:14px 0;
+  overflow-wrap:anywhere;
 }
 .companion-hero .meta {
   color:var(--text-muted);
@@ -304,11 +294,16 @@ button,input,select,textarea {
 }
 .companion-hero .film {
   position:relative;
+  aspect-ratio:4 / 3;
+  overflow:hidden;
+  border-radius:8px;
+  background:#080805;
 }
 .companion-hero .companion-media {
   width:100%;
+  height:100%;
   display:block;
-  aspect-ratio:16/9;
+  object-fit:contain;
   border-radius:8px;
   background:#080805;
 }
@@ -364,26 +359,15 @@ button,input,select,textarea {
   background:var(--success-soft);
   color:var(--success);
 }
-.companion-hero .companion-media {
-  object-fit:contain;
-}
 .companion-hero .action:disabled {
   opacity:.55;
 }
-.companion-hero .film {
-  overflow:hidden;
-  border-radius:8px;
-  background:#080805;
-}
 @media(max-width:900px) {
-  .channel-matrix__rows {
-    grid-template-columns:1fr;
-  }
   .companion-hero h2 {
     font-size:36px;
   }
   .companion-hero {
-    grid-template-columns:1fr minmax(180px,42%);
+    grid-template-columns:minmax(0,1fr) min(42%,352px);
   }
 }
 @media(max-width:660px) {
@@ -632,16 +616,6 @@ dialog.devin-config-dialog {
 /* Agent 跟随列表：整表保持中性色，只用一个强调色信号——「当前操控目标」前的小圆点。
    跟随/取消跟随统一为次级按钮；达到 3 个上限时禁用态是淡灰描边而不是褪色的橙色块；
    「不可用」只是一行弱化文字，不再做成按钮外观。 */
-.app-shell .channel-matrix__rows .channel-row.is-active,
-.app-shell .channel-matrix__rows .channel-row[aria-current="true"] {
-  border-color: transparent;
-  background: transparent;
-  box-shadow: none;
-}
-.app-shell .channel-matrix__rows .channel-row.is-current-target {
-  border-color: var(--line-soft);
-  background: var(--surface-muted);
-}
 .app-shell .channel-matrix__rows .channel-row.is-active .channel-row__icon {
   background: var(--surface-muted);
   color: var(--text);

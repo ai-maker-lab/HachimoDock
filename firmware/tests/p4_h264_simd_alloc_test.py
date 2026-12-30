@@ -222,10 +222,48 @@ file(WRITE "${CMAKE_BINARY_DIR}/selected.txt" "${links}")
         selected_path = Path(tiny)
         assert selected_path.is_absolute() and 'managed_components' not in tiny
         assert not selected_path.is_relative_to(build)
+        if family == 'v3':
+            fragment = (ROOT / 'main/pet_p4_h264_simd.lf').read_text()
+            assert f'archive: {selected_path.name}' in fragment.splitlines()
         profile = 'esp32p4_less_v3' if family == 'v1' else 'esp32p4'
         assert selected_path.read_bytes() == profile.encode()
         assert openh264 == (str(component / 'sw/libs' / profile / 'libopenh264.a')
                            if family == 'v1' else 'openh264')
+
+
+@pytest.mark.parametrize(('wifi', 'family', 'iram', 'enabled'), [
+    ('1', 'v3', 'ON', True),
+    ('1', 'v3', 'OFF', False),
+    ('1', 'v1', 'ON', False),
+    ('0', 'v3', 'ON', False),
+    ('0', 'v1', 'ON', False),
+])
+def test_only_wifi6_v3_maps_the_small_decoder_hot_set(tmp_path, wifi, family, iram, enabled):
+    cmake = shutil.which('cmake')
+    if not cmake:
+        pytest.skip('CMake is needed for linker fragment selection')
+    # Capture the component registration without configuring the entire SDK.
+    script = tmp_path / 'register.cmake'
+    script.write_text('''
+cmake_minimum_required(VERSION 3.16)
+macro(idf_component_register)
+  cmake_parse_arguments(MAIN "" "" "LDFRAGMENTS;SRCS;INCLUDE_DIRS;PRIV_INCLUDE_DIRS;REQUIRES" ${ARGN})
+  file(WRITE "fragments.txt" "${MAIN_LDFRAGMENTS}")
+  return()
+endmacro()
+include("${MAIN_CMAKE}")
+''')
+    main = ROOT / 'main'
+    env = dict(os.environ, PET_P4_SYSTEM_WIFI=wifi, PET_P4_CHIP_FAMILY=family)
+    subprocess.run([cmake, f'-DMAIN_CMAKE={main.as_posix()}/CMakeLists.txt',
+                    f'-DCONFIG_ESP_H264_DECODER_IRAM={iram}', '-P', str(script)],
+                   check=True, cwd=tmp_path, env=env)
+    fragments = (tmp_path / 'fragments.txt').read_text().split(';')
+    assert ('pet_p4_h264_simd.lf' in fragments) is enabled
+    if enabled:
+        rules = (main / 'pet_p4_h264_simd.lf').read_text().split('entries:', 1)[1]
+        assert sorted(line.strip() for line in rules.splitlines() if line.strip()) == [
+            'h264bsd_cavlc (noflash)', 'h264bsd_stream (noflash)', 'h264bsd_vlc (noflash)']
 
 
 def test_platformio_applies_compatible_linker_only_to_wifi6_v1(tmp_path, monkeypatch):

@@ -32,7 +32,7 @@ test("detail and recovery use the shared owner once, preserving target and unkno
 
 test("Wi-Fi slot checks, local preparation and cached activation never report transferred bytes", () => {
   const owner = { boardDeviceId: board, bootId: boot, requestId: "this-click" };
-  for (const stage of ["preparing", "activating"]) {
+  for (const stage of ["preparing", "activating", "preparing_slot", "preparing_storage", "verifying_assets"]) {
     const progress = wifiAppearanceProgress({ ...owner, stage, reason: "different_pack", bytesSent: 4, bytesTotal: 100 }, owner);
     assert.equal(progress.indeterminate, true);
     assert.equal(progress.percent, undefined);
@@ -55,4 +55,16 @@ test("only valid acknowledged bytes for this board, boot and click show Wi-Fi tr
   const done = wifiAppearanceProgress({ ...chunk, bytesSent: chunk.bytesTotal }, owner);
   assert.equal(done.indeterminate, true);
   assert.match(done.text, /校验并激活/);
+});
+
+test("a receipt for the old pack cannot clear an edit to another action in the same appearance", async () => {
+  const { appearanceMediaVersion } = await import("./appearance-delivery.js");
+  const source = { id: "pet", families: [
+    { family: "welcome", ok: true, videoPath: "welcome.mp4" },
+    { family: "working", ok: true, videoPath: "edit-1.mp4" },
+  ] };
+  const sent = appearanceMediaVersion(source);
+  assert.equal(appearanceMediaVersion(structuredClone(source)), sent);
+  source.families[1].videoPath = "edit-2.mp4";
+  assert.notEqual(appearanceMediaVersion(source), sent);
 });

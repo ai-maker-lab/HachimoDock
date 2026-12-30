@@ -1,6 +1,10 @@
 "use strict";
 
-
+/*
+ * [Input] Claude CLI transcript roots plus optional Claude Desktop session metadata.
+ * [Output] Newest Claude sessions annotated when the Desktop client can route them.
+ * [Pos] Shared Claude session discovery for Agent Session Bus adapters.
+ */
 
 const fs = require("fs");
 const os = require("os");

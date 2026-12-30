@@ -8,6 +8,8 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { windowsAcl } = require('../windows-acl')
+const { readDescriptor } = require('../capability')
+const { createFakeCtx } = require('./helpers')
 const root = path.join(__dirname, '..')
 
 function fixture(t, { override = false, bom = false } = {}) {
@@ -84,6 +86,61 @@ test('UTF8 BOM metadata and CRLF survive fresh install, repeat and exact rollbac
   assert.equal(f.run().changed, false)
   assert.equal(f.run('--rollback').ok, true)
   assert.deepEqual(fs.readFileSync(f.patch), f.original)
+})
+
+test('receipt-owned pre-wallet bridge upgrades to a new private capability without changing the old module', async t => {
+  const f = fixture(t)
+  const source = path.join(f.bundle, 'server.js')
+  const current = fs.readFileSync(source, 'utf8')
+  const previous = current.replace(', wallet: secret()', '')
+  assert.notEqual(previous, current)
+  fs.writeFileSync(source, previous)
+  assert.equal(f.run().changed, true)
+  const oldPatch = fs.readFileSync(f.patch)
+  const managed = path.join(f.profile, '.hachimodock-managed')
+  const installed = () => fs.readdirSync(managed).filter(name => /^[a-f0-9]{64}$/.test(name))
+  const [oldModule] = installed()
+  const bootstrapFile = path.join(f.home, 'private-test', 'capability.json')
+  const launch = async name => {
+    const plugin = require(path.join(managed, name, 'index.js'))
+    const ctx = createFakeCtx({ services: {
+      deepseekAccount: { getBalance: () => ({
+        status: 'ready', value: [{ currency: 'CNY', balance: '0.25' }], bonusWallets: [],
+      }) },
+    } })
+    let start
+    ctx.effect = fn => { start = fn }
+    plugin.apply(ctx, { bootstrapFile, port: 0 })
+    return start()
+  }
+  const stopOld = await launch(oldModule)
+  const legacy = readDescriptor(bootstrapFile)
+  assert.equal(legacy.tokens.wallet, undefined)
+  await stopOld()
+  fs.writeFileSync(source, current)
+  assert.equal(f.run().changed, true)
+  assert.equal(f.run().changed, false)
+  assert.equal(fs.readFileSync(path.join(managed, oldModule, 'server.js'), 'utf8'), previous)
+  const upgraded = installed().find(name => name !== oldModule)
+  assert.ok(fs.readFileSync(f.patch, 'utf8').includes(upgraded))
+  const stopNew = await launch(upgraded)
+  try {
+    const descriptor = readDescriptor(bootstrapFile)
+    assert.equal(descriptor.version, 2)
+    assert.notEqual(descriptor.epoch, legacy.epoch)
+    assert.match(descriptor.tokens.wallet, /^[a-f0-9]{64}$/)
+    assert.equal(new Set(Object.values(descriptor.tokens)).size, 4)
+    const get = (route, token) => fetch(descriptor.baseUrl + route, { headers: { Authorization: 'Bearer ' + token } })
+    assert.equal((await get('/account/balance', legacy.tokens.bus)).status, 401)
+    assert.equal((await get('/sessions', descriptor.tokens.bus)).status, 200)
+    assert.deepEqual(await (await get('/account/balance', descriptor.tokens.wallet)).json(), {
+      status: 'ready', value: [{ currency: 'CNY', balance: '0.25' }], bonusWallets: [],
+    })
+  } finally {
+    await stopNew()
+  }
+  assert.equal(f.run('--rollback').ok, true)
+  assert.deepEqual(fs.readFileSync(f.patch), oldPatch)
 })
 
 test('official DSH_HOME selects only the explicit synthetic profile', t => {

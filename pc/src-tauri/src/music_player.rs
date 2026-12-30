@@ -466,6 +466,18 @@ impl Service {
         }
         let voice = crate::realtime_chat::status().active;
         if self.local_only && voice { return Err("语音正在使用，请结束后再播放".into()); }
+        let permit = if let Some(route) = &binding {
+            crate::component_audio::reserve_playback(route)?
+        } else {
+            let status = self.usb.status();
+            if !status.connected || status.board_device_id != board.board_device_id {
+                return Err("音乐设备连接已变化".into());
+            }
+            crate::usb_serial::component_install_audio::acquire_media(
+                &status.board_device_id, &status.connection_id, &status.boot_id,
+                "pc.music-player", crate::component_audio::next_media_operation(),
+            )?
+        };
         let _wire=self.transport.lock().unwrap();
         if self.local_only {
             let old=self.data.lock().unwrap().session_id.clone();
@@ -520,7 +532,7 @@ impl Service {
         std::thread::Builder::new()
             .name("pet-music-player".into())
             .spawn(move || {
-                let result = this.play(track, offset, generation, &board.board_device_id);
+                let result = this.play(track, offset, generation, &board.board_device_id, &permit);
                 if this.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
@@ -686,6 +698,7 @@ impl Service {
         offset: u64,
         g: u64,
         board: &str,
+        permit: &crate::usb_serial::component_install_audio::MediaPermit,
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _audio_activity = crate::realtime_audio_macos::AudioActivity::begin_on_player_thread();
@@ -893,6 +906,7 @@ impl Service {
             }
             let snapshot = self.snapshot();
             let ack=self.begin(board,g,json!({"sessionId":session,"sampleRate":48000,"format":"ima-block-v1","title":crate::widget_data::bounded_text(&track.title,120),"artist":crate::widget_data::bounded_text(&track.artist,90),"durationMs":snapshot.current.as_ref().map(|t|t.duration_ms).unwrap_or(0),"offsetMs":offset,"volume":snapshot.volume,"queue":snapshot.queue.iter().take(20).map(|t|crate::widget_data::bounded_text(&t.title,90)).collect::<Vec<_>>(),"keys":snapshot.queue.iter().map(|t|t.key.clone()).collect::<Vec<_>>()}))?;
+            permit.started();
             self.update_ack(&ack, offset, g)?;
             let mut art: Option<Vec<u8>> = None;
             let mut art_offset = 0;

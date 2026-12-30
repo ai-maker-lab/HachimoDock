@@ -29,10 +29,22 @@ def test_actual_v3_spiffs_sdk_and_production_hal_lookup_link(tmp_path):
     path = Path(os.environ.get('PET_SPIFFS_COMPILE_COMMANDS',ROOT/'.pio/build/esp32_p4_program_public_candidate_v3/compile_commands.json'))
     if not path.is_file():pytest.skip('requires existing source-bound v3 compile_commands; never invokes PIO')
     commands = json.loads(path.read_text())
-    targets = list(NAMES)+['spiffs_api.c','spiffs_cache.c','spiffs_check.c','spiffs_gc.c','spiffs_hydrogen.c','spiffs_nucleus.c','esp_spiffs.c']
+    targets = list(NAMES)+['spiffs_api.c','spiffs_cache.c','spiffs_check.c','pet_p4_spiffs_gc.c','spiffs_hydrogen.c','spiffs_nucleus.c','esp_spiffs.c']
     entries = [next(x for x in commands if Path(x['file']).name==name) for name in targets]
     sdk = Path(entries[-2]['file']).parents[4]
     assert 'set(IDF_VERSION_PATCH 4)' in (sdk/'tools/cmake/version.cmake').read_text()
+    # Only the pinned collector with the reviewed candidate filter may link.
+    gc = [Path(e['file']) for e in commands if Path(e['file']).name in
+          ('spiffs_gc.c', 'pet_p4_spiffs_gc.c')]
+    assert len(gc) == 1 and gc[0].name == 'pet_p4_spiffs_gc.c'
+    include, body = gc[0].read_text().split('\n', 1)
+    policy = Path(include.split('"')[1])
+    assert policy.name == 'pet_p4_spiffs_gc_policy.h'
+    assert policy.read_bytes() == (ROOT/'main'/policy.name).read_bytes()
+    original = (sdk/'components/spiffs/spiffs/src/spiffs_gc.c').read_text()
+    marker = 'res == SPIFFS_OK /*&& deleted_pages_in_block > 0*/'
+    assert original.count(marker) == 1
+    assert body.rstrip() == original.replace(marker, 'res == SPIFFS_OK && deleted_pages_in_block > 0').rstrip()
     # PIO adds profile CPP flags after CMake exports compile_commands. Resolve
     # the exact inherited profile, preserving public -U ordering, rather than
     # accidentally testing default-off empty wrapper objects.

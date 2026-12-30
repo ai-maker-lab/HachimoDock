@@ -1,6 +1,10 @@
 "use strict";
 
-
+/*
+ * [Input] Synthetic Codex rollout directories, Desktop diagnostic rows, and append events.
+ * [Output] Regression coverage for low-cost discovery, Desktop fallback recovery, arbitrary-age active recovery, prompt live updates, and current-day Token aggregation.
+ * [Pos] Unit tests for the managed bridge's Codex rollout monitor.
+ */
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

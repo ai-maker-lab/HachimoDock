@@ -64,3 +64,15 @@ test('public guides reject private delivery records but retain user API configur
   const result = check({ 'pc/docs/example.md': '请在 API 配置中填写自己的服务 Key。' });
   assert.equal(result.status, 0, result.output);
 });
+
+test("private trees, handoff notes and runtime data cannot be published under a different prefix", () => {
+  for (const file of ["server/web/index.html", "copy/Server/entry.py", "backup/store.bin",
+      "scripts/release/readme.md", "docs/HANDOFF.md", "x/.folder.md", ".ssh/config",
+      "app/data.db-wal", "exports/accounts.sql", "browser/export.har"]) {
+    const result = check({ [file]: "example" });
+    assert.equal(result.status, 1, file);
+    assert.match(result.output, /Restricted source/);
+    assert.ok(!result.output.includes(file));
+  }
+  assert.equal(check({ "local/server.js": "export {}" }).status, 0);
+});

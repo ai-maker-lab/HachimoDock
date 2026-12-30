@@ -46,8 +46,10 @@ class AdapterRegistry {
    * Cached availability snapshot. Pass `{fresh:true}` to bypass the cache.
    * @param {{fresh?: boolean, ttlMs?: number}} [opts]
    */
-  async statusAll({ fresh = false, ttlMs = 5000 } = {}) {
-    return Promise.all(Array.from(this._byId, async ([agentId, adapter]) => {
+  async statusAll({ fresh = false, ttlMs = 5000, agentId: selected } = {}) {
+    // Keep the same bounded cold-probe behavior for a single followed Agent.
+    const entries = selected ? (this.has(selected) ? [[selected, this.get(selected)]] : []) : this._byId;
+    return Promise.all(Array.from(entries, async ([agentId, adapter]) => {
       const result = this._statusOne(agentId, adapter, { fresh, ttlMs });
       if (fresh || this._statusCache.has(agentId)) return result;
       // A cold CLI can take seconds. Let its probe finish for the next snapshot.

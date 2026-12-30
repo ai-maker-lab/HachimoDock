@@ -12,7 +12,9 @@ def test_real_debug_dispatch_preflight_before_every_early_parser(tmp_path):
     main=(ROOT/'main/pet_p4_main.c').read_text()
     helper='static bool protocol_debug_source_bounded('+main.split('static bool protocol_debug_source_bounded(',1)[1].split('/* Input never waits',1)[0]
     protocol=(ROOT/'main/pet_p4_protocol.c').read_text()
-    shared='bool pet_p4_protocol_source_valid('+protocol.split('bool pet_p4_protocol_source_valid(',1)[1].split('bool pet_p4_handle_line_with_reply(',1)[0]
+    # Isolate the scanner itself. Neighboring handlers depend on the full device runtime.
+    start=protocol.index('bool pet_p4_protocol_source_valid(')
+    shared=protocol[start:protocol.index('\n}', start)+2]
     expression='bool bounded_debug_source='+main.split('bool bounded_debug_source=',1)[1].split('    if (!handled_debug) {',1)[0]
     code=r'''
 #include "pet_p4_json_source.h"

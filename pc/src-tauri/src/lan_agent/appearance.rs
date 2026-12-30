@@ -4,7 +4,7 @@ use super::{
 };
 use crate::usb_serial::{
     appearance_transaction::{
-        asset_checksum_hex, build_asset_file_commit_payload, p4_builtin_slot,
+        asset_checksum_hex, build_asset_file_commit_payload, p4_builtin_slot, p4_raw_end,
         parse_p4_appearance_slot_state, verified_p4_payload_snapshot, P4AppearanceSlot,
         P4AppearanceSlotState, P4_BUILTIN_APPEARANCE_SLOT, P4_RAW_APPEARANCE_SLOT,
     },
@@ -300,16 +300,18 @@ impl Transfer<'_> {
     }
 
     fn slots(&self) -> Result<P4AppearanceSlotState, String> {
+        self.read_slots().map(|(slots, _)| slots)
+    }
+
+    fn read_slots(&self) -> Result<(P4AppearanceSlotState, Value), String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let nonce = uuid::Uuid::new_v4().to_string();
-            let ack = self.request(
-                Phase::Slots,
-                json!({
-                    "transferId": self.id, "queryNonce": nonce, "expectedBoardDeviceId": self.board,
-                    "expectedBootId": self.boot, "observationSchema": "p4-appearance-quiescent-v1",
-                }),
-            )?;
+            let query = json!({
+                "transferId": self.id, "queryNonce": nonce, "expectedBoardDeviceId": self.board,
+                "expectedBootId": self.boot, "observationSchema": "p4-appearance-quiescent-v1",
+            });
+            let mut ack = self.request(Phase::Slots, query)?;
             if ack["serialized"] != true
                 || ack["queryNonce"] != nonce
                 || ack["boardDeviceId"] != self.board
@@ -322,7 +324,8 @@ impl Transfer<'_> {
                 return Err(RESULT_UNKNOWN.into());
             }
             if ack["ok"] == true && ack["quiescent"] == true && ack["snapshotChanged"] == false {
-                return parse_p4_appearance_slot_state(&ack).map_err(|_| NOT_READY.into());
+                let slots = parse_p4_appearance_slot_state(&ack).map_err(|_| NOT_READY.to_owned())?;
+                return Ok((slots, ack.get_mut("videos").map(Value::take).unwrap_or_default()));
             }
             // Retry only read-only, scoped reports that explicitly indicate transient work.
             let busy = ack["errorCode"] == "appearance_query_busy"
@@ -398,12 +401,7 @@ impl Transfer<'_> {
             let input = std::fs::File::open(file).map_err(|_| PREPARED_ASSET_ERROR)?;
             let length = input.metadata().map_err(|_| PREPARED_ASSET_ERROR)?.len();
             total = total.checked_add(length).ok_or(NOT_READY)?;
-            if path.ends_with(".h264") || path.ends_with(".mjpg") {
-                raw = raw
-                    .next_multiple_of(4)
-                    .checked_add(length)
-                    .ok_or(NOT_READY)?;
-            }
+            raw = p4_raw_end(raw, &path, length).ok_or(NOT_READY)?;
             if length == 0 || raw > capacity || total > capacity + 2 * 1024 * 1024 {
                 return Err("形象素材超出设备的可用空间，未发送素材。".into());
             }
@@ -436,8 +434,10 @@ impl Transfer<'_> {
             return Err("准备素材期间设备槽位已变化，请重新选择形象。".into());
         }
         if fresh.active_slot != Some(P4_BUILTIN_APPEARANCE_SLOT) {
+            emit_progress(json!({ "stage": "preparing_slot" }));
             self.activate(p4_builtin_slot(&fresh)?)?;
         }
+        emit_progress(json!({ "stage": "preparing_storage" }));
         transfer_log::record(
             "appearance",
             "transaction_started",
@@ -476,6 +476,7 @@ impl Transfer<'_> {
                 ),
             )?;
         }
+        emit_progress(json!({ "stage": "verifying_assets" }));
         match self.request(
             Phase::Commit,
             json!({ "transferId": self.id, "fileCount": payloads.len(), "totalBytes": total }),
@@ -505,6 +506,7 @@ pub(crate) async fn lan_sync_appearance(
     boot_id: String,
     request_id: Option<String>,
 ) -> Result<AppearanceSyncOutcome, String> {
+    let _update_permit = crate::desktop_update::begin_work()?;
     let appearance_id = crate::validate_appearance_id(&appearance_id)?.to_string();
     let dir = app
         .path()
@@ -542,12 +544,13 @@ pub(crate) async fn lan_query_active_appearance(
 ) -> Result<serde_json::Value, String> {
     let root = app.path().app_local_data_dir().map_err(|_| NOT_READY.to_string())?;
     with_current_slots(usb_manager.inner().clone(), board_device_id, boot_id, None, move |transfer| {
-        let snapshot = transfer.slots()?;
+        let (snapshot, videos) = transfer.read_slots()?;
         let active = snapshot.active_slot.ok_or(NOT_READY)?;
         let slot = snapshot.slots.iter().find(|slot| slot.slot == active && !slot.pack_id.is_empty())
             .ok_or(NOT_READY)?;
-        let id = crate::appearance_recovery_ipc::resolve_appearance_id_for_pack(&root, active.into(), &slot.pack_id);
-        Ok(serde_json::json!({"activeSlot":active,"appearanceId":id}))
+        Ok(crate::appearance_recovery_ipc::display_observation(&root, serde_json::json!({
+            "activeSlot":active, "activePackId":slot.pack_id, "videos":videos
+        })))
     }).await
 }
 
@@ -610,6 +613,7 @@ pub(crate) async fn lan_sync_global_audio_cues(
     board_device_id: String,
     boot_id: String,
 ) -> Result<crate::UsbSyncAppearanceResult, String> {
+    let _update_permit = crate::desktop_update::begin_work()?;
     let directory = app
         .path()
         .app_local_data_dir()

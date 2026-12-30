@@ -24,17 +24,27 @@ static bool prepare_instrument_tone(void){
   tinfl_status status=tinfl_decompress(&inflater,pet_instrument_tone_packed,&consumed,bytes,bytes,&decoded,
     TINFL_FLAG_PARSE_ZLIB_HEADER|TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
   if(status!=TINFL_STATUS_DONE||consumed!=sizeof(pet_instrument_tone_packed)
-      ||decoded!=sizeof(pet_instrument_tone_pcm)||tinfl_get_adler32(&inflater)!=PET_INSTRUMENT_TONE_ADLER)return false;
-  uint32_t hash=UINT32_C(2166136261);
-  for(size_t i=0;i<sizeof(pet_instrument_tone_pcm);i++)hash=(hash^bytes[i])*UINT32_C(16777619);
-  if(hash!=PET_INSTRUMENT_TONE_FNV)return false;
-  /* The packed representation is canonical LE, not host-endian PCM. Read both
-   * bytes before replacing an in-place cell; P4 remains byte-identical. */
-  for(size_t i=0;i<PET_INSTRUMENT_TONE_SAMPLES;i++){
-    uint16_t bits=(uint16_t)bytes[2*i]|((uint16_t)bytes[2*i+1]<<8);
-    memcpy(&pet_instrument_tone_pcm[i],&bits,sizeof(bits));
+      ||decoded!=sizeof(pet_instrument_tone_pcm)||tinfl_get_adler32(&inflater)!=PET_INSTRUMENT_TONE_DELTA_ADLER)return false;
+  /* Unsigned sums wrap naturally. Only the low 16 bits of each restored
+   * sample are significant. Hash the canonical LE bytes in the same pass. */
+  uint32_t third = 0, second = 0, first = 0, sample = 0;
+  uint32_t hash = UINT32_C(2166136261);
+  for (size_t i = 0; i < PET_INSTRUMENT_TONE_SAMPLES; ++i) {
+    uint16_t delta;
+    memcpy(&delta, &pet_instrument_tone_pcm[i], sizeof(delta));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    delta = (uint16_t)((delta >> 8) | (delta << 8));
+#endif
+    third += delta;
+    second += third;
+    first += second;
+    sample += first;
+    uint16_t bits = (uint16_t)sample;
+    memcpy(&pet_instrument_tone_pcm[i], &bits, sizeof(bits));
+    hash = (hash ^ (uint8_t)bits) * UINT32_C(16777619);
+    hash = (hash ^ (bits >> 8)) * UINT32_C(16777619);
   }
-  return true;
+  return hash == PET_INSTRUMENT_TONE_FNV;
 }
 #endif
 #if PET_FONT_METRICS_PACKED

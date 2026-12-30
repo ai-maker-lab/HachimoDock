@@ -1,4 +1,9 @@
-
+/*
+ * [Input] Waveshare panel/BSP operations, boot lifecycle, and RGB565 pixels.
+ * [Output] Backlight-gated LCD initialization, first-frame reveal, and draws.
+ * [Pos] ESP32-P4 LCD hardware boundary.
+ * [Sync] If this file changes, update `firmware/.folder.md`.
+ */
 
 #include "pet_p4_lcd.h"
 #if PET_P4_RENDER_LCD_SPLIT_PROBE
@@ -10,6 +15,11 @@
 #include <stdint.h>
 #include <stdatomic.h>
 
+#include "esp_attr.h"
+#include "esp_rom_sys.h"
+#include "esp_sleep.h"
+#include "esp_lcd_panel_commands.h"
+#include "esp_lcd_panel_io.h"
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_lcd_mipi_dsi.h"
@@ -232,6 +242,14 @@ static esp_err_t force_lcd_backlight_gpio(int level) {
   };
   ESP_RETURN_ON_ERROR(gpio_config(&io_conf), TAG, "configure LCD backlight GPIO");
   ESP_RETURN_ON_ERROR(gpio_set_level(BSP_LCD_BACKLIGHT, level), TAG, "force LCD backlight GPIO");
+#ifdef ESP_PLATFORM
+  if (pet_p4_lcd_panel_model() == PET_LCD_PANEL_ST7102 && gpio_input_enable(BSP_LCD_BACKLIGHT) == ESP_OK) {
+    esp_rom_delay_us(30);
+    if (gpio_get_level(BSP_LCD_BACKLIGHT) != level) {
+      ESP_LOGW(TAG, "ST7102 adapter GPIO did not follow requested level %d", level);
+    }
+  }
+#endif
   if (level == LCD_BACKLIGHT_FORCE_LEVEL && !g_forced_backlight_logged) {
     ESP_LOGI(TAG, "LCD backlight revealed gpio=%d", LCD_BACKLIGHT_FORCE_LEVEL);
     g_forced_backlight_logged = true;
@@ -239,9 +257,95 @@ static esp_err_t force_lcd_backlight_gpio(int level) {
   return ESP_OK;
 }
 
+/* Retain the last attempt across the timer reset only. A low pad confirms
+ * the P4 output, not the wiring or actual LED current on the display board. */
+enum {
+  LCD_SLEEP_PWM_ERROR = 1,
+  LCD_SLEEP_DRIVE_ERROR = 2,
+  LCD_SLEEP_PAD_ERROR = 4,
+  LCD_SLEEP_HOLD_ERROR = 8,
+  LCD_SLEEP_LEVEL_ERROR = 16,
+  LCD_SLEEP_DISPLAY_ERROR = 32,
+  LCD_SLEEP_PANEL_ERROR = 64,
+};
+static RTC_DATA_ATTR int sleep_result = -1;
+static int last_sleep_result = -1;
+
+int pet_p4_lcd_last_sleep_errors(void) {
+  return last_sleep_result;
+}
+
+static int hold_backlight_off(void) {
+  const int pin = BSP_LCD_BACKLIGHT;
+  int errors = 0;
+  // Preload the output latch before detaching LEDC, including after a forced
+  // high on a fixed-brightness ST panel. Only GPIO26 may be retained.
+  if (gpio_set_level(pin, 0) != ESP_OK) errors |= LCD_SLEEP_DRIVE_ERROR;
+  const gpio_config_t off = {
+    .pin_bit_mask = 1ULL << BSP_LCD_BACKLIGHT,
+    .mode = GPIO_MODE_INPUT_OUTPUT,
+    .pull_up_en = GPIO_PULLUP_DISABLE,
+    .pull_down_en = GPIO_PULLDOWN_ENABLE,
+    .intr_type = GPIO_INTR_DISABLE,
+  };
+  if (gpio_config(&off) != ESP_OK) errors |= LCD_SLEEP_DRIVE_ERROR;
+  if (gpio_set_level(pin, 0) != ESP_OK) errors |= LCD_SLEEP_DRIVE_ERROR;
+  // IDF can switch to a separate sleep configuration, initially isolated.
+  // Configure both paths before latching. Never latch a high output.
+  if (gpio_sleep_set_direction(pin, GPIO_MODE_OUTPUT) != ESP_OK) errors |= LCD_SLEEP_PAD_ERROR;
+  if (gpio_sleep_set_pull_mode(pin, GPIO_PULLDOWN_ONLY) != ESP_OK) errors |= LCD_SLEEP_PAD_ERROR;
+  if (gpio_sleep_sel_en(pin) != ESP_OK) errors |= LCD_SLEEP_PAD_ERROR;
+  if (gpio_get_level(pin) != 0) errors |= LCD_SLEEP_LEVEL_ERROR;
+  if (!(errors & (LCD_SLEEP_LEVEL_ERROR | LCD_SLEEP_DRIVE_ERROR))) {
+    if (gpio_hold_en(pin) != ESP_OK) errors |= LCD_SLEEP_HOLD_ERROR;
+    if (gpio_get_level(pin) != 0) errors |= LCD_SLEEP_LEVEL_ERROR;
+  }
+  return errors;
+}
+
+static int sleep_display_panel(void) {
+  if (!g_panel_handle) return LCD_SLEEP_DISPLAY_ERROR;
+  const pet_lcd_panel_model_t model = pet_p4_lcd_panel_model();
+#if BSP_LCD_PANEL_AUTO
+  if (model == PET_LCD_PANEL_NV3049) {
+    // The NV driver owns its command-mode transition and power-mode readback.
+    return pet_p4_lcd_sleep_for_flash() == ESP_OK ? 0 : LCD_SLEEP_PANEL_ERROR;
+  }
+#endif
+  int errors = esp_lcd_panel_disp_on_off(g_panel_handle, false) == ESP_OK
+    ? 0 : LCD_SLEEP_DISPLAY_ERROR;
+  vTaskDelay(pdMS_TO_TICKS(50));
+  // DISPOFF alone leaves the controller running. Keep DSI alive through
+  // SLPIN and its settling time. ST7102 has no disp_sleep driver method.
+  esp_err_t err = ESP_ERR_NOT_SUPPORTED;
+  if (model == PET_LCD_PANEL_ST7701) {
+    err = esp_lcd_panel_disp_sleep(g_panel_handle, true);
+  } else if (model == PET_LCD_PANEL_ST7102 && g_lcd_io) {
+    err = esp_lcd_panel_io_tx_param(g_lcd_io, LCD_CMD_SLPIN, NULL, 0);
+  }
+  if (err != ESP_OK) errors |= LCD_SLEEP_PANEL_ERROR;
+  vTaskDelay(pdMS_TO_TICKS(150));
+  return errors;
+}
+
+// Only called after arming the wake timer. Even a failed panel command must
+// not strand the device awake with a dark display. Never save zero to NVS.
+void pet_p4_lcd_power_down(void) {
+  int errors = 0;
+  if (g_panel_handle && bsp_display_backlight_off() != ESP_OK) errors |= LCD_SLEEP_PWM_ERROR;
+  errors |= hold_backlight_off();
+  errors |= sleep_display_panel();
+  sleep_result = errors;
+  if (errors) ESP_LOGW(TAG, "LCD sleep error flags: 0x%x", (unsigned)errors);
+}
+
 esp_err_t pet_p4_lcd_prepare_boot(void) {
+  last_sleep_result = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER ? sleep_result : -1;
+  sleep_result = -1;
   g_backlight_revealed = false;
   g_backlight_status = force_lcd_backlight_gpio(1 - LCD_BACKLIGHT_FORCE_LEVEL);
+  const esp_err_t release = gpio_hold_dis(BSP_LCD_BACKLIGHT);
+  if (g_backlight_status == ESP_OK) g_backlight_status = release;
   return g_backlight_status;
 }
 
@@ -277,6 +381,11 @@ static bool IRAM_ATTR nv_refresh_done_callback(
 }
 #endif
 
+#if PET_P4_SYSTEM_WIFI
+static atomic_int panel_brightness = -1;
+static unsigned load_panel_brightness(bool st7102);
+#endif
+
 esp_err_t pet_p4_lcd_init(void) {
   if (g_panel_handle) return ESP_OK;
 
@@ -304,6 +413,10 @@ esp_err_t pet_p4_lcd_init(void) {
     model = profile == PET_LCD_PROFILE_NV3049 ? PET_LCD_PANEL_NV3049 : PET_LCD_PANEL_ST7102;
   }
   config.st7102 = model == PET_LCD_PANEL_ST7102;
+#if PET_P4_SYSTEM_WIFI
+  // Apply the persisted level directly, without flashing at full brightness.
+  if (config.st7102) config.st7102_brightness = load_panel_brightness(true);
+#endif
   config.nv3049 = model == PET_LCD_PANEL_NV3049;
   atomic_store_explicit(&g_configured_profile, profile, memory_order_relaxed);
   atomic_store_explicit(&g_no_touch_profile, config.nv3049 && !has_cst328, memory_order_relaxed);
@@ -387,9 +500,11 @@ esp_err_t pet_p4_lcd_init(void) {
     config.nv3049 || BSP_LCD_COLOR_FORMAT == ESP_LCD_COLOR_FORMAT_RGB888 ? "RGB888" : "RGB565",
     config.nv3049 ? 24 : BSP_LCD_BITS_PER_PIXEL
   );
-  // Component/storage migration may run for several seconds after an OTA.
-  // Keep the panel hidden until the renderer has committed the first complete
-  // frame so the controller's blue reset surface is never shown to the user.
+#if PET_P4_SYSTEM_WIFI
+  if (config.st7102) atomic_store(&panel_brightness, (int)config.st7102_brightness);
+#endif
+  // Gate GPIO-driven backlights until the first complete frame. Single-FPC
+  // ST7102 modules already have their independent DSI backlight enabled.
   g_backlight_status = bsp_display_backlight_off();
   esp_err_t force_err = config.nv3049 ? ESP_OK : force_lcd_backlight_gpio(1 - LCD_BACKLIGHT_FORCE_LEVEL);
   if (g_backlight_status != ESP_OK || force_err != ESP_OK) {
@@ -402,32 +517,46 @@ esp_err_t pet_p4_lcd_init(void) {
 }
 
 #if PET_P4_SYSTEM_WIFI
-static atomic_int panel_brightness = -1;
-
 int pet_p4_lcd_brightness(void) { return atomic_load(&panel_brightness); }
 
-static unsigned load_brightness(void) {
+static const char *brightness_key(bool st7102) {
+  return st7102 ? "st7102_bl" : "brightness";
+}
+
+static unsigned load_panel_brightness(bool st7102) {
+  const uint8_t fallback = st7102 ? 100 : 50;
   nvs_handle_t nvs;
-  uint8_t value=50;
-  if (nvs_open("pet_lcd",NVS_READONLY,&nvs)==ESP_OK) {
-    if (nvs_get_u8(nvs,"brightness",&value)!=ESP_OK || value<10 || value>100) value=50;
-    nvs_close(nvs);
-  }
+  if (nvs_open("pet_lcd", NVS_READONLY, &nvs) != ESP_OK) return fallback;
+  uint8_t value;
+  esp_err_t err = nvs_get_u8(nvs, brightness_key(st7102), &value);
+  nvs_close(nvs);
+  if (err != ESP_OK || value < 10 || value > 100 || (st7102 && value % 10)) return fallback;
   return value;
+}
+
+static unsigned load_brightness(void) {
+  return load_panel_brightness(pet_p4_lcd_panel_model() == PET_LCD_PANEL_ST7102);
+}
+
+static esp_err_t apply_brightness(bool st7102, int value) {
+  return st7102 ? bsp_st7102_set_brightness(g_panel_handle, value) : bsp_display_brightness_set(value);
 }
 
 bool pet_p4_lcd_save_brightness(int value) {
   const int previous=pet_p4_lcd_brightness();
-  if (previous<0 || value<10 || value>100) return false;
+  const int model=pet_p4_lcd_panel_model();
+  const bool st7102=model==PET_LCD_PANEL_ST7102;
+  if ((!st7102 && model!=PET_LCD_PANEL_NV3049) || previous<0 ||
+      value<10 || value>100 || (st7102 && value%10)) return false;
   if (previous==value) return true;
   nvs_handle_t nvs;
   if (nvs_open("pet_lcd",NVS_READWRITE,&nvs)!=ESP_OK) return false;
-  esp_err_t err=bsp_display_brightness_set(value);
-  if (err==ESP_OK) err=nvs_set_u8(nvs,"brightness",(uint8_t)value);
+  esp_err_t err=apply_brightness(st7102,value);
+  if (err==ESP_OK) err=nvs_set_u8(nvs,brightness_key(st7102),(uint8_t)value);
   if (err==ESP_OK) err=nvs_commit(nvs);
   nvs_close(nvs);
   if (err==ESP_OK) atomic_store(&panel_brightness,value);
-  else if (bsp_display_brightness_set(previous)!=ESP_OK) atomic_store(&panel_brightness,-1);
+  else if (apply_brightness(st7102,previous)!=ESP_OK) atomic_store(&panel_brightness,-1);
   return err==ESP_OK;
 }
 #endif

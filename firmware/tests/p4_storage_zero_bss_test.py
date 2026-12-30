@@ -147,7 +147,7 @@ def test_actual_sdk_page_cache_metadata_is_zero_nobits_with_exact_profile(tmp_pa
         assert section == '.bss' or section.startswith(('.bss.', '.sbss.')), (name, section)
         assert 'ext_ram' not in section and 'dram1.' not in section
         found[name] = {'size': int(size), 'section': section, 'type': kind}
-    assert {name: entry['size'] for name, entry in found.items()} == {'page_entries': 16384, 'page_replace': 1024, 'counters': 576, 'completed_io': 1848}
+    assert {name: entry['size'] for name, entry in found.items()} == {'page_entries': 18176, 'page_replace': 1136, 'counters': 576, 'completed_io': 1848}
     (tmp_path / 'proof.json').write_text(json.dumps({
         'profile': profile, 'database': str(database), 'compiler': str(compiler),
         'sourceSha256': hashlib.sha256(SOURCE.read_bytes()).hexdigest(),

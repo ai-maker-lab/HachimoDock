@@ -1,4 +1,10 @@
-
+/**
+ * [Input] Provider id, optional browser storage, and user-provided API credentials.
+ * [Output] Shared video provider config with Kling API-key defaults and user-config-first persistence; failed writes throw instead of reporting a false save. Ark models are discovered live.
+ *          Opaque native credential revisions bind journal recovery. Early image preparation and polling timings belong to the job, never to shared provider settings.
+ * [Pos] config node in pc/src/lib/avatar-pipeline
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 import { KLING_BASE_URL, KLING_MODELS, klingModel, klingVideoParameters } from "./kling-models.js";
 import { DEFAULT_THINKING_MODEL } from "./thinking-model.js";
@@ -46,8 +52,8 @@ async function migrateProviderConfigs(storage, call) {
     if (!legacy) continue;
     // Native data wins on retry. Remove browser plaintext only after native commit succeeded.
     if (!saved[provider.id]) {
-      await call("save_generation_provider_config", { providerId: provider.id, config: legacy });
-      saved[provider.id] = legacy;
+      const credentialVersion = await call("save_generation_provider_config", { providerId: provider.id, config: legacy });
+      saved[provider.id] = { ...legacy, credentialVersion };
     }
     try { storage.removeItem(`${STORAGE_KEY_PREFIX}${provider.id}`); }
     catch { throw Error("安全配置已保存，但旧版本地配置尚未清理，请重试"); }
@@ -147,6 +153,7 @@ export function loadProviderConfig(providerId = DEFAULT_PROVIDER_ID, storage = d
 
   return {
     providerId: provider.id,
+    credentialVersion: saved.credentialVersion || "",
     storageError: nativeRuntime() ? nativeReadError || (initialization ? "正在读取生成配置" : "") : "",
     provider,
     apiKey,
@@ -179,6 +186,7 @@ export function loadArkImageConfig(storage = defaultStorage()) {
   const config = loadProviderConfig("volcengine", storage);
   return {
     apiKey: config.apiKey,
+    ...(config.credentialVersion && { credentialVersion: config.credentialVersion }),
     baseUrl: VOLCENGINE_BASE_URL,
     model: config.imageModel,
   };
@@ -201,13 +209,16 @@ export function saveProviderConfig(providerId, config, storage = defaultStorage(
     if (nativeReadError) return Promise.reject(new Error(`原配置尚未读取，不会覆盖：${nativeReadError}`));
     if (savingProviders.has(providerId)) return Promise.reject(new Error("此服务的配置正在保存，请稍后再试。"));
     savingProviders.add(providerId);
-    return Promise.resolve().then(() => invoke("save_generation_provider_config", { providerId, config })).then(() => {
-      nativeConfigs = { ...nativeConfigs, [providerId]: structuredClone(config) };
+    return Promise.resolve().then(() => invoke("save_generation_provider_config", { providerId, config })).then(credentialVersion => {
+      nativeConfigs = { ...nativeConfigs, [providerId]: { ...structuredClone(config), credentialVersion } };
     }).finally(() => savingProviders.delete(providerId));
   }
   if (!storage) throw new Error("本地存储不可用，配置未保存");
   try {
-    storage.setItem(`${STORAGE_KEY_PREFIX}${providerId}`, JSON.stringify(config));
+    const previous = parseStoredProviderConfig(providerId, storage) || {};
+    const same = previous.apiKey === config.apiKey && (providerId !== "custom" || previous.baseUrl === config.baseUrl);
+    const credentialVersion = (same && previous.credentialVersion) || crypto.randomUUID();
+    storage.setItem(`${STORAGE_KEY_PREFIX}${providerId}`, JSON.stringify({ ...config, credentialVersion }));
   } catch {
     throw new Error("本地存储写入失败，配置未保存；请检查可用磁盘空间后重试");
   }

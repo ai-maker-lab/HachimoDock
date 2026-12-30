@@ -1,3 +1,4 @@
+import { installDesktopFixture } from "./desktop-ipc-fixture.mjs";
 // Real desktop routes and controls with in-memory Tauri replies. All browser traffic is intercepted.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,7 @@ try {
   await page.route("**/*", r => r.request().url() === "https://fixture.test/"
     ? r.fulfill({contentType:"text/html",body:"<main></main>"}) : r.abort());
   await page.goto("https://fixture.test/");
+  await page.evaluate(installDesktopFixture);
   await page.evaluate(() => {
     const a = "p4-111111111111", b = "p4-222222222222";
     const device = (id, connectionId, bootId) => ({boardDeviceId:id,connected:true,connectionId,bootId,
@@ -42,10 +44,12 @@ try {
         switch (cmd) {
           case "plugin:event|listen": f.listeners.set(args.handler,args.event);return args.handler;
           case "plugin:dialog|open": return new Promise((resolve,reject)=>f.pickers.push({resolve,reject}));
-          case "usb_update_firmware": return new Promise((resolve,reject)=>f.updates.push({args,resolve,reject}));
+          case "device_update_firmware": return new Promise((resolve,reject)=>f.updates.push({args,resolve,reject}));
           case "set_exit_reasons": f.permissions=args.reasons;return;
           case "load_generation_provider_configs": return {};
           case "load_device_bindings": return f.bindings;
+          case "device_connection_snapshot": return window.fixtureDeviceSnapshot(f.usb,
+            args.refreshWifi ? f.pairing || {address:null,status:null} : undefined, f.pairing?.status);
           case "usb_get_status": return f.usb;
           case "lan_agent_discover": return [];
           case "lan_connection_snapshot": return f.pairing || {address:null,status:null};
@@ -110,9 +114,8 @@ try {
   await settlePicker(4,"/target/new.bin");
   await start.click();
   const args = await page.evaluate(()=>fixture.updates[0].args);
-  assert.equal(args.expectedBoardDeviceId,"p4-222222222222");
-  assert.equal(args.expectedConnectionId,"13");
-  assert.equal(args.firmwarePath,"/target/new.bin");
+  assert.deepEqual(args.target,{transport:"usb",boardDeviceId:"p4-222222222222",connectionId:"13",bootId:"3333333333333333"});
+  assert.deepEqual(args.image,{source:"file",path:"/target/new.bin"});
   assert.ok(args.updateId);
   const progress = (id,stage,percent) => page.evaluate(([id,stage,percent])=>{
     fixture.emit("usb-firmware-update-progress",{updateId:id,stage,percent});
@@ -125,7 +128,7 @@ try {
   await page.evaluate(boardDeviceId => {
     fixture.pairing = { address:"fixture", status:{address:"fixture", boardDeviceId,
       bootId:"4444444444444444", wifiConnected:true, controlTrusted:true} };
-  }, args.expectedBoardDeviceId);
+  }, args.target.boardDeviceId);
   await plug();
   await dialog.locator(".firmware-update-modal__subtitle").getByText("未知",{exact:true}).waitFor();
   await progress(args.updateId,"reboot",100);
@@ -140,7 +143,7 @@ try {
   await dialog.getByText(/已等待 [1-9]\d* 秒/).waitFor();
   await choose.getByText("new.bin",{exact:true}).waitFor();
   assert.ok(await page.evaluate(()=>fixture.permissions.some(reason=>reason.includes("固件升级中"))));
-  await plug(args.expectedBoardDeviceId,"14","4444444444444444");
+  await plug(args.target.boardDeviceId,"14","4444444444444444");
   await dialog.locator(".firmware-update-modal__subtitle").getByText("1.0.0",{exact:true}).waitFor();
   await page.evaluate(() => { fixture.pairing = null; });
   await progress(args.updateId,"health",100);

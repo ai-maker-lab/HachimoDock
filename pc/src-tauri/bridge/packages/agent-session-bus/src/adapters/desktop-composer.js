@@ -11,6 +11,14 @@ class DesktopComposerAdapter extends BaseAdapter {
   }
   async isAvailable() {
     const home = os.homedir();
+    if (this.agentId === "orca") {
+      const { orcaLocations } = require("../../../../agents/orca-monitor");
+      return { ready: orcaLocations().some(candidate => fs.existsSync(candidate)) };
+    }
+    if (this.agentId === "minimax") {
+      const { miniMaxLocations } = require("../../../../agents/minimax-paths");
+      return { ready: miniMaxLocations().some(candidate => fs.existsSync(candidate)) };
+    }
     const candidates = this.agentId === "trae"
       ? [path.join(home,".trae-cn"), path.join(home,".trae")]
       : this.agentId === "qoder"

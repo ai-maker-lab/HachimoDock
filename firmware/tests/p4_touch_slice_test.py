@@ -71,5 +71,12 @@ def test_component_touch_handoff_and_app_stroke_reset():
     assert 'finger_switched = pointer.down && track_id != frame.track_id;' in touch
     assert 'if (finger_switched && !contact_ambiguous)' in touch
     assert 'if (event.kind == PET_P4_POINTER_UP || event.kind == PET_P4_POINTER_CANCEL)\n          g_app_stroke = false;' in touch
-    assert 'for (int i = 0; i < INPUT_QUEUE_SIZE && xQueueReceive(inputs, &input, 0); ++i)' in wasm
+    # Physical events have priority. Desktop input can use at most four
+    # remaining slots once the non-blocking physical queue is empty.
+    loop = wasm.split('for (int i = 0; i < INPUT_QUEUE_SIZE; ++i) {', 1)[1]
+    assert ' '.join(loop.split()).startswith(
+        'if (!xQueueReceive(inputs, &input, 0)) { '
+        'if (pc_events >= 4 || !desktop_next(session, &input)) break; ++pc_events; } '
+        'if (input.session != session) continue; '
+    )
     assert 'xQueuePeek(inputs, &pending_input, wait_ticks - 1)' in wasm

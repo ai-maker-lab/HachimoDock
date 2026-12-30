@@ -47,7 +47,13 @@
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 typedef unsigned TickType_t;typedef int BaseType_t;typedef void*TaskHandle_t;typedef void(*pet_p4_send_line_fn)(const char*,void*);
-typedef struct{pet_p4_asset_catalog_t asset_catalog;unsigned asset_revision;bool asset_transfer_active;char board_device_id[64];}pet_p4_runtime_state_t;
+typedef struct{
+  pet_p4_asset_catalog_t asset_catalog;
+  unsigned asset_revision;
+  bool asset_transfer_active,asset_slot_read_only,approval_active,session_voice_active;
+  char board_device_id[64],screen_page[16];
+  uint64_t last_update_ms;
+}pet_p4_runtime_state_t;
 typedef struct{bool(*begin)(void*);void(*end)(void*);bool(*current)(void*);void*context;}pet_appearance_commit_io_t;
 typedef enum{PET_APPEARANCE_COMMIT_FAILED,PET_APPEARANCE_COMMIT_OK,PET_APPEARANCE_COMMIT_UNKNOWN}pet_appearance_commit_result_t;
 typedef struct{bool transfer_active,receiving,worker_pending;uint32_t epoch;}pet_p4_native_io_snapshot_t;
@@ -90,6 +96,13 @@ static unsigned json_allocations,json_frees;
 static void*json_malloc(size_t n){void*p=malloc(n);if(p)json_allocations++;return p;}
 static void json_free(void*p){if(p)json_frees++;free(p);}
 static unsigned mode,io_calls,frames,queued,borrow_count,acks,negative_acks,positive_acks,erase_calls,write_calls,rename_calls,hash_calls;
+static const char *expected_prepare_page;
+static unsigned observed_prepare_erases;
+static unsigned fault_dir_end,dir_scans,open_dirs,deleted_files,gc_calls,gc_us,fail_at_erase;
+static bool fail_dir_close,fail_remove,fail_batch;
+static unsigned progress_count,progress_last_ms,progress_last_done,progress_total;
+static char progress_stages[9][32];
+static bool conversation_active,defer_transfer_tick;
 static bool fail_close,fail_gc,fail_erase,fail_write,fail_rename,fail_open,fail_alloc;static unsigned fail_borrow;
 static _Atomic bool protocol_window=true,query_window=true;
 static unsigned long long clock_us=1000000;
@@ -111,6 +124,8 @@ static const char*pet_p4_boot_identity(void){return "0000000000000001";}
 static bool pet_p4_diagnostics_reboot_pending(void){return false;}
 static bool pet_p4_ota_transfer_active(void){return false;}
 static bool pet_p4_miniapp_storage_busy(void){return false;}
+static bool pet_p4_conversation_active(const pet_p4_runtime_state_t *s){assert(held&&s==&state);return conversation_active;}
+static void copy_text(char *dest,size_t dest_size,const char *src);
 static void pet_p4_renderer_set_asset_preparation_suspended(bool b){assert(b);}
 static long long esp_timer_get_time(void){return (long long)clock_us;}
 static const char*esp_err_to_name(int e){return "host-error";}
@@ -137,19 +152,28 @@ void vTaskDelay(unsigned ticks){
 const esp_partition_t*esp_partition_find_first(unsigned t,unsigned s,const char*l){assert(!held&&!raw_critical);return !strcmp(l,"appearance0")?&partitions[0]:!strcmp(l,"appearance1")?&partitions[1]:NULL;}
 int esp_partition_read(const esp_partition_t*p,size_t off,void*out,size_t n){boundary();assert(off+n<=p->size);memcpy(out,flash_bytes[p->slot]+off,n);return ESP_OK;}
 int esp_partition_write(const esp_partition_t*p,size_t off,const void*in,size_t n){boundary();write_calls++;assert(off+n<=p->size);memcpy(flash_bytes[p->slot]+off,in,n);interleave();return fail_write?1:ESP_OK;}
-int esp_partition_erase_range(const esp_partition_t*p,size_t off,size_t n){boundary();erase_calls++;assert(off+n<=p->size);memset(flash_bytes[p->slot]+off,255,n);return fail_erase?1:ESP_OK;}
-static int esp_spiffs_gc(const char*l,size_t n){boundary();return fail_gc?1:ESP_OK;}
+int esp_partition_erase_range(const esp_partition_t*p,size_t off,size_t n){
+  boundary();
+  if(expected_prepare_page){
+    /* A main-loop interleave has already run, before the physical erase. */
+    assert(!strcmp(state.screen_page,expected_prepare_page));
+    observed_prepare_erases++;
+  }
+  erase_calls++;assert(off+n<=p->size);memset(flash_bytes[p->slot]+off,255,n);return fail_erase||erase_calls==fail_at_erase?1:ESP_OK;
+}
+static int esp_spiffs_gc(const char*l,size_t n){boundary();gc_calls++;clock_us+=gc_us;return fail_gc?1:ESP_OK;}
 static const char*disk_path(const char*p){return !strncmp(p,"/spiffs/",8)?p+8:!strcmp(p,"/spiffs")?".":p;}
 static FILE*io_open(const char*p,const char*m){boundary();if(fail_open){errno=EIO;return NULL;}return fopen(disk_path(p),m);}
 static int io_close(FILE*f){boundary();int r=fclose(f);return fail_close?EOF:r;}
 static size_t io_write(const void*p,size_t z,size_t n,FILE*f){boundary();write_calls++;size_t r=fwrite(p,z,n,f);return fail_write&&r?r-1:r;}
 static size_t io_read(void*p,size_t z,size_t n,FILE*f){boundary();return fread(p,z,n,f);}
-static int io_remove(const char*p){boundary();return remove(disk_path(p));}
+static int io_remove(const char*p){boundary();assert(!open_dirs);if(fail_remove){errno=EIO;return -1;}deleted_files++;return remove(disk_path(p));}
 static int io_rename(const char*a,const char*b){boundary();rename_calls++;int r=rename(disk_path(a),disk_path(b));return fail_rename?-1:r;}
-static DIR*io_opendir(const char*p){boundary();return opendir(disk_path(p));}
-static struct dirent*io_readdir(DIR*d){boundary();return readdir(d);}
-static int io_closedir(DIR*d){boundary();return closedir(d);}
+static DIR*io_opendir(const char*p){boundary();dir_scans++;open_dirs++;return opendir(disk_path(p));}
+static struct dirent*io_readdir(DIR*d){boundary();struct dirent *e=readdir(d);if(!e&&fault_dir_end){errno=EIO;fault_dir_end--;}return e;}
+static int io_closedir(DIR*d){boundary();assert(open_dirs);open_dirs--;int rc=closedir(d);return fail_dir_close?-1:rc;}
 static void*io_malloc(size_t n){
+  if(fail_batch&&n==8*96)return NULL;
   if(n<512&&g_raw_asset_chunk.active&&header_fault){
     if(header_fault==1)g_raw_asset_chunk.received_size=1;
     if(header_fault==2)state.asset_revision++;
@@ -176,7 +200,28 @@ static bool pet_p4_appearance_native_active(void);
 static _Atomic uint32_t g_observation_epoch=1;static _Atomic unsigned g_pending_frames;static _Atomic int g_mount_pending;static _Atomic bool g_receiving;
 static pet_p4_native_io_snapshot_t pet_p4_native_usb_io_snapshot(void);
 static void transport_send_line(const char*l,void*c);
-static void sender(const char*l,void*c){assert(!held);if(!probe){snprintf(last_ack_line,sizeof(last_ack_line),"%s",l);acks++;cJSON*r=cJSON_Parse(l);const cJSON*p=cJSON_GetObjectItemCaseSensitive(r,"payload");
+static void sender(const char*l,void*c);
+static bool pet_p4_ota_uart_route(pet_p4_send_line_fn f,void *route){return f==sender&&!route;}
+static void sender(const char*l,void*c){assert(!held);if(!probe){
+if(strstr(l,"\"asset/progress\"")){
+  assert(!raw_critical&&progress_count<9&&g_appearance_session.operation_active);
+  pet_resource_usage_t usage;pet_resources_usage(&broker,&usage);
+  assert(usage.leases[PET_RESOURCE_STORAGE_WORK]==1);
+  cJSON*r=cJSON_Parse(l);const cJSON*p=cJSON_GetObjectItemCaseSensitive(r,"payload");
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(p,"transferId")->valuestring,"tx"));
+  const char*stage=cJSON_GetObjectItemCaseSensitive(p,"stage")->valuestring;
+  snprintf(progress_stages[progress_count++],32,"%s",stage);
+  unsigned ms=cJSON_GetObjectItemCaseSensitive(p,"elapsedMs")->valueint;
+  assert(ms>=progress_last_ms);progress_last_ms=ms;
+  if(!strcmp(stage,"erasing_raw")){
+    unsigned done=cJSON_GetObjectItemCaseSensitive(p,"doneBytes")->valueint;
+    unsigned total=cJSON_GetObjectItemCaseSensitive(p,"totalBytes")->valueint;
+    assert(done<=total && (!progress_total?done==0:(total==progress_total&&done>progress_last_done)));
+    assert(done==erase_calls*65536);progress_total=total;progress_last_done=done;
+  }
+  cJSON_Delete(r);return;
+}
+snprintf(last_ack_line,sizeof(last_ack_line),"%s",l);acks++;cJSON*r=cJSON_Parse(l);const cJSON*p=cJSON_GetObjectItemCaseSensitive(r,"payload");
 if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p,"rawIdle"))&&cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(p,"phaseCurrent"))){
   assert(g_appearance_session.operation_active&&!g_raw_asset_chunk.active);ack_owner_pins++;
   assert(!pet_appearance_release(&g_appearance_session,g_appearance_session.sender,g_appearance_session.route,g_appearance_session.id,g_appearance_session.kind));

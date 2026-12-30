@@ -1,4 +1,9 @@
-
+/**
+ * [Input] ApiSettings page, App routing, feature pages, and shared stylesheet source.
+ * [Output] Editable LLM model/default regression coverage plus centralized API-key ownership, speech key guide, saved-ASR broadcasts, routing and responsive layout.
+ * [Pos] test node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -1,0 +1,288 @@
+/* All themes use the same desktop layout and breakpoints. Classic uses the
+   original neutral surfaces and orange accents without a landscape. */
+:root[data-desktop-theme="classic"] {
+  --hd-bg: var(--bg);
+  --hd-sidebar: var(--bg-soft);
+  --hd-neutral: var(--surface);
+  --hd-border: var(--line);
+  --hd-ink: var(--text);
+  --hd-soft: var(--text-soft);
+  --hd-primary: var(--accent);
+  --hd-green: var(--success);
+  --hd-em: var(--text-muted);
+  --hd-nav-ink: var(--text);
+  --hd-nav-muted: var(--text-muted);
+  --hd-nav-hover: var(--surface-muted);
+  --hd-nav-active: var(--accent-soft);
+  --hd-nav-selected: var(--accent-strong);
+  --hd-selected-ink: var(--text);
+  --hd-selected-fill: var(--surface-sunken);
+  --hd-scenery: 0;
+}
+
+:root[data-desktop-theme="apricot"] {
+  --hd-nav-ink: var(--hd-soft);
+  --hd-nav-muted: var(--hd-green);
+  --hd-nav-hover: #f9e6c9;
+  --hd-nav-active: #ffe0b9;
+  --hd-nav-selected: var(--hd-primary);
+  --hd-selected-ink: var(--hd-green);
+  --hd-selected-fill: var(--hd-pale);
+  --hd-scenery: .72;
+}
+
+:root[data-desktop-theme="pine"] {
+  --hd-nav-ink: #fff9e7;
+  --hd-nav-muted: #cbe0ce;
+  --hd-nav-hover: #315e4c;
+  --hd-nav-active: #ffedcf;
+  --hd-nav-selected: #134b37;
+  --hd-selected-ink: var(--hd-green);
+  --hd-selected-fill: #e5f2e4;
+  --hd-scenery: 1;
+}
+
+:root[data-desktop-theme="strawberry"] {
+  --hd-nav-ink: #603e34;
+  --hd-nav-muted: var(--hd-nav-ink);
+  --hd-nav-hover: rgb(255 255 255 / 54%);
+  --hd-nav-active: #e41e15;
+  --hd-nav-selected: white;
+  --hd-selected-ink: var(--hd-em);
+  --hd-selected-fill: var(--accent-soft);
+  --hd-scenery: 1;
+}
+
+:root[data-desktop-theme] {
+  /* companion-theme.css resets these two surface backgrounds with !important. */
+  & .app-content { background: var(--hd-bg) !important; }
+  & .page-shell__title { letter-spacing: .015em; }
+  & .page-shell__help, & .dashboard-actions-menu__trigger { border-radius: 9px; }
+
+  /* Narrow windows use the existing horizontal navigation and compact menu. */
+  @media (min-width: 1081px) {
+    & .app-sidebar {
+      background: var(--hd-sidebar) !important;
+      border-right: 1px solid rgb(116 86 51 / 10%);
+      padding: 25px 14px 0;
+    }
+    & .sidebar-brand::before {
+      content: "";
+      flex: none;
+      width: 35px;
+      height: 35px;
+      background: url("./assets/theme/companion.svg") center/contain no-repeat;
+    }
+    & .sidebar-brand-name {
+      color: var(--hd-nav-ink);
+      font-size: 18px;
+      letter-spacing: -.045em;
+    }
+    & .sidebar-brand__copy span, & .sidebar-firmware-update__latest { color: var(--hd-nav-muted); }
+    & .sidebar-nav { gap: 5px; }
+    & .app-sidebar .sidebar-nav .sidebar-nav__item {
+      min-height: 43px;
+      padding-inline: 14px;
+      gap: 7px 12px;
+      border-radius: 11px;
+      color: var(--hd-nav-ink);
+      font-size: 14px;
+    }
+    & .app-sidebar .sidebar-nav > button[title="键盘配置"] { margin-top: 24px; }
+    & .app-shell .app-sidebar .sidebar-nav button.sidebar-nav__item:hover:not(:disabled) {
+      color: var(--hd-nav-ink);
+      background-color: var(--hd-nav-hover);
+    }
+    & .app-shell .app-sidebar .sidebar-nav button.sidebar-nav__item[aria-current="page"]:not(:disabled) {
+      background-color: var(--hd-nav-active);
+      color: var(--hd-nav-selected);
+      font-weight: 600;
+    }
+    & .app-sidebar .sidebar-nav button[aria-current="page"]::after {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      margin-left: auto;
+    }
+    & .app-sidebar .sidebar-nav button[aria-current="page"] svg { color: inherit; }
+    & .sidebar-nav__item > svg { width: 18px; height: 18px; }
+    & .app-sidebar .sidebar-bind { color: var(--hd-nav-ink); }
+    & .app-sidebar .sidebar-nav__item:focus-visible { outline-color: var(--hd-nav-ink); }
+    /* Only use leftover height. A long update status or a bind button always wins. */
+    & .app-sidebar::after {
+      content: "";
+      display: block;
+      margin: auto -14px 0;
+      flex: 0 1 155px;
+      min-height: 0;
+      background: url("./assets/theme/hills.svg") center bottom/100% auto no-repeat;
+      /* A short sidebar can reveal just the foothills below the picker. */
+      -webkit-mask-image: linear-gradient(transparent, #000 26px);
+      mask-image: linear-gradient(transparent, #000 26px);
+      opacity: var(--hd-scenery);
+      pointer-events: none;
+    }
+  }
+
+  /* Keep the device identity, pairing and rescan in the title row when they fit.
+     Recovery notices remain separate full-width rows, including while offline. */
+  & .dashboard-status-bar {
+    flex-wrap: wrap;
+    border-radius: 13px;
+    overflow-wrap: anywhere;
+  }
+  & .dashboard-status-bar__copy { flex-basis: 105px; }
+  & .dashboard-status-bar__chip { gap: 6px; }
+  @media (min-width: 960px) {
+    & .page-shell:has(> .page-shell__body > .dashboard-status-bar) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 20px 17px;
+      align-items: center;
+
+      & > .page-shell__header, & > .page-shell__body { display: contents; }
+      & > .page-shell__header > .page-shell__title-block { grid-area: 1 / 1; }
+      & > .page-shell__header > .page-shell__trailing { grid-area: 1 / 3; }
+      & > .page-shell__body > * { grid-column: 1 / -1; min-width: 0; }
+      & > .page-shell__body > .dashboard-status-bar:not([role="status"]) {
+        grid-area: 1 / 2;
+        border: 0;
+        border-left: 1px solid var(--hd-border);
+        border-radius: 0;
+        padding: 0 0 0 14px;
+        gap: 5px 9px;
+        background: transparent;
+        & .dashboard-status-bar__icon { width: 18px; background: transparent; color: var(--hd-soft); }
+        & .dashboard-status-bar__chips { order: -1; margin-right: auto; }
+        & .dashboard-status-bar__copy, & .dashboard-status-bar__icon { order: -2; }
+        & .dashboard-status-bar__copy { flex: 0 1 auto; max-width: 30%; }
+        & .dashboard-status-bar__sub { font-size: 11px; }
+        & .dashboard-status-bar__scan-btn {
+          background: transparent;
+          border: 0;
+          color: var(--hd-soft);
+          padding: 0 6px;
+          font-size: 13px;
+          font-weight: 500;
+        }
+        & .dashboard-status-bar__scan-btn:hover:not(:disabled) { background: var(--accent-soft); }
+      }
+    }
+  }
+
+  & .companion-hero {
+    grid-template-columns: min(42%, 352px) minmax(0, 1fr);
+    gap: clamp(20px, 3.3vw, 42px);
+    padding: 13px;
+    border-radius: 22px;
+    border: 1px solid var(--hd-border);
+    background: var(--hd-neutral);
+
+    & > div { min-width: 0; overflow-wrap: anywhere; }
+    & .screen { grid-area: 1 / 1; position: relative; min-width: 0; }
+    & .film, & .companion-media { border-radius: 15px; }
+    & .film button {
+      bottom: 15px;
+      right: 15px;
+      color: #fff;
+      background: rgb(37 25 12 / 72%);
+    }
+    & .film button:hover:not(:disabled) { color: white; background: var(--hd-primary); }
+    & figcaption {
+      position: absolute;
+      bottom: 15px;
+      left: 15px;
+      max-width: calc(100% - 70px);
+      margin: 0;
+      background: rgb(37 25 12 / 72%);
+      border: 1px solid rgb(255 255 255 / 28%);
+      color: white;
+      border-radius: 18px;
+      padding: 5px 11px;
+      font-size: 12px;
+      line-height: 17px;
+      gap: 7px;
+      pointer-events: none;
+    }
+    & figcaption span + span::before { content: "·"; padding-right: 7px; }
+    & .kicker { display: flex; gap: 7px; align-items: center; color: var(--hd-em); font-size: 13px; font-weight: 600; }
+    & .kicker svg { display: block; transform: rotate(-15deg); fill: currentColor; }
+    & h2 { font: 700 clamp(32px, 3.5vw, 44px)/1.25 var(--serif); letter-spacing: .015em; margin: 6px 0 18px; }
+    & .meta strong { font: 600 14px var(--font-sans); color: var(--hd-selected-ink); }
+    & .companion-follow { gap: 8px; }
+    & .companion-follow__label { font-size: 13px; color: var(--hd-soft); }
+    & .companion-follow__option {
+      color: var(--hd-soft);
+      padding: 4px 10px;
+      border: 1px solid var(--hd-border);
+      border-radius: 18px;
+      font-size: 13px;
+      white-space: normal;
+    }
+    & .companion-follow__option[aria-pressed="true"] {
+      padding-left: 20px;
+      color: var(--hd-selected-ink);
+      background: var(--hd-selected-fill);
+      border-color: color-mix(in srgb, var(--hd-selected-ink) 28%, transparent);
+    }
+    & .companion-follow__option[aria-pressed="true"]::before { left: 9px; background: currentColor; }
+    & .companion-hero__actions { margin-top: 21px; gap: 10px; }
+    & .companion-hero__actions button { min-height: 40px; font-size: 14px; border-radius: 10px; }
+    & .companion-hero__switch { background: var(--hd-neutral); }
+    & #appearance-picker-hint { margin-top: 10px; }
+  }
+  @media (max-width: 700px) {
+    & .companion-hero { grid-template-columns: minmax(0, 1fr); }
+    & .companion-hero .screen { width: 100%; max-width: 352px; justify-self: center; }
+  }
+
+
+  /* The shared list owns column count and last-row borders. No internal scroll,
+     pagination, brand-specific icons, or truncation of the agent catalogue. */
+  & .card:has(> .card__body > .channel-matrix) {
+    gap: 8px;
+    & > .card__header { padding-inline: 0; }
+    & .card__title-block { flex: 1; flex-flow: row wrap; align-items: center; gap: 4px 14px; }
+    & > .card__header .card__title {
+      display: block;
+      color: var(--hd-ink);
+      font: 700 21px/1.3 var(--serif);
+      white-space: nowrap;
+    }
+    & .card__subtitle { margin: 0; flex: 1 1 300px; }
+    & > .card__body {
+      padding: 0;
+      border-radius: 0;
+      background: transparent;
+      border-top: 0;
+    }
+    & .channel-row { padding-inline: 0; }
+    & .channel-row__icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      border: 1px solid var(--hd-border);
+      background: var(--hd-neutral);
+      color: var(--hd-soft);
+    }
+    & .channel-row__label strong { font-size: 14px; }
+    & .channel-row__status { font-size: 12px; }
+    & .channel-row.is-active .channel-row__status { color: var(--text-muted); }
+    & .channel-row.is-current-target .channel-row__status { color: var(--hd-selected-ink); font-weight: 600; }
+    & .channel-row.is-current-target .channel-row__status::before { background: currentColor; }
+    & .channel-row__target-button { color: var(--hd-green); }
+    & .channel-row__follow-button:disabled { border-color: var(--hd-border); }
+    & .channel-row__follow button { border-radius: 9px; }
+    & .channel-row__label { overflow-wrap: anywhere; }
+  }
+
+  & .voice-panel {
+    & .voice-panel__command-copy > span,
+    & .voice-panel__status-chip,
+    & .voice-panel__advanced-copy small,
+    & .voice-panel__advanced-tag { font-size: 12px; }
+    & .voice-panel__command-title strong { font-size: 14px; }
+  }
+}

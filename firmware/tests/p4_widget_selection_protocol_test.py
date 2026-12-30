@@ -29,6 +29,8 @@ def test_real_selection_parser_preserves_active_and_restores_visible_id(tmp_path
 #include "cJSON.h"
 #include "pet_p4_component_metadata.h"
 #include "pet_p4_json_source.h"
+#include "pet_p4_sleep_schedule_wire.h"
+#include "pet_p4_boot_target_wire.h"
 #include "pet_p4_storage_lane.h"
 #include "pet_p4_center_layout.h"
 #define PET_P4_MINIAPP_WIDGET_ID_MAX 48
@@ -66,8 +68,8 @@ static const char*json_string(const cJSON*p,const char*k){const cJSON*v=cJSON_Ge
 static bool pet_p4_miniapp_active_id(char*out,size_t n){if(g_runtime.active)copy_text(out,n,g_runtime.widget_id);return g_runtime.active;}
 static bool forbidden(void){forbidden_calls++;assert(!"selection invoked unrelated side effect");return false;}
 static void pet_p4_audio_feedback_sync(pet_p4_runtime_state_t *state,uint64_t now){forbidden();}
-bool pet_voice_feedback_update(pet_voice_feedback_t *view,uint32_t token,const char *capture,
-    uint32_t revision,const char *phase,const char *text,bool inserted,uint64_t now){return forbidden();}
+bool pet_voice_feedback_update_outcome(pet_voice_feedback_t *view,uint32_t token,const char *capture,
+    uint32_t revision,const char *phase,const char *text,bool inserted,const char *outcome,uint64_t now){return forbidden();}
 static bool refused_install(const cJSON*p,char*e,size_t n){(void)p;(void)e;(void)n;return forbidden();}
 static bool refused_remove(const char*p,char*e,size_t n){(void)p;(void)e;(void)n;return forbidden();}
 #define pet_p4_miniapp_transfer_begin refused_install
@@ -172,6 +174,8 @@ static void check_commit_ack(bool ok,const char*phase,const char*message,const c
  assert(!strcmp(json_string(p,"errorCode"),code));
 }
 int main(void){
+ check_commit_ack(false,"begin",PET_P4_WIDGET_COMMIT_AUDIO_BUSY,"begin_audio_busy");
+ check_commit_ack(false,"chunk",PET_P4_WIDGET_COMMIT_AUDIO_BUSY,"chunk_audio_busy");
  check_commit_ack(false,"commit",PET_P4_WIDGET_COMMIT_STORAGE_DEFERRED,"commit_storage_deferred");
  check_commit_ack(false,"commit",PET_P4_WIDGET_COMMIT_AUDIO_BUSY,"commit_audio_busy");
  check_commit_ack(false,"commit",PET_P4_WIDGET_COMMIT_STORAGE_INTERRUPTED,"commit_storage_interrupted");

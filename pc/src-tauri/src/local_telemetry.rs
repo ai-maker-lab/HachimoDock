@@ -100,6 +100,7 @@ pub fn snapshot(source: &str, selection: &mut u8, now: i64, action: Option<&str>
         return Err("本机数据源不支持此动作".into());
     }
     match source {
+        "desktop.activity" => crate::desktop_activity::snapshot(),
         "agent.usage" => Ok(match crate::local_widget_data::agent_usage_counts() {
             Some((today, recent)) => json!({"available":true,"today":today,"last60s":recent}),
             None => json!({"available":false,"today":null,"last60s":null}),

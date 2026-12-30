@@ -1,3 +1,7 @@
+# [Input] ESP-IDF component sources, build identity, and canonical PC built-in component JSON.
+# [Output] P4 runtime with a bounded 29-component bootstrap and cached native launcher artwork.
+# [Pos] ESP32-P4 main firmware component build definition.
+# [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
 
 set(ble_desktop_source "pet_p4_ble_disabled.c")
 if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{HACHIMI_BLE_DESKTOP}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED)
@@ -41,9 +45,19 @@ elseif("$ENV{PET_P4_USB_NETWORK}" STREQUAL "1")
     "pet_p4_live_tls.c" "pet_p4_mqtt_feed.c")
 endif()
 
+# The SDK's tinyH264 fragment targets the vendor archive by basename. Wi-Fi 6
+# links a private SIMD-safe archive, so opt in to a smaller mapping for v3.
+set(pet_h264_ldfragments)
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{PET_P4_CHIP_FAMILY}" STREQUAL "v3"
+    AND CONFIG_ESP_H264_DECODER_IRAM)
+  set(pet_h264_ldfragments "pet_p4_h264_simd.lf")
+endif()
+
 idf_component_register(
   SRCS
     "pet_p4_main.c"
+    "pet_p4_sleep_schedule.c"
+    "pet_p4_boot_target.c"
     "pet_p4_validators.c"
     "pet_component_vault.c"
     ${settings_sources}
@@ -158,6 +172,7 @@ idf_component_register(
     "."
   PRIV_INCLUDE_DIRS
     "${IDF_PATH}/components/spiffs/spiffs/src"
+  LDFRAGMENTS ${pet_h264_ldfragments}
   REQUIRES
     ${settings_requires}
     hachi_wamr
@@ -233,6 +248,7 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
     "pet_p4_raw_assets.c" "pet_p4_storage_io_trace_rpc.c" "pet_p4_component_ext.c"
     "pet_p4_local_tools.c" PROPERTIES COMPILE_OPTIONS "-Oz")
 endif()
+set_source_files_properties("pet_p4_sleep_schedule.c" "pet_p4_boot_target.c" PROPERTIES COMPILE_OPTIONS "-Oz")
 set_source_files_properties("pet_p4_surface.c" "pet_p4_miniapp.c" PROPERTIES COMPILE_OPTIONS "-Os")
 # New declaration/controller logic is not a pixel/DSP hot loop. Keep its OTA
 # cost bounded without changing the VM, audio, renderer or partition budgets.
@@ -457,6 +473,55 @@ set_source_files_properties(
   "${pet_volume_main}/pet_p4_audio_volume_deadline.c"
   PROPERTIES COMPILE_OPTIONS "-Os")
 
+
+# Only the SDK collector sees this policy. Keep the SPIFFS layout, the
+# cleanup implementation and the maximum number of GC attempts unchanged.
+idf_component_get_property(pet_spiffs_lib spiffs COMPONENT_LIB)
+idf_component_get_property(pet_spiffs_dir spiffs COMPONENT_DIR)
+set(pet_gc_source "${pet_spiffs_dir}/spiffs/src/spiffs_gc.c")
+set(pet_gc_config "${pet_spiffs_dir}/include/spiffs_config.h")
+set(pet_gc_policy "${CMAKE_CURRENT_LIST_DIR}/pet_p4_spiffs_gc_policy.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${pet_gc_source}" "${pet_gc_config}" "${pet_gc_policy}")
+file(SHA256 "${pet_gc_source}" pet_gc_hash)
+file(SHA256 "${pet_gc_config}" pet_gc_config_hash)
+if(NOT pet_gc_hash STREQUAL "74eeeb674469a5e5e98fef11b86b39ddafba7d94125de6103b881cb87eca7516"
+   OR NOT pet_gc_config_hash STREQUAL "7a0164f5c360fa0faf5488bc36f68c23494a6a535b11ea0dd48b437088f050df")
+  message(FATAL_ERROR "Review unrecognized SPIFFS GC source or scoring configuration")
+endif()
+# A fully free block scores zero, which can beat one deleted and six live
+# pages. Only consider blocks whose reclamation can recover actual space.
+file(READ "${pet_gc_source}" pet_gc_text)
+string(REPLACE "res == SPIFFS_OK /*&& deleted_pages_in_block > 0*/"
+               "res == SPIFFS_OK && deleted_pages_in_block > 0"
+               pet_gc_text "${pet_gc_text}")
+string(SHA256 pet_gc_patched_hash "${pet_gc_text}")
+if(NOT pet_gc_patched_hash STREQUAL "b37ef953c7c17a04ac68517730ada7b812b77bc8567e5768364b469495845f60")
+  message(FATAL_ERROR "Unexpected SPIFFS GC eligibility change")
+endif()
+set(pet_gc_selected "${CMAKE_CURRENT_BINARY_DIR}/pet_p4_spiffs_gc.c")
+file(CONFIGURE OUTPUT "${pet_gc_selected}"
+  CONTENT "#include \"${pet_gc_policy}\"\n${pet_gc_text}" @ONLY)
+get_target_property(pet_spiffs_sources ${pet_spiffs_lib} SOURCES)
+set(pet_gc_replaced)
+set(pet_gc_matches 0)
+get_filename_component(pet_gc_original "${pet_gc_source}" REALPATH)
+foreach(pet_spiffs_source IN LISTS pet_spiffs_sources)
+  get_filename_component(pet_spiffs_abs "${pet_spiffs_source}" REALPATH BASE_DIR "${pet_spiffs_dir}")
+  if(pet_spiffs_abs STREQUAL pet_gc_original)
+    list(APPEND pet_gc_replaced "${pet_gc_selected}")
+    math(EXPR pet_gc_matches "${pet_gc_matches}+1")
+  else()
+    list(APPEND pet_gc_replaced "${pet_spiffs_source}")
+  endif()
+endforeach()
+if(NOT pet_gc_matches EQUAL 1)
+  message(FATAL_ERROR "Expected exactly one reviewed SPIFFS GC source")
+endif()
+set_property(TARGET ${pet_spiffs_lib} PROPERTY SOURCES "${pet_gc_replaced}")
+# Retain the SDK's file-specific logging warning setting.
+set_property(SOURCE "${pet_gc_selected}" TARGET_DIRECTORY ${pet_spiffs_lib}
+  PROPERTY COMPILE_FLAGS "-Wno-format")
 
 # Pin the SDK restart implementation; V1 receives only the native V3 AHB reset
 # pair in a build-local copy. The installed SDK and V3 source stay untouched.
@@ -730,6 +795,25 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND CONFIG_BT_NIMBLE_ENABLED
     "pet_p4_native_work_window.c" "pet_p4_program_core.c" "pet_p4_program_image.c"
     "pet_p4_program_runtime.c" "pet_p4_program_timers.c" "pet_p4_program_scheduler.c"
     APPEND PROPERTY COMPILE_OPTIONS "-Oz" "-msave-restore" "-fno-inline-functions-called-once")
+  # R391: share register spills/restores on Wi-Fi 6 while keeping the
+  # renderer's existing optimization level, per-function stack reports,
+  # codec implementations and all input/output formats.
+  set_property(SOURCE "pet_p4_renderer.c" APPEND PROPERTY COMPILE_OPTIONS "-msave-restore")
+  # Keep the 128 KiB OTA reserve on the Wi-Fi release profile. Drop only
+  # verbose SDK warnings in peripheral setup and network clients. Application,
+  # radio recovery, USB, OTA and audio pipeline diagnostics retain their levels.
+  # Never override a driver's opt-in debug logging or change the global level.
+  if(CONFIG_LOG_MAXIMUM_LEVEL EQUAL 2 AND NOT CONFIG_I2C_ENABLE_DEBUG_LOG
+      AND NOT CONFIG_I2S_ENABLE_DEBUG_LOG AND NOT CONFIG_LEDC_ENABLE_DEBUG_LOG)
+    foreach(sdk_module esp_driver_i2c esp_driver_i2s esp_driver_ledc mqtt
+        sdmmc tcp_transport esp-tls esp_http_client spi_flash)
+      idf_component_get_property(sdk_target ${sdk_module} COMPONENT_LIB)
+      get_target_property(sdk_type ${sdk_target} TYPE)
+      if(sdk_type STREQUAL "STATIC_LIBRARY" OR sdk_type STREQUAL "OBJECT_LIBRARY")
+        target_compile_definitions(${sdk_target} PRIVATE LOG_LOCAL_LEVEL=1)
+      endif()
+    endforeach()
+  endif()
   get_target_property(ble_sources ${pet_bt_lib} SOURCES)
   foreach(ble_source IN LISTS ble_sources)
     if(ble_source MATCHES "/nimble/host/(services|store)/" OR

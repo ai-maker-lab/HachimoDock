@@ -1,0 +1,105 @@
+/* Keep all the scenery outside the hit targets. The backing artwork is
+   shared by the sidebar and the hero, and uses no animation loop. */
+:root[data-desktop-theme="strawberry"] {
+  --town: url("./assets/theme/strawberry-town.webp");
+
+  @media (min-width: 1081px) {
+    /* Keep the expanded picker scrollable, including in short windows. */
+    & .app-sidebar {
+      border-right: 1px solid var(--hd-border);
+      scrollbar-width: none;
+    }
+    & .app-sidebar::-webkit-scrollbar {
+      display: none;
+      width: 0;
+      height: 0;
+    }
+    & .sidebar-brand-name { color: #c92116; }
+    & .app-shell .app-sidebar .sidebar-nav button.sidebar-nav__item[aria-current="page"]:not(:disabled) {
+      background: linear-gradient(118deg, #fa4232, var(--hd-nav-active) 82%);
+      box-shadow: 0 3px 8px #df341828;
+    }
+    & .sidebar-theme__toggle {
+      background: rgb(255 255 255 / 55%);
+      border-color: var(--hd-border);
+    }
+    & .sidebar-theme {
+      --hd-nav-selected: #c92116;
+      --accent-action: var(--hd-nav-selected);
+      --text-on-accent: white;
+    }
+    & .app-sidebar::after {
+      flex-basis: 175px;
+      background: var(--town) center bottom / 112% auto no-repeat,
+        linear-gradient(transparent, #ffefd1);
+      -webkit-mask-image: linear-gradient(transparent, black 22px);
+      mask-image: linear-gradient(transparent, black 22px);
+    }
+    & .app-sidebar .sidebar-nav button[aria-current="page"]::after { background: currentColor; }
+  }
+
+  @media (min-width: 960px) {
+    & .dashboard-status-bar:not([role="status"])::before {
+      content: "";
+      flex: 1 1 0;
+      height: 34px;
+      background: url("./assets/theme/strawberry-year.svg") center / min(178px, 100%) auto no-repeat;
+      pointer-events: none;
+    }
+  }
+
+  & .companion-hero {
+    container: town / inline-size;
+    background: linear-gradient(119deg, #fffef9 51%, #fff2d4);
+    & .companion-hero__actions .action {
+      background: linear-gradient(145deg, #fa4232, var(--hd-nav-active) 84%);
+      border-color: var(--hd-nav-active);
+      box-shadow: 0 3px 7px #df341828;
+      &:hover:not(:disabled) { background: var(--accent-strong); }
+    }
+    & .companion-follow__option:not([aria-pressed="true"]) { background: var(--surface); }
+    & .companion-follow__option:hover:not(:disabled) { background: var(--accent-soft); }
+    & .film {
+      background: url("./assets/theme/strawberry-confetti.svg") center / contain no-repeat,
+        linear-gradient(165deg, #ffd3b8, #fff4d1 68%, #ffe399);
+    }
+    & .companion-media { background: transparent; }
+    /* Only built-in black-backed previews opt into the soft matte.
+       Original user photos and videos, including dark ones, keep their pixels. */
+    & .film[data-preview-backdrop="black"] .companion-media {
+      filter: url("#companion-black-matte");
+    }
+    & figcaption, & .film button {
+      background: rgb(255 252 246 / 92%);
+      color: #633d32;
+      border: 1px solid #f0b19e;
+    }
+  }
+  & .channel-matrix .channel-row__target-button { color: var(--hd-selected-ink); }
+
+  @container town (min-width: 780px) {
+    & .companion-hero > div {
+      --scene-width: clamp(150px, 100cqi - 669px, 366px);
+      position: relative;
+      align-self: stretch;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding-inline-end: calc(var(--scene-width) - 10px);
+      isolation: isolate;
+      &::after {
+        content: "";
+        position: absolute;
+        z-index: -1;
+        inset: -13px -13px -13px auto;
+        width: var(--scene-width);
+        border-radius: 0 21px 21px 0;
+        background: var(--town) right bottom / contain no-repeat,
+          radial-gradient(ellipse at 90% 0, #fff2d4, transparent 72%);
+        -webkit-mask-image: linear-gradient(90deg, transparent, black 19%);
+        mask-image: linear-gradient(90deg, transparent, black 19%);
+        pointer-events: none;
+      }
+    }
+  }
+}

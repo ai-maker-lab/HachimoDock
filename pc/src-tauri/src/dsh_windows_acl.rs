@@ -194,6 +194,26 @@ mod tests {
         }
     }
     #[test]
+    fn default_wallet_path_matches_the_windows_writer_and_verifier() {
+        let home = std::path::Path::new(r"C:\Users\用户 Profile");
+        let path = crate::dsh_paths::capability_file(home);
+        // Compare raw paths: Path equality hides mixed separators on Windows.
+        let suffix = [".claw-pet", "dsh-bridge", "capability.json"];
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        assert_eq!(path.to_str().unwrap(), format!("{}{sep}{}", home.display(), suffix.join(sep)));
+        let native = r"C:\Users\用户 Profile\.claw-pet\dsh-bridge\capability.json";
+        assert!(valid_path(native));
+        assert!(!valid_path(r"C:\Users\用户 Profile\.claw-pet/dsh-bridge/capability.json"));
+        #[cfg(windows)]
+        {
+            let mut v = receipt();
+            v["directory"]["path"] = json!(r"C:\Users\用户 Profile\.claw-pet\dsh-bridge");
+            v["item"]["path"] = json!(native);
+            assert!(validate_receipt(&v, path.to_str().unwrap()).is_ok());
+        }
+    }
+
+    #[test]
     fn windows_capability_path_rejects_unc_devices_ads_and_ambiguous_segments() {
         for p in [
             r"\\server\share\capability.json",

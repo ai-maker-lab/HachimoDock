@@ -24,6 +24,7 @@ pub(crate) struct Target {
     wifi: Option<Peer>,
     expiry: bool,
     device_watchlist: bool,
+    pub(crate) desktop_input_supported: bool,
     pub(super) host_flags: u8,
 }
 
@@ -31,6 +32,7 @@ struct CheckedPeer {
     peer: Peer,
     at: Instant,
     route: Option<Route>,
+    desktop_input_supported: bool,
     host_flags: u8,
 }
 
@@ -83,8 +85,12 @@ impl Target {
             .is_none_or(|old| !same_peer(&old.peer, &peer) || old.at.elapsed() >= STATUS_INTERVAL)
         {
             let mut host_flags = 0;
+            let mut desktop_input_supported = false;
             let route = query(&peer).ok().and_then(|status| {
                 host_flags = status.component_host_flags;
+                // Mode 27 first shipped in R355. Older peers have no input mailbox.
+                desktop_input_supported = !status.usb_active()
+                    && crate::parse_firmware_revision(&status.firmware) >= 355;
                 (status.wifi_connected
                     && status.control_trusted
                     && status.widget_data_delivery
@@ -104,6 +110,7 @@ impl Target {
                 peer: peer.clone(),
                 at: Instant::now(),
                 route,
+                desktop_input_supported,
                 host_flags,
             });
         }
@@ -116,6 +123,7 @@ impl Target {
                 wifi: Some(peer),
                 expiry: true,
                 device_watchlist: true,
+                desktop_input_supported: status.desktop_input_supported,
                 host_flags,
             },
             wake,
@@ -136,6 +144,7 @@ impl Target {
                     },
                     wifi: None,
                     host_flags: 0,
+                    desktop_input_supported: status.capabilities["widgetDesktopInput"] == "hachi-input-v1",
                     expiry: status.capabilities["widgetDataExpiry"] == "p4-data-expiry-v1",
                     device_watchlist: status.capabilities["widgetWifiData"] == "p4-wifi-data-v1",
                 });
@@ -269,11 +278,19 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    impl Target {
+        // The status cache and the temporary audio-busy guard are process-wide.
+        pub(crate) fn desktop_input_test_guard() -> std::sync::MutexGuard<'static, ()> {
+            static SERIAL: Mutex<()> = Mutex::new(());
+            SERIAL.lock().unwrap()
+        }
+    }
+
     #[test]
     fn activity_hint_requires_same_pairing_route_and_rising_edge() {
         let peer = Peer { address:"127.0.0.1:1234".parse().unwrap(), key:zeroize::Zeroizing::new([1;16]) };
         let route = Route::Wifi {board:"board".into(), boot:"boot".into()};
-        let mut state = CheckedPeer {peer:peer.clone(), at:Instant::now(),route:Some(route.clone()), host_flags:1};
+        let mut state = CheckedPeer {peer:peer.clone(), at:Instant::now(),route:Some(route.clone()), host_flags:1, desktop_input_supported:false};
         let mut other = peer.clone();
         other.key = zeroize::Zeroizing::new([2;16]);
         assert!(!state.mark_active(&route,&other));
@@ -333,26 +350,87 @@ mod tests {
         assert!(request_body("p4-001122334455", "0123456789abcdef", &payload).is_some());
     }
 
-    #[test]
-    fn current_for_events_succeeds_while_audio_active_and_foreground_held() {
-        let usb = UsbSerialManager::new();
-        let peer = Peer {
-            address: "127.0.0.1:29461".parse().unwrap(),
-            key: zeroize::Zeroizing::new([0x55; 16]),
-        };
-        let status_json = json!({
+    fn wifi_status() -> Value {
+        json!({
             "firmware": "v1",
             "bootId": "0123456789abcdef",
             "boardDeviceId": "p4-001122334455",
             "wifiConnected": true,
             "controlTrusted": true,
             "wd": true,
+            "ops": true,
             "wirelessRealtimeBusy": false,
             "a": 3,
             "clockSynchronized": true,
             "httpsSuccesses": 0,
             "httpsFailures": 0
-        });
+        })
+    }
+
+    #[test]
+    fn desktop_input_wifi_checks_revision_usb_owner_trust_and_pairing_changes() {
+        let _guard = Target::desktop_input_test_guard();
+        let mut peer = Peer {
+            address: "127.0.0.1:29462".parse().unwrap(),
+            key: zeroize::Zeroizing::new([0x42; 16]),
+        };
+        let read = |peer: &Peer, value: &Value| {
+            Target::resolve_wifi_target(peer.clone(), |_| {
+                Ok(serde_json::from_value(value.clone()).unwrap())
+            })
+            .map(|(target, _)| target)
+        };
+        let mut value = wifi_status();
+        for (version, rtc_key, supported) in [
+            ("v1", 0, false),
+            ("0.7.148-p4-r354-wifi6", 0, false),
+            ("0.7.148-p4-r355-wifi6", 0, true),
+            ("0.7.148-p4-r355-wifi6", 2, false),
+            ("0.7.148-p4-r356-wifi6", 1, true),
+        ] {
+            *STATUS.lock().unwrap() = None;
+            value["firmware"] = version.into();
+            value["rtcKey"] = rtc_key.into();
+            let target = read(&peer, &value).expect("regular widget data is still available");
+            assert_eq!(target.desktop_input_supported, supported);
+            let (cached, _) =
+                Target::resolve_wifi_target(peer.clone(), |_| panic!("cache miss")).unwrap();
+            assert_eq!(cached.desktop_input_supported, supported);
+        }
+        let old = read(&peer, &value).unwrap();
+        peer.key = zeroize::Zeroizing::new([0x43; 16]);
+        value["bootId"] = "0123456789abcdee".into();
+        value["firmware"] = "0.7.148-p4-r354-wifi6".into();
+        let changed = read(&peer, &value).unwrap();
+        assert!(changed.route != old.route);
+        assert!(!changed.desktop_input_supported);
+
+        value["firmware"] = "0.7.148-p4-r355-wifi6".into();
+        for (key, invalid) in [
+            ("wifiConnected", json!(false)),
+            ("controlTrusted", json!(false)),
+            ("wd", json!(false)),
+            ("wirelessRealtimeBusy", json!(true)),
+            ("bootId", json!("invalid")),
+            ("boardDeviceId", json!("invalid")),
+        ] {
+            *STATUS.lock().unwrap() = None;
+            let mut reject = value.clone();
+            reject[key] = invalid;
+            assert!(read(&peer, &reject).is_none(), "{key}");
+        }
+        *STATUS.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn current_for_events_succeeds_while_audio_active_and_foreground_held() {
+        let _guard = Target::desktop_input_test_guard();
+        let usb = UsbSerialManager::new();
+        let peer = Peer {
+            address: "127.0.0.1:29461".parse().unwrap(),
+            key: zeroize::Zeroizing::new([0x55; 16]),
+        };
+        let status_json = wifi_status();
         let parsed: super::super::LanDeviceStatus =
             serde_json::from_value(status_json.clone()).unwrap();
         assert_eq!(parsed.component_host_flags, 3);

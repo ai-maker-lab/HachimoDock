@@ -55,6 +55,10 @@ function parseAntigravityStep(line, previous = {}) {
   } catch {
     return null;
   }
+  return parseAntigravityRecord(row, previous);
+}
+
+function parseAntigravityRecord(row, previous = {}, projected = false) {
   if (!row || typeof row !== "object") return null;
 
   const title = previous.title || "Antigravity";
@@ -72,7 +76,7 @@ function parseAntigravityStep(line, previous = {}) {
   switch (row.type) {
     case "USER_INPUT": {
       const text = typeof row.content === "string" ? row.content : "";
-      const request = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1];
+      const request = projected ? text : text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1];
       return {
         ...phase("working", "user_input", "正在思考"),
         title: preview(request ?? text, 84) || title,
@@ -84,7 +88,8 @@ function parseAntigravityStep(line, previous = {}) {
         const pendingCalls = row.tool_calls.map(call => ({
           id: call?.id ?? call?.tool_call_id,
           name: call?.name,
-          feedback: requestsArtifactFeedback(call),
+          feedback: projected ? artifactTools.has(call.name) && call.feedback === true
+            : requestsArtifactFeedback(call),
         }));
         const asking = pendingCalls.some(call => call.name === "ask_question");
         return phase(asking ? "waiting_user" : "working", asking ? "waiting_user" : "tool_call",
@@ -113,7 +118,8 @@ function parseAntigravityStep(line, previous = {}) {
           ? phase("waiting_user", "waiting_user", previous.content || "等待确认")
           : phase("done", "completed", previous.content);
       }
-      if ((typeof row.thinking === "string" && row.thinking.trim()) || (row.status && row.status !== "DONE")) {
+      const thinking = projected ? row.thinking === true : typeof row.thinking === "string" && row.thinking.trim();
+      if (thinking || (row.status && row.status !== "DONE")) {
         return phase(
           "working",
           "thinking",
@@ -153,4 +159,4 @@ function parseAntigravityStep(line, previous = {}) {
   }
 }
 
-module.exports = { parseAntigravityStep };
+module.exports = { parseAntigravityStep, parseAntigravityRecord };

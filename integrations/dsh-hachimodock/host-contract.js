@@ -1,5 +1,20 @@
 'use strict'
 
+const { version } = require('./package.json')
+
+// Optional Cordis service. Resolve it for each request so HMR, a disabled
+// provider, or sign-out cannot leave us with an old account reference.
+// https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/account.md
+function accountBalance(ctx) {
+  const account = ctx.get?.('deepseekAccount')
+  if (typeof account?.getBalance !== 'function') return null
+  return account.getBalance({
+    version,
+    locale: Intl.DateTimeFormat().resolvedOptions().locale,
+    timezoneOffsetSeconds: -60 * new Date().getTimezoneOffset(),
+  })
+}
+
 // Structural contracts, never Desktop version/hash gates. Unknown shapes are
 // unsupported until a separately validated adapter exists.
 function serviceView(ctx) {
@@ -44,4 +59,4 @@ function capabilities(ctx) {
     approval: 'independent-relay',
   })
 }
-module.exports = { capabilities, serviceView }
+module.exports = { capabilities, serviceView, accountBalance }

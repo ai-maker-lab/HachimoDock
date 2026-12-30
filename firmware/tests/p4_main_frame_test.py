@@ -238,8 +238,22 @@ def test_join_reclaims_only_unclaimed_rows_and_holds_a_running_generation(tmp_pa
 #include <stdatomic.h>
 #include <pthread.h>
 #include <string.h>
+#define PET_P4_SYSTEM_WIFI 1
+#define PET_P4_CONVERSATION_VIDEO 1
+#define PET_P4_H264_SERIAL_DECODE 1
+#define PET_P4_H264_PREFETCH 1
+#define PET_P4_H264_WORKER_PACK 1
+#define PET_P4_APP_PPA_COPY 1
+#define PET_P4_APP_COLD_FAST 1
+#define PET_P4_APP_CLEAR_OPAQUE_CENTER 1
+#define PET_P4_APP_DIRTY_CACHE 1
+#define CONFIG_FREERTOS_NUMBER_OF_CORES 2
+#define CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0 1
 #include "pet_p4_render_lifetime.h"
 #include "pet_p4_task_policy.h"
+static bool playing, conversation;
+static bool pet_p4_audio_playback_active(void) { return playing; }
+static bool pet_p4_audio_conversation_active(void) { return conversation; }
 #define ESP_TASK_MAIN_PRIO 1
 #define PET_P4_H264_PACK_TASK_PRIORITY 8
 #define pdTRUE 1
@@ -312,6 +326,22 @@ int main(void) {
   }
   assert(g_h264_pack_generation == 1 && g_h264_pack_slow_joins == 1);
   assert(warnings == 2 && g_h264_pack_max_wait_us == 200000);
+  mode = 1;
+  int rows[6] = {0};
+  playing = true;
+  conversation = true;
+  h264_pack_rows_joined((pet_p4_h264_pack_job_t){0, 6, rows}, false);
+  assert(g_h264_pack_generation == 1 && !atomic_load(&g_h264_pack_offered));
+  h264_pack_claim();
+  for (int i=0; i<6; i++) assert(rows[i] == 1);
+  playing = false;
+  h264_pack_rows_joined((pet_p4_h264_pack_job_t){0, 6, rows}, false);
+  assert(g_h264_pack_generation == 2);
+  playing = true;
+  conversation = false;
+  h264_pack_rows_joined((pet_p4_h264_pack_job_t){0, 6, rows}, false);
+  assert(g_h264_pack_generation == 3);
+  for (int i=0; i<6; i++) assert(rows[i] == 3);
   return 0;
 }
 ''', 'pack-join')

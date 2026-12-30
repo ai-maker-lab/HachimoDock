@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { runVolcanoFamily } from "./volcano.js";
 import { runKlingFamily } from "./kling.js";
 import { runCustomFamily } from "./custom.js";
+import { createRenderTiming } from "./provider-transport.js";
 
 const id = "task-a";
 const stale = "https://media.invalid/old?token=temporary";
@@ -30,7 +31,8 @@ const providers = {
   },
 };
 
-function bridge(t, responses) {
+function bridge(t, responses, clock) {
+  if (clock) t.mock.method(Date, "now", () => clock.now);
   const calls = [];
   const oldWindow = globalThis.window;
   const oldTimer = globalThis.setTimeout;
@@ -50,7 +52,10 @@ function bridge(t, responses) {
   }
   globalThis.window = { __TAURI_INTERNALS__: { invoke } };
   globalThis.fetch = async () => { throw Error("network disabled"); };
-  globalThis.setTimeout = (fn, ms, ...args) => oldTimer(fn, ms >= 2000 ? 0 : ms, ...args);
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (clock) clock.now += ms;
+    return oldTimer(fn, clock || ms >= 2000 ? 0 : ms, ...args);
+  };
   t.after(() => {
     globalThis.window = oldWindow;
     globalThis.fetch = oldFetch;
@@ -95,7 +100,7 @@ for (const [name, { run, receipt, ready }] of Object.entries(providers)) {
 
   test(name + " never resubmits after an ambiguous create response", async t => {
     const calls = bridge(t, [{ http: 503 }]);
-    await assert.rejects(run(), /HTTP 503/);
+    await assert.rejects(run(), e => e.status === 503 && /HTTP 503/.test(e.message));
     assert.deepEqual(calls, ["POST"]);
   });
 
@@ -196,4 +201,126 @@ test("an interrupted download can recover a valid response on the second GET", a
   const result = await run({ resumeTaskId: id });
   assert.deepEqual(result.videoBytes, bytes);
   assert.deepEqual(calls, ["GET", fresh, fresh]);
+});
+
+for (const name of ["volcano", "kling"]) {
+  const { run, receipt, ready } = providers[name];
+  const state = status => name === "volcano" ? { status } : { code: 0, data: [{ id, status }] };
+
+  test(name + " learns from fresh rendering only, polling less until the completion window", async t => {
+    const timing = createRenderTiming();
+    const clock = { now: 0 };
+    const running = state("running");
+    const calls = bridge(t, [
+      receipt, state("queued"), ...Array(14).fill(running), ready(fresh), bytes,
+      receipt, ...Array(10).fill(running), ready(fresh), bytes,
+      running, ready(fresh), bytes,
+    ], clock);
+    await run({ timing });
+    assert.equal(timing.expectedMs, 110_000); // no queue time
+    const intervals = [];
+    await run({ timing, onStage: ({ stage, detail }) => {
+      if (stage === "polling" && detail.attempt) intervals.push(detail.nextPollMs);
+    } });
+    assert.deepEqual(intervals, [5, 15, 15, 15, 15, 15, 15, 4, 4, 4].map(s => s * 1000));
+    assert.equal(timing.expectedMs, 107_000);
+    await run({ timing, resumeTaskId: id });
+    assert.equal(timing.expectedMs, 107_000);
+    assert.equal(calls.filter(c => c === "POST").length, 2);
+  });
+
+  test(name + " distinguishes a long queue from actual rendering and reports only safe progress", async t => {
+    const clock = { now: 0 };
+    const calls = bridge(t, [
+      receipt, ...Array(6).fill(state(name === "kling" ? "submitted" : "pending")),
+      ...Array(7).fill(state("processing")), ready(fresh), bytes,
+    ], clock);
+    const events = [];
+    await run({ onStage: event => events.push(event) });
+    const details = events.filter(event => event.stage === "polling").map(event => event.detail);
+    assert.deepEqual(details.map(d => d.attempt), Array.from({ length: 14 }, (_, i) => i));
+    assert.ok(details.every(d => d.taskId === id));
+    assert.equal(details[0].providerState, "unknown");
+    assert.equal(details[1].providerState, "queued");
+    assert.equal(details[6].elapsedMs, 30_000);
+    assert.equal(details[6].pressure, "overloaded");
+    assert.equal(details[6].nextPollMs, 12_000);
+    assert.equal(details[7].providerState, "running");
+    assert.equal(details[7].pressure, undefined);
+    assert.equal(details[7].nextPollMs, 5_000);
+    assert.equal(details[13].elapsedMs, 72_000);
+    assert.equal(details[13].nextPollMs, 10_000);
+    assert.equal(clock.now, 82_000);
+    assert.doesNotMatch(JSON.stringify(events), /token|media\.invalid|fixture|processing|submitted/);
+    assert.deepEqual(calls, ["POST", ...Array(14).fill("GET"), fresh]);
+  });
+
+  test(name + " backs off for rate limits and overload on the existing task", async t => {
+    const timing = createRenderTiming();
+    const calls = bridge(t, [
+      state("running"), { http: 429, message: "private-response" }, { http: 503 }, { failure: "timeout" },
+      state("running"), ready(fresh), bytes,
+    ], { now: 0 });
+    const details = [];
+    await run({ resumeTaskId: id, timing, onStage: ({ stage, detail }) => {
+      if (stage === "polling") details.push(detail);
+    } });
+    assert.deepEqual(details.map(d => [d.pressure, d.nextPollMs]), [
+      [undefined, 0], [undefined, 5_000], ["rate_limited", 15_000],
+      ["overloaded", 20_000], ["retrying", 20_000], [undefined, 10_000],
+    ]);
+    assert.ok(details.slice(1).every(d => d.providerState === "running"));
+    assert.equal(timing.expectedMs, undefined);
+    assert.doesNotMatch(JSON.stringify(details), /private-response/);
+    assert.deepEqual(calls, [...Array(6).fill("GET"), fresh]);
+  });
+
+  test(name + " stops at the original 20-minute deadline including retry delays", async t => {
+    const clock = { now: 0 };
+    const calls = bridge(t, [state("running"), state("running"), { http: 429 }], clock);
+    const details = [];
+    await assert.rejects(run({ resumeTaskId: id, onStage: ({ stage, detail }) => {
+      if (stage !== "polling") return;
+      details.push(detail);
+      // Simulate suspension of the app and a later resume.
+      if (detail.attempt === 1) clock.now = 20 * 60_000 - 40_000;
+    } }), e => e.recoverableQuery === true && /超时/.test(e.message));
+    assert.equal(details[2].nextPollMs, 30_000);
+    assert.equal(details[3].nextPollMs, 5_000);
+    assert.equal(clock.now, 20 * 60_000);
+    assert.deepEqual(calls, ["GET", "GET", "GET"]);
+  });
+
+  test(name + " cancellation during a read retry never starts another request", async t => {
+    const controller = new AbortController();
+    const calls = bridge(t, [receipt, { http: 429 }]);
+    await assert.rejects(run({ signal: controller.signal, onStage: ({ detail }) => {
+      if (detail?.pressure === "rate_limited") controller.abort();
+    } }), { name: "AbortError" });
+    assert.deepEqual(calls, ["POST", "GET"]);
+  });
+}
+
+test("unrecognized Volcano states never reach progress as raw text", async t => {
+  const { run, ready } = providers.volcano;
+  const events = [];
+  const calls = bridge(t, [{ status: "unknown-private-content" }, ready(fresh), bytes]);
+  await run({ resumeTaskId: id, onStage: event => events.push(event) });
+  assert.equal(events[1].detail.providerState, "unknown");
+  assert.equal(events[1].detail.attempt, 1);
+  assert.doesNotMatch(JSON.stringify(events), /unknown-private-content/);
+  assert.deepEqual(calls, ["GET", "GET", fresh]);
+});
+
+test("terminal query errors do not forward private service messages", async t => {
+  const message = "private-response";
+  const calls = bridge(t, [
+    { status: "failed", error: { message } },
+    { code: 1, message }, { code: 0, data: [{ id, status: "failed", message }] },
+  ]);
+  for (const provider of [providers.volcano, providers.kling, providers.kling]) {
+    await assert.rejects(provider.run({ resumeTaskId: id }), e =>
+      !e.recoverableQuery && !e.message.includes(message));
+  }
+  assert.deepEqual(calls, ["GET", "GET", "GET"]);
 });

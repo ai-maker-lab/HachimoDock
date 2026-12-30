@@ -1,6 +1,19 @@
+/**
+ * [Input] pipeline output or direct uploaded video bytes plus per-family manifest metadata.
+ * [Output] cached local filesystem persistence, synchronous cached list reads, staged local MP4 imports,
+ *          built-in appearance fallback/override merging, immediate P4-ready preparation after media mutations,
+ *          source-preview/audio cue asset URLs, blob URL readers, and the per-appearance 人设与声音 document
+ *          (`persona-voice.json`, normalized onto every record as `personaVoice`; new appearances are
+ *          marked "persona setup pending" until saved). Successful saves refresh device-context
+ *          consumers immediately and queue the saved persona/voice for an active conversation.
+ *          Saved community profiles supply the local title and introduction. New documents omit volume; realtime volume is persisted globally by the native layer.
+ *          Only reserved upload names are written. Permission failures omit the user's local path.
+ *          Local deletion requires the same reservation that protected device reset.
+ * [Pos] lib node in pc/src/lib
+ * [Sync] If this file changes, update this header and any UI components that consume the appearance manifest shape.
+ */
 
-
-import { assertNoActiveAction } from "./appearance-jobs.js";
+import { requireDeletion } from "./appearance-jobs.js";
 import {saveGlobalAudioCue,removeGlobalAudioCue} from "./global-audio-cues.js";
 import {
   BaseDirectory,
@@ -30,7 +43,6 @@ import {
   markPersonaSetupPending,
   normalizePersonaVoice,
   withAppearancePersona,
-  buildRealtimeChatStartInput,
   emitPersonaVoiceUpdated,
 } from "./persona-voice.js";
 
@@ -148,7 +160,7 @@ export async function savePersonaVoice(appearanceId, input) {
   emitPersonaVoiceUpdated(appearanceId, saved);
   try {
     await invoke("realtime_chat_update_persona", {
-      input: buildRealtimeChatStartInput({ id: appearanceId, personaVoice: saved }, ""),
+      input: { boardDeviceId: "", appearanceId },
     });
   } catch (error) {
     const failure = new Error("人设和音色已保存，当前对话未能应用。重新开始对话即可使用新设置。", { cause: error });
@@ -320,12 +332,12 @@ export async function saveAppearance(input) {
  * @returns {Promise<AppearanceRecord>}
  */
 export async function saveUploadedVideoAppearance(input) {
-  if (!input?.videoBytes) throw new Error("请先选择一个 MP4 状态视频。");
+  if (!input?.videoBytes?.byteLength) throw new Error("请先选择一个 MP4 状态视频。");
   const selectedFamily = input.family || FAMILIES[0]?.family || "working";
+  if (!FAMILIES.some(item => item.family === selectedFamily)) throw new Error("请选择有效的动作。");
   const id = uuid();
-  const dir = await ensureAppearanceDir(id);
+  const dir = `${ROOT_DIR}/${id}`;
   const videoRel = `${dir}/${VIDEO_DIR}/${selectedFamily}.mp4`;
-  await writeFile(videoRel, input.videoBytes, { baseDir: BaseDirectory.AppLocalData });
 
   const manifest = {
     schema_version: 1,
@@ -344,10 +356,21 @@ export async function saveUploadedVideoAppearance(input) {
     created_at: new Date().toISOString(),
   };
 
-  await writeTextFile(`${dir}/${MANIFEST_FILE}`, JSON.stringify(manifest, null, 2), {
-    baseDir: BaseDirectory.AppLocalData,
-  });
-  await prepareP4Appearance(id);
+  const options = { baseDir: BaseDirectory.AppLocalData };
+  await ensureRoot();
+  // A non-recursive mkdir reserves only this import. Never clean up a
+  // pre-existing appearance or a committed import whose IPC reply was lost.
+  await mkdir(dir, options);
+  try {
+    await mkdir(`${dir}/${VIDEO_DIR}`, options);
+    await writeFile(videoRel, input.videoBytes, { baseDir: BaseDirectory.AppLocalData });
+    await writeTextFile(`${dir}/pending-upload.json`, JSON.stringify(manifest, null, 2), options);
+    await prepareP4Appearance(id);
+  } catch (error) {
+    const published = await exists(`${dir}/${MANIFEST_FILE}`, options).catch(() => null);
+    if (published === false) await remove(dir, { ...options, recursive: true }).catch(() => {});
+    if (!published) throw error;
+  }
 
   invalidateAppearanceCache();
   markPersonaSetupPending(id);
@@ -413,8 +436,8 @@ export async function getAppearance(id) {
 }
 
 
-export async function deleteAppearance(id) {
-  assertNoActiveAction(id);
+export async function deleteAppearance(id, lease) {
+  requireDeletion(id, lease);
   const dir = `${ROOT_DIR}/${id}`;
   await remove(dir, { baseDir: BaseDirectory.AppLocalData, recursive: true });
   clearPersonaSetupPending(id);
@@ -473,6 +496,9 @@ export async function replaceFamilyVideo({ appearanceId, family, videoBytes, tas
     });
   } catch (error) {
     await invoke("abandon_appearance_upload", { appearanceId, candidateId }).catch(() => {});
+    if (String(error?.message || error).includes("此动作已被其他操作更新")) {
+      throw Object.assign(new Error("此动作已被其他操作更新，已保留现有视频。"), { code: "APPEARANCE_EDIT_CONFLICT" });
+    }
     if (/forbidden path/i.test(String(error?.message || error))) {
       const denied = new Error("客户端未获准写入动作暂存文件，原有视频已保留。");
       denied.code = "APPEARANCE_WRITE_DENIED";

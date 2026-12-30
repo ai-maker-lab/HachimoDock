@@ -3,6 +3,84 @@ use std::cell::RefCell;
 
 fn known_status() -> Value { json!({"ok":true,"state":"buffering","bufferedMs":0}) }
 
+pub(super) fn pending_radio(board: &str) -> PendingRadio {
+    let scope = owner::Scope::new(board, "0123456789abcdef").unwrap();
+    let connection = "19".to_owned();
+    let permit = acquire_media(board, &connection, &scope.boot, "pc.city-radio",
+        crate::component_audio::next_media_operation()).unwrap();
+    PendingRadio {
+        station: None, since: Instant::now(),
+        preparation: RadioPreparation {
+            binding: RadioConnectionBinding {scope, connection},
+            view: Some((42, 1)), permit,
+        },
+    }
+}
+
+#[test]
+fn radio_install_gate_tracks_a_real_pending_operation_and_rejects_its_late_callback() {
+    use crate::usb_serial::component_install_audio::reserve;
+    let board = "radio-install-memory";
+    let boot = "0123456789abcdef";
+    let root = tempfile::tempdir().unwrap();
+    let extension = crate::component_extension::parse(
+        include_bytes!("../../builtin-clawpkgs/city-radio/pc/extension.json")
+    ).unwrap();
+    let service = create_service("city-radio".into(), "test".into(), extension,
+        root.path().into(), UsbSerialManager::new());
+    let install = || reserve(board, boot, Some("19"));
+    let blocked = || install().err().expect("an admitted radio operation must block installation");
+
+    // Initializing the service and loading a catalog never reserves audio.
+    service.discovering.store(true, Ordering::Release);
+    drop(install().unwrap());
+    assert!(service.session.lock().unwrap().is_empty());
+    *service.pending_auto.lock().unwrap() = Some(pending_radio(board));
+    let first = blocked();
+    assert_eq!(first["reason"], "preparing");
+    assert_eq!(first["source"], "pc.city-radio");
+    assert_eq!(first["owner"], "pc");
+    assert_ne!(first["operation"], 0);
+    // A stale view cannot authorize the delayed catalog result.
+    *service.visibility.lock().unwrap() = (42, 2, false, Instant::now());
+    service.cancel_old_view();
+    assert!(!service.has_pending_auto());
+    let installation = install().unwrap();
+    service.maybe_auto();
+    assert!(acquire_media(board, "19", boot, "pc.city-radio", 405).is_err());
+    drop(installation);
+
+    // A replacement job must not be released by the old worker's cleanup.
+    let old = pending_radio(board);
+    old.preparation.permit.started();
+    assert_eq!(blocked()["reason"], "occupied");
+    *service.pending_auto.lock().unwrap() = Some(pending_radio(board));
+    drop(old);
+    let next = blocked();
+    assert_eq!(next["reason"], "preparing");
+    assert_ne!(next["operation"], first["operation"]);
+    service.stop("idle", "cancelled");
+    drop(install().unwrap());
+}
+
+#[test]
+fn radio_requires_reader_provenance_and_an_unexpired_visible_instance() {
+    let mut event = json!({"source":"pc.city-radio", "boot":7, "epoch":3, "visible":true});
+    assert!(usb_event_binding(&event).is_none());
+    event["_nativeUsbScope"] = json!({"runtime":"esp-p4", "boardDeviceId":"radio-origin",
+        "connectionId":"12", "bootId":"0123456789abcdef"});
+    let first = usb_event_binding(&event).unwrap();
+    event["_nativeUsbScope"]["connectionId"] = "13".into();
+    assert_ne!(usb_event_binding(&event).unwrap(), first);
+    event["_nativeUsbScope"]["bootId"] = "".into();
+    assert!(usb_event_binding(&event).is_none());
+    let now = Instant::now();
+    assert_eq!(live_view((7, 3, true, now)), Some((7, 3)));
+    assert!(live_view((7, 3, false, now)).is_none());
+    assert!(live_view((7, 3, true, now - Duration::from_secs(7))).is_none());
+    assert!(live_view((0, 3, true, now)).is_none());
+}
+
 #[test]
 fn source_disconnect_reconnects_only_after_confirmed_cleanup() {
     let state=RadioDeviceState::default();let trace=RefCell::new(Vec::new());
@@ -104,11 +182,11 @@ fn disconnected_nonempty_session_stop_preserves_owner_and_suppresses_new_begin()
     ).unwrap()).unwrap();
     let service=create_service("offline-stop".into(),"test".into(),ext,root.path().into(),crate::usb_serial::UsbSerialManager::new());
     *service.session.lock().unwrap()="synthetic-prior-session".into();
-    service.pending_auto.store(true,Ordering::SeqCst);
+    *service.pending_auto.lock().unwrap() = Some(pending_radio("test-offline-stop"));
     service.stop("idle","stopped");
     assert_eq!(*service.session.lock().unwrap(),"synthetic-prior-session");
     assert_eq!(service.data.lock().unwrap().state,"error");
     assert!(service.device_state.ensure_known().is_err());
-    assert!(!service.pending_auto.load(Ordering::SeqCst));
+    assert!(!service.has_pending_auto());
     assert!(service.device_state.request(|| {panic!("unknown owner must not begin");#[allow(unreachable_code)]Ok(())}).is_err());
 }

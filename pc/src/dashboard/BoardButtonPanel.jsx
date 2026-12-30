@@ -1,4 +1,12 @@
-
+/**
+ * [Input] Connected runtime plus button actions/values, separate local-save and OTA state, and update/apply callbacks.
+ * [Output] Runtime-aware hardware-control workspace with the device map above
+ *          physical-order SVG control cards, inline button/joystick gesture editors,
+ *          repeatable actions across gestures, per-gesture Code Agent prompts,
+ *          multi-trigger voice-input row hints, device-specific SW3 defaults, current-key usage instructions, and USB sync feedback.
+ * [Pos] component node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import React, { useState } from "react";
 import { UploadCloud, Mic, Usb } from "lucide-react";
@@ -9,6 +17,7 @@ import {
   DEFAULT_VOICE_CONFIG,
   actionOptionById,
   buttonControlRowsForRuntime,
+  effectiveButtonConfig,
 } from "../DeviceDashboard.jsx";
 import Button from "../shell/Button";
 import P4BoardInputMap, { ControlGlyph } from "./P4BoardInputMap.jsx";
@@ -112,6 +121,7 @@ export default function BoardButtonPanel({
   wifiUsbActive = false,
   wifiSyncAvailable = false,
   systemSettingsSupported = false,
+  picoDefaults = false,
   doublePressSupported = false,
   voiceKeySupported = false,
   voiceKeyCustomSupported = false,
@@ -127,7 +137,8 @@ export default function BoardButtonPanel({
     .filter(row => doublePressSupported || !row.event.endsWith(".double_press"));
   const isP4Runtime = String(runtime || "").toLowerCase() === "esp-p4";
   const controlGroups = groupControlRows(controlRows, isP4Runtime);
-  const help = buildUsageHelp(controlRows, buttonActions, voiceConfig?.enabled, voiceConfigDirty);
+  const displayedActions = effectiveButtonConfig({ buttonActions }, picoDefaults).buttonActions;
+  const help = buildUsageHelp(controlRows, displayedActions, voiceConfig?.enabled, voiceConfigDirty);
   const syncAvailable = usbConnected || wifiSyncAvailable;
   const syncPending = syncAvailable && voiceConfigOtaState?.pending;
   const confirmed = syncAvailable && !syncPending && voiceConfigOtaState?.tone === "success";
@@ -219,7 +230,7 @@ export default function BoardButtonPanel({
       )}
 
       <div className="usage-help">
-        <p>为按键和摇杆选择功能，修改后点击「同步到设备」生效。同一个按键可以分别设置短按和长按。{doublePressSupported && "主页绑定双击后，该键的单击会等待约 280 毫秒。组件内按其手势映射处理，全局返回和实时对话优先。"}</p>
+        <p>短按和长按可分别设置，修改后点击「同步到设备」生效。{doublePressSupported && "主页绑定双击后，该键的单击会等待约 280 毫秒。"}{isP4Runtime && "按键语音和实时对话仅在宠物主页启动，改键后也一样。组件内全局返回优先，其他操作按组件设置执行。旧固件请升级至 R373 或更高版本。"}</p>
         {isP4Runtime && <p>蓝牙键盘连接电脑时，设备按键和摇杆由「蓝牙快捷键」接管。断开后恢复本页映射。</p>}
         <details open>
           <summary>常用操作 · 按当前配置显示{voiceConfigDirty ? "（待同步）" : ""}</summary>
@@ -309,7 +320,7 @@ export default function BoardButtonPanel({
                 </div>
                 <div className={`board-button-control-group__rows board-button-control-group__rows--${group.rows.length}`}>
                   {group.rows.map((row) => {
-                    const currentActionId = buttonActions?.[row.id] || row.defaultAction;
+                    const currentActionId = displayedActions[row.id] || row.defaultAction;
                     const isShortPress = isP4Runtime && row.event.endsWith(".short_press");
                     const allowedOptions = BUTTON_FUNCTION_OPTIONS.filter((option) => {
                       if (option.id === "system_settings" && !systemSettingsSupported
@@ -336,7 +347,7 @@ export default function BoardButtonPanel({
                           {isVoicePttRow && (
                             <span className={`board-button-panel__voice-chip${voiceConfig.enabled ? " is-on" : ""}`}>
                               <Mic size={11} />
-                              {voiceConfig.enabled ? "语音输入已开启" : "语音输入未开启"}
+                              {voiceConfig.enabled ? "已分配语音输入" : "未分配语音输入"}
                             </span>
                           )}
                         </span>
@@ -370,7 +381,7 @@ export default function BoardButtonPanel({
                             })}
                           </select>
                         )}
-                        {row.id === "p4_sw3_long" && currentActionId !== row.defaultAction && (
+                        {!picoDefaults && row.id === "p4_sw3_long" && currentActionId !== row.defaultAction && (
                           <div className="board-button-control-field__prompt">
                             <small>默认动作：打开系统设置</small>
                             <Button variant="ghost" size="small"

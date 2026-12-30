@@ -7,6 +7,7 @@
 #include "pet_p4_render_trace.h"
 #include "pet_p4_render_lifetime.h"
 #include "pet_p4_task_policy.h"
+#define xPortGetCoreID() 1
 #include "pet_p4_resources.h"
 #include <assert.h>
 #include <stdio.h>
@@ -39,7 +40,7 @@ static uint8_t decoded[16*16*3/2],packed_pixels[sizeof(decoded)];
 static uint16_t framebuffer[640*480],*g_framebuffer=framebuffer,expected_pixel;
 static pet_p4_render_trace_t g_render_trace;static uint32_t g_last_h264_pack_us;
 static int g_metrics_lock;
-static struct {struct {uint32_t jobs,completed,cancelled,decoded_frames,presented_frames,last_worker_us,max_worker_us,last_decode_us,max_decode_us,max_ready_latency_us,min_worker_free_bytes;}prefetch;}g_metrics;
+static struct {struct {uint32_t jobs,completed,cancelled,decoded_frames,presented_frames,last_decode_core,last_source_bytes,last_queue_us,last_take_us,last_ready_wait_us,last_restart_us,last_worker_us,max_worker_us,last_decode_us,max_decode_us,max_ready_latency_us,min_worker_free_bytes;}prefetch;}g_metrics;
 static void enter(void){assert(!critical);critical++;}
 static void leave(void){assert(critical==1);critical--;}
 #define portENTER_CRITICAL(m) ((void)(m),enter())
@@ -142,6 +143,7 @@ int main(void){
  now_us=(g_h264_first_presented_ms+100)*1000;assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false));assert(g_h264_presented_frame==1);
  now_us=(g_h264_first_presented_ms+300)*1000;assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false));assert(g_h264_presented_frame==2);
  assert(g_metrics.prefetch.presented_frames==3&&g_metrics.prefetch.decoded_frames==4);
+ assert(g_metrics.prefetch.last_decode_core==1&&g_metrics.prefetch.last_source_bytes==g_asset_cache[0].size);
  now_us=(g_h264_first_presented_ms+301)*1000;
  assert(render_h264_asset_frame_async(&asset,"a",&g_asset_cache[0],300,false)); /* LCD has not accepted the tail yet */
  g_h264_tail_confirmed=true;

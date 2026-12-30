@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Pure Agent Session feed reducer actions.
+ * [Output] Behavioral coverage for Agent isolation, ordered terminal transitions, expiry, and deduplication.
+ * [Pos] Test node for dashboard Session orchestration.
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -31,6 +36,22 @@ test("stale device data waits for a complete scan, isolated from bridge liveness
   assert.equal(createSessionHealth("codex", () => now).fresh(), false);
   now = 0;
   assert.equal(health.fresh(), false);
+});
+
+test("native handoff never grants feed freshness and is invalidated by a Bridge restart", () => {
+  const health = createSessionHealth("codex");
+  const row = { agentId: "codex", streamId: "a", sessionId: "old" };
+  health.acceptResume({ ...row, agentId: "other" });
+  assert.equal(health.resumePending, false);
+  health.acceptResume(row);
+  assert.equal(health.resumePending, true);
+  assert.equal(health.fresh(), false);
+  assert.equal(health.resume, null);
+  health.acceptStream({ streamId: "a", cursor: 6 });
+  assert.deepEqual(health.resume, row);
+  assert.equal(health.fresh(), false);
+  health.acceptStream({ streamId: "b", cursor: 1, reset: true });
+  assert.equal(health.resume, null);
 });
 
 test("DSH cards require a successful DSH scan even while the event stream remains healthy", () => {
@@ -337,4 +358,185 @@ test("native display checkpoint excludes stale streams, regressions and renderer
   assert.equal(health.checkpoint, null);
   health.snapshot();
   assert.equal(health.checkpoint.streamId, "restart");
+});
+
+test("the native feed scopes delayed frames to one live subscription", async () => {
+  const { attachAgentFeed } = await import("./useAgentSessionFeed.js");
+  const commands = [], frames = [];
+  let emit;
+  const close = attachAgentFeed("codex", frame => frames.push(frame.kind), {
+    id: () => "window-a",
+    clock: () => 10_000,
+    makeChannel: callback => { emit = callback; return "channel-a"; },
+    call: async (...args) => commands.push(args),
+  });
+  emit({ kind: "snapshot", agentId: "other", observedAt: 9900 });
+  emit({ kind: "events", agentId: "codex", observedAt: 7000 });
+  emit({ kind: "events", agentId: "codex", observedAt: 10001 });
+  emit({ kind: "snapshot", agentId: "codex", observedAt: 9900 });
+  emit({ kind: "events", agentId: "codex", observedAt: 9990 });
+  close();
+  emit({ kind: "events", agentId: "codex", observedAt: 9999 });
+  assert.deepEqual(frames, ["snapshot", "events"]);
+  assert.deepEqual(commands, [
+    ["subscribe_agent_session_feed", { agentId: "codex", subscriptionId: "window-a", channel: "channel-a" }],
+    ["unsubscribe_agent_session_feed", { subscriptionId: "window-a" }],
+  ]);
+});
+
+test("silent subscriptions reconnect on visibility, ignore late callbacks and require fresh evidence", async t => {
+  const { attachAgentFeed } = await import("./useAgentSessionFeed.js");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10000 });
+  const visibility = new EventTarget();
+  const health = createSessionHealth("codex");
+  const received = [], channels = [], removed = [];
+  const close = attachAgentFeed("codex", frame => {
+    received.push(frame.kind);
+    if (frame.kind === "snapshot") health.snapshot();
+    if (frame.kind === "events") { health.acceptStream(frame.data); health.activity(); }
+  }, {
+    visibility, onDisconnect: () => health.disconnect(),
+    id: () => String(channels.length + 1),
+    makeChannel: callback => { channels.push(callback); return callback; },
+    call: async (name, args) => { if (name.startsWith("unsubscribe")) removed.push(args.subscriptionId); },
+  });
+  const frame = kind => ({ kind, agentId: "codex", observedAt: Date.now(),
+    data: { agentId: "codex", sessions: [], cursor: 1, streamId: "new" } });
+  channels[0](frame("snapshot"));
+  t.mock.timers.tick(8999);
+  channels[0](frame("events"));
+  t.mock.timers.tick(1);
+  assert.equal(channels.length, 2);
+  assert.deepEqual(removed, ["1"]);
+  channels[0](frame("snapshot"));
+  channels[1](frame("events"));
+  assert.equal(health.fresh(), false);
+  assert.deepEqual(received, ["snapshot", "events", "events"]);
+  channels[1](frame("snapshot"));
+  assert.equal(health.fresh(), true);
+  visibility.hidden = true;
+  visibility.dispatchEvent(new Event("visibilitychange"));
+  t.mock.timers.tick(40000);
+  assert.equal(channels.length, 2);
+  visibility.hidden = false;
+  visibility.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(channels.length, 3);
+  t.mock.timers.tick(17999);
+  assert.equal(channels.length, 3);
+  t.mock.timers.tick(1);
+  assert.equal(channels.length, 4);
+  t.mock.timers.tick(30000);
+  assert.equal(channels.length, 5);
+  close();
+  visibility.dispatchEvent(new Event("visibilitychange"));
+  t.mock.timers.tick(60000);
+  assert.equal(channels.length, 5);
+  assert.deepEqual(removed, ["1", "2", "3", "4", "5"]);
+});
+
+test("rejected native subscriptions retry with bounded backoff and stop on Agent switch", async t => {
+  const { attachAgentFeed } = await import("./useAgentSessionFeed.js");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1 });
+  let attempts = 0;
+  const close = attachAgentFeed("codex", () => assert.fail(), {
+    id: () => String(++attempts), makeChannel: fn => fn,
+    call: async name => { if (name.startsWith("subscribe")) throw new Error("offline"); },
+  });
+  for (const delay of [1500, 3000, 6000, 12000, 24000, 30000, 30000]) {
+    await Promise.resolve();
+    const prev = attempts;
+    t.mock.timers.tick(delay - 1);
+    assert.equal(attempts, prev);
+    t.mock.timers.tick(1);
+    assert.equal(attempts, prev + 1);
+  }
+  close();
+  await Promise.resolve();
+  t.mock.timers.tick(90000);
+  assert.equal(attempts, 8);
+});
+
+test("the first recovery snapshot admits concurrent new work without replaying older state", () => {
+  const session = (id, state, statusUpdatedAt) => ({ id, state, statusUpdatedAt, name: id });
+  const result = reduce(AGENT_SESSION_FEED_INITIAL_STATE, {
+    type: "replace_snapshot", nowMs: 51,
+    value: [session("existing", "waiting_user", 50)],
+    bootstrapEvents: [
+      { session: session("existing", "working", 10) },
+      { session: session("new", "thinking", 30) },
+    ],
+  });
+  assert.deepEqual(result.sessions.map(row => [row.id, row.state]), [
+    ["existing", "waiting_user"], ["new", "thinking"],
+  ]);
+});
+
+test("recovered snapshots keep the real end time, including expired and absent timestamps", () => {
+  const now = 1798520000000;
+  const snapshot = (prev, nowMs, value) => agentSessionFeedReducer(prev,
+    { type: "replace_snapshot", agentId: "codex", nowMs, value });
+  const prior = snapshot(AGENT_SESSION_FEED_INITIAL_STATE, now, [
+    { id: "one", name: "A", state: "working", statusUpdatedAt: now },
+  ]);
+  for (const state of ["done", "error", "reply_complete", "idle", "stopped"]) {
+    const finish = stamp => snapshot(prior, now + 120000, [
+      { id: "one", name: "A", state, statusUpdatedAt: stamp, lastModified: stamp },
+    ]);
+    assert.equal(finish(now + 15000).sessions.length, 0, state);
+    assert.equal(deviceSessionTerminalUntilMs(finish(now + 90000).sessions[0]), now + 150000, state);
+    assert.equal(deviceSessionTerminalUntilMs(finish(0).sessions[0]), now + 180000, state);
+  }
+});
+
+test("full queue admits independent prompts while keeping a manual voice target", () => {
+  const initial=Array.from({length:8},(_,i)=>({id:String(i+1),name:"task"+i,state:"working",statusUpdatedAt:1000}));
+  const apply = (prev, value) => agentSessionFeedReducer(prev,
+    {type:"replace_snapshot",agentId:"codex",nowMs:2000,pinnedId:"8",value});
+  const state = apply(apply(AGENT_SESSION_FEED_INITIAL_STATE,initial),[
+    ...initial,...["ask1","ask2"].map(id=>({id,name:"same",state:"waiting_user",statusUpdatedAt:1500})),
+  ]);
+  assert.equal(state.overflow,2);
+  assert.deepEqual(state.sessions.map(x=>x.id),["1","2","3","4","5","8","ask1","ask2"]);
+});
+
+test("manual target survives a newer visual duplicate in both event and snapshot projections", () => {
+  const chosen = { id: "manual", cwd: "/a", state: "working", name: "任务", displayContent: "同文", statusUpdatedAt: 100 };
+  const other = { ...chosen, id: "newer", cwd: "/b", statusUpdatedAt: 200 };
+  const apply = (prev, type, value, pinnedId = "manual") => agentSessionFeedReducer(prev,
+    { type, value, pinnedId, agentId: "codex", nowMs: 300 });
+  const initial = apply(AGENT_SESSION_FEED_INITIAL_STATE, "replace_snapshot", [chosen]);
+  for (const next of [
+    apply(initial, "apply_event", other),
+    apply(initial, "replace_snapshot", [other, chosen]),
+    apply(AGENT_SESSION_FEED_INITIAL_STATE, "replace_snapshot", [other, chosen]),
+  ]) {
+    assert.deepEqual(next.sessions.map(({ id }) => id), ["manual"]);
+    assert.equal(next.sessions[0].cwd, "/a");
+    assert.equal(next.routingSessions.length, 2);
+    const released = apply(next, "replace_snapshot", [chosen, other], "auto");
+    assert.deepEqual(released.sessions.map(({ id }) => id), ["newer"]);
+    const removed = apply(next, "apply_event", { ...chosen, sessionClosed: true, statusUpdatedAt: 250 });
+    assert.deepEqual(removed.sessions.map(({ id }) => id), ["newer"]);
+  }
+});
+
+test("stopped card TTL follows status time even when the transcript was edited more recently", () => {
+  const working = { id: "a", name: "任务", state: "working", statusUpdatedAt: 100 };
+  const apply = (prev, type, value, nowMs) => agentSessionFeedReducer(prev,
+    { type, value, agentId: "codex", nowMs });
+  const initial = apply(AGENT_SESSION_FEED_INITIAL_STATE, "replace_snapshot", [working], 200);
+  const stopped = { ...working, state: "stopped", statusUpdatedAt: 110_000, lastModified: 150_000 };
+  for (const prev of [AGENT_SESSION_FEED_INITIAL_STATE, initial]) {
+    for (const type of ["apply_event", "replace_snapshot"]) {
+      const value = type === "apply_event" ? stopped : [stopped];
+      const next = apply(prev, type, value, 151_000);
+      assert.equal(deviceSessionTerminalUntilMs(next.sessions[0]), 170_000);
+      assert.equal(apply(next, type, value, 170_000).sessions.length, 0);
+      assert.equal(apply(prev, type, value, 170_000).sessions.length, 0);
+    }
+  }
+  const sparse = apply(initial, "apply_event", { id: "a", state: "done" }, 151_000);
+  assert.equal(deviceSessionTerminalUntilMs(sparse.sessions[0]), 211_000);
+  const recovered = apply(sparse, "replace_snapshot", [{ ...stopped, state: "done" }], 152_000);
+  assert.equal(deviceSessionTerminalUntilMs(recovered.sessions[0]), 170_000);
 });

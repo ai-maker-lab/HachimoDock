@@ -2,7 +2,7 @@
  * with the model serialized. I/O stays on the existing storage/WASM workers.
  * Never use this gate for the watchdog or automatic failed-image rollback. */
 enum { RS_IDLE, RS_OTA, RS_DIAGNOSTIC, RS_READY_OTA, RS_READY_DIAGNOSTIC,
-       RS_CANCEL, RS_DIAGNOSTIC_FAILED };
+       RS_CANCEL, RS_DIAGNOSTIC_FAILED, RS_SLEEP };
 static atomic_uint restart_phase;
 static atomic_bool restart_error;
 static uint64_t restart_started;
@@ -53,7 +53,15 @@ pet_restart_result_t pet_restart_diagnostic_poll(void){
 }
 static bool restart_step(uint64_t now){
   unsigned phase=atomic_load(&restart_phase);
-  if(phase==RS_IDLE||phase==RS_DIAGNOSTIC_FAILED)return false;
+  /* Deep sleep resets the CPU too. Use the existing save/WASM barrier,
+   * keeping OTA and diagnostics mutually exclusive with a sleep attempt. */
+  static uint64_t wake, retry_after;
+  if(phase==RS_IDLE){
+    if(now<retry_after || !(wake=pet_sleep_schedule_due(now)) || !sleep_hardware_idle(now))return false;
+    if(!atomic_compare_exchange_strong(&restart_phase,&phase,RS_SLEEP))return false;
+    phase=RS_SLEEP;
+  }
+  if(phase==RS_DIAGNOSTIC_FAILED)return false;
   if(phase==RS_CANCEL){
     restart_release();
     atomic_store(&restart_error,true);
@@ -72,6 +80,13 @@ static bool restart_step(uint64_t now){
     restart_captured=true;
   }
   if(restart_captured&&pet_p4_wasm_checkpoint_ready(restart_serial)&&pet_app_store_seal_if_clean()){
+    if(phase==RS_SLEEP){
+      if(sleep_hardware_idle(now))pet_sleep_schedule_enter(wake);
+      /* A changed clock, a busy peripheral or timer failure returns here. */
+      restart_release();
+      atomic_store(&restart_phase,RS_IDLE);
+      return false;
+    }
     unsigned ready=phase==RS_OTA?RS_READY_OTA:RS_READY_DIAGNOSTIC;
     atomic_compare_exchange_strong(&restart_phase,&phase,ready);
     return true;
@@ -79,7 +94,8 @@ static bool restart_step(uint64_t now){
   if(now-restart_started>=2500){
     restart_release();
     atomic_store(&restart_error,true);
-    atomic_store(&restart_phase,phase==RS_OTA?RS_IDLE:RS_DIAGNOSTIC_FAILED);
+    if(phase==RS_SLEEP)retry_after=now+60000;
+    atomic_store(&restart_phase,phase==RS_DIAGNOSTIC?RS_DIAGNOSTIC_FAILED:RS_IDLE);
     return false;
   }
   return true;

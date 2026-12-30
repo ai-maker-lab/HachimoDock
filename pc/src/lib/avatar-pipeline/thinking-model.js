@@ -1,4 +1,9 @@
-
+/**
+ * [Input] image payload + requested family list + Volcengine Ark API-key/model-name config.
+ * [Output] structured persona and per-family prompts, with the same local recovery rules for new and cached responses.
+ * [Pos] lib node in pc/src/lib/avatar-pipeline
+ * [Sync] If this file changes, update this header.
+ */
 
 import { pipelineFetch, withRetry, readJsonOrThrow, shouldRetryTransientHttp } from "./http.js";
 import { DEFAULT_LITE_MODEL } from "../text-models.js";

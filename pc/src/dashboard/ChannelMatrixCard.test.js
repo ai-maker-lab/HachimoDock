@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Read ChannelMatrixCard.jsx and the base and companion stylesheets.
+ * [Output] Static Node coverage: default export, visible unavailable-client/CLI Agent rows, removed redundant session controls, followed row state, per-agent appearance saving, picker-open appearance refresh, USB-only followed-agent gating/sync, inline USB sync progress, AgentAppearancePickerModal subcomponent and compact picker modal CSS.
+ * [Pos] test node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,6 +14,8 @@ import { dirname, join } from "node:path";
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "ChannelMatrixCard.jsx"), "utf8");
 const styles = readFileSync(join(here, "../styles.css"), "utf8");
+const theme = readFileSync(join(here, "../companion-theme.css"), "utf8");
+const layout = readFileSync(join(here, "../desktop-theme-layout.css"), "utf8");
 
 function extractCssRule(css, selector) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -16,10 +23,16 @@ function extractCssRule(css, selector) {
   return match ? match[1] : "";
 }
 
-test("ChannelMatrixCard uses a single unified minimalist icon for all agent rows", () => {
-  assert.doesNotMatch(source, /AGENT_ICONS/);
-  assert.doesNotMatch(source, /\b(Braces|Ghost|Terminal|Zap)\b/);
-  assert.match(source, /<span className="channel-row__icon"><Code size=\{16\} \/><\/span>/);
+test("All supported agents are rendered without a secondary reveal step", () => {
+  assert.match(source, /<div className="channel-matrix__rows">\s*\{visibleAgents\.map\(/);
+  assert.doesNotMatch(source, /visibleAgents\.slice|查看全部 Agent|<Card\.Collapsible/);
+});
+
+test("The dashboard keeps a 4:3 frame and fits the entire source without stretching", () => {
+  assert.match(extractCssRule(theme, ".companion-hero .film"), /aspect-ratio:\s*4\s*\/\s*3/);
+  const media = extractCssRule(theme, ".companion-hero .companion-media");
+  assert.match(media, /object-fit:\s*contain/);
+  assert.match(media, /height:\s*100%/);
 });
 
 test("ChannelMatrixCard has a default export", () => {
@@ -28,7 +41,7 @@ test("ChannelMatrixCard has a default export", () => {
 
 test("ChannelMatrixCard keeps supported agents visible and marks unavailable clients or CLIs", () => {
   assert.match(source, /visibleAgents/);
-  assert.match(source, /agentOptions\.filter\(\(agent\) => agent\?\.id\)/);
+  assert.match(source, /dashboardAgents\(agentOptions\)/);
   assert.match(source, /visibleAgents\.map\s*\(/);
   assert.match(source, /is-undetected/);
   assert.match(source, /未检测到客户端或 CLI/);
@@ -39,13 +52,36 @@ test("ChannelMatrixCard keeps supported agents visible and marks unavailable cli
   assert.match(source, /不可用/);
   assert.match(source, /const canFollow = Boolean\(usb\?\.connected \|\| wifi\)/);
   assert.match(source, /enabledAgents.size >= 3/);
-  assert.match(source, /已配置形象 · 待设备确认/);
+  assert.match(source, /本地预览 · 设备形象未核验/);
 
-  const unavailableRule = extractCssRule(styles, ".channel-row.is-undetected");
-  assert.match(unavailableRule, /border-style:\s*dashed/);
-  assert.doesNotMatch(unavailableRule, /opacity:/);
+  assert.match(extractCssRule(styles, ".channel-row.is-undetected .channel-row__status"), /color:\s*var\(--text-faint\)/);
   const unavailableActionRule = extractCssRule(styles, ".channel-row__unavailable");
   assert.match(unavailableActionRule, /background:\s*var\(--surface-muted\)/);
+});
+
+test("waiting MiCO keeps the native detail and queue actions without showing stale health", () => {
+  assert.match(source, /const waitingForMico = micoRuntimePending\(agent\)/);
+  assert.match(source, /waitingForMico \? "已安装 · 后台未就绪" : isCurrentTarget/);
+  assert.match(source, /title=\{\[agent\.detail, healthTip\]/);
+  assert.match(source, /!waitingForMico && problem/);
+  assert.match(source, /changeFollow\(rememberAgent, agent\.id\)/);
+  assert.match(source, /changeFollow\(enableQueuedAgent, agent\.id\)/);
+});
+
+test("Agent dividers follow grid positions and do not change with follow or detection state", () => {
+  const agentCard = extractCssRule(layout, "& .card:has(> .card__body > .channel-matrix)");
+  assert.match(agentCard, /& > \.card__body\s*\{[^}]*border-top:\s*0;/);
+  const row = extractCssRule(styles, ".channel-row");
+  assert.match(row, /border-bottom:\s*1px solid/);
+  assert.doesNotMatch(row, /\b(?:border|border-radius|box-shadow):/);
+  assert.match(extractCssRule(styles, ".channel-row:last-child"), /border-bottom-color:\s*transparent/);
+  const wide = extractCssRule(styles, "@media (min-width: 901px)");
+  assert.match(wide, /\.channel-matrix__rows\s*\{[^}]*repeat\(2,/);
+  assert.match(wide, /\.channel-row:nth-last-child\(2\):nth-child\(odd\)\s*\{\s*border-bottom-color:\s*transparent/);
+  // State styles may target children such as the status dot, never the row itself.
+  for (const css of [styles, theme, layout]) {
+    assert.doesNotMatch(css, /\.channel-row(?:\.is-(?:active|current-target|undetected)|\[aria-current="true"\])\s*[,{]/);
+  }
 });
 
 test("ChannelMatrixCard destructures multiple fields from useDeviceContext", () => {
@@ -227,8 +263,11 @@ test("Switching an appearance reports its outcome with the new name and a retry 
   assert.match(source, /useEffect\(\(\) => \{[\s\S]*?appearanceSettled[\s\S]*?\}, \[acknowledgeAppearanceSettled, appearanceSettled, push\]\);/);
 });
 
-test("Agent follow list uses one clean unified icon across all agents", () => {
-  assert.match(source, /<span className="channel-row__icon"><Code size=\{16\} \/><\/span>/);
+test("Followed agents share one scope for quota reads and dials, other rows keep their angle brackets", () => {
+  assert.match(source, /const quotaIds = followedQuotaIds\(visibleAgents, enabledAgents\)/);
+  assert.match(source, /useAgentQuotas\(quotaIds, active\)/);
+  assert.match(source, /quotaIds\.includes\(agent\.id\) \? <AgentQuota agent=\{agent\} quota=\{quota\} \/> :\s*<span className="channel-row__icon"/);
+  assert.match(source, /<span className="channel-row__icon" aria-hidden="true"><Code size=\{16\} \/><\/span>/);
   assert.doesNotMatch(source, /const AGENT_ICONS\s*=/);
-  assert.doesNotMatch(source, /\b(Braces|Ghost|Terminal|Zap)\b/);
+  assert.doesNotMatch(source, /\b(Bot|Braces|Ghost|Terminal|Zap)\b/);
 });

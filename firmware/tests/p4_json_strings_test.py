@@ -230,6 +230,8 @@ def test_actual_protocol_entry_refuses_before_transport_registration_or_topic_di
     code=r'''
 #include "pet_p4_json_source.h"
 #include "pet_p4_query_reply.h"
+#include "pet_p4_boot_target_wire.h"
+#include "pet_p4_sleep_schedule_wire.h"
 #include "cJSON.h"
 #include <assert.h>
 typedef void(*pet_p4_send_line_fn)(const char*,void*);

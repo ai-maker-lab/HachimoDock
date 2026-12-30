@@ -1,4 +1,13 @@
-
+/*
+ * [Input] firmware update JSON topics and negotiated UART data, inactive ESP-IDF OTA partition, and runtime
+ *         readiness from the LCD/render initialization path.
+ * [Output] 4KB ACK-gated A/B image writes, request-correlated resumable status,
+ *          SHA-256 verification, boot-slot switching, delayed validity
+ *          confirmation, automatic rollback and chip-revision anti-misflash checks.
+ * [Pos] ESP32-P4 firmware update node in firmware/main
+ * [Sync] Keep firmware/protocol.md and .folder.md aligned with the public USB protocol.
+ *        See firmware/docs/wireless-ota-adapter.md for the typed wireless contract.
+ */
 
 // This control path is paced by flash writes and transport acknowledgements.
 #pragma GCC optimize ("Oz")

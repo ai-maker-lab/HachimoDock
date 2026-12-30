@@ -1,4 +1,9 @@
-
+/**
+ * [Input] useDeviceContext for the shared appearance, ordered follow queue, verified USB/Wi-Fi status and the settled-switch result; useToast for notices.
+ * [Output] Agent matrix with subscription dials only in the follow queue, USB-priority follow switching, authenticated Wi-Fi appearance sync, a byte/file/ETA progress strip, cancel controls, locked appearance switching while transferring, settled success/failure toasts with a retry entry, and Devin cloud configuration.
+ * [Pos] component node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -8,6 +13,7 @@ import {
   Repeat2,
   AudioLines,
   Code,
+  PawPrint,
   Loader,
   Timer,
   UploadCloud,
@@ -16,6 +22,8 @@ import {
 import {
   appearanceById,
   channelLabelForId,
+  dashboardAgents,
+  micoRuntimePending,
 } from "../lib/agent-appearance-config.js";
 import { BUILTIN_TERRIER_APPEARANCE_ID } from "../lib/builtin-appearances.js";
 import {
@@ -40,6 +48,8 @@ import { appearanceStateLabel } from "../lib/appearance-state-label.js";
 import Button from "../shell/Button.jsx";
 import { useToast } from "../shell/ToastStack.jsx";
 import DevinConfigurationButton from "./DevinConfigurationButton.jsx";
+import AgentQuota, { useAgentQuotas } from "./AgentQuota.jsx";
+import { followedQuotaIds } from "./agent-quota.js";
 
 function appearanceKindLabel(appearance) {
   if (appearance?.type === "codex-import") return "Codex pet";
@@ -73,7 +83,7 @@ function useTransferProgress(appearanceSync, syncing) {
   return { progress: view, bytes, rate };
 }
 
-export default function ChannelMatrixCard({ children, subtitle, actions, onOpenPersona }) {
+export default function ChannelMatrixCard({ children, subtitle, actions, onOpenPersona, active = true, followHealth }) {
   const {
     appearances,
     enabledAgents,
@@ -101,7 +111,9 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
   const { progress: transferProgress } = useTransferProgress(appearanceSync, syncing);
   const syncProgress = appearanceSync?.progress ? transferProgress : null;
 
-  const visibleAgents = useMemo(() => agentOptions.filter((agent) => agent?.id), [agentOptions]);
+  const visibleAgents = useMemo(() => dashboardAgents(agentOptions), [agentOptions]);
+  const quotaIds = followedQuotaIds(visibleAgents, enabledAgents);
+  const quota = useAgentQuotas(quotaIds, active);
   const activeAgentId = currentDisplay.agentId;
   const canFollow = Boolean(usb?.connected || wifi);
 
@@ -235,7 +247,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     }
   }, [cancelAppearanceSync, push]);
 
-  const appearance = currentDisplay.appearance;
+  const appearance = currentDisplay.appearance || currentDisplay.configuredAppearance;
   const media = resolveDashboardPreviewMedia(appearance);
   let pickerHint = "";
   if (syncing) pickerHint = "形象正在传输，完成后才能更换；请勿重复点击。";
@@ -248,7 +260,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
     {children}
     {appearance && <section className="companion-hero" aria-label="当前跟随的桌宠">
       <div>
-        <span className="kicker">{currentDisplay.appearanceUnverified ? "已配置形象 · 待设备确认" : "当前形象"}</span>
+        <span className="kicker"><PawPrint size={16} aria-hidden="true" />{currentDisplay.appearanceUnverified ? "本地预览 · 设备形象未核验" : "当前形象"}</span>
         <h2>{appearance.name}</h2>
         {activeAgentId && (enabledAgents.size <= 1 ? (
           <div className="meta">正在跟随<strong>{currentDisplay.channelLabel}</strong></div>
@@ -280,7 +292,25 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
         {pickerHint && <p id="appearance-picker-hint" className="muted small">{pickerHint}</p>}
       </div>
       <figure className="screen">
-        <div className="film">
+        {appearance.previewBackdrop === "black" && (
+          <svg width="0" height="0" aria-hidden="true" focusable="false" style={{ position: "absolute" }}>
+            <defs>
+              {/* Soften only the matte, never the actual video. Close small gaps
+                  in the silhouette so eyes and the nose stay opaque. */}
+              <filter id="companion-black-matte" colorInterpolationFilters="sRGB" x="0" y="0" width="100%" height="100%">
+                <feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.95 0.95 0.95 0 -0.78" result="light" />
+                <feColorMatrix in="SourceGraphic" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  5 5 5 0 -1.1" />
+                <feGaussianBlur stdDeviation="10" />
+                <feComponentTransfer result="core">
+                  <feFuncA type="linear" slope="10" intercept="-5.55" />
+                </feComponentTransfer>
+                <feComposite in="light" in2="core" operator="over" />
+                <feComposite in="SourceGraphic" operator="in" />
+              </filter>
+            </defs>
+          </svg>
+        )}
+        <div className="film" data-preview-backdrop={appearance.previewBackdrop}>
           <AppearancePreview key={appearance.id} media={media} playing={playing} className="companion-media" />
           {media.kind === "video" && <button type="button" aria-label={playing ? "暂停预览" : "播放预览"}
             onClick={() => setPlaying(value => !value)}>
@@ -291,7 +321,7 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
           {media.kind === "video" && <span>{appearanceStateLabel(media.label)}</span>}</figcaption>
       </figure>
     </section>}
-    <Card subtitle={subtitle} actions={actions}>
+    <Card title="Agent 跟随" subtitle={subtitle} actions={actions}>
     {pendingFollow && <div className="message-banner message-banner--warning" role="alert">
       切换至 {pendingFollow.agent} 的结果待核对，会话转发已暂停。请连接原设备核对，或重新选择目标。
       <button type="button" className="btn-secondary btn-sm" disabled={agentScan?.pending}
@@ -348,6 +378,13 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
             const isFollowed = enabledAgents.has(agent.id);
             const isCurrentTarget = isFollowed && activeAgentId === agent.id;
             const isDetected = agent.detected === true;
+            const waitingForMico = micoRuntimePending(agent);
+            const monitors = isFollowed ? followHealth?.entries?.filter(row => row.agentId === agent.id) || [] : [];
+            const problem = monitors.find(row => row.phase === "failed") || monitors.find(row => row.phase === "retrying");
+            const lastReady = problem?.lastHealthyAt ?? Math.max(0, ...monitors.map(row => row.lastHealthyAt));
+            const healthTip = waitingForMico
+              ? "加入跟随队列后，后台就绪时将自动跟随任务状态。"
+              : lastReady ? `上次确认跟随服务就绪 ${new Date(lastReady).toLocaleTimeString()}` : "";
             return (
               <article
                 key={agent.id}
@@ -355,17 +392,19 @@ export default function ChannelMatrixCard({ children, subtitle, actions, onOpenP
                 aria-current={activeAgentId === agent.id ? "true" : undefined}
               >
                 <div className="channel-row__channel">
-                  <span className="channel-row__icon"><Code size={16} /></span>
+                  {quotaIds.includes(agent.id) ? <AgentQuota agent={agent} quota={quota} /> :
+                    <span className="channel-row__icon" aria-hidden="true"><Code size={16} /></span>}
                   <div className="channel-row__label">
                     <strong>{agent.label}</strong>
-                    <span className="channel-row__status" title={agent.detail || undefined}>
-                      {isCurrentTarget
+                    <span className="channel-row__status" title={[agent.detail, healthTip].filter(Boolean).join("\n") || undefined}>
+                      {waitingForMico ? "已安装 · 后台未就绪" : isCurrentTarget
                         ? "当前操控目标"
                         : isFollowed
                           ? "已在跟随队列"
                           : isDetected
                             ? "已检测"
                             : "未检测到客户端或 CLI"}
+                      {!waitingForMico && problem && (problem.phase === "failed" ? " · 状态更新已暂停" : " · 正在恢复状态更新")}
                     </span>
                   </div>
                 </div>

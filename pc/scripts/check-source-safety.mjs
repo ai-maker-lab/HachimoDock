@@ -1,4 +1,5 @@
-
+/** [Input] Public tracked and unignored files. [Output] A fail-closed credential/artifact gate.
+ * [Pos] Public source CI; complementary to Gitleaks, not a full security audit. */
 import { execFileSync } from 'node:child_process';
 import { readFileSync, lstatSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -15,6 +16,16 @@ const paths = execFileSync('git', ['ls-files', '--cached', '--others', '--exclud
   .toString().split('\0').filter(Boolean);
 const problems = [];
 for (const file of new Set(paths)) {
+  // This checkout is distributed as source. Reject accidental imports even
+  // when an ignored directory has been force-added to the Git index.
+  const normalized = file.normalize("NFKC").replaceAll("\\", "/");
+  if (/(?:^|\/)(?:server|deploy|backups?|integration-evidence|private|\.work|\.ssh|\.aws|\.gnupg)(?:\/|$)/i.test(normalized)
+      || /^scripts\/release\//i.test(normalized)
+      || /(?:^|\/)(?:\.folder\.md|handoff\.md|\.npmrc|\.netrc|credentials\.json|id_(?:rsa|ed25519))$/i.test(normalized)
+      || /\.(?:bak|dump|sql|db(?:3)?(?:-wal|-shm)?|kdbx|har|mobileprovision|jks)$/i.test(normalized)) {
+    problems.push("Restricted source, operations, or data file detected. Review staged paths locally.");
+    continue;
+  }
   // These two hand-written fixtures emulate the upstream package layout, not build output.
   const testFixture = /^pc\/src-tauri\/bridge\/packages\/agent-session-bus\/test\/fixtures\/fake-openclaw\/dist\/(?:index|plugin-sdk\/agent-runtime)\.js$/.test(file);
   if (!testFixture && /(?:^|\/)(?:node_modules|dist|target|generated-runtime|\.runtime-cache|\.vite|\.pio|managed_components|legacy|\.claude|\.codex)(?:\/|$)/.test(file)

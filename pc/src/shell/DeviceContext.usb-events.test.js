@@ -3,22 +3,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { normalizeUsbStatusPayload, usbStatusSnapshotsEqual } from "./DeviceContext.pure.js";
+import { createDeviceSnapshotSink } from "./DeviceContext.pure.js";
 const source = readFileSync(new URL("./DeviceContext.jsx", import.meta.url), "utf8");
-const body = source.match(/\/\/ --- USB status poll[^\n]*\n\s*useEffect\(\(\) => \{([\s\S]*?)\n  \}, \[\]\);/)?.[1];
+const body = source.match(/\/\/ --- USB status poll[^\n]*\n\s*useEffect\(\(\) => \{([\s\S]*?)\n  \}, \[acceptSnapshot\]\);/)?.[1];
 assert.ok(body, "actual USB effect extraction required");
-const effect = new Function("invoke", "listen", "setUsb", "normalizeUsbStatusPayload", "usbStatusSnapshotsEqual", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "USB_STATUS_POLL_MS", "USB_STATUS_SLOW_WARNING_MS", "console", body);
+const effect = new Function("invoke", "listen", "acceptSnapshot", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "USB_STATUS_POLL_MS", "USB_STATUS_SLOW_WARNING_MS", "console", body);
 const flush = async () => { for (let n = 0; n < 8; n += 1) await Promise.resolve(); };
 function harness() {
   const reads = [], handlers = new Map(), removed = [], state = [];
   let interval, activeReads = 0, peakReads = 0;
-  const invoke = (name) => {
-    assert.equal(name, "usb_get_status", "effect must never scan/connect/send/reset");
+  const invoke = (name, args) => {
+    assert.equal(name, "device_connection_snapshot", "effect must never scan/connect/send/reset");
+    assert.equal(args.refreshWifi, false);
+    const generation = String(reads.length + 1);
     activeReads += 1; peakReads = Math.max(peakReads, activeReads);
-    return new Promise((resolve, reject) => reads.push({ resolve: value => { activeReads -= 1; resolve(value); }, reject: error => { activeReads -= 1; reject(error); } }));
+    return new Promise((resolve, reject) => reads.push({ resolve: value => { activeReads -= 1;
+      resolve({ generation, direct: value, route: value.connected ? { ...value, transport: "usb" } : { transport: "offline" } }); }, reject: error => { activeReads -= 1; reject(error); } }));
   };
   const listen = (name, handler) => { handlers.set(name, handler); return Promise.resolve(() => { removed.push(name); handlers.delete(name); }); };
-  const dispose = effect(invoke, listen, fn => state.push(fn(state.at(-1) || {})), normalizeUsbStatusPayload, usbStatusSnapshotsEqual,
+  const acceptSnapshot = createDeviceSnapshotSink(fn => state.push(fn(state.at(-1) || {})), () => {});
+  const dispose = effect(invoke, listen, acceptSnapshot,
     () => 1, () => {}, fn => { interval = fn; return 2; }, () => {}, 3000, 10000, { warn() {} });
   return { reads, handlers, removed, state, dispose, interval: () => interval(), peak: () => peakReads };
 }

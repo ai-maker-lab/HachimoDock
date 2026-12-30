@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="50" viewBox="0 0 108 50" stroke-linejoin="round" stroke-linecap="round">
+<g transform="translate(54 24) rotate(14) scale(1.11)">
+<g transform="translate(0 0) rotate(0) scale(1)">
+<path d="M0 0 V-12 M-3 -9 L0 -6 L3 -9 M-2.2 -4.5 L0 -3 L2.2 -4.5" fill="none" stroke="#c9863e" stroke-width="1.15"/>
+</g>
+<g transform="translate(0 0) rotate(60) scale(1)">
+<path d="M0 0 V-12 M-3 -9 L0 -6 L3 -9 M-2.2 -4.5 L0 -3 L2.2 -4.5" fill="none" stroke="#c9863e" stroke-width="1.15"/>
+</g>
+<g transform="translate(0 0) rotate(120) scale(1)">
+<path d="M0 0 V-12 M-3 -9 L0 -6 L3 -9 M-2.2 -4.5 L0 -3 L2.2 -4.5" fill="none" stroke="#c9863e" stroke-width="1.15"/>
+</g>
+<g transform="translate(0 0) rotate(180) scale(1)">
+<path d="M0 0 V-12 M-3 -9 L0 -6 L3 -9 M-2.2 -4.5 L0 -3 L2.2 -4.5" fill="none" stroke="#c9863e" stroke-width="1.15"/>
+</g>
+<g transform="translate(0 0) rotate(240) scale(1)">
+<path d="M0 0 V-12 M-3 -9 L0 -6 L3 -9 M-2.2 -4.5 L0 -3 L2.2 -4.5" fill="none" stroke="#c9863e" stroke-width="1.15"/>
+</g>
+<g transform="translate(0 0) rotate(300) scale(1)">
+<path d="M0 0 V-12 M-3 -9 L0 -6 L3 -9 M-2.2 -4.5 L0 -3 L2.2 -4.5" fill="none" stroke="#c9863e" stroke-width="1.15"/>
+</g>
+</g>
+<g transform="translate(28 32) rotate(0) scale(0.42)">
+<path d="M0 -10 Q.8 -1 7 0 Q.8 1 0 10 Q-.8 1 -7 0 Q-.8 -1 0 -10" fill="#c9863e"/>
+</g>
+<circle cx="86" cy="24" r="1.45" fill="#c9863e"/>
+<circle cx="17" cy="16" r="1.8" fill="#c9863e"/>
+<g transform="translate(78 13) rotate(0) scale(0.55)">
+<path d="M0 -10 Q.8 -1 7 0 Q.8 1 0 10 Q-.8 1 -7 0 Q-.8 -1 0 -10" fill="#c9863e"/>
+</g>
+</svg>

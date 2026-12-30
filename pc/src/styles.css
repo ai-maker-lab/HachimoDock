@@ -1,4 +1,10 @@
-
+/*
+ * [Input] Consume the sidebar shell in `pc/src/App.jsx`[Pos], plus the setup and dashboard flows rendered below it.
+ * [Output] Provide the token-driven Pet Manager visual language, including unified page/card/control/modal primitives, a semantic shared Button hierarchy, USB-only first-run and dashboard status surfaces without Wi-Fi configuration chrome, first-visit page onboarding with compact reopenable quick-start dialogs, a unified Component Center library whose cards own device sync/removal state, keep type filters in a compact row below title actions, and show concise mapping-aware game instructions while pixel styling remains inside widget previews, a compact step-based device guide with hardware-shaped cues, a responsive centralized API-configuration workspace with official credential links and provider-readiness strips, the preview-first appearance workspace, editable per-component button mappings with compact/mobile layouts, image-first grouped Linux/P4 hardware controls with shared voice enablement, compact Agent rows, responsive shell/context navigation with inline firmware-update states, and a high-density voice command bar with API readiness, diagnostics, and platform-specific foreground-input recovery tips.
+ *          Gallery generation cards wrap simultaneous action states and elapsed time to fit the available width.
+ * [Pos] style node in pc/src
+ * [Sync] Agent dividers follow grid position independently of follow state. Settings navigation keeps its opaque tabs without a surrounding canvas fill. Device settings align the headers and descriptions of their top-level cards. Chat transcripts wrap long unbroken strings in every desktop theme. If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 :root {
   color-scheme: light;
@@ -2804,7 +2810,7 @@ input.ui-control {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-top: 14px;
+  padding: 0;
 }
 
 .voice-panel--compact > .usage-help {
@@ -2817,7 +2823,7 @@ input.ui-control {
 
 .voice-panel__command {
   display: grid;
-  grid-template-columns: 36px minmax(0, 1fr) auto auto;
+  grid-template-columns: 36px minmax(0, 1fr);
   gap: 8px 10px;
   align-items: center;
   padding: 9px 10px;
@@ -2861,12 +2867,10 @@ input.ui-control {
 }
 
 .voice-panel__command-copy > span {
-  overflow: hidden;
   color: var(--text-muted);
   font-size: 10.5px;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .voice-panel__command-title {
@@ -2901,16 +2905,6 @@ input.ui-control {
   background: var(--success-soft);
 }
 
-.voice-panel__command-switch {
-  min-width: 82px;
-  justify-content: flex-end;
-}
-
-.voice-panel__listen-btn {
-  min-width: 114px;
-  justify-content: center;
-}
-
 .voice-panel__status {
   color: var(--text-muted);
   font-size: 12px;
@@ -2920,25 +2914,6 @@ input.ui-control {
 .voice-panel__status--error { color: var(--danger); }
 .voice-panel__status--success { color: var(--success); }
 .voice-panel__status--muted { color: var(--text-muted); }
-
-.voice-panel__command-message {
-  grid-column: 2 / -1;
-  min-width: 0;
-  margin-top: -1px;
-  padding-top: 6px;
-  border-top: 0;
-  color: var(--text-muted);
-  font-size: 10.5px;
-  line-height: 1.35;
-}
-
-.voice-panel__command-message.is-success {
-  color: var(--success);
-}
-
-.voice-panel__command-message.is-error {
-  color: var(--danger);
-}
 
 .voice-panel__message {
   margin-top: 0;
@@ -3317,35 +3292,6 @@ input.ui-control {
 }
 
 @media (max-width: 640px) {
-  .voice-panel__command {
-    grid-template-columns: 36px minmax(0, 1fr) auto;
-  }
-
-  .voice-panel__command-icon {
-    grid-column: 1;
-    grid-row: 1;
-  }
-
-  .voice-panel__command-copy {
-    grid-column: 2;
-    grid-row: 1;
-  }
-
-  .voice-panel__command-switch {
-    grid-column: 3;
-    grid-row: 1;
-  }
-
-  .voice-panel__listen-btn {
-    grid-column: 2 / 4;
-    grid-row: 2;
-    justify-self: start;
-  }
-
-  .voice-panel__command-message {
-    grid-column: 2 / 4;
-  }
-
   .voice-panel__accessibility-guide {
     grid-template-columns: 34px minmax(0, 1fr);
   }
@@ -3417,26 +3363,6 @@ input.ui-control {
   .voice-panel__command-icon {
     width: 32px;
     height: 32px;
-  }
-
-  .voice-panel__command-copy > span {
-    overflow: visible;
-    white-space: normal;
-  }
-
-  .voice-panel__command-switch {
-    grid-column: 2;
-    grid-row: 2;
-    justify-self: start;
-  }
-
-  .voice-panel__listen-btn {
-    grid-column: 2;
-    grid-row: 3;
-  }
-
-  .voice-panel__command-message {
-    grid-column: 1 / -1;
   }
 
   .voice-panel__accessibility-guide-actions,
@@ -9262,7 +9188,7 @@ select.field__input {
    unmounting. These classes back the running-task card shown in the gallery
    plus the toast stack used by App.jsx to announce terminal task states. */
 .running-task-card {
-  border: 1px solid var(--border, #e5e7eb);
+  border: 1px solid var(--line);
   border-radius: 12px;
   padding: 14px 16px;
   margin-bottom: 16px;
@@ -9297,6 +9223,35 @@ select.field__input {
 }
 .running-task-card__sub {
   margin-top: -2px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.running-task-card__active {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+}
+.running-task-card__active li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  color: var(--text-soft);
+}
+.running-task-card__active strong {
+  margin-right: auto;
+  color: var(--text);
 }
 .running-task-card__actions {
   display: flex;
@@ -9304,8 +9259,7 @@ select.field__input {
   flex-wrap: wrap;
 }
 .running-task-card__hint {
-  font-size: 11px;
-  opacity: 0.7;
+  font-size: var(--font-size-sm);
 }
 
 .toast-stack {
@@ -12607,6 +12561,8 @@ select.field__input {
 
 .dashboard-actions-menu__list {
   position: absolute;
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
   top: calc(100% + 6px);
   right: 0;
   min-width: 180px;
@@ -12706,6 +12662,8 @@ select.field__input {
 .component-library-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  /* Size each row from its tallest card when 4:3 covers resize in WebKit. */
+  grid-auto-rows: max-content;
   gap: 12px;
 }
 
@@ -13058,6 +13016,22 @@ select.field__input {
 .candidate-card__badge--builtin { background: var(--surface-muted); color: var(--text-muted); }
 .candidate-card__badge--custom { background: var(--accent-soft); color: var(--accent-strong); }
 
+.candidate-card__metadata {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 6px;
+}
+
+.candidate-card__badge--permission {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: color-mix(in srgb, var(--success) 54%, var(--text));
+}
+
 .candidate-card__tags {
   display: flex;
   flex: 0 0 auto;
@@ -13098,6 +13072,11 @@ select.field__input {
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+.candidate-card__metadata .candidate-card__play-guide {
+  margin: 0;
+  padding-top: 0;
 }
 
 .candidate-card__play-guide strong {
@@ -13813,9 +13792,9 @@ select.field__input {
 }
 
 .channel-matrix__rows {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 24px;
 }
 
 .channel-matrix__empty {
@@ -13828,25 +13807,27 @@ select.field__input {
 
 .channel-row {
   display: grid;
-  grid-template-columns: 170px 1fr 84px;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 12px;
-  padding: 9px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  transition: border-color 120ms ease, background 120ms ease;
+  min-width: 0;
+  gap: 5px 10px;
+  padding: 11px 9px 10px;
+  border-bottom: 1px solid rgb(0 0 0 / 8%);
 }
 
-.channel-row.is-active {
-  border-color: var(--accent);
-  background: linear-gradient(0deg, var(--accent-soft) 0%, var(--surface) 60%);
-  box-shadow: 0 0 0 2px var(--accent-ring) inset;
+.channel-row:last-child {
+  border-bottom-color: transparent;
 }
 
-.channel-row.is-undetected {
-  border-style: dashed;
-  background: color-mix(in srgb, var(--surface-muted) 58%, var(--surface));
+@media (min-width: 901px) {
+  .channel-matrix__rows {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  /* A full final row has two cells. Keep both dividers above a lone final cell. */
+  .channel-row:nth-last-child(2):nth-child(odd) {
+    border-bottom-color: transparent;
+  }
 }
 
 .channel-row.is-undetected .channel-row__icon,
@@ -14019,18 +14000,9 @@ select.field__input {
   .page-shell {
     padding: 18px 16px 24px;
   }
-
-  .channel-row {
-    grid-template-columns: 132px minmax(0, 1fr) 72px;
-    gap: 8px;
-  }
 }
 
 @media (max-width: 600px) {
-  .channel-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-
   .channel-row__formosa {
     grid-column: 1 / -1;
     grid-row: 2;
@@ -14542,7 +14514,6 @@ select.field__input {
   display: flex;
   flex-direction: column;
   gap: var(--space-2, 8px);
-  padding-top: 8px;
 }
 
 .realtime-chat-panel__row {
@@ -14578,6 +14549,11 @@ select.field__input {
 .realtime-chat-panel__state.is-listening { color: #1b7f4a; border-color: #8fd4ac; }
 .realtime-chat-panel__state.is-thinking { color: var(--text-soft); border-color: #f2c26b; }
 .realtime-chat-panel__state.is-speaking { color: #1d5fbf; border-color: #9cc0f2; }
+
+.home-chat p,
+.realtime-chat-panel__dialog {
+  overflow-wrap: anywhere;
+}
 
 .realtime-chat-panel__dialog {
   display: flex;
@@ -15158,8 +15134,9 @@ select.field__input {
   margin-top: 14px;
   scroll-margin-top: 72px;
 }
-/* The shell grows with its contents. Let sticky use the scrolling document
-   while this page is visible, including when other pages are kept mounted. */
+/* The shell grows with its contents. Let the active settings and component
+   toolbars stick to the scrolling document, even with hidden pages mounted. */
+.app-content[data-foreground-key-page="components"],
 .app-content:has(.api-settings-page[data-active="true"]) {
   overflow: visible;
 }
@@ -15170,7 +15147,6 @@ select.field__input {
   width: max-content;
   max-width: 100%;
   background: rgb(240, 240, 240);
-  box-shadow: 0 0 0 12px var(--bg);
 }
 .app-shell .api-settings-page.settings-surface .settings-section-links button[aria-current="true"] {
   background: var(--surface);
@@ -15211,17 +15187,6 @@ select.field__input {
 .app-shell .keyboard-settings .board-button-panel__sync-state h2 {
   font-size: 13px;
 }
-.app-shell .channel-matrix__rows .channel-row {
-  border-bottom: 1px solid rgb(0 0 0 / 8%);
-}
-.app-shell .channel-matrix__rows .channel-row:last-child {
-  border-bottom: 0;
-}
-@media (min-width: 901px) {
-  .app-shell .channel-matrix__rows .channel-row:nth-last-child(2):nth-child(odd) {
-    border-bottom: 0;
-  }
-}
 .app-shell .card--collapsible > .card__header--toggle {
   margin-top: 0;
   min-height: 44px;
@@ -15246,9 +15211,6 @@ select.field__input {
   gap: 12px;
   padding: 14px 16px 16px;
 }
-.app-shell .card--collapsible:has(> .card__body .voice-panel) > .card__body {
-  padding: 0;
-}
 .app-shell .card.card--collapsible {
   gap: 0;
   overflow: hidden;
@@ -15269,7 +15231,7 @@ select.field__input {
 }
 .app-shell .card--collapsible.is-open > .card__body {
   grid-template-rows: 1fr;
-  padding-top: 0;
+  padding-top: 8px;
 }
 .app-shell .card--collapsible > .card__body > .card__collapse {
   min-height: 0;
@@ -15347,11 +15309,15 @@ select.field__input {
 .app-shell .settings-surface .usage-help details {
   margin: 0;
 }
+.device-settings__bluetooth-info,
+.device-settings__keyboard-status {
+  margin: 0;
+  font: 400 var(--font-size-md)/1.55 var(--font-sans);
+}
+.device-settings__keyboard-status { color: var(--text-soft); }
 .device-settings__bluetooth-info {
   display: grid;
   gap: var(--space-2);
-  margin: 0;
-  font: 400 var(--font-size-md)/1.55 var(--font-sans);
 }
 .device-settings__bluetooth-info > div {
   display: grid;
@@ -15428,3 +15394,8 @@ input[type="password"]::-ms-reveal { display: none; }
 .dashboard-actions-menu__switch.is-on::after {
   transform: translateX(12px);
 }
+
+.desktop-update { font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.desktop-update p { white-space: pre-wrap; margin: 6px 0 0; }
+.desktop-update progress { width: 100%; height: 6px; }
+.desktop-update-hint { margin-left: auto; font-size: 11px; font-weight: 600; }

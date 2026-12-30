@@ -1,4 +1,25 @@
-
+/**
+ * [Input] Product skeleton requirements defined by `pc/.folder.md`.
+ * [Output] Two things the React app reads as seed/scenario data, NOT mocks
+ *          (the prior MOCK_ prefix misled readers into thinking these would
+ *          be replaced by a real API — they will not; they're the real source
+ *          of truth for builtin widgets + Agent discovery scenarios):
+ *            • `AGENT_DISCOVERY_FIXTURES` — scenarios for the agent-detection
+ *              flow, consumed by `agent-discovery-contract.js`.
+ *            • `BUILTIN_COMPONENT_CENTER` — seed metadata for the bundled
+ *              component catalog; the factory configuration supplies its order.
+ *              Manifests supply component data, including WASM components.
+ *              Includes global SW3 exit, SW1 primary action and joystick directions.
+ *              Also provides the
+ *              component-generator prompt + replacement preview metadata,
+ *              consumed by `ComponentCenter.jsx`.
+ * [Pos] shared-data node in pc/src
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ *        Renamed from `mock-data.js` on 2026-06-01; the 10 unused PRD-era
+ *        exports (MOCK_USER, MOCK_PACKS, MOCK_THEMES, MOCK_PET_STATS,
+ *        MOCK_POSTCARDS, MOCK_SOUVENIRS, MOCK_TRAVEL_LOGS, INITIAL_PET_DRAFT,
+ *        VIEW_IDS, LOGIN_SCENARIOS) were dropped in the same pass.
+ */
 
 import woodenFishManifest from "../builtin-clawpkgs/wooden-fish/component.json";
 import woodenFishWidget from "../builtin-clawpkgs/wooden-fish/runtime/widget.json";
@@ -368,103 +389,6 @@ export const BUILTIN_COMPONENT_CENTER = {
             { name: "暂停或继续", action: "tomato.start_pause" },
             { name: "跳过阶段", action: "tomato.skip_phase" },
             { name: "重置本轮", action: "tomato.reset_phase" },
-          ],
-        },
-      ],
-    },
-    {
-      id: "drink-reminder",
-      name: "喝水提醒",
-      createdAt: "2026-05-24T15:17:05+08:00",
-      kind: "tool",
-      category: "内置工具",
-      source: "本地状态机",
-      status: "available",
-      accent: "green",
-      goal: "每 60 分钟提醒补水；SW1 确认喝水，SW2 暂停或恢复，摇杆右切换视图，退出跟随设备全局设置。",
-      sharePayload: "分享的是喝水提醒工具组件，包含补水倒计时、到点提醒、暂停恢复和今日喝水次数。",
-      capabilities: ["timer.hydration", "runtime.bounded_state", "input.device_global_exit", "display.multi_page"],
-      packageIncludes: ["组件说明", "负一屏页面", "按钮绑定", "运行文件", "资源", "分享信息"],
-      dashboard: {
-        title: "喝水提醒",
-        eyebrow: "距离下次喝水",
-        headline: "补水倒计时",
-        metricLabel: "剩余",
-        metricValue: "60",
-        metricUnit: "分钟",
-        badge: "0",
-        note: "每 60 分钟提醒一次",
-        footer: "SW1我喝了 · SW2暂停 · 摇杆右切换 · 全局键退出",
-        progress: { value: 100, label: "距提醒" },
-        visualStyle: "pixel",
-        visualPalette: "mint",
-        visualLayout: "tool",
-        visualSprite: "droplet",
-      },
-      defaultBindings: [
-        { control: "SW1", event: "button.sw1.short_press", action: "reminder.acknowledge", label: "我喝了" },
-        { control: "SW2", event: "button.sw2.short_press", action: "reminder.pause_resume", label: "暂停 / 恢复" },
-        { control: "前方摇杆", event: "knob.rotate_cw", action: "reminder.switch_view", label: "切换视图" },
-      ],
-      screens: [
-        {
-          name: "下次喝水",
-          purpose: "显示距离下次提醒的倒计时，以及 counting、paused、due 三种状态。",
-          regions: [
-            { name: "确认喝水", action: "reminder.acknowledge" },
-            { name: "暂停或恢复", action: "reminder.pause_resume" },
-            { name: "切换视图", action: "reminder.switch_view" },
-          ],
-        },
-        {
-          name: "今日记录",
-          purpose: "显示今天已确认的喝水次数。",
-          regions: [
-            { name: "返回倒计时", action: "reminder.switch_view" },
-          ],
-        },
-      ],
-    },
-    {
-      id: "token-usage",
-      name: "Token 仪表盘",
-      createdAt: "2026-05-28T19:47:46+08:00",
-      kind: "tool",
-      category: "内置工具",
-      source: "桌面 bridge 数据",
-      status: "available",
-      accent: "blue",
-      goal: "展示当前跟随 Agent 当天的 Token 消耗；SW1 看总量，SW2 看输入，摇杆右看输出，退出跟随设备全局设置。",
-      sharePayload: "分享的是 Token 仪表盘工具组件，包含桌面桥接的当前跟随 Agent 今日聚合数据、总量/输入/输出三页和缓存统计。",
-      capabilities: ["bridge.tokenUsage", "runtime.stats", "input.device_global_exit", "display.multi_page"],
-      packageIncludes: ["组件说明", "负一屏页面", "按钮绑定", "运行文件", "资源", "分享信息"],
-      dashboard: {
-        title: "Token 仪表盘",
-        eyebrow: "当前 Agent",
-        headline: "等待今日统计",
-        metricLabel: "总 Token",
-        metricValue: "—",
-        metricUnit: "TOKEN",
-        note: "缓存 —",
-        footer: "SW1总量 · SW2输入 · 摇杆右输出 · 全局键退出",
-        visualStyle: "pixel",
-        visualPalette: "arcade",
-        visualLayout: "tool",
-        visualSprite: "gauge",
-      },
-      defaultBindings: [
-        { control: "SW1", event: "button.sw1.short_press", action: "stats.show_total", label: "总量" },
-        { control: "SW2", event: "button.sw2.short_press", action: "stats.show_input", label: "输入" },
-        { control: "前方摇杆", event: "knob.rotate_cw", action: "stats.show_output", label: "输出" },
-      ],
-      screens: [
-        {
-          name: "Token 仪表盘",
-          purpose: "显示当前跟随 Agent 当天的 Token 总量、输入、输出与缓存统计。",
-          regions: [
-            { name: "总量", action: "stats.show_total" },
-            { name: "输入", action: "stats.show_input" },
-            { name: "输出", action: "stats.show_output" },
           ],
         },
       ],

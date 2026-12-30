@@ -1,4 +1,10 @@
-
+/*
+ * [Input] Shared ESP32-P4 protocol payload/state limits and lifecycle timing constants.
+ * [Output] Runtime state structures, per-session terminal retention, and public
+ *          protocol/state-processing declarations.
+ * [Pos] Shared protocol contract header for the ESP32-P4 firmware.
+ * [Sync] If this file changes, update firmware/protocol.md and .folder.md.
+ */
 
 #pragma once
 
@@ -145,6 +151,9 @@ typedef struct {
   unsigned int asset_family_count;
   unsigned int asset_revision;
   bool asset_transfer_active;
+  /* Protected by the state mutex. Only the protocol worker's slot observation
+   * can release that mutex with this flag set. Not an authorization to write. */
+  bool asset_slot_read_only;
   char local_lifecycle[PET_P4_STATE_MAX];
   unsigned long long local_lifecycle_started_ms;
   unsigned long long local_lifecycle_until_ms;
@@ -244,6 +253,8 @@ bool pet_p4_asset_slot_has_pack_id(int slot);
 bool pet_p4_asset_mark_slot_ready(int slot);
 void pet_p4_asset_clean_legacy_files(void);
 void pet_p4_send_hello(const pet_p4_runtime_state_t *state, pet_p4_send_line_fn send_line, void *ctx);
+void pet_p4_sleep_schedule_probe(struct cJSON *runtime, const pet_p4_runtime_state_t *state,
+                                 pet_p4_send_line_fn send_line, void *ctx);
 /* Immutable native board identity only; no runtime/model lock during TX. */
 void pet_p4_send_hello_for_board(const char *board_id, pet_p4_send_line_fn send_line, void *ctx);
 /* All calls below require the existing state mutex. Separate serial and
@@ -253,6 +264,10 @@ bool pet_p4_appearance_claim(pet_p4_send_line_fn send,void *ctx,const char *id,u
 bool pet_p4_appearance_owned(pet_p4_send_line_fn send,void *ctx,const char *id,unsigned kind);
 bool pet_p4_appearance_end(pet_p4_send_line_fn send,void *ctx,const char *id,unsigned kind);
 bool pet_p4_appearance_active(void);
+/* Read under the state mutex. A native or unrelated route is never a match. */
+bool pet_p4_serial_appearance_on_route(pet_p4_send_line_fn send, void *ctx);
+/* Only a pinned storage phase, outside the state mutex, may clear staging. */
+bool pet_p4_appearance_clear_staging_files(int slot);
 /* All callbacks use the caller's existing state mutex; begin borrows it for
  * physical IO, end reacquires it. current is a RAM-only connection-generation
  * check. No caller may retire the route/slot while operation_active is set.
@@ -280,6 +295,8 @@ typedef struct {
   uint64_t generation; unsigned revision,kind; int active_slot,target_slot;
   char id[64]; bool active;
 } pet_appearance_phase_t;
+/* First full upload only. Called in the admitted, unlocked storage window. */
+void pet_p4_appearance_upload_started(const pet_appearance_phase_t *phase);
 bool pet_p4_appearance_phase_begin(pet_appearance_phase_t *phase,
   pet_p4_runtime_state_t *state,pet_p4_send_line_fn send,void *route,
   const char *id,unsigned kind,int target_slot,const pet_appearance_commit_io_t *io);
@@ -331,6 +348,8 @@ void pet_p4_protocol_set_deferred_reply(pet_p4_query_reply_t *reply);
 #endif
 
 bool pet_p4_lan_trust_wired(pet_p4_send_line_fn send, void *route);
+/* Caller owns the state lane and has checked the physical or paired route. */
+struct cJSON *pet_p4_desktop_input_reply(const pet_p4_runtime_state_t *state, const struct cJSON *payload);
 struct cJSON *pet_p4_background_program_reply(pet_p4_runtime_state_t *state,const char *topic,const struct cJSON *request,
     bool (*start_program)(const char *,const uint32_t *,uint64_t *,char *,size_t));
 struct cJSON *pet_p4_test_message(pet_p4_runtime_state_t *state, const struct cJSON *request,

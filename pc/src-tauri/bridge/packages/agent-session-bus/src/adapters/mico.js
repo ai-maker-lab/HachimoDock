@@ -1,5 +1,10 @@
 "use strict";
-
+/**
+ * [Input] MiCO Desktop profile logs (`~/.mico/profiles/<profile>/daemon.log`).
+ * [Output] A state-only `mico` adapter: availability for the agent bus, live task sessions from the status tracker, and an explicit "voice input unsupported" reply.
+ * [Pos] MiCO channel adapter; status arrives through agents/mico-monitor.js, not through this adapter.
+ * [Sync] Keep the agent id equal to the monitor `agent_id` ("mico").
+ */
 const { findDaemonLog } = require("../../../../agents/mico-monitor");
 const os = require("node:os");
 const path = require("node:path");
@@ -19,7 +24,7 @@ class MicoAdapter extends BaseAdapter {
     return {
       ready: installed,
       reason: installed
-        ? "支持 MiCO 任务状态与气泡跟随；暂不支持从设备向 MiCO 发送语音"
+        ? (process.platform === "win32" ? "支持 MiCo 气泡跟随和当前对话按键语音输入" : "支持 MiCo 任务状态与气泡跟随")
         : "未检测到 MiCO Desktop 运行日志",
     };
   }
@@ -30,7 +35,9 @@ class MicoAdapter extends BaseAdapter {
     yield {
       kind: "error",
       code: "AGENT_INPUT_UNSUPPORTED",
-      message: "MiCO 目前只支持任务状态跟随，暂不支持从设备发送语音或指令；不会转发到其他 Agent。",
+      message: process.platform === "win32"
+        ? "MiCo 不支持后台直接发送指令。Windows 按键语音请先打开 MiCo 目标对话。"
+        : "当前系统支持 MiCo 任务状态和气泡跟随，暂不支持语音输入或发送指令。",
     };
   }
 }

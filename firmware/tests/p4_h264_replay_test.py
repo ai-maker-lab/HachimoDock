@@ -29,8 +29,11 @@ def test_mutating_decoder_cannot_damage_cached_stream():
         test = Path(tmp) / "replay.c"
         binary = Path(tmp) / "replay"
         test.write_text(harness.replace("/* RENDERER_IMPLEMENTATION */", declarations + '\n' + functions))
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-I", str(ROOT / "main"), str(test), "-o", str(binary)], check=True)
-        subprocess.run([str(binary)], check=True)
+        for trace in (0, 1):
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            f"-DPET_P4_H264_PANIC_TRACE={trace}", f"-DPET_P4_NATIVE_PANIC_TRACE={trace}",
+                            "-I", str(ROOT / "main"), str(test), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
 
 def test_h264_render_uses_private_replay_buffer():
@@ -171,3 +174,62 @@ int main(void) {
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                     str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_repair_only_consumed_bytes_of_the_same_pinned_loop(tmp_path):
+    source = (ROOT / 'main/pet_p4_renderer.c').read_text()
+    declarations = source[source.index("static esp_h264_dec_handle_t g_h264_decoder;"):
+                          source.index("static uint8_t *g_h264_ppa_input;")]
+    functions = "\n".join(function(source, name) for name in (
+        "reset_h264_decoder", "reset_h264_decoder_traced", "start_h264_decoder_role",
+        "decode_next_h264_frame_role"))
+    harness = (ROOT / 'tests/p4_h264_replay_test.c').read_text().split('/* RENDERER_IMPLEMENTATION */')[0]
+    harness = harness.replace('bool h264, single_slice_valid;',
+                              'bool h264, single_slice_valid; struct { uint64_t serial; } buffer_lease;')
+    harness = harness.replace('in->raw_data.len);\n  in->consume = in->raw_data.len;',
+                              'in->raw_data.len > 20000 ? 20000 : in->raw_data.len);\n'
+                              '  in->consume = in->raw_data.len > 20000 ? 20000 : in->raw_data.len;')
+    from p4_main_frame_test import CHAIN
+    flags = [*CHAIN, 'PET_P4_H264_PREFETCH', 'PET_P4_H264_WORKER_PACK',
+             'PET_P4_H264_SERIAL_DECODE', 'PET_P4_CONVERSATION_VIDEO']
+    code = ''.join(f'#define {flag} 1\n' for flag in flags) + harness + r"""
+static bool ready;
+static bool pet_p4_audio_conversation_video_ready(void) {return ready;}
+""" + declarations + functions + r"""
+int main(void) {
+  static uint8_t input[70000];
+  memset(input,0x41,sizeof(input));
+  pet_p4_asset_cache_entry_t job={.bytes=input,.size=sizeof(input),.h264=true,
+    .single_slice_valid=true,.buffer_lease={11}};
+  native_worker=true;
+  ready=true;
+  for(int pass=0;pass<4;pass++) {
+    if(pass==2){ // same allocation and byte count, new lease and contents
+      ++job.buffer_lease.serial;
+      memset(input,0x72,sizeof(input));
+    }
+    assert(start_h264_decoder_role("loop",input,sizeof(input),&g_render_trace,&job));
+    assert(!g_h264_restored_bytes && !memcmp(g_h264_work_stream,input,sizeof(input)));
+    for(int n=0;n<4;n++){
+      assert(decode_next_h264_frame_role(2,2,false,&g_last_decode_us,&job));
+      assert(g_h264_restored_bytes==(ready ? n*PET_P4_ASSET_PREPARE_CHUNK_BYTES : 0));
+      assert(!memcmp(g_h264_work_stream,input,g_h264_restored_bytes));
+      assert(g_h264_work_stream[g_h264_stream_offset-1]==0xa5);
+      assert(!memcmp(g_h264_work_stream+g_h264_stream_offset,input+g_h264_stream_offset,
+                     sizeof(input)-g_h264_stream_offset));
+    }
+    if(pass==2)ready=false;
+  }
+  assert(allocations==1);
+  reset_h264_decoder();
+  assert(!g_h264_work_lease && !g_h264_restored_bytes);
+  free(g_h264_work_stream);
+  return 0;
+}
+"""
+    src = tmp_path / 'loop.c'
+    exe = tmp_path / 'loop'
+    src.write_text(code)
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-I', str(ROOT / 'main'), str(src), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

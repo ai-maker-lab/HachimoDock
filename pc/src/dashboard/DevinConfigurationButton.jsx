@@ -1,5 +1,10 @@
 import { secretInputProps } from "../lib/secret-input.js";
-
+/**
+ * [Input] Existing Devin cloud configuration commands and local Agent detection.
+ * [Output] A Devin configuration entry and dialog for credentials and cloud session sync.
+ * [Pos] Agent interaction, on the Devin row.
+ * [Sync] Keep pc/src/dashboard/.folder.md current.
+ */
 
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -22,11 +27,12 @@ export default function DevinConfigurationButton({ disabled }) {
         className="btn-secondary btn-sm channel-row__change-inline"
         aria-haspopup="dialog"
         disabled={disabled}
-        title={disabled ? "检测到 Devin 后可配置" : undefined}
+        aria-label="Devin 配置"
+        title={disabled ? "检测到 Devin 后可配置" : "Devin 配置"}
         onClick={() => setOpen(true)}
       >
         <Settings2 size={14} aria-hidden="true" />
-        Devin 配置
+        <span className="channel-row__settings-label">Devin 配置</span>
       </button>
       {open && <DevinConfigurationDialog onClose={closeDialog} />}
     </>

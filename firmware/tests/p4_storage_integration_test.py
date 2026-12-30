@@ -28,6 +28,7 @@ static int g_state_mutex = 1;
 static uintptr_t task = 7, holder = 7;
 static uintptr_t g_protocol_task = 7;
 static bool g_protocol_storage_background;
+static struct { bool asset_slot_read_only; } g_state;
 static _Atomic bool g_storage_query_window;
 static unsigned takes, gives, suspended, priority = PET_P4_PROTOCOL_TASK_PRIORITY, priority_changes;
 #define configASSERT(condition) ASSERTION
@@ -78,6 +79,16 @@ int main(void) {
   assert(priority_changes == 2 && !g_protocol_storage_background);
   assert(pet_storage_scope_finish(&scope));
   assert(pet_storage_lane_leave(&lane));
+  /* A read-only query borrows the same mutex without invalidating playback.
+   * The very next mutation must still suspend before releasing the lock. */
+  task = holder = g_protocol_task;
+  unsigned preserved = suspended;
+  g_state.asset_slot_read_only = true;
+  storage_command_unlock(0); storage_command_lock(0);
+  assert(suspended == preserved);
+  g_state.asset_slot_read_only = false;
+  storage_command_unlock(0); storage_command_lock(0);
+  assert(suspended == preserved + 1);
   return 0;
 }
 '''
@@ -189,3 +200,48 @@ int main(void) {
     binary = fixture.with_suffix("")
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(fixture), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_slot_read_preserves_frame_and_epochs_across_transfer_refresh(tmp_path):
+    main = (ROOT / "main/pet_p4_main.c").read_text()
+    switch = main.split("firmware_transfer_active = pet_p4_ota_transfer_active();", 1)[1].split("#if PET_P4_HELLO_ASYNC", 1)[0]
+    select = main[main.index("    if (lcd_err == ESP_OK && transfer_active"):].split("      snapshot_render_state_locked(rtc_ready);", 1)[0]
+    source = r"""
+#include <stdbool.h>
+#include <assert.h>
+#define ESP_OK 0
+static struct { bool asset_slot_read_only, asset_transfer_active; } g_state;
+static bool active, transfer_was_active, suspended;
+static int changes, resets;
+static bool pet_p4_miniapp_storage_busy(void) { return g_state.asset_slot_read_only; }
+static bool pet_p4_appearance_active(void) { return active; }
+static void pet_p4_renderer_set_asset_preparation_suspended(bool v) { suspended=v; changes++; }
+static void pet_p4_renderer_reset_playback(void) { resets++; }
+static int step(bool firmware_transfer_active) {
+  int lcd_err=ESP_OK;
+  bool render_transfer_frame=false, render_due=true;
+  unsigned now_ms=5000, last_transfer_render_ms=0;
+""" + switch + select + r"""
+      return 1;
+    }
+    return render_transfer_frame ? 2 : 0;
+}
+int main(void) {
+  g_state.asset_slot_read_only = g_state.asset_transfer_active = true;
+  assert(step(false)==0 && changes==0 && !transfer_was_active);
+  g_state.asset_slot_read_only = g_state.asset_transfer_active = false;
+  assert(step(false)==1 && !suspended && resets==0);
+  g_state.asset_transfer_active = true;
+  assert(step(false)==2 && suspended && transfer_was_active);
+  g_state.asset_slot_read_only = true;
+  assert(step(false)==0 && suspended && transfer_was_active);
+  active = true; assert(step(false)==2 && suspended);
+  active = false; assert(step(true)==2 && suspended);
+  g_state.asset_slot_read_only = g_state.asset_transfer_active = false;
+  assert(step(false)==1 && !suspended && resets==1);
+}
+"""
+    path, exe = tmp_path / "slot.c", tmp_path / "slot"
+    path.write_text(source)
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", str(path), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

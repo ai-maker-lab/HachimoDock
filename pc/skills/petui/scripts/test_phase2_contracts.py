@@ -6,7 +6,7 @@ import text_flow
 from app_form import errors as form_errors
 from app_writers import derived_errors
 ROOT=Path(__file__).parent.parent/'contracts'
-SUITE=json.loads((Path(__file__).resolve().parents[3]/'test-fixtures/petui/component-form-cases.json').read_text(encoding='utf-8'))
+SUITE=json.loads((ROOT/'phase2-pc-contracts-v1.json').read_text(encoding='utf-8'))
 CAPS={**v.DEFAULT_CAPABILITIES,'widgetQuota':'p4-quota-v3','widgetAppFormV2':'p4-app-form-v2','widgetAppFormV3':'p4-app-form-v3','widgetLongText':'p4-longtext-v1','widgetDataRows':'p4-data-rows-v1','widgetTexts':'p4-texts-v1','widgetProgram':'p4-component-program-v1','widgetVariableOwners':'p4-variable-owners-v1'}
 def runtime(case):
     r=copy.deepcopy(SUITE['bases'][case['base']])

@@ -1,14 +1,29 @@
-
+/**
+ * [Input] Wizard hands off `{ imageFile, providerConfig, ... }`; UI subscribes to state.
+ * [Output] Module-level singleton that owns the current custom avatar-generation run so it
+ *   survives navigation, snapshots reference images before cloud work, distinguishes moderation and skipped actions,
+ *   identifies unavailable models by request stage and actual model ID,
+ *   replaces conversion progress with a truthful terminal summary, and guards
+ *   local conversion recovery, per-action version conflicts and terminal-result acknowledgement by completion epoch. Paid motion repairs
+ *   must match the confirmed task and exact set of rejected actions. Only new,
+ *   explicitly opted-in automatic jobs can prepare images during the trial.
+ *          Local activity records use bounded failure categories and track concurrent action stages separately.
+ *          Recovery prioritizes local writes and requires the same credential revisions for automatic receipt reads.
+ * [Pos] lib node in pc/src/lib
+ * [Sync] If this file changes, update this header and any UI component subscribing
+ *   via `subscribeGenerationTask` (currently App.jsx + AppearanceGallery.jsx).
+ */
 
 import { CUSTOM_GENERATION_FAMILIES } from "./avatar-pipeline/families.js";
 import { buildImagePayload } from "./avatar-pipeline/image.js";
 import { normalizeGenerationErrorMessage } from "./generation-issue.js";
 export { normalizeGenerationErrorMessage };
-import { replaceFamilyVideo, saveAppearance, prepareSavedAppearance } from "./appearance-store.js";
-import { assertNoActiveAction } from "./appearance-jobs.js";
+import { getAppearance, replaceFamilyVideo, saveAppearance, prepareSavedAppearance } from "./appearance-store.js";
+import { reserveAppearance } from "./appearance-jobs.js";
 import { motionRepairFamilies, reserveClipRepair } from "./avatar-pipeline/motion-recovery.js";
 import { recordDiagnostic } from "./avatar-pipeline/diagnostics.js";
-import { loadGenerationSession, saveGenerationSession, beginGenerationSession, publicGenerationConfig, resumeGenerationImageEdit, rejectedStartFrames, unknownStartFrames, generationSessionNeedsProtection, summarizeGenerationSession, canAutoResume } from "./avatar-pipeline/session.js";
+import { createGenerationActivity } from "./generation-activity.js";
+import { generationAccount, hasLocalWriteback, loadGenerationSession, saveGenerationSession, beginGenerationSession, publicGenerationConfig, resumeGenerationImageEdit, rejectedStartFrames, unknownStartFrames, generationSessionNeedsProtection, summarizeGenerationSession, canAutoResume } from "./avatar-pipeline/session.js";
 import { loadProviderConfig, loadArkImageConfig } from "./avatar-pipeline/provider-config.js";
 
 /**
@@ -47,13 +62,26 @@ let initialization = null;
 let resumeTimer = null;
 // Reserve checkpoint transitions before their first await, including writes.
 let sessionTransitionPending = false;
-function scheduleResume(session) {
+// Never restart unsubmitted work just because the WebView was recreated.
+// A pending receipt can predate the network retry flag (e.g. a crash after POST).
+function hasStartupWork(session) {
+  if (!session.id) return false;
+  if (session.appearanceId && session.phase === "converting") return true;
+  if (hasLocalWriteback(session)) return true;
+  return session.referenceApproved && session.reference?.bytes?.byteLength &&
+    session.manifest?.entries?.some(({ family }) => {
+      const action = session.actions?.[family];
+      return action?.taskId && !action.failed && !action.videoBytes?.byteLength;
+    });
+}
+
+function scheduleResume(session, startupRecovery = false) {
   clearTimeout(resumeTimer);
-  if(!canAutoResume(session))return;
+  if (!canAutoResume(session) || (startupRecovery && !hasStartupWork(session))) return;
   const id=session.id;
   resumeTimer=setTimeout(async()=>{
     try {
-      await resumeGenerationTask("current", { automaticResume: true, expectedId: id });
+      await resumeGenerationTask("current", { automaticResume: true, startupRecovery, expectedId: id });
     }catch(error){console.warn('generation automatic recovery stopped',error.message);}
   },30000*Math.pow(2,session.autoResumes||0));
 }
@@ -76,19 +104,19 @@ async function awaitPreview(kind, bytes, mime, message, signal) {
 export function initializeGenerationRecovery() {
   if (initialization) return initialization;
   const retryingRead = Boolean(state.recoveryReadError);
-  initialization = loadGenerationSession().then(session => {
+  initialization = loadGenerationSession("current", { metadataOnly: true }).then(session => {
     if (state.recoveryReadError) setState({ recoveryReadError: "" });
     if (session && !session.finished && !session.dismissed && state.status === "idle") {
       const summary = summarizeGenerationSession(session);
-      if (summary.manualNotice) return;
+      if (summary.manualNotice && !session.conflictFamily && session.phase !== "conversion_failed") return;
       setState({ status: summary.status, recoveryLabel: summary.label, resumable: true,
         automatic: session.automatic === true,
         appearanceName: session.appearanceName, startedAt: session.createdAt || 0,
-        appearanceId: session.appearanceId || "", error: "",
-        progress: { ...summary, stage: session.phase || "paused", message: `${summary.localInspectionNotice || summary.label}。已保存 ${summary.completed}/${summary.total} 段。恢复复用原参考图及已有结果，不会自动重发结果未知的请求。${session.skipProcessing ? "此旧任务使用原图，恢复不会重新去背景；需要清理背景请另建任务，已有视频保留。" : ""}` } });
+        appearanceId: session.appearanceId || "", error: session.conversionError || "",
+        progress: { ...summary, stage: session.phase || "paused", message: summary.providerNotice || `${summary.localInspectionNotice || summary.label}。已保存 ${summary.completed}/${summary.total} 段。恢复复用原参考图及已有结果，不会自动重发结果未知的请求。${session.skipProcessing ? "此旧任务使用原图，恢复不会重新去背景；需要清理背景请另建任务，已有视频保留。" : ""}` } });
       // A read retry only restores the card. The user can explicitly resume
       // even if the original task had enabled automatic generation.
-      if (!retryingRead) scheduleResume(session);
+      if (!retryingRead) scheduleResume(session, true);
     }
   }).catch(error => {
     initialization = null;
@@ -99,44 +127,79 @@ export function initializeGenerationRecovery() {
   return initialization;
 }
 
-export async function resumeGenerationTask(key = "current", { automaticResume = false, regenerateRejected = false, repairMotion = false, expectedMotionFamilies, expectedId, confirmUnknownFrames } = {}) {
+export async function resumeGenerationTask(key = "current", { automaticResume = false, startupRecovery = false, regenerateRejected = false, repairMotion = false, expectedMotionFamilies, expectedId, confirmUnknownFrames, confirmAccount, conflictChoice } = {}) {
   if (isGenerationRunning() || sessionTransitionPending) return;
   sessionTransitionPending = true;
   let restoredInput;
   try {
     const session = await loadGenerationSession(key);
     if (!session || session.finished || session.dismissed) return;
-    if (!["volcengine", "kling"].includes(session.config.provider)) throw new Error("自定义接口任务暂不支持跨重启恢复，避免将旧任务发送到不同服务；请在原服务核对结果。");
     if (expectedId && expectedId !== session.id) throw new Error("任务已变更，请刷新后重试。");
-    if (automaticResume && !canAutoResume(session)) return;
-    const motionFamilies = repairMotion ? motionRepairFamilies(session) : null;
-    if (repairMotion && (automaticResume || regenerateRejected || !expectedId ||
-        !motionFamilies.length || !Array.isArray(expectedMotionFamilies) ||
-        expectedMotionFamilies.length !== motionFamilies.length ||
-        motionFamilies.some((id, index) => id !== expectedMotionFamilies[index]))) {
-      throw new Error("待补做的动作已变化，请刷新后重新确认。");
+    if (automaticResume && (!canAutoResume(session) || (startupRecovery && !hasStartupWork(session)))) return;
+    if (conflictChoice || session.conflictFamily) {
+      const family = session.conflictFamily;
+      if (!family || conflictChoice?.family !== family || !expectedId || automaticResume ||
+          !session.actions?.[family]?.videoBytes?.byteLength) throw new Error("动作已变更，请刷新后重新选择。");
+      const live = await getAppearance(session.appearanceId);
+      const expected = live.families.find(row => row.family === family)?.videoPath;
+      if (!expected) throw new Error("当前动作已变更，请刷新后重试。");
+      if (conflictChoice.useGenerated && !conflictChoice.confirm?.()) return;
+      restoredInput = { conflict: { family, expected, useGenerated: conflictChoice.useGenerated === true } };
+    } else if (session.appearanceId && ["converting", "conversion_failed"].includes(session.phase)) {
+      restoredInput = { automaticResume, startupRecovery };
     }
-    const repairFamilies = regenerateRejected ? rejectedStartFrames(session) : null;
-    if (regenerateRejected && !repairFamilies.length) throw new Error("没有可重做的首帧。");
-    const unknownFrames = automaticResume || regenerateRejected || repairMotion ? [] : unknownStartFrames(session);
-    if (session.phase === "partial" && !repairMotion && !regenerateRejected && !unknownFrames.length) {
-      const { manualNotice } = summarizeGenerationSession(session);
-      if (manualNotice) throw new Error(manualNotice);
+    if (!restoredInput && !repairMotion && !regenerateRejected && hasLocalWriteback(session)) {
+      restoredInput = { localWritebackOnly: true, automaticResume, startupRecovery, providerConfig: session.config || {} };
     }
-    const provider = session.config.provider;
-    const saved = loadProviderConfig(provider);
-    if (saved.storageError) throw new Error("请先重新读取生成配置，再继续任务。");
-    const imageEdit = resumeGenerationImageEdit(session, loadArkImageConfig());
-    if (unknownFrames.length && !confirmUnknownFrames?.(unknownFrames.length)) return;
-    const pollPendingOnly = automaticResume && session.phase === "waiting_network" && session.trialApproved === true;
-    restoredInput = { imageFile: session.imageFile, repairFamilies, motionFamilies, pollPendingOnly, appearanceName: session.appearanceName,
-      personality: session.personality, styleDescription: session.styleDescription || '', skipProcessing: session.skipProcessing, session, restoreArchived: key !== "current",
-      manualReview: session.automatic !== true,
-      retryReview: !automaticResume,
-      automaticResume,
-      confirmedUnknownFrames: unknownFrames,
-      providerConfig: { ...saved, ...session.config, imageEdit },
-    };
+    if (restoredInput) {
+      // No credentials, provider configuration or image processing are needed for local recovery.
+      Object.assign(restoredInput, { session, restoreArchived: key !== "current",
+        appearanceName: session.appearanceName, manualReview: !session.automatic });
+    } else {
+      if (!["volcengine", "kling"].includes(session.config?.provider)) throw new Error("自定义接口任务暂不支持跨重启恢复，避免将旧任务发送到不同服务；请在原服务核对结果。");
+      const motionFamilies = repairMotion ? motionRepairFamilies(session) : null;
+      if (repairMotion && (automaticResume || regenerateRejected || !expectedId ||
+          !motionFamilies.length || !Array.isArray(expectedMotionFamilies) ||
+          expectedMotionFamilies.length !== motionFamilies.length ||
+          motionFamilies.some((id, index) => id !== expectedMotionFamilies[index]))) {
+        throw new Error("待补做的动作已变化，请刷新后重新确认。");
+      }
+      const repairFamilies = regenerateRejected ? rejectedStartFrames(session) : null;
+      if (regenerateRejected && !repairFamilies.length) throw new Error("没有可重做的首帧。");
+      const unknownFrames = automaticResume || regenerateRejected || repairMotion ? [] : unknownStartFrames(session);
+      if (session.phase === "partial" && !repairMotion && !regenerateRejected && !unknownFrames.length) {
+        const { manualNotice } = summarizeGenerationSession(session);
+        if (manualNotice) throw new Error(manualNotice);
+      }
+      const provider = session.config.provider;
+      const saved = loadProviderConfig(provider);
+      if (saved.storageError) throw new Error("请先重新读取生成配置，再继续任务。");
+      const imageEdit = resumeGenerationImageEdit(session, loadArkImageConfig());
+      if (unknownFrames.length && !confirmUnknownFrames?.(unknownFrames.length)) return;
+      const providerConfig = { ...saved, ...session.config, imageEdit };
+      const account = generationAccount(providerConfig, session.skipProcessing);
+      if (!account || session.account !== account) {
+        const issue = "任务与当前生成账号不一致，或旧记录缺少账号信息。自动恢复已暂停，已有素材及回执均已保留。";
+        if (automaticResume) {
+          setState({ status: "paused", resumable: true, recoveryLabel: "待核对生成账号",
+            progress: { ...state.progress, message: issue } });
+          return;
+        }
+        if (!account) throw new Error("请先在模型配置中保存原生成账号及需要的图片服务凭据。");
+        if (!confirmAccount) throw new Error(issue);
+        if (!confirmAccount(issue)) return;
+        session.account = account;
+      }
+      const pollPendingOnly = automaticResume || startupRecovery || (session.phase === "waiting_network" && session.trialApproved === true);
+      restoredInput = { imageFile: session.imageFile, repairFamilies, motionFamilies, pollPendingOnly, appearanceName: session.appearanceName,
+        personality: session.personality, styleDescription: session.styleDescription || '', skipProcessing: session.skipProcessing, session, restoreArchived: key !== "current",
+        manualReview: session.automatic !== true,
+        retryReview: !automaticResume,
+        automaticResume, startupRecovery,
+        confirmedUnknownFrames: unknownFrames,
+        providerConfig,
+      };
+    }
   } finally {
     sessionTransitionPending = false;
   }
@@ -239,8 +302,10 @@ export function startGenerationTask(input) {
   if (sessionTransitionPending) {
     throw new Error("任务记录正在更新，请稍候再开始新的生成。");
   }
-  if (input.session?.appearanceId) assertNoActiveAction(input.session.appearanceId);
+  const runId = input.session?.id || crypto.randomUUID();
+  const lease = reserveAppearance(input.session?.appearanceId || runId, "generation");
   activeController = new AbortController();
+  const activity = createGenerationActivity();
   clearTimeout(resumeTimer);
   setState({
     status: "running",
@@ -263,7 +328,8 @@ export function startGenerationTask(input) {
   });
 
   // Don't `await` — fire-and-forget. Errors are funneled into state.
-  void runTask(input).catch((err) => {
+  void runTask(input, runId, activity).catch((err) => {
+    activity.finish({ error: err, cancelled: activeController?.signal.aborted });
     activeController = null;
     const cancelled = err?.name === "AbortError";
     setState({
@@ -272,7 +338,7 @@ export function startGenerationTask(input) {
       error: cancelled ? "生成已停止。" : normalizeGenerationErrorMessage(err),
       completionEpoch: state.completionEpoch + 1,
     });
-  });
+  }).finally(() => { activity.finish(); lease.release(); });
 }
 
 function compactText(value) {
@@ -333,7 +399,7 @@ function moveManualResultToHistory(session) {
   return true;
 }
 
-async function runTask(input) {
+async function runTask(input, runId, activity = createGenerationActivity()) {
   const {
     appearanceName,
     personality,
@@ -343,10 +409,11 @@ async function runTask(input) {
     // outside the component.
     skipProcessing,
   } = input;
-  const converting = input.session?.appearanceId && ["converting", "conversion_failed"].includes(input.session.phase);
+  const converting = input.session?.appearanceId &&
+    (input.conflict || ["converting", "conversion_failed"].includes(input.session.phase));
   let original = input.session?.original;
   let imageFile;
-  if (!converting) {
+  if (!converting && !input.localWritebackOnly) {
     // Picker files can become unreadable even while the File object remains alive.
     if (!original?.bytes?.byteLength && input.imageFile) {
       original = await buildImagePayload(input.imageFile).catch(() => null);
@@ -372,10 +439,16 @@ async function runTask(input) {
   // subsequent one. Keeps earlier successes safe even if the run is aborted
   // or the final family stalls in the provider's queue.
   const session = input.session || {
-    id: crypto.randomUUID(), config: publicGenerationConfig(providerConfig),
+    id: runId || crypto.randomUUID(),
+    // Whole-set generation always begins with a new, empty appearance.
+    videoVersions: Object.fromEntries(CUSTOM_GENERATION_FAMILIES.map(({ family }) => [family, ""])),
+    config: publicGenerationConfig(providerConfig),
+    account: generationAccount(providerConfig, skipProcessing),
     appearanceName, personality, styleDescription: input.styleDescription || '', skipProcessing, actions: {}, createdAt: Date.now(),
     distinctStartFrames: !skipProcessing && providerConfig.provider==='volcengine',
     motionReviewEnabled: !skipProcessing && providerConfig.provider === 'volcengine' && input.manualReview !== true,
+    prepareDuringTrial: input.prepareDuringTrial === true && !skipProcessing &&
+      providerConfig.provider === 'volcengine' && input.manualReview !== true,
     autoRepairMotion: input.autoRepairMotion === true && !skipProcessing &&
       providerConfig.provider === 'volcengine' && input.manualReview !== true,
     autoCorrectStartFrames: !skipProcessing && providerConfig.provider === 'volcengine' && input.manualReview !== true,
@@ -399,6 +472,11 @@ async function runTask(input) {
   if (input.session && !input.restoreArchived) await saveGenerationSession(session);
   else await beginGenerationSession(session);
   let savedId = session.appearanceId || "";
+  session.videoVersions ||= {};
+  const rememberVideo = (saved, id) => {
+    const path = saved?.families?.find(row => row.family === id)?.videoPath;
+    if (path) session.videoVersions[id] = path;
+  };
   const onFamilyDone = async ({ persona, manifest, imagePayload, originalImagePayload, family }) => {
     if (!savedId) {
       const initialFamilies = manifest.entries.map((entry) =>
@@ -428,33 +506,83 @@ async function runTask(input) {
         deferPreparation: true,
       });
       savedId = saved.id;
+      rememberVideo(saved, family.family);
       session.appearanceId = savedId;
       await saveGenerationSession(session);
       setState({ appearanceId: savedId });
     } else {
-      await replaceFamilyVideo({
-        appearanceId: savedId,
-        family: family.family,
-        videoBytes: family.videoBytes,
-        taskId: family.taskId,
-        videoUrl: family.videoUrl,
-        prompt: family.prompt,
-        deferPreparation: true,
-      });
+      const id = family.family;
+      try {
+        const updated = await replaceFamilyVideo({
+          appearanceId: savedId, family: id, videoBytes: family.videoBytes, taskId: family.taskId,
+          videoUrl: family.videoUrl, prompt: family.prompt, deferPreparation: true,
+          // A legacy session missing its baseline can safely fill only an empty slot.
+          expectedVideoPath: session.videoVersions[id] ?? "",
+        });
+        rememberVideo(updated, id);
+      } catch (error) {
+        if (error?.code === "APPEARANCE_EDIT_CONFLICT") {
+          // Several in-flight actions can finish before the worker pool stops.
+          // Preserve each distinct conflict and resolve them in arrival order.
+          if (!session.conflictFamily) session.conflictFamily = id;
+          else if (session.conflictFamily !== id && !session.remainingConflicts?.includes(id)) {
+            (session.remainingConflicts ||= []).push(id);
+          }
+          session.actions[id].savedToAppearance = false;
+        }
+        throw error;
+      }
     }
   };
 
+  const convert = async () => {
+    activity.stage("converting");
+    session.phase = "converting";
+    delete session.conversionError;
+    await saveGenerationSession(session);
+    setState({ progress: { ...summarizeGenerationSession(session), stage: "saving", message: "动画已保存，正在准备设备格式…" } });
+    await prepareSavedAppearance(savedId);
+    const waiting = Object.values(session.actions).some(a => a.deferred && a.taskId && !a.videoBytes);
+    session.finished = !waiting && !!session.allVideosReady;
+    session.phase = waiting ? "waiting_network" : session.finished ? "completed" : "partial";
+    await saveGenerationSession(session);
+    activity.finish({ partial: !session.finished });
+    if (session.phase === "partial" && moveManualResultToHistory(session)) return;
+    const summary = summarizeGenerationSession(session);
+    const waitingMessage = summary.providerNotice || (canAutoResume(session)
+      ? "已有动画和设备格式已保存，稍后自动查询剩余结果。"
+      : "已有动画和设备格式已保存，请手动恢复查询剩余结果。");
+    setState({
+      status: waiting ? "paused" : "completed", recoveryLabel: summary.providerNotice || (waiting ? "等待网络恢复" : ""),
+      progress: { ...summary, stage: waiting ? "waiting_network" : "completed",
+        message: session.finished ? "整套动画和设备格式已准备完成。" : waiting ? waitingMessage : "已生成部分和设备格式已保存，可继续恢复剩余动作。" },
+      error: "", resumable: !session.finished, appearanceId: savedId, completionEpoch: state.completionEpoch + 1,
+    });
+    if (waiting) scheduleResume(session, input.startupRecovery);
+  };
+
   try {
-    if(converting){
-      setState({progress:{...summarizeGenerationSession(session),stage:'saving',message:'复用已保存动画，正在准备设备格式…'}});
-      await prepareSavedAppearance(savedId);
-      session.phase=session.allVideosReady?'completed':'partial';session.finished=!!session.allVideosReady;
-      await saveGenerationSession(session);
-      if (!session.finished && moveManualResultToHistory(session)) return;
-      setState({status:'completed',resumable:!session.finished,appearanceId:savedId,
-        progress:{...summarizeGenerationSession(session),stage:'completed',message:session.finished?'整套动画和设备格式已准备完成。':'已生成部分和设备格式已保存，可继续恢复剩余动作。'},
-        completionEpoch:state.completionEpoch+1});return;
+    if (input.conflict || input.localWritebackOnly) activity.stage("saving");
+    if (input.conflict) {
+      const { family, expected, useGenerated } = input.conflict;
+      const action = session.actions[family];
+      session.videoVersions[family] = expected;
+      if (useGenerated) await onFamilyDone({ family: { ...action, family } });
+      action.savedToAppearance = true;
+      if (session.remainingConflicts?.length) {
+        session.conflictFamily = session.remainingConflicts.shift();
+        await saveGenerationSession(session);
+        const summary = summarizeGenerationSession(session);
+        activity.finish({ conflict: true });
+        setState({ status: "paused", resumable: true, appearanceId: savedId, error: "",
+          recoveryLabel: summary.label, progress: { ...summary, stage: "paused", message: summary.label } });
+        return;
+      }
+      delete session.remainingConflicts;
+      delete session.conflictFamily;
+      session.allVideosReady = session.manifest.entries.every(row => session.actions[row.family]?.savedToAppearance);
     }
+    if (converting) return await convert();
     const result = await runAvatarPipeline({
       styleDescription:session.styleDescription || '',
       distinctStartFrames:session.distinctStartFrames === true,
@@ -464,28 +592,49 @@ async function runTask(input) {
       providerConfig,
       skipProcessing,
       signal: activeController.signal,
-      onProgress: (p) => setState({ progress: p }),
+      onProgress: (p) => {
+        activity.progress(p, session.actions, session.conflictFamily);
+        setState({ progress: p });
+      },
       onFamilyDone,
       session,
       checkpoint: saveGenerationSession,
       automatic: session.automatic,
       pollPendingOnly: input.pollPendingOnly === true,
+      localWritebackOnly: input.localWritebackOnly === true,
       retryReview: input.retryReview === true,
       confirmedUnknownFrames: input.confirmedUnknownFrames,
-      confirmReference: session.automatic ? undefined : (reference) => awaitPreview("reference", reference.bytes, reference.mime,
-        skipProcessing ? "当前直接使用原图，请确认主体、背景和杂物均符合预期。确认后生成提示词和一段试片。"
-          : "请确认原人物或角色全身和随身物件完整，主体自身的手脚保留，无关背景、旁人和杂物已移除，背景为纯黑色。不符合时请取消，不继续生成视频。", activeController.signal),
-      confirmTrial: session.automatic ? undefined : (family, remaining) => awaitPreview("trial", family.videoBytes, "video/mp4",
-        `请检查角色、动作和首尾衔接。确认后才继续生成剩余 ${remaining} 段（会产生费用）。`, activeController.signal),
+      confirmReference: session.automatic ? undefined : (reference) => {
+        activity.stage("reference_review");
+        return awaitPreview("reference", reference.bytes, reference.mime,
+          skipProcessing ? "当前直接使用原图，请确认主体、背景和杂物均符合预期。确认后生成提示词和一段试片。"
+            : "请确认原人物或角色全身和随身物件完整，主体自身的手脚保留，无关背景、旁人和杂物已移除，背景为纯黑色。不符合时请取消，不继续生成视频。", activeController.signal);
+      },
+      confirmTrial: session.automatic ? undefined : (family, remaining) => {
+        activity.stage("trial_review");
+        return awaitPreview("trial", family.videoBytes, "video/mp4",
+          `请检查角色、动作和首尾衔接。确认后才继续生成剩余 ${remaining} 段（会产生费用）。`, activeController.signal);
+      },
     });
     const successes = result.families.filter((f) => f.ok).length;
+    if (!successes && result.families.some(f => f.reviewPending)) {
+      session.phase = "pending_review";
+      await saveGenerationSession(session);
+      activity.finish({ partial: true });
+      setState({ status: "paused", resumable: true, recoveryLabel: "已下载，待检查",
+        progress: { ...summarizeGenerationSession(session), stage: "paused",
+          message: "已按原回执下载视频，尚未发起付费检查。确认恢复后再检查并继续生成。" } });
+      return;
+    }
     if (successes === 0) {
       throw new Error(buildAllFamiliesFailedMessage(result.families));
     }
     if (!savedId) {
+      activity.stage("saving");
       // Fallback path — `onFamilyDone` should already have saved, but keep
       // this so we never silently lose a successful run.
       const saved = await saveAppearance({
+        appearanceId: session.id,
         appearanceName,
         personality,
         provider: providerConfig.provider,
@@ -506,29 +655,19 @@ async function runTask(input) {
     if (session.frameRepair && !session.frameRepair.families.some(id => session.actions[id]?.deferred)) {
       delete session.frameRepair;
     }
-    session.phase='converting';await saveGenerationSession(session);
-    setState({progress:{...state.progress,stage:'saving',message:'动画已保存，正在准备设备格式…'}});
-    await prepareSavedAppearance(savedId);
-    session.finished = session.allVideosReady;
-    session.phase = session.finished ? "completed" : "partial";
-    if(Object.values(session.actions).some(a=>a.deferred))session.phase='waiting_network';
-    await saveGenerationSession(session);
-    if (session.phase === 'partial' && moveManualResultToHistory(session)) return;
-    setState({
-      status: session.phase==='waiting_network' ? "paused" : "completed",
-      recoveryLabel: session.phase==='waiting_network' ? '等待网络恢复' : '',
-      progress: {...summarizeGenerationSession(session),stage:session.phase==='waiting_network'?'waiting_network':'completed',
-        message:session.finished?'整套动画和设备格式已准备完成。':session.phase==='waiting_network'?'已有动画和设备格式已保存，等待网络恢复后继续。':'已生成部分和设备格式已保存，可继续恢复剩余动作。'},
-      resumable: !session.finished,
-      appearanceId: savedId,
-      completionEpoch: state.completionEpoch + 1,
-    });
-    scheduleResume(session);
+    await convert();
   } catch (err) {
     const isAbort = err?.name === "AbortError" || /aborted/i.test(String(err?.message || ""));
+    activity.finish({ error: err, cancelled: isAbort, conflict: !!session.conflictFamily });
     session.pausedByUser=isAbort;
     const deferred=Object.values(session.actions||{}).some(a=>a.deferred);
-    if (!isAbort) session.phase = session.phase==='converting' ? 'conversion_failed' : deferred ? 'waiting_network' : "failed";
+    if (session.conflictFamily) {
+      session.phase = "failed";
+      err = new Error("动作已被修改，当前视频和生成结果均已保留。请选择要使用的版本。");
+    } else if (!isAbort && session.phase === "converting") {
+      session.phase = "conversion_failed";
+      session.conversionError = normalizeGenerationErrorMessage(err) || "设备格式转换失败，请重新准备。";
+    } else if (!isAbort) session.phase = deferred ? "waiting_network" : "failed";
     const protectedWork = generationSessionNeedsProtection(session);
     if (err?.code === 'PROMPT_OUTPUT_INVALID') err.message += ' 点击恢复可单独重新生成提示词（会产生费用），不重复处理参考图。';
     if (!protectedWork) {
@@ -536,7 +675,7 @@ async function runTask(input) {
       session.terminalFailure = true;
     }
     await saveGenerationSession(session);
-    scheduleResume(session);
+    scheduleResume(session, input.startupRecovery);
     setState({ resumable: protectedWork, progress: { ...state.progress,
       ...summarizeGenerationSession(session), message: normalizeGenerationErrorMessage(err) || '生成暂停，已有成果保留' } });
     if (isAbort && savedId) {
@@ -555,7 +694,14 @@ async function runTask(input) {
         : "生成已停止，尚未提交视频任务，可以直接新建。" });
       return;
     }
-    if(deferred){setState({status:'paused',recoveryLabel:'等待网络恢复',error:'',appearanceId:savedId,progress:{...state.progress,message:'暂时无法取得云端结果，稍后自动继续查询；不会重新提交已知任务。'}});return;}
+    if (session.phase === "waiting_network") {
+      const notice = state.progress.providerNotice;
+      setState({ status: "paused", recoveryLabel: notice || "等待网络恢复", error: "", appearanceId: savedId,
+        progress: { ...state.progress, message: notice || (canAutoResume(session)
+          ? "暂时无法取得云端结果，稍后自动继续查询。"
+          : "暂时无法取得云端结果，请手动恢复查询。") } });
+      return;
+    }
     if (savedId) {
       // Pipeline failed late but earlier families landed: surface them.
       setState({

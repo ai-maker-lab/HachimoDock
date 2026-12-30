@@ -1,7 +1,11 @@
 "use strict";
-
+/*
+ * [Input] Authenticated live DSH snapshots, never transcripts or approval SSE.
+ * [Output] Bounded, sanitized per-session transitions and active-only heartbeats.
+ * [Pos] DSH follow lifecycle. ACL/network polling lives off the hook event loop.
+ */
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
-const SOURCE = "deepseek-harness";
+const { SOURCE, isDshFollowEnabled } = require("./dsh-follow-config");
 const labels = { working: "正在思考", thinking: "正在思考", tool_running: "正在执行工具",
   waiting_user: "等待确认", done: "已完成", error: "执行失败", stopped: "已停止" };
 const terminal = state => ["done", "error", "stopped"].includes(state);
@@ -107,15 +111,6 @@ function createSnapshotTracker({ heartbeatMs = 25000, maxSessions = 512 } = {}) 
     primaryId = primary?.sessionId ?? null;
     return output.map(payload => ({ payload, sessionOnly: !!primary && payload.sessionId !== primary.sessionId }));
   } };
-}
-
-function isDshFollowEnabled(env = process.env) {
-  // Desktop restarts the managed bridge when this profile changes, on both OSes.
-  // An explicit empty/other enabled list means disabled even if selection is stale.
-  if (Object.hasOwn(env, "CLAWD_ENABLED_AGENTS")) {
-    return String(env.CLAWD_ENABLED_AGENTS).split(",").some(s => s.trim() === SOURCE);
-  }
-  return env.CLAWD_SELECTED_AGENT_ID?.trim() === SOURCE;
 }
 
 function startPolling({ adapter, onRows, onUnavailable, pollIntervalMs = 1500,

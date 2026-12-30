@@ -1,3 +1,10 @@
+"""
+[Input] Factory image sources, built-in Terrier media, and built-in and optional P4 packages.
+[Output] Contract checks for hashing, H.264, sprite, WASM and audio preload/control
+mappings, layout, and export settings.
+[Pos] Unit coverage for ESP32-P4 factory provisioning.
+[Sync] If this file changes, update firmware/.folder.md.
+"""
 
 import importlib.util
 import hashlib
@@ -164,9 +171,11 @@ def test_factory_components_match_current_builtin_catalog_and_device_files(tmp_p
     config = json.loads((RUNTIME / "factory-config.json").read_text(encoding="utf-8"))
     expected_ids = [
         "city-radio",
-        "inkline-gomoku",
+        "qiaoqiao-typing-cat",
+        "yuzu-onsen",
         "wooden-fish",
         "stock-watchlist",
+        "inkline-gomoku",
         "wasm-piano",
         "cozy-pop-stars",
         "xiangqi",
@@ -184,18 +193,19 @@ def test_factory_components_match_current_builtin_catalog_and_device_files(tmp_p
         "hachimi-sounds",
         "two-key-pong",
         "computer-status",
-        "drink-reminder",
         "hachimi-notes",
-        "token-usage",
         "decision-capsule",
         "answer-book",
-        "hope-train",
     ]
     assert config["components"]["ids"] == expected_ids
-    assert len(expected_ids) == 27
+    assert len(expected_ids) == 26
     visible = {p.parent.name for p in (REPOSITORY / "pc/builtin-clawpkgs").glob("*/component.json")}
     visible -= {"music-player", "hachimi-agent", "hachimi-desk"}
     assert set(expected_ids) == visible | set(config["components"]["firmwareOnlyIds"])
+    for widget_id in ("drink-reminder", "token-usage", "hope-train"):
+        manifest = REPOSITORY / "pc/optional-clawpkgs" / widget_id / "component.json"
+        assert json.loads(manifest.read_text(encoding="utf-8"))["id"] == widget_id
+        assert widget_id not in visible
     assert config["components"]["maxInstalled"] == 40
     assert config["components"]["widgetMaxBytes"] == 8191
     assert "falling-catch" not in config["components"]["ids"]
@@ -207,10 +217,12 @@ def test_factory_components_match_current_builtin_catalog_and_device_files(tmp_p
     summary = factory.build_builtin_component_tree(RUNTIME, config, spiffs_tree)
     assert summary["count"] == len(expected_ids)
     assert summary["defaultActiveId"] == "city-radio"
-    assert summary["spriteFiles"] == len(list(spiffs_tree.glob("p4s*-0-*.bin"))) - 6
-    assert summary["wasmFiles"] == 6
+    assert summary["wasmFiles"] == 8
+    assert summary["spriteFiles"] == len(list(spiffs_tree.glob("p4s*-0-*.bin"))) - summary["wasmFiles"]
+    assert summary["audioFiles"] == 2
     assert summary["payloadBytes"] < 3 * 1024 * 1024
-    assert summary["physicalFiles"] == len(expected_ids) * 2 + summary["spriteFiles"] + summary["wasmFiles"] + 1
+    assert summary["payloadBytes"] == sum(file.stat().st_size for file in spiffs_tree.iterdir())
+    assert summary["physicalFiles"] == len(list(spiffs_tree.iterdir()))
     assert not (spiffs_tree / "p4-miniapp-id.txt").exists()
 
     catalog = json.loads(
@@ -235,13 +247,28 @@ def test_factory_components_match_current_builtin_catalog_and_device_files(tmp_p
         assert item["buttonsChecksum"] == (
             f"{factory.fnv1a32_bytes((spiffs_tree / f'p4b{slot:02d}.json').read_bytes()):08x}"
         )
-    for id in ("xiangqi", "wasm-2046", "wasm-piano", *config["components"]["factoryWasmIds"]):
-        slot = expected_ids.index(id)
+    wasm_ids = {"xiangqi", "wasm-2046", "wasm-piano", *config["components"]["factoryWasmIds"]}
+    assert len(wasm_ids) == summary["wasmFiles"]
+    for widget_id in wasm_ids:
+        slot = expected_ids.index(widget_id)
         module = (spiffs_tree / f"p4s{slot:02d}-0-254.bin").read_bytes()
+        assert module == (REPOSITORY / "pc/builtin-clawpkgs" / widget_id / "runtime/app.wasm").read_bytes()
         widget = json.loads((spiffs_tree / f"p4w{slot:02d}.json").read_text())
         assert hashlib.sha256(module).hexdigest() == widget["hachiWasm"]
         packed = b"\0" + struct.pack("<I", len(module)) + module
         assert catalog["items"][slot]["spritesChecksum"] == f"{factory.fnv1a32_bytes(packed):08x}"
+    assert b"hachi-keyboard-view-v1" in (spiffs_tree / "p4s01-0-254.bin").read_bytes()
+    for slot, widget_id, title, version in (
+        (1, "qiaoqiao-typing-cat", "敲敲猫", "1.3.13"),
+        (2, "yuzu-onsen", "柚子汤屋", "1.1.5"),
+    ):
+        assert widget_id in config["components"]["factoryWasmIds"]
+        item = catalog["items"][slot]
+        assert (item["widgetId"], item["title"], item["packageVersion"]) == (widget_id, title, version)
+        bank = (spiffs_tree / f"p4m{slot:02d}-0-a0.bin").read_bytes()
+        assert bank == (REPOSITORY / "pc/builtin-clawpkgs" / widget_id / "assets/speech.hab").read_bytes()
+        widget = json.loads((spiffs_tree / f"p4w{slot:02d}.json").read_text())
+        assert hashlib.sha256(bank).hexdigest() == widget["hachiAudioSha256"]
     assert all(item["title"] for item in catalog["items"])
     assert all(
         (spiffs_tree / f"p4w{slot:02d}.json").is_file()
@@ -277,11 +304,39 @@ def test_factory_components_match_current_builtin_catalog_and_device_files(tmp_p
         "button.sw2.short_press",
     ]
 
-    token_widget = json.loads(
-        (spiffs_tree / f"p4w{expected_ids.index('token-usage'):02d}.json").read_text(encoding="utf-8")
+
+def test_optional_token_usage_compaction_strips_desktop_fields(tmp_path):
+    config = json.loads((RUNTIME / "factory-config.json").read_text(encoding="utf-8"))
+    source = REPOSITORY / "pc/optional-clawpkgs/token-usage/runtime/widget.json"
+    widget = json.loads(source.read_text(encoding="utf-8"))
+    widget.update(readers=[{}], fetchers=[{}])
+    fixture = tmp_path / "widget.json"
+    fixture.write_text(json.dumps(widget), encoding="utf-8")
+    packed, token_widget = factory.compact_p4_component_json(
+        "token-usage", "runtime/widget.json", fixture, config["components"]["widgetMaxBytes"]
     )
+    assert json.loads(packed) == token_widget
     assert "readers" not in token_widget
     assert "fetchers" not in token_widget
+
+
+@pytest.mark.parametrize("widget_id", ["qiaoqiao-typing-cat", "yuzu-onsen"])
+def test_factory_audio_rejects_missing_mismatched_and_malformed_banks(tmp_path, widget_id):
+    package = REPOSITORY / "pc/builtin-clawpkgs" / widget_id
+    widget = json.loads((package / "runtime/widget.json").read_text())
+    wasm = factory.read_component_wasm(package, widget)
+    bank = tmp_path / "assets/speech.hab"
+    bank.parent.mkdir()
+    with pytest.raises(ValueError, match="missing"):
+        factory.read_component_audio(tmp_path, widget, wasm)
+    bank.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        factory.read_component_audio(tmp_path, widget, wasm)
+    widget["hachiAudioSha256"] = hashlib.sha256(bank.read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        factory.read_component_audio(tmp_path, widget, wasm)
+    with pytest.raises(ValueError, match="unused"):
+        factory.read_component_audio(tmp_path, {}, None)
 
 
 def test_factory_platformio_targets_and_partition_contract():

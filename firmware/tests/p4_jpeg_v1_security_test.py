@@ -1,5 +1,6 @@
 """Exercise JPEG source selection with the pinned SDK and a newer revision."""
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -10,11 +11,6 @@ import pytest
 
 FIRMWARE = Path(__file__).resolve().parents[1]
 BACKPORT = FIRMWARE / "overrides" / "esp-idf-v1-jpeg"
-SDK = (
-    Path(os.environ["PET_V1_SDK_ROOT"])
-    if "PET_V1_SDK_ROOT" in os.environ
-    else FIRMWARE.parents[1] / "toolchains/platformio/v1/packages/framework-espidf"
-)
 
 
 def configure(tmp_path, sdk_component, revision):
@@ -48,39 +44,50 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/jpeg_sources.txt" "${{jpeg_sources}}")
     )
 
 
-def test_v3_uses_sdk_sources(tmp_path):
-    vendor = tmp_path / "v3-sdk"
+def test_v3_backport_matches_espressif_fix():
+    v3 = FIRMWARE / "overrides" / "esp-idf-v3-jpeg"
+    files = {
+        v3 / "jpeg_decode.c": "78a551559f3270784104112148f46b0b31a8e4b54b31cb9ac03e69bd23761aa2",
+        v3 / "jpeg_private.h": "844b5edd2309279355e05ccd438c7ebd0ad8706df33958be7de7d53f147a837d",
+        BACKPORT / "jpeg_parse_marker.c": "6beaf5c8723f0ac89039a5648f0c1145465a78c25574f6294071e59c17593e48",
+    }
+    for path, expected in files.items():
+        assert hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == expected
+
+
+def test_v3_rejects_unknown_sdk_even_without_real_sdk(tmp_path):
+    vendor = tmp_path / "unknown-sdk"
     vendor.mkdir()
-    sources = [vendor / name for name in ("jpeg_decode.c", "jpeg_parse_marker.c", "jpeg_encode.c")]
-    for source in sources:
-        source.touch()
+    for name in ("jpeg_decode.c", "jpeg_parse_marker.c", "jpeg_encode.c"):
+        (vendor / name).touch()
     result = configure(tmp_path, vendor, 399)
-    assert result.returncode == 0, result.stderr
-    assert (tmp_path / "build/jpeg_sources.txt").read_text().split(";") == [
-        path.as_posix() for path in sources
-    ]
-    assert not (tmp_path / "build/pet_p4_jpeg_v1").exists()
+    assert result.returncode != 0
+    assert "unrecognized SDK source" in result.stderr
 
 
-def test_v1_replaces_only_pinned_decoder_sources(tmp_path):
-    vendor = SDK / "components/esp_driver_jpeg"
+@pytest.mark.parametrize("revision,board", [(199, "v1"), (399, "v3")])
+def test_replaces_only_pinned_decoder_sources(tmp_path, revision, board):
+    key = f"PET_{board.upper()}_SDK_ROOT"
+    sdk = Path(os.environ.get(key, FIRMWARE.parents[1] / f"toolchains/platformio/{board}/packages/framework-espidf"))
+    vendor = sdk / "components/esp_driver_jpeg"
     if not vendor.is_dir():
-        pytest.skip("set PET_V1_SDK_ROOT to the pinned ESP-IDF v5.5.1 package")
+        pytest.skip(f"set {key} to the pinned ESP-IDF package")
     files = (
         "jpeg_decode.c", "jpeg_parse_marker.c", "jpeg_private.h", "jpeg_encode.c",
         "private/jpeg_param.h", "private/jpeg_parse_marker.h",
     )
     original = {name: (vendor / name).read_bytes() for name in files}
-    result = configure(tmp_path, vendor, 199)
+    result = configure(tmp_path, vendor, revision)
     assert result.returncode == 0, result.stderr
-    generated = tmp_path / "build/pet_p4_jpeg_v1"
+    generated = tmp_path / f"build/pet_p4_jpeg_{board}"
     assert (tmp_path / "build/jpeg_sources.txt").read_text().split(";") == [
         (generated / "jpeg_decode.c").as_posix(),
         (generated / "jpeg_parse_marker.c").as_posix(),
         (vendor / "jpeg_encode.c").as_posix(),
     ]
     for name in ("jpeg_decode.c", "jpeg_parse_marker.c", "jpeg_private.h"):
-        assert (generated / name).read_bytes() == (BACKPORT / name).read_bytes()
+        source = BACKPORT if name == "jpeg_parse_marker.c" else FIRMWARE / "overrides" / f"esp-idf-{board}-jpeg"
+        assert (generated / name).read_bytes() == (source / name).read_bytes()
     for name in ("private/jpeg_param.h", "private/jpeg_parse_marker.h"):
         assert (generated / name).read_bytes() == original[name]
     assert original == {name: (vendor / name).read_bytes() for name in files}
@@ -91,6 +98,6 @@ def test_v1_replaces_only_pinned_decoder_sources(tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(original[name])
     (unreviewed / "jpeg_decode.c").write_bytes(original["jpeg_decode.c"] + b"\n")
-    result = configure(tmp_path, unreviewed, 199)
+    result = configure(tmp_path, unreviewed, revision)
     assert result.returncode != 0
     assert "unrecognized SDK source" in result.stderr

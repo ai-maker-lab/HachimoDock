@@ -37,7 +37,6 @@ impl Ports {
         })
     }
 
-    #[cfg(any(windows, test))]
     pub fn for_role(self, role: &str) -> Option<u16> {
         match role {
             "control" | "hook" => Some(self.hook),
@@ -93,8 +92,17 @@ pub(super) struct Instance {
 
 impl Instance {
     pub fn owns_listeners(self) -> bool {
+        if !super::bridge_http::available(self) {
+            return false;
+        }
         #[cfg(windows)]
-        if !super::bridge_listener::owns_pair(self.pid, self.ports.hook, self.ports.bus) {
+        let owner = if super::bridge_http::is_native(self) {
+            std::process::id()
+        } else {
+            self.pid
+        };
+        #[cfg(windows)]
+        if !super::bridge_listener::owns_pair(owner, self.ports.hook, self.ports.bus) {
             return false;
         }
         super::managed_runtime::is_live(self.pid)
@@ -121,6 +129,7 @@ impl Slot {
     }
 }
 
+static PUBLISHED: std::sync::Condvar = std::sync::Condvar::new();
 static SLOT: Mutex<Slot> = Mutex::new(Slot {
     child: None,
     ready: false,
@@ -150,13 +159,21 @@ pub(super) fn publish(instance: Instance) -> bool {
         return false;
     }
     slot.ready = true;
+    PUBLISHED.notify_all();
     true
+}
+
+// Sleep while no managed Bridge is published. Check the very same slot
+// under its lock so registration cannot race a transition into the wait.
+pub(super) fn wait_for_publication() {
+    drop(PUBLISHED.wait_while(slot(), |s| !s.ready));
 }
 
 pub(super) fn ready() -> Option<Instance> {
     let slot = slot();
-    slot.child
-        .filter(|c| slot.ready && super::managed_runtime::is_live(c.pid))
+    slot.child.filter(|c| {
+        slot.ready && super::bridge_http::available(*c) && super::managed_runtime::is_live(c.pid)
+    })
 }
 
 pub(super) fn retire() -> Result<Option<Instance>, String> {

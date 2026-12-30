@@ -153,6 +153,16 @@ fn write_unlocked(path: &Path, purpose: &str, raw: &[u8]) -> Result<(), String> 
     Ok(())
 }
 pub fn read(path: &Path, purpose: &str) -> Result<Option<String>, String> {
+    read_impl(path, purpose, true)
+}
+
+// A USB sleep receipt must never migrate an untrusted plaintext file.
+#[cfg(windows)]
+pub(crate) fn read_authenticated(path: &Path, purpose: &str) -> Result<Option<String>, String> {
+    read_impl(path, purpose, false)
+}
+
+fn read_impl(path: &Path, purpose: &str, allow_legacy: bool) -> Result<Option<String>, String> {
     let _guard = FILES.lock().map_err(|_| "配置文件繁忙")?;
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES as u64 => {
@@ -173,6 +183,8 @@ pub fn read(path: &Path, purpose: &str) -> Result<Option<String>, String> {
     }
     let plaintext = if value["format"] == FORMAT {
         unseal(&value, purpose, &config_key(path, false)?)?
+    } else if !allow_legacy {
+        return Err("需要经过验证的加密记录".into());
     } else {
         // Legacy JSON is validated and atomically replaced only after local-key
         // persistence and encryption succeed; failed migration preserves it.
@@ -193,7 +205,7 @@ pub fn load_providers(dir: &Path) -> Result<serde_json::Value, String> {
     .map(|raw| serde_json::from_str(&raw).map_err(|_| "生成配置无效".into()))
     .unwrap_or_else(|| Ok(serde_json::json!({})))
 }
-pub fn save_provider(dir: &Path, id: &str, mut config: serde_json::Value) -> Result<(), String> {
+pub fn save_provider(dir: &Path, id: &str, mut config: serde_json::Value) -> Result<String, String> {
     if !matches!(id, "volcengine" | "kling" | "custom") || !config.is_object() {
         return Err("服务配置无效".into());
     }
@@ -222,17 +234,42 @@ pub fn save_provider(dir: &Path, id: &str, mut config: serde_json::Value) -> Res
             return Err("请填写此服务的 API Key".into());
         }
     }
+    // Assign an opaque revision inside the same lock and encrypted write as
+    // the key. Never trust a caller-supplied revision or journal a key digest.
+    let previous = &all[id];
+    let key = |v: &serde_json::Value| v["apiKey"].as_str().unwrap_or("").trim().to_owned();
+    let unchanged = key(previous) == key(&config)
+        && (id != "custom" || previous["baseUrl"] == config["baseUrl"]);
+    let version = previous["credentialVersion"].as_str()
+        .filter(|s| unchanged && uuid::Uuid::parse_str(s).is_ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    config["credentialVersion"] = version.clone().into();
     all[id] = config;
     let raw = serde_json::to_vec(&all).map_err(|_| "生成配置编码失败")?;
     if raw.len() > 256 * 1024 {
         return Err("生成配置超过大小限制".into());
     }
-    write(&path, "generation-providers", &raw)
+    write(&path, "generation-providers", &raw)?;
+    Ok(version)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_revision_changes_with_credentials_but_not_model_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |key: &str, model: &str, revision: &str| save_provider(dir.path(), "volcengine",
+            serde_json::json!({"apiKey":key, "model":model, "credentialVersion":revision})).unwrap();
+        let first = save("mock-a", "first", "");
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+        assert_eq!(save("", "other", "ignored"), first);
+        let next = save("mock-b", "other", &first);
+        assert_ne!(next, first);
+        assert_eq!(load_providers(dir.path()).unwrap()["volcengine"]["credentialVersion"], next);
+    }
+
     #[test]
     fn generation_mask_preserves_only_the_same_provider_and_endpoint() {
         let dir = tempfile::tempdir().unwrap();

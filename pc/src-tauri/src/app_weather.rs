@@ -35,7 +35,7 @@ fn get(r:&Request,l:Option<&Location>,modified:&str)->Result<reqwest::blocking::
     let addresses=crate::media_dns::resolve(host,443)?;
     let client=reqwest::blocking::Client::builder().no_proxy().resolve_to_addrs(host,&addresses)
         .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(15))
-        .user_agent("HachimoDock/1.0 https://github.com/YizhengWw/HachimoDock").gzip(true).build().map_err(|_|"网络初始化失败")?;
+        .user_agent("HachimoDock/1.0 https://github.com/ai-maker-lab/HachimoDock").gzip(true).build().map_err(|_|"网络初始化失败")?;
     // Only retry a failed connection once. An HTTP response (including 429/5xx)
     // is never retried here; its cache/backoff policy is handled by the caller.
     for attempt in 0..2 {

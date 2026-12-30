@@ -15,9 +15,15 @@
 #if PET_P4_FILE_EXACT_TRACE_ENABLE
 #include "pet_p4_widget_trace.h"
 #endif
-enum {PET_FILE_EXACT_CANCELLED=-1,PET_FILE_EXACT_DIFFERENT=0,PET_FILE_EXACT_MATCH=1};
-static inline int pet_file_exact(const char *path,const void *first,size_t first_size,
-    const void *second,size_t second_size,bool (*current)(void)){
+enum {PET_FILE_EXACT_CANCELLED=-1,PET_FILE_EXACT_DIFFERENT=0,PET_FILE_EXACT_MATCH=1,
+      PET_FILE_EXACT_WINDOW=2};
+typedef struct {size_t begin,end;} pet_file_window_t;
+/* Optional single-buffer window. It is valid only for a complete, same-length
+ * file with a successful close. A normal exact comparison still stops on the
+ * first difference, and all read and length errors reject reuse. */
+static inline int pet_file_compare(const char *path,const void *first,size_t first_size,
+    const void *second,size_t second_size,bool (*current)(void),pet_file_window_t *window){
+  pet_file_window_t changed={0};
   if(!path||!current||(!first&&first_size)||(!second&&second_size))return PET_FILE_EXACT_DIFFERENT;
   if(!current())return PET_FILE_EXACT_CANCELLED;
 #if PET_P4_FILE_EXACT_TRACE_ENABLE
@@ -42,8 +48,12 @@ static inline int pet_file_exact(const char *path,const void *first,size_t first
 #if PET_P4_FILE_EXACT_TRACE_ENABLE
       pet_widget_trace_scope_end(&read_scope);
 #endif
-      if(got!=n||ferror(file)||memcmp(bytes,parts[part]+offset,n)){
-        result=PET_FILE_EXACT_DIFFERENT;break;
+      if(got!=n||ferror(file)){result=PET_FILE_EXACT_DIFFERENT;break;}
+      if(memcmp(bytes,parts[part]+offset,n)){
+        if(!window||second_size){result=PET_FILE_EXACT_DIFFERENT;break;}
+        if(!changed.end)changed.begin=offset;
+        changed.end=offset+n;
+        if(changed.end-changed.begin>4096U){result=PET_FILE_EXACT_DIFFERENT;break;}
       }
       offset+=n;
     }
@@ -60,5 +70,13 @@ static inline int pet_file_exact(const char *path,const void *first,size_t first
 #if PET_P4_FILE_EXACT_TRACE_ENABLE
   pet_widget_trace_scope_end(&close_scope);
 #endif
-  return current()?result:PET_FILE_EXACT_CANCELLED;
+  if(!current())return PET_FILE_EXACT_CANCELLED;
+  if(window&&result==PET_FILE_EXACT_MATCH&&changed.end){
+    *window=changed;return PET_FILE_EXACT_WINDOW;
+  }
+  return result;
+}
+static inline int pet_file_exact(const char *path,const void *first,size_t first_size,
+    const void *second,size_t second_size,bool (*current)(void)){
+  return pet_file_compare(path,first,first_size,second,second_size,current,NULL);
 }

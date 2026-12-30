@@ -94,12 +94,14 @@ void pet_p4_wasm_trial_diagnostics(cJSON *parent) {
 static SemaphoreHandle_t frame_lock;
 static uint16_t *shown, *drawing;
 static unsigned shown_session, shown_revision;
+static bool shown_tracks;
 static EXT_RAM_BSS_ATTR hachi_text_layer_t shown_text, render_text;
 enum { FRAME_PIXELS = HACHI_NATIVE_W * HACHI_NATIVE_H };
 static bool started, attempted;
 static SemaphoreHandle_t worker_gate;
 static bool worker_requested;
 static atomic_uint save_request,save_ack;
+#include "pet_p4_desktop_input.inc"
 void pet_p4_wasm_checkpoint_request(uint32_t serial){
   pthread_mutex_lock(&start_lock);
   if(serial)atomic_store(&save_ack,0);
@@ -323,6 +325,14 @@ static void apply_sample(int index, unsigned session, unsigned revision, bool mu
   }
 }
 #endif
+
+void pet_p4_wasm_keyboard_view_draw(unsigned revision, bool frame_tracks, uint16_t *panel,
+                                    const uint8_t *(*glyph)(char)) {
+  unsigned session = 0;
+  const int sample = desktop_draw_view(revision, frame_tracks, panel, glyph, &session);
+  // Audio pins and mixer locks belong on the worker, never in LCD scanout.
+  desktop_offer_shown_sample(session, sample);
+}
 
 static void apply_effects(const hachi_runtime_t *runtime, unsigned session) {
   if (atomic_load(&requested) != session) return;
@@ -631,6 +641,7 @@ static void *worker(void *arg) {
   static EXT_RAM_BSS_ATTR wasm_guest_t foreground, receiver;
   wasm_guest_t *active=&foreground;
   unsigned session=0, loaded_revision=0;
+  bool view_audio = false;
   uint64_t prior_ms=0, receiver_ms=0, retry_ms=0;
   uint64_t frame_started_ms = 0;
   unsigned fast_continuations = 0;
@@ -657,6 +668,8 @@ static void *worker(void *arg) {
       close_guest(active);
     }
     if (target!=session) {
+      desktop_bind(0, NULL, NULL, 0);
+      view_audio = false;
       frame_started_ms = 0;
       fast_continuations = 0;
       if(active==&receiver)(void)checkpoint_guest(active);
@@ -725,6 +738,11 @@ static void *worker(void *arg) {
             atomic_store(&failed_session,session);
           }
         }
+        if (!radio && active->runtime.instance && atomic_load(&failed_session) != session) {
+          desktop_bind(session, id, hash, active->runtime.desktop_input);
+          view_audio = desktop_bind_view(session, binary, bytes);
+          if (view_audio) desktop_update_theme(session, active->saves.values);
+        }
         cJSON_Delete(policy);
       }
       prior_ms=esp_timer_get_time()/1000;
@@ -745,9 +763,17 @@ static void *worker(void *arg) {
 #if PET_P4_WASM_AUDIO
       int sample_index = HACHI_SAMPLE_NONE, music_index = HACHI_SAMPLE_NONE;
 #endif
-      for (int i = 0; i < INPUT_QUEUE_SIZE && xQueueReceive(inputs, &input, 0); ++i) {
+      /* Physical edges win. Spend at most four of the existing per-frame
+       * event budget on desktop input, even when a full text is pending. */
+      unsigned pc_events = 0;
+      for (int i = 0; i < INPUT_QUEUE_SIZE; ++i) {
+        if (!xQueueReceive(inputs, &input, 0)) {
+          if (pc_events >= 4 || !desktop_next(session, &input)) break;
+          ++pc_events;
+        }
         if (input.session != session) continue;
         if (!(ok = hachi_event_run(&active->runtime, input.type, input.a, input.b))) break;
+        if (view_audio) desktop_update_theme(session, active->saves.values);
         apply_effects(&active->runtime, session);
 #if PET_P4_WASM_AUDIO
         if (active->runtime.sample_index != HACHI_SAMPLE_NONE) sample_index = active->runtime.sample_index;
@@ -763,6 +789,7 @@ static void *worker(void *arg) {
       }
       if (active->runtime.frame_continuation && !frame_started_ms) frame_started_ms = now_ms;
       if (ok && hachi_frame_run(&active->runtime, dt > 80 ? 80 : (int)dt)) {
+        if (view_audio) desktop_update_theme(session, active->saves.values);
         apply_effects(&active->runtime, session);
         if (active->runtime.frame_pending) {
           atomic_fetch_add(&frame_continuations, 1);
@@ -782,6 +809,7 @@ static void *worker(void *arg) {
           memcpy(shown_text.items, active->runtime.text.items, shown_text.count * sizeof(shown_text.items[0]));
           shown_session = session;
           shown_revision = revision;
+          shown_tracks = desktop_tracks_enabled(session);
           xSemaphoreGive(frame_lock);
           active->runtime.screen = drawing;
           atomic_fetch_add(&rendered_frames, 1);
@@ -791,6 +819,10 @@ static void *worker(void *arg) {
         if (active->runtime.music_index != HACHI_SAMPLE_NONE) music_index = active->runtime.music_index;
         apply_sample(music_index, session, loaded_revision, true);
         apply_sample(sample_index, session, loaded_revision, false);
+        if (view_audio) {
+          const int shown_sample = desktop_take_shown_sample(session);
+          if (shown_sample >= 0) apply_sample(shown_sample, session, loaded_revision, false);
+        }
 #endif
         // For the 33 ms profile, ordinary WASM should meet the same frame
         // period as continuations instead of sleeping 30 ms after each draw.
@@ -946,6 +978,7 @@ void pet_p4_wasm_trial_tick(bool visible) {
   if (!ensure_started(revision != 0)) return;
   if (atomic_load(&requested_revision)!=revision) {
     xQueueReset(inputs);
+    desktop_bind(0, NULL, NULL, 0);
     pet_p4_wasm_trial_tone(0,0,0);
 #if PET_P4_WASM_AUDIO
     unsigned next_session = atomic_load(&requested) + 1;
@@ -1036,7 +1069,8 @@ bool pet_p4_wasm_trial_action(const char *action, bool *accepted) {
 
 pet_wasm_draw_state_t pet_p4_wasm_trial_draw(
     const char *id, unsigned revision, uint16_t *frame, void (*draw_text)(const hachi_text_t *),
-    void (*copy_frame)(void *, const void *, size_t)) {
+    void (*copy_frame)(void *, const void *, size_t), bool *frame_tracks) {
+  if (frame_tracks) *frame_tracks = false;
   if (!frame || !revision || !strcmp(id, "city-radio")) return PET_WASM_DRAW_NONE;
   if (atomic_load(&worker_failed)) return PET_WASM_DRAW_FAILED;
   unsigned session = atomic_load(&requested);
@@ -1051,6 +1085,7 @@ pet_wasm_draw_state_t pet_p4_wasm_trial_draw(
     if (copy_frame) copy_frame(frame, shown, FRAME_PIXELS * sizeof(*shown));
     else memcpy(frame, shown, FRAME_PIXELS * sizeof(*shown));
     render_text.count = shown_text.count;
+    if (frame_tracks) *frame_tracks = shown_tracks;
     memcpy(render_text.items, shown_text.items, render_text.count * sizeof(render_text.items[0]));
   }
   xSemaphoreGive(frame_lock);

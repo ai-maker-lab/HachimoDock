@@ -17,10 +17,9 @@ jobs:
   staged-assets:
     if: github.event_name == 'workflow_dispatch' && inputs.verify_installers
     runs-on: ubuntu-latest
-    # GitHub only lists drafts for identities with push access. This job runs
-    # no checkout, candidate binaries, repository scripts or contributor actions.
+    # Only public releases are accepted. No repository write access is required.
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Retrieve the audited Windows and firmware inputs
         env:
@@ -30,7 +29,7 @@ jobs:
           set -euo pipefail
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/latest-release.json?ref=$GITHUB_SHA" > release.json
           tag=$(jq -er '.releaseTag | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' release.json)
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$tag\") | .assets[]" | jq -s . > assets.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$tag\" and .draft == false) | .assets[]" | jq -s . > assets.json
           mkdir candidates
           jq -r '
             .artifacts as $assets
@@ -84,6 +83,7 @@ jobs:
         with:
           name: audited-regression-inputs
           path: ${{ runner.temp }}/release-assets
+      - run: python pc/scripts/test_stage_local_firmware.py
       - name: Stage verified firmware for all four board profiles
         shell: bash
         env:
@@ -127,18 +127,7 @@ jobs:
       - name: Check desktop packaging and integration tools
         if: runner.os == 'macOS'
         shell: bash
-        run: node --test pc/scripts/*.test.mjs integrations/dsh-hachimodock/test/*.test.js server/community/web/app.test.mjs
-      - name: Check workspace build and macOS release scripts
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -d scripts/build ]; then
-            python -m unittest discover -s scripts/build -p 'test_*.py' -v
-          fi
-          if [ -d scripts/release/macos ]; then
-            python -m unittest discover -s scripts/release/macos -p 'test_*.py' -v
-          fi
+        run: node --test pc/scripts/*.test.mjs integrations/dsh-hachimodock/test/*.test.js
       - name: Build and exercise the Win32 ACL verifier
         if: runner.os == 'Windows'
         shell: pwsh
@@ -162,10 +151,30 @@ jobs:
           Copy-Item $helper 'integrations/dsh-hachimodock/windows-acl.exe'
           node --test integrations/dsh-hachimodock/test/windows-acl.test.js integrations/dsh-hachimodock/test/managed-install.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check Windows PowerShell UIA precompilation and fallback
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $src = (Resolve-Path pc/src-tauri/src/codex_composer.rs).Path
+          $dll = Join-Path $env:RUNNER_TEMP 'Hachimodock.VoiceUIA.dll'
+          ./pc/scripts/build-voice-uia.ps1 -Source $src -Output $dll
+          ./pc/src-tauri/tests/windows-voice-uia.ps1 -Source $src -Library $dll
       - name: Check Windows composer and focus handling
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./pc/scripts/test-windows-composer.ps1
+      - name: Check Windows voice tray recovery with simulated windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./pc/src-tauri/tests/windows-composer-tray-semantic.ps1
+      - name: Check Windows voice editor binding and DeepSeek confirmation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./pc/src-tauri/tests/windows-composer-binding-semantic.ps1
+      - name: Check Windows WorkBuddy voice receipts with the offline Hook
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./pc/src-tauri/tests/windows-composer-receipt-semantic.ps1
       - run: npm run test:bridge
         working-directory: pc
         timeout-minutes: 10
@@ -182,7 +191,7 @@ jobs:
             $env:PETUI_TEST_RESOURCES = Join-Path $env:RUNNER_TEMP 'petui-release-resources'
             ./pc/scripts/test-native-windows.ps1
           } else {
-            ./pc/scripts/test-native-windows.ps1 -Suites 'shared_font::','community::network::route::','local_telemetry::token_history::','openai_tts::','component_python::','usb_serial::appearance_edit::','usb_serial::appearance_uploads::','appearance_gallery::','follow_transaction::','session_lease::','usb_serial::firmware_transaction::','usb_serial::firmware_chip::','usb_serial::tests::real_firmware_update','usb_serial::tests::firmware_manual_','lan_agent::ota::','wireless_ota::'
+            ./pc/scripts/test-native-windows.ps1 -Suites 'shared_font::','openai_tts::','component_python::','usb_serial::appearance_edit::','usb_serial::appearance_uploads::','appearance_gallery::','follow_transaction::','session_lease::','usb_serial::firmware_transaction::','usb_serial::firmware_chip::','usb_serial::tests::real_firmware_update','usb_serial::tests::firmware_manual_','lan_agent::ota::','wireless_ota::'
           }
       - name: Exercise native fonts, speech, Python components and macOS account storage
         if: runner.os != 'Windows'
@@ -226,15 +235,6 @@ jobs:
       - run: python -m pip install Pillow pytest platformio==6.1.19 esptool==5.4.0
       - name: Check PetUI authoring and package handling
         run: python -m pytest -q pc/skills/petui/scripts pc/tests/test_petui_package_traversal.py
-      - name: Check workspace build and release script tests
-        run: |
-          set -euo pipefail
-          if [ -d scripts/build ]; then
-            python -m unittest discover -s scripts/build -p 'test_*.py' -v
-          fi
-          if [ -d scripts/release/macos ]; then
-            python -m unittest discover -s scripts/release/macos -p 'test_*.py' -v
-          fi
       - name: Restore locked SDK downloads
         id: sdk-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -273,11 +273,6 @@ jobs:
           key: p4-sdk-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini', 'firmware/dependencies*.lock', 'firmware/tools/prepare_ci_sdk.py') }}
       - name: Fetch only locked radio host harness dependencies
         run: cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path firmware/tests/radio_pc_lifecycle_harness/Cargo.toml
-      - name: Check community server tests
-        run: |
-          if [ -d server/tests ]; then
-            python -m unittest discover -s server/tests
-          fi
       - run: python -m pytest firmware/tests -q
       - run: python firmware/tests/protocol_contract_test.py
       - run: python firmware/tools/build_builtin_bundle.py --check

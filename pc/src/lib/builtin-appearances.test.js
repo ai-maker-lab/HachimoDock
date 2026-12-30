@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Built-in appearance descriptors.
+ * [Output] Node test coverage for prepending the built-in Westie/Terrier clip set before user records and mapping default state-specific WAV cues.
+ * [Pos] test node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,6 +20,7 @@ test("listBuiltinAppearances exposes Westie clip set as a built-in appearance", 
   assert.equal(terrier.id, BUILTIN_TERRIER_APPEARANCE_ID);
   assert.equal(terrier.name, "西高地小狗");
   assert.equal(terrier.type, "builtin");
+  assert.equal(terrier.previewBackdrop, "black");
   assert.equal(terrier.families.length, 16);
   assert.equal(terrier.families[0].family, "welcome");
   assert.match(terrier.families[0].videoSrc, /\/terrier-clips\/welcome\.mp4$/);
@@ -50,4 +56,5 @@ test("mergeBuiltinAppearances keeps the built-in Westie first and avoids duplica
     merged.map((record) => record.id),
     [BUILTIN_TERRIER_APPEARANCE_ID, "user-pet"],
   );
+  assert.equal(merged[1].previewBackdrop, undefined);
 });

@@ -1,0 +1,8 @@
+{
+  "id": "qiaoqiao-typing-cat",
+  "name": "敲敲猫",
+  "version": "1.3.13",
+  "kind": "tool",
+  "description": "打开敲敲猫即可跟随电脑敲击。兼容固件和客户端开启键盘检测后，在 Mac 或 Windows 其他应用和桌面按键时，猫爪会敲亮对应键帽。使用 USB 或已配对的 Wi-Fi。摇杆左右换音色，点按声音栏可试听。",
+  "wasmTouch": true
+}

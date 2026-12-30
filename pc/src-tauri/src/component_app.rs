@@ -132,6 +132,48 @@ impl ConnectionPreparation{
         let mut s=ConnectionPreparation::default();s.observe("a",0);s.finish(true,2);s.observe("b",3);
         assert_eq!(s.attempt,0);assert!(!s.done);assert!(!s.due(4));assert!(s.due(5));
     }
+    #[test]
+    fn background_news_rechecks_settings_service_and_live_package_before_prefetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = home.join("component-apps");
+        let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../optional-clawpkgs");
+        let package = crate::component_library::publish_source(home, &sources.join("daily-news")).unwrap();
+        let other = crate::component_library::publish_source(home, &sources.join("hachimi-weather")).unwrap();
+        let settings = root.join(&package.id);
+        let mut ids = Vec::new();
+        let tick = |ids: &mut Vec<String>, scan| {
+            let mut prepared = Vec::new();
+            background_news_tick(home, &root, ids, scan, |id, app| {
+                assert_eq!(app.service, "news");
+                prepared.push(id.to_owned());
+            });
+            prepared
+        };
+        crate::component_service_settings::set_enabled(&settings, false).unwrap();
+        assert!(tick(&mut ids, true).is_empty());
+        assert_eq!(ids, [package.id.as_str()]);
+        std::fs::write(settings.join("service-settings.json"), "{").unwrap();
+        assert!(tick(&mut ids, false).is_empty());
+        crate::component_service_settings::set_enabled(&settings, true).unwrap();
+        ids.push(other.id);
+        assert_eq!(tick(&mut ids, false), [package.id.as_str()]);
+        assert_eq!(ids, [package.id.as_str()]);
+
+        // A valid-looking service hint and unchanged timestamps must not let a
+        // modified package through on the next poll or on a fresh discovery.
+        let file = Path::new(&package.path).join("pc/application.json");
+        let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let bytes = std::fs::read_to_string(&file).unwrap();
+        let changed = bytes.replacen('\n', " ", 1);
+        assert_ne!(bytes, changed);
+        std::fs::write(&file, changed).unwrap();
+        std::fs::OpenOptions::new().write(true).open(file).unwrap().set_modified(stamp).unwrap();
+        assert!(tick(&mut ids, false).is_empty());
+        assert!(ids.is_empty());
+        assert!(tick(&mut ids, true).is_empty());
+        assert!(ids.is_empty());
+    }
 }
 fn prepare_connected_news(h:&Host,board:&str)->Result<Value,&'static str>{
     let inventory=h.usb.query_widget_inventory(board).map_err(|_|"inventory_unavailable")?;
@@ -154,11 +196,53 @@ fn prepare_connected_news(h:&Host,board:&str)->Result<Value,&'static str>{
     }
     if unresolved{Err("library_not_ready")}else{Ok(inventory)}
 }
+
+// The scheduler keeps IDs only. A hint (or an earlier poll's validated
+// declaration) never authorizes a download after a change of package.
+fn background_news_tick(
+    home: &Path, root: &Path, ids: &mut Vec<String>, scan: bool,
+    mut prepare: impl FnMut(&str, &Declaration),
+) {
+    if scan {
+        *ids = crate::component_library::small_service_candidates(home, "news").unwrap_or_default();
+    }
+    let mut accepted = 0;
+    ids.retain(|id| {
+        if accepted >= 8 { return false; }
+        let enabled = || crate::component_service_settings::enabled(&root.join(id)).unwrap_or(false);
+        // Existing IDs have already passed a full scan. Keep honoring explicit
+        // stops even when a job is running or today's edition is complete.
+        if !scan {
+            if !enabled() {
+                crate::component_news::disable(id);
+                return true;
+            }
+            if !crate::component_news::prefetch_due(id) { return true; }
+        }
+        let Ok((_, declaration, _)) = crate::component_library::latest_application(home, id)
+            else { return false; };
+        if declaration.service != "news" { return false; }
+        accepted += 1;
+        if !enabled() {
+            crate::component_news::disable(id);
+        } else if crate::component_news::prefetch_due(id) {
+            prepare(id, &declaration);
+        }
+        true
+    });
+}
 #[allow(dead_code)]
 pub(crate) fn news_epoch_active(id:&str,generation:u64)->bool{
     HOST.get().is_some_and(|h|{let e=h.device_epoch.lock().unwrap();e.id==id&&e.accepts(generation)})
 }
+// Called only after dispatch has resolved a validated, installed composition.
+// A component ID, a PC preview, and a stale route cannot establish visibility.
+pub(crate) fn activity_board(id: &str, generation: u64) -> Option<String> {
+    let epoch = HOST.get()?.device_epoch.lock().ok()?;
+    (epoch.id == id && !epoch.board.is_empty() && epoch.accepts(generation)).then(|| epoch.board.clone())
+}
 pub fn configure(root:PathBuf,usb:crate::usb_serial::UsbSerialManager,app:tauri::AppHandle){
+    crate::activity_lifecycle::init(&root);
     crate::component_python::configure(&app, root.join("python-component-grants"));
     crate::component_news::configure_cache(root.join("component-apps"));
     crate::component_audio::configure_speech_cache(root.join("news-speech-cache"));
@@ -175,19 +259,22 @@ pub fn configure(root:PathBuf,usb:crate::usb_serial::UsbSerialManager,app:tauri:
         loop{
             let h=HOST.get().expect("configured host");
             if !crate::component_audio::voice_busy()&&!crate::component_audio::active_for_exit(){
-                if scanned.elapsed().as_secs()>=300{
-                    if let Ok(home)=crate::get_home_dir(){if let Ok(library)=crate::component_library::list(&home){
-                        declared=library.components.into_iter().filter(|e|e.valid&&e.pc_application.as_ref().is_some_and(|a|a["service"]=="news"))
-                            .take(8).filter_map(|e|resolve(&e.id).ok().map(|(_,d,_)|(e.id,d))).collect::<Vec<_>>();
-                    }}scanned=std::time::Instant::now();
+                let scan = scanned.elapsed().as_secs() >= 300;
+                if scan || !declared.is_empty() {
+                    if let Ok(home) = crate::get_home_dir() {
+                        background_news_tick(&home, &h.root, &mut declared, scan, |id, d| {
+                            let _ = crate::component_news::prefetch(id, d);
+                        });
+                    }
+                    if scan { scanned = std::time::Instant::now(); }
                 }
-                for(id,d)in &declared{if crate::component_service_settings::enabled(&h.root.join(id)).unwrap_or(false){let _=crate::component_news::prefetch(id,d);}else{crate::component_news::disable(id);}}
                 crate::component_news::prepare_audio(&h.usb.link_status().board_device_id);
             }
             std::thread::sleep(std::time::Duration::from_secs(15));
         }
     }).expect("daily news worker");
     std::thread::Builder::new().name("component-connect-preparation".into()).spawn(move||{
+        crate::activity_lifecycle::restore();
         let mut preparation=ConnectionPreparation::default();
         let clock=std::time::Instant::now();
         loop {
@@ -544,7 +631,14 @@ fn request_for_board(id:&str,mut input:Value,explicit_board:Option<&str>)->Resul
     if d.service=="news"&&new_entry{input["_entered"]=true.into();}
     if d.service=="calendar"&&new_entry&&input["operation"]=="status"{input["operation"]="today".into();}
     if d.service=="books"&&new_entry&&input["operation"]=="status"{input["operation"]="random".into();input["_entered"]=true.into();}
-    let mut result=request_validated_for_board(id,&dir,&d,&runtime,input,&h.usb,explicit_board,Some(&_version),&|payload|h.app.emit(crate::realtime_chat::REQUEST_EVENT,payload).map_err(|_|"无法打开实时对话".into()))?;
+    if generation.is_some() && (d.auto_read || d.actions.values().any(|action|action=="speak")) {
+        let target=h.device_epoch.lock().ok().and_then(|epoch| {
+            if epoch.id==id && generation.is_some_and(|g|epoch.accepts(g)){epoch.target.clone()}else{None}
+        });
+        if let Some(target)=target{crate::component_voice::refresh_if_due(&h.app,&h.usb,target);}
+    }
+    let mut result=request_validated_for_board(id,&dir,&d,&runtime,input,&h.usb,explicit_board,
+        Some(&_version),&reject_component_realtime)?;
     if new_entry{let mut entered=h.entry_epoch.lock().unwrap();*entered=(*entered).max(generation);}
     // Only trusted device visibility events may auto-play. Desktop previews and
     // polling never do. Audio captures both request and physical-view authority;
@@ -636,12 +730,18 @@ fn resolve_board_id(explicit:Option<&str>,epoch:Option<&DeviceEpoch>,usb:&crate:
     if let Some(board)=epoch.and_then(|e|active_epoch_board(e,usb)){return board;}
     usb.link_status().board_device_id
 }
+// Older packages (including nested services) may still request a microphone
+// session. A component is never a valid launch surface for realtime chat.
+fn reject_component_realtime(_: Value) -> Result<(), String> {
+    Err(crate::realtime_chat::HOME_REQUIRED.into())
+}
+
 pub(crate) fn request_validated(id:&str,dir:&Path,d:&Declaration,runtime:&Value,input:Value,usb:&crate::usb_serial::UsbSerialManager,notify:&dyn Fn(Value)->Result<(),String>)->Result<Value,String>{
     request_validated_for_board(id,dir,d,runtime,input,usb,None,None,notify)
 }
 fn request_validated_for_board(id:&str,dir:&Path,d:&Declaration,runtime:&Value,input:Value,usb:&crate::usb_serial::UsbSerialManager,explicit_board:Option<&str>,live_hash:Option<&str>,notify:&dyn Fn(Value)->Result<(),String>)->Result<Value,String>{
     let operation=input["operation"].as_str().ok_or("缺少组件操作")?;
-    if operation=="disable"{crate::service_bridge::native::disable(id);crate::pc_fetch::host::stop(id);crate::component_news::disable(id);crate::component_composition::disable(id);crate::component_audio::stop(Some(id));crate::component_notes::cancel(Some(id));crate::component_service_settings::set_enabled(&dir,false)?;let mut result=json!({"enabled":false});if d.engine==crate::service_bridge::ENGINE{result=bridge_disabled(d,runtime,defaults(runtime));}return Ok(result);}
+    if operation=="disable"{crate::service_bridge::native::disable(id);crate::pc_fetch::host::stop(id);crate::component_news::disable(id);crate::component_composition::disable(id);crate::component_audio::stop(Some(id));crate::component_notes::cancel(Some(id));crate::component_service_settings::set_enabled(&dir,false)?;crate::activity_lifecycle::forget(id,None);let mut result=json!({"enabled":false});if d.engine==crate::service_bridge::ENGINE{result=bridge_disabled(d,runtime,defaults(runtime));}return Ok(result);}
     if operation=="enable"{crate::component_service_settings::set_enabled(&dir,true)?;}
     let enabled=crate::component_service_settings::enabled(&dir)?;
     let mut values=defaults(&runtime);
@@ -728,6 +828,7 @@ fn runtime_acceptance_host(){
 static EVENT_ORDER:Mutex<()>=Mutex::new(());
 
 fn detach_event_owner(h:&Host,id:&str,owner:OwnerToken){
+    crate::activity_lifecycle::detach(owner.generation());
     h.events.cancel(owner);
     crate::service_bridge::native::detach_device(id);
     crate::pc_fetch::host::detach(id,owner.generation());
@@ -1118,8 +1219,30 @@ fn authored_host_services_complete_local_cycles(){
         assert_eq!(state["values"]["metricUnit"],"30 分钟");
         assert!(!crate::component_audio::playing(id)); // selection alone is not consent to playback
     }
-    let id="hachimi-notes";assert!(run(id,json!({"operation":"save"})).is_err());assert!(run(id,json!({"operation":"todo"})).is_err());assert!(run(id,json!({"operation":"delete"})).unwrap()["values"]["headline"].as_str().unwrap().contains("确认"));
-    assert!(!root.path().join(id).join("notes.json").exists());assert_eq!(crate::component_notes::diagnostics(id),Value::Null);
+    let id = "hachimi-notes";
+    assert!(run(id, json!({"operation":"save"})).is_err());
+    assert!(run(id, json!({"operation":"todo"})).is_err());
+    // The empty organizer shows onboarding. Test the actual deletion contract
+    // independently of the headline displayed by each version of the package.
+    let notes = root.path().join(id).join("notes.json");
+    let empty = run(id, json!({"operation":"status","includeNotes":true})).unwrap();
+    assert_eq!(empty["notes"], json!([]));
+    assert!(!empty["ui"]["actions"].as_array().unwrap().contains(&json!("host.delete")));
+    assert!(!notes.exists());
+    assert_eq!(crate::component_notes::diagnostics(id), Value::Null);
+
+    let fixture = serde_json::to_vec(&json!({"items":[{
+        "id":"first","text":"temporary note","created":"2026-11-13T00:00:00Z","todo":null
+    }],"selected":0})).unwrap();
+    std::fs::write(&notes, &fixture).unwrap();
+    let selected = run(id, json!({"operation":"status","includeNotes":true})).unwrap();
+    let ui = &selected["ui"];
+    assert!(ui["actions"].as_array().unwrap().contains(&json!("host.delete")));
+    assert!(!ui["context"].as_str().unwrap().is_empty());
+    assert!(run(id, json!({"operation":"action","action":"host.delete","context":ui["context"]})).is_err());
+    assert_eq!(std::fs::read(&notes).unwrap(), fixture);
+    run(id, json!({"operation":"delete","noteId":"first"})).unwrap();
+    assert_eq!(std::fs::read(&notes).unwrap(), fixture);
     assert!(!run("hachimi-weather",json!({"operation":"status"})).unwrap()["values"]["headline"].as_str().unwrap().contains("先选"));
     assert!(run("hachimi-weather",json!({"operation":"configure","city":{"city":"bad","lat":91,"lon":0}})).is_err());
     assert!(!crate::component_audio::playing("hachimi-sounds"));assert!(!crate::component_audio::playing("hachimi-learn"));
@@ -1149,8 +1272,7 @@ fn active_wifi_board_id_resolves_for_desktop_tasks_without_usb() {
     epoch.observe(wifi_board, "desktop-tasks", "inst-1", false, 2).unwrap();
     assert_eq!(resolve_board_id(None, Some(&epoch), &usb), "");
 
-    // End-to-end desktop-tasks "voice" dispatch over pure Wi-Fi succeeds with forwarded board ID
-    // and fails without one when USB is disconnected.
+    // Resolving a Wi-Fi board does not turn a component action into a pet home gesture.
     let root = tempfile::tempdir().unwrap();
     let d = Declaration {
         schema_version: 1,
@@ -1176,8 +1298,7 @@ fn active_wifi_board_id_resolves_for_desktop_tasks_without_usb() {
     .unwrap_err();
     assert_eq!(err, "请先连接设备");
 
-    let notified = std::sync::Mutex::new(None);
-    let ok = request_validated_for_board(
+    let error = request_validated_for_board(
         "desktop-tasks-wifi-test",
         root.path(),
         &d,
@@ -1186,16 +1307,10 @@ fn active_wifi_board_id_resolves_for_desktop_tasks_without_usb() {
         &usb,
         Some(wifi_board),
         None,
-        &|payload| {
-            *notified.lock().unwrap() = Some(payload);
-            Ok(())
-        },
+        &reject_component_realtime,
     )
-    .unwrap();
-    assert_eq!(ok["service"], "desktop-tasks");
-    let event = notified.lock().unwrap().clone().expect("voice notification emitted");
-    assert_eq!(event["boardDeviceId"], wifi_board);
-    assert_eq!(event["context"], "app");
+    .unwrap_err();
+    assert_eq!(error, crate::realtime_chat::HOME_REQUIRED);
 }
 }
 

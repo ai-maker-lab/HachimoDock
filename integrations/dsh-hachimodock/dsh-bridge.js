@@ -6,6 +6,7 @@
  */
 
 const { createStateContract } = require('./dsh-state-contract')
+const { accountBalance } = require('./host-contract')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -501,6 +502,7 @@ function createBridge(ctx, config = {}) {
     allowedOrigins: options.allowedOrigins,
     bootstrapFile: options.bootstrapFile,
     writeBootstrap: options.writeBootstrap,
+    accountBalance: () => accountBalance(ctx),
     listSessions: () => {
       const sessions = getLiveSessions(ctx)
       const summaries = []

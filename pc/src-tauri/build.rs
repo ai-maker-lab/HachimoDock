@@ -1,4 +1,9 @@
-
+/*
+ * [Input] Cargo/Tauri environment and Git state; public builds never load bundle secrets.
+ * [Output] Compile-time desktop build identity with the cross-end protocol schema.
+ * [Pos] Tauri build-script boundary for release metadata and bundled resources.
+ * [Sync] If the protocol schema changes, update the P4 CMake contract and tests.
+ */
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -56,7 +61,38 @@ fn emit_build_identity() {
     println!("cargo:rustc-env=PET_MANAGER_PROTOCOL_SCHEMA={PET_MANAGER_PROTOCOL_SCHEMA}");
 }
 
+// Pin the UIA assembly to both this executable and its embedded C# fallback.
+// A developer build with no prepared resources can still use Add-Type.
+fn pin_windows_voice_uia() {
+    use sha2::{Digest, Sha256};
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let source = "src/codex_composer.rs";
+    let library = "generated-runtime/Hachimodock.VoiceUIA.dll";
+    let receipt = "generated-runtime/Hachimodock.VoiceUIA.sha256";
+    for file in [source, library, receipt] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    if !Path::new(library).exists() && !Path::new(receipt).exists() {
+        println!("cargo:rustc-env=HACHIMODOCK_VOICE_SHA256=");
+        return;
+    }
+    let contents = std::fs::read_to_string(source).unwrap().replace("\r\n", "\n");
+    let (_, body) = contents.split_once("Add-Type @\"\n").expect("UIA C# start");
+    let (csharp, _) = body.split_once("\n\"@").expect("UIA C# end");
+    let hash = format!("{:x}", Sha256::digest(std::fs::read(library).unwrap()));
+    let expected = format!("{:x} {hash}", Sha256::digest(csharp.as_bytes()));
+    assert_eq!(
+        std::fs::read_to_string(receipt).unwrap().trim(),
+        expected,
+        "Windows voice UIA resources are stale. Run prepare-desktop-resources again"
+    );
+    println!("cargo:rustc-env=HACHIMODOCK_VOICE_SHA256={hash}");
+}
+
 fn main() {
+    pin_windows_voice_uia();
     prepare_reference_image_bridge();
     emit_build_identity();
     tauri_build::build()

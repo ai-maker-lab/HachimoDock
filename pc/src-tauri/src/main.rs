@@ -1,8 +1,16 @@
-
+/*
+ * [Input] Desktop launch, Claude status line, PetUI command, or debug-only macOS Accessibility probe.
+ * [Output] Tauri runtime, PetUI artifact, or Accessibility probe result.
+ * [Pos] Native executable entry point for pc/src-tauri.
+ * [Sync] If this file changes, update `pc/.folder.md`.
+ */
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if pet_manager_tauri_lib::handle_claude_status_line() {
+        return;
+    }
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--petui")) {
         let args: Vec<_> = args.collect();

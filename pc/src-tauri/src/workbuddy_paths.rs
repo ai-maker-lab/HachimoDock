@@ -2,6 +2,43 @@
 //! Agents' legacy HOME handling. No filesystem reads or environment mutations.
 use std::path::{Path, PathBuf};
 
+// Only exact desktop names are allowed. Electron and helper processes are shared
+// by unrelated apps. The bridge and the Windows voice script are checked for parity.
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_IMAGES: &[&str] = &["WorkBuddy.exe", "WorkBuddy-app.exe"];
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_NAMES: &[&str] = &["WorkBuddy", "WorkBuddy-app"];
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_apps(
+    custom: Option<PathBuf>,
+    local: Option<PathBuf>,
+    programs: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    [
+        custom,
+        local.map(|dir| dir.join("Programs/WorkBuddy")),
+        programs.map(|dir| dir.join("WorkBuddy")),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|dir| WINDOWS_IMAGES.iter().map(move |name| dir.join(name)))
+    .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mac_apps(custom: Option<PathBuf>, home: &Path) -> Vec<PathBuf> {
+    let mut apps = Vec::new();
+    if let Some(dir) = custom {
+        apps.extend(MAC_NAMES.iter().map(|name| dir.join(name)));
+        apps.extend(MAC_NAMES.iter().map(|name| dir.join(format!("{name}.app"))));
+    }
+    for dir in [PathBuf::from("/Applications"), home.join("Applications")] {
+        apps.extend(MAC_NAMES.iter().map(|name| dir.join(format!("{name}.app"))));
+    }
+    apps
+}
+
 fn resolve(
     windows: bool,
     override_dir: Option<&str>,
@@ -48,6 +85,36 @@ pub(crate) fn config_dir(legacy_home: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_desktop_aliases_cover_install_roots_and_voice_lookup() {
+        let names = ["WorkBuddy", "WorkBuddy-app"];
+        assert_eq!(MAC_NAMES, names);
+        assert_eq!(WINDOWS_IMAGES, names.map(|n| format!("{n}.exe")));
+        let windows = windows_apps(
+            Some("custom".into()),
+            Some("local".into()),
+            Some("programs".into()),
+        );
+        assert_eq!(windows.len(), 6);
+        for dir in ["custom", "local/Programs/WorkBuddy", "programs/WorkBuddy"] {
+            for image in WINDOWS_IMAGES {
+                assert!(windows.contains(&Path::new(dir).join(image)));
+            }
+        }
+        let mac = mac_apps(Some("custom".into()), Path::new("home"));
+        assert_eq!(mac.len(), 8);
+        for name in names {
+            assert!(mac.contains(&Path::new("custom").join(name)));
+            for dir in ["custom", "/Applications", "home/Applications"] {
+                assert!(mac.contains(&Path::new(dir).join(format!("{name}.app"))));
+            }
+        }
+        let aliases = names.map(|name| format!("'{name}'")).join("; ");
+        let arm = format!("'workbuddy' {{ {aliases} }}");
+        let script = include_str!("codex_composer.rs");
+        assert_eq!(script.matches(&arm).count(), 1);
+    }
 
     #[test]
     fn windows_ignores_shell_home_for_profile() {

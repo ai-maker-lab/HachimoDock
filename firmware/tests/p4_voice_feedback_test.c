@@ -123,7 +123,53 @@ static void pending_press_is_capture_scoped(void) {
   }
 }
 
+static void draft_receipts_are_display_only(void) {
+  const struct {
+    const char *phase, *outcome, *text;
+    bool inserted;
+    pet_voice_phase_t expected;
+  } cases[] = {
+    {"submit_unknown", "inserted", "", true, PET_VOICE_DRAFT_INSERTED},
+    {"submit_unknown", "posted", "已写入草稿，未发送", false, PET_VOICE_DRAFT_POSTED},
+    {"submit_unknown", "retained", "", true, PET_VOICE_DRAFT_RETAINED},
+    {"submit_unknown", "unconfirmed", "", false, PET_VOICE_DRAFT_UNCONFIRMED},
+    {"submit_unknown", "inserted", "", false, PET_VOICE_DRAFT_UNCONFIRMED},
+    {"submit_unknown", "retained", "", false, PET_VOICE_DRAFT_UNCONFIRMED},
+    {"submit_unknown", "unknown", "已写入草稿，未发送", true, PET_VOICE_UNKNOWN},
+    {"submit_unknown", NULL, "已写入草稿，未发送", true, PET_VOICE_UNKNOWN},
+    {"cancelled", NULL, "已写入草稿，未发送", true, PET_VOICE_DRAFT_INSERTED},
+    {"cancelled", NULL, "已尝试粘贴，请查看电脑", true, PET_VOICE_DRAFT_POSTED},
+    {"cancelled", NULL, "草稿已保留，未发送", true, PET_VOICE_DRAFT_RETAINED},
+    {"cancelled", NULL, "未发送，请核对电脑草稿", false, PET_VOICE_DRAFT_UNCONFIRMED},
+    {"cancelled", NULL, "用户说已写入草稿，未发送", true, PET_VOICE_CANCELLED},
+    {"cancelled", NULL, "已写入草稿，未发送。", true, PET_VOICE_CANCELLED},
+    {"cancelled", NULL, "", false, PET_VOICE_CANCELLED},
+    {"cancelled", "", "已写入草稿，未发送", true, PET_VOICE_CANCELLED},
+  };
+  for (size_t i=0; i<sizeof(cases)/sizeof(*cases); ++i) {
+    pet_voice_feedback_t view = {0};
+    uint32_t token = pet_voice_feedback_begin(&view, 10);
+    pet_voice_meter_t meter = {.token=token, .capture_id="capture", .ended=true};
+    pet_voice_feedback_release(&view, 100, 3);
+    assert(pet_voice_feedback_latch(&view, 101, 102, 3));
+    assert(pet_voice_feedback_sync(&view, &meter, 110));
+    assert(!pet_voice_feedback_update_outcome(&view, token+1, "capture", 2, cases[i].phase,
+        cases[i].text, cases[i].inserted, cases[i].outcome, 120));
+    assert(view.pending_press_ms);
+    assert(pet_voice_feedback_update_outcome(&view, token, "capture", 2, cases[i].phase,
+        cases[i].text, cases[i].inserted, cases[i].outcome, 130));
+    assert(view.phase == cases[i].expected && view.blocks_unscoped_confirm);
+    assert(!view.pending_press_ms && !pet_voice_feedback_pending_ready(&view, 140));
+    assert(!pet_voice_feedback_latch(&view, 141, 142, 3));
+    assert(!pet_voice_feedback_can_confirm(&view, 141, 142));
+    assert(!pet_voice_feedback_update(&view, token, "capture", 3, "draft_ready", "迟到", true, 150));
+    assert(!pet_voice_feedback_sync(&view, &meter, 3629) && view.phase == cases[i].expected);
+    assert(!pet_voice_feedback_sync(&view, &meter, 3630) && view.phase == PET_VOICE_IDLE);
+  }
+}
+
 int main(void) {
+  draft_receipts_are_display_only();
   release_then_confirm();
   delayed_press_and_separate_deadlines();
   pending_press_is_capture_scoped();

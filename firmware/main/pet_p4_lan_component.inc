@@ -309,7 +309,7 @@ static bool maintenance_start(const char *id,const uint32_t *content,uint64_t *r
 }
 #endif
 
-void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool admitted, bool audio_idle) {
+void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, pet_setting_gate_t gate, bool audio_idle) {
   if (!lock) return;
   xSemaphoreTake(lock, portMAX_DELAY);
   if (delivery.phase != COMPONENT_QUEUED || delivery.token != token) {
@@ -321,9 +321,9 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
 
   bool installed = false;
   bool published = false;
-  if (delivery.operation != PET_LAN_CONTROL_APPEARANCE || delivery.bundle)
-    admitted = admitted && !state->asset_transfer_active && !pet_p4_appearance_active() &&
-      !pet_p4_appearance_mutation_blocked();
+  if (gate == PET_SETTING_READY && (delivery.operation != PET_LAN_CONTROL_APPEARANCE || delivery.bundle))
+    gate = pet_setting_asset_gate(state->asset_transfer_active);
+  const bool admitted = gate == PET_SETTING_READY;
   if (delivery.operation == PET_LAN_CONTROL_APPEARANCE && !delivery.bundle) {
     void *route = (void *)(uintptr_t)delivery.paired_generation;
     if (pet_p4_lan_appearance_current(route)) {
@@ -378,15 +378,16 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
       installed = *delivery.keyboard_reply != NULL;
     }
   } else if (delivery.operation == PET_LAN_CONTROL_PANEL) {
-    /* Linearize each bitmap phase with pairing revocation. The state lane
+    /* Linearize display updates and device settings with pairing revocation. The state lane
      * already excludes concurrent USB protocol application. */
     const bool pixels = delivery.action == PET_LAN_PANEL_TEXT_PIXELS || delivery.action == PET_LAN_PANEL_BUBBLE_FONT;
-    const bool pin_pairing = pixels || delivery.action == PET_LAN_PANEL_TEST_MESSAGE;
+    const bool pin_pairing = pixels || delivery.action == PET_LAN_PANEL_TEST_MESSAGE ||
+      delivery.action == PET_LAN_PANEL_SLEEP_SCHEDULE || delivery.action == PET_LAN_PANEL_BOOT_TARGET;
     if (pin_pairing) xSemaphoreTake(lock, portMAX_DELAY);
     if ((!pin_pairing || (delivery.paired_generation == generation && volume_available() && atomic_load(&control_trusted)
           && !pet_p4_state_usb_client_connected(state, clock_ms())))
         && !atomic_load(&usb_client_active) && component_socket_live(NULL)) {
-      *delivery.keyboard_reply = lan_panel_run(delivery.action, delivery.keyboard_request, state, admitted, audio_idle);
+      *delivery.keyboard_reply = lan_panel_run(delivery.action, delivery.keyboard_request, state, gate, audio_idle);
       installed = *delivery.keyboard_reply != NULL;
     }
     if (pin_pairing) xSemaphoreGive(lock);
@@ -399,6 +400,19 @@ void pet_p4_lan_control_run(pet_p4_runtime_state_t *state, uint32_t token, bool 
       out[0] = (uint8_t)(n >> 8);
       out[1] = (uint8_t)n;
       installed = n > 0 && n <= PET_RUNTIME_EVENT_REPLY_MAX;
+    }
+    xSemaphoreGive(lock);
+  } else if (delivery.operation == PET_LAN_CONTROL_DESKTOP_INPUT) {
+    /* Pairing can change while waiting for the state lane. Keep that route
+     * pinned only for the bounded enqueue, never for WASM execution. */
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (admitted && delivery.paired_generation == generation && volume_available() &&
+        !atomic_load(&usb_client_active) && !pet_p4_state_usb_client_connected(state, clock_ms()) &&
+        strlen(state->board_device_id) == LAN_WIDGET_BOARD_BYTES &&
+        !memcmp(delivery.target_prefix + 16, state->board_device_id, LAN_WIDGET_BOARD_BYTES) &&
+        component_socket_live(NULL)) {
+      *delivery.keyboard_reply = pet_p4_desktop_input_reply(state, delivery.keyboard_request);
+      installed = *delivery.keyboard_reply != NULL;
     }
     xSemaphoreGive(lock);
   } else if (delivery.operation == PET_LAN_CONTROL_APP_HOST) {
@@ -574,10 +588,12 @@ static uint8_t control_deliver(int fd, unsigned operation, uint8_t *body, size_t
   if (operation == LAN_MAINTENANCE_MODE) delivery.target_prefix = body;
 #endif
   if (operation == PET_LAN_CONTROL_APP_HOST) delivery.action = body[LAN_APP_PREFIX-1];
-  if (operation == PET_LAN_CONTROL_WIDGET_DATA || operation == PET_LAN_CONTROL_APP_HOST || operation == LAN_RUNTIME_EVENTS_MODE)
+  const bool realtime = operation == PET_LAN_CONTROL_WIDGET_DATA || operation == PET_LAN_CONTROL_APP_HOST ||
+                        operation == PET_LAN_CONTROL_DESKTOP_INPUT;
+  if (realtime || operation == LAN_RUNTIME_EVENTS_MODE)
     delivery.target_prefix = body;
   delivery.until = esp_timer_get_time() +
-    ((operation == PET_LAN_CONTROL_WIDGET_DATA || operation == PET_LAN_CONTROL_APP_HOST) ? LAN_WIDGET_DATA_WORK_US :
+    (realtime ? LAN_WIDGET_DATA_WORK_US :
      (operation == PET_LAN_CONTROL_COMPONENT || operation == PET_LAN_CONTROL_APPEARANCE)
       ? LAN_COMPONENT_WORK_US : LAN_REBOOT_WORK_US);
   return queue_delivery(false);

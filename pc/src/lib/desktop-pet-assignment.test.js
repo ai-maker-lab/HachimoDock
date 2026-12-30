@@ -233,8 +233,31 @@ test("named storage preparation follows confirmation without inventing byte prog
   assert.deepEqual(progress, [
     { stage: "confirming", text: "正在确认…", indeterminate: true, followOnly: false },
     { type: "info", stage: "preparing_storage",
-      text: "设备正在擦除旧素材、准备存储空间…", percent: 0, indeterminate: true },
+      text: "设备正在准备形象存储空间…", indeterminate: true },
   ]);
+});
+
+test("device erase snapshots never count as uploaded bytes or finish the transaction", async t => {
+  const f = fixture(t), progress = [];
+  await f.run({
+    onProgress: value => progress.push(value),
+    listen: async (_event, post) => {
+      post({ payload: { stage: "clearing_slot" } });
+      for (const erasePercent of [0, 26, 100, 101, -1, "75", null]) {
+        post({ payload: { stage: "erasing_raw", erasePercent } });
+      }
+      for (const stage of ["constructor", "reclaiming_storage", "verifying_assets"]) {
+        post({ payload: { stage } });
+      }
+      return () => {};
+    },
+  });
+  assert.equal(progress.length, 11);
+  assert.deepEqual(progress.slice(2,5).map(p => p.text.split(" ").at(-1)), ["0%", "26%", "100%"]);
+  assert.ok(progress.slice(5,9).every(p => !p.text.includes("%")));
+  assert.ok(progress.every(p => p.indeterminate && p.bytesSent == null && p.percent == null));
+  assert.match(progress.at(-2).text, /回收/);
+  assert.match(progress.at(-1).text, /校验/);
 });
 
 test("failed sync still removes its progress listener", async t => {

@@ -43,9 +43,10 @@ for (const previousAction of ['disabled','agent_prompt','voice_ptt','realtime_ch
  assert.deepEqual(changes[0].buttonActions,expected);assert.deepEqual(changes[0].buttonValues,current.buttonValues);
  assert.equal(current.buttonActions.p4_sw3_long,previousAction);
  assert.doesNotMatch(body,/invoke\(|dispatchBoardButtonConfig|reset_input|usb_/);
- const condition=panel.match(/\{(row.id === "p4_sw3_long"[^\n]+) && \(/)[1];
- const visible=new Function('row','currentActionId',`return ${condition};`);
+ const condition=panel.match(/\{(!picoDefaults && row.id === "p4_sw3_long"[^\n]+) && \(/)[1];
+ const visible=new Function('row','currentActionId','picoDefaults',`return ${condition};`);
  assert.equal(visible(row,previousAction),true);assert.equal(visible(row,row.defaultAction),false);
+ assert.equal(visible(row,previousAction,true),false);
  assert.equal(visible({...row,id:'p4_sw2_long'},previousAction),false);
  assert.match(panel,/默认动作：打开系统设置/);
  assert.match(panel,/disabled=\{!systemSettingsSupported \|\| syncPending\}/);
@@ -73,4 +74,32 @@ test('whole-board v7 migration already requires SW3 long settings and upgrades s
  assert.deepEqual(changed,['button.sw1.short_press','button.sw3.short_press','knob.rotate_cw','knob.rotate_ccw','joystick.up','joystick.down']);
  const disabled=structuredClone(response);disabled.bindings.find(b=>b.event==='button.sw3.long_press').action='disabled';
  const kept=migrateP4V7ShippedBoardDefaults(disabled,'esp-p4');assert.equal(kept.migrated,false);assert.equal(kept.response,disabled);
+});
+
+test("P4 readback overrides stale drafts without recreating a removed voice binding", () => {
+  const schema = dashboard.slice(dashboard.indexOf("export const VOICE_CONFIG_STORAGE_KEY"),
+    dashboard.indexOf("export function saveVoiceConfigToStorage")).replaceAll("export ", "");
+  const localStorage = { getItem: () => JSON.stringify({ enabled: false,
+    buttonModelVersion: DEVICE_BUTTON_CONFIG_MODEL_VERSION, buttonActions: { p4_sw1_long: "voice_ptt" } }) };
+  const api = new Function("DEVICE_BUTTON_CONFIG_MODEL_VERSION", "DEVICE_BUTTON_CONFIG_STORAGE_KEY",
+    "decodeBluetoothShortcut", "navigator", "localStorage",
+    schema + "\nreturn {loadVoiceConfigFromStorage,mergeBoardButtonConfig,resolveButtonConfigForRuntime};")(
+    DEVICE_BUTTON_CONFIG_MODEL_VERSION, DEVICE_BUTTON_CONFIG_STORAGE_KEY, decodeBluetoothShortcut, { platform: "MacIntel" }, localStorage);
+  const old = api.loadVoiceConfigFromStorage();
+  assert.equal(old.buttonActions.p4_sw1_long, "disabled");
+  const read = (current, bindings) => api.mergeBoardButtonConfig(current, { config: { bindings } }, "esp-p4", false);
+  const mapped = read(old, [{ event: "button.sw2.hold", action: "voice_ptt" }]);
+  assert.equal(mapped.enabled, true);
+  assert.equal(mapped.trigger, "sw2.hold");
+  assert.equal(mapped.buttonActions.p4_sw1_long, "disabled");
+  assert.equal(mapped.buttonActions.p4_sw2_long, "voice_ptt");
+  mapped.buttonActions.p4_sw3_long = "disabled";
+  assert.equal(api.resolveButtonConfigForRuntime(mapped, "esp-p4").voiceEnabled, true);
+  const removed = read(mapped, [
+    { event: "button.sw2.hold", action: "disabled" },
+    { event: "button.sw2.long_press", action: "disabled" },
+  ]);
+  assert.equal(removed.enabled, false);
+  assert.equal(removed.buttonActions.p4_sw2_long, "disabled");
+  assert.equal(api.resolveButtonConfigForRuntime(removed, "esp-p4").voiceEnabled, false);
 });

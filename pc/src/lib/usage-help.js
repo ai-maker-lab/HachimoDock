@@ -1,7 +1,8 @@
 /** User-facing instructions derived from the same normalized bindings as the device editor. */
 export function friendlyControlLabel(label = "") {
   return label.replace(/SW([123])\s*(短按|长按)/g, "$2 $1 键").replace(/SW([123])/g, "$1 键")
-    .replace("摇杆中按短按", "按下摇杆").replace("摇杆中按长按", "长按摇杆中键");
+    .replace("摇杆中按短按", "按下摇杆").replace("摇杆中按长按", "长按摇杆中键")
+    .replace("前方旋钮长按", "长按前方旋钮");
 }
 
 export function buildUsageHelp(rows = [], actions = {}, enabled = true, pending = false) {
@@ -9,18 +10,19 @@ export function buildUsageHelp(rows = [], actions = {}, enabled = true, pending 
     .map(row => friendlyControlLabel(row.label));
   const binding = action => labels(action).join("或");
   const confirm = binding("page_enter");
+  const back = binding("page_back");
   const voice = labels("voice_ptt").map(label => label.replace(/^长按\s*/, "按住 ")).join("或");
   const chat = binding("realtime_chat");
   const unbound = rows.length ? "尚未设置快捷键，请到「键盘配置 → 按钮配置」中选择并同步到设备。"
     : "连接设备后，可在「键盘配置 → 按钮配置」查看和设置快捷键。";
   return {
     pending,
-    voice: !enabled ? "语音输入尚未启用，请在「Agent交互 → 语音输入」中开启。" : voice
-      ? `${voice}说话，松开后将文字追加到 Agent 输入框；可以分多次说。` : unbound,
+    voice: enabled && voice
+      ? `按键语音仅在设备宠物主页生效。${voice}说话，松开后将文字追加到 Agent 输入框。可以分多次说。` : unbound,
     confirm: confirm ? `${confirm}确认发送。` : rows.length
       ? "尚未绑定确认键；可在 Agent 输入框中手动发送，或到「键盘配置 → 按钮配置」绑定确认键。"
       : "可在 Agent 输入框中手动发送，或连接设备后查看确认键设置。",
-    chat: chat ? `在宠物界面，${chat}开始聊天；再次执行相同操作结束。` : unbound,
+    chat: chat ? `实时对话仅在设备宠物主页启动。${chat}开始聊天，再次执行相同操作${back ? `或${back}` : ""}结束。` : unbound,
     chatBound: Boolean(chat),
     sessions: labels("session_previous").length || labels("session_next").length
       ? `在宠物界面，使用「上一个／下一个」切换会话气泡。${[binding("session_previous"), binding("session_next")].filter(Boolean).join("；")}。`
@@ -28,7 +30,7 @@ export function buildUsageHelp(rows = [], actions = {}, enabled = true, pending 
     component: binding("component_center") ? `${binding("component_center")}，在宠物界面与组件列表之间切换。组件运行时请先返回。` : unbound,
     select: [binding("session_previous") && `${binding("session_previous")}选择上一个`, binding("session_next") && `${binding("session_next")}选择下一个`].filter(Boolean).join("；") || unbound,
     enter: confirm ? `${confirm}打开选中的组件。` : unbound,
-    back: binding("page_back") ? `${binding("page_back")}退出组件，返回组件列表。` : unbound,
+    back: back ? `${back}退出组件，返回组件列表。` : unbound,
   };
 }
 

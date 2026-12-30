@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Package a PetUI directory and optional WASM module as one .hachiapp archive."""
+import sys
 import argparse
 import os
 import subprocess
@@ -11,6 +12,9 @@ import struct
 import zlib
 import tempfile
 import zipfile
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # Installed skills may be shared and receipt-checked.
 
 FORMAT = "hachiapp/1"
 COVER = "pc/cover.png"
@@ -552,6 +556,8 @@ def write_package(destination, files, module=None, *, require_cover=True, device
             f"runtime/widget.json.transitions[{index}].from 必须是已声明的状态或 '*'"
         )
     if module is not None:
+        from keyboard_view import keyboard_view, validate as validate_keyboard_view
+
         canvas, services, audio, network, render, vault = wasm_profile(
             module, include_network=True, include_render=True, include_vault=True, component_id=component_id)
         validate_vault(widget, vault)
@@ -567,15 +573,20 @@ def write_package(destination, files, module=None, *, require_cover=True, device
                 widget[key] = profile
             else:
                 widget.pop(key, None)
+        sample_count = 0
         if audio:
             validate_audio_ownership(widget)
             bank = files.get(AUDIO_ASSET)
             validate_audio(bank)
+            sample_count, = struct.unpack_from("<I", bank, 4)
             widget["hachiAudioSha256"] = hashlib.sha256(bank).hexdigest()
         else:
             widget.pop("hachiAudioSha256", None)
         if not audio and AUDIO_ASSET in files:
             raise ValueError("WASM 模块未使用包内语音资源")
+        desktop_view = keyboard_view(module)
+        if desktop_view is not None:
+            validate_keyboard_view(desktop_view, sample_count=sample_count, module=module)
         widget["hachiWasm"] = hashlib.sha256(module).hexdigest()
         files["runtime/widget.json"] = json_bytes(widget)
         files["runtime/app.wasm"] = module
@@ -623,6 +634,7 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--wasm", type=Path)
+    parser.add_argument("--keyboard-view", type=Path, help="embed the protected presentation declaration and local sprites")
     parser.add_argument("--device-profile", choices=["p4-local-v1"], help="check WiFi6 delivery and report costs")
     args = parser.parse_args()
     if args.output.suffix != ".hachiapp":
@@ -631,6 +643,13 @@ def main():
         parser.error("WASM 模块超过 192 KiB")
     try:
         files, module = package_directory(args.source, args.wasm.read_bytes() if args.wasm else None)
+        if args.keyboard_view:
+            from keyboard_view import append_keyboard_view
+
+            if module is None:
+                raise ValueError("键位显示需要 runtime/app.wasm")
+            layout = json.loads(args.keyboard_view.read_text(encoding="utf-8"))
+            module = append_keyboard_view(module, layout, args.keyboard_view.parent)
         costs = write_package(args.output, files, module, require_cover=True, device_profile=args.device_profile)
         if costs is not None:
             print(json.dumps(costs, sort_keys=True))

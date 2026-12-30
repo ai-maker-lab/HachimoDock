@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Consume agent discovery fixtures defined by `pc/src/fixtures.js`[Pos].
+ * [Output] Provide the stage-one discovery contract, Tauri-aware discovery adapter, and normalization helpers for local agent detection.
+ * [Pos] contract node in pc/src
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 import { invoke } from "@tauri-apps/api/core";
 import { AGENT_DISCOVERY_FIXTURES } from "./fixtures.js";
@@ -7,6 +12,7 @@ export const AGENT_STATUS = Object.freeze({
   ready: "ready",
   needsHook: "needs_hook",
   manualSetup: "manual_setup",
+  runtimeUnavailable: "runtime_unavailable",
   notFound: "not_found",
 });
 
@@ -50,7 +56,8 @@ function buildSummary(agents = []) {
   const readyAgents = agents.filter((agent) => agent.ready);
   const defaultSelectedAgentId = readyAgents[0]?.id || "";
   const needsAttentionCount = agents.filter((agent) => {
-    return agent.status === AGENT_STATUS.needsHook || agent.status === AGENT_STATUS.manualSetup;
+    return agent.status === AGENT_STATUS.needsHook || agent.status === AGENT_STATUS.manualSetup
+      || agent.status === AGENT_STATUS.runtimeUnavailable;
   }).length;
 
   return {

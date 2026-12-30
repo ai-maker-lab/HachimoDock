@@ -1,31 +1,25 @@
-// Only readiness probes are repeatable. ASR access and the device command
-// are deliberately outside this loop, including when an ACK is lost.
-const retryDelays = [500, 1500, 3000, 5000];
-
-function wait(ms, signal) {
-  return new Promise(resolve => {
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener("abort", done, { once: true });
-  });
+// Only Rust may select the physical P4 hold key. A stored or unsynced draft
+// cannot start a different microphone, disable a live one, or rewrite a map.
+export async function requestVoiceControl(invoke, target, retry = false) {
+  const control = { ...target, action: retry ? "retry" : "restore", voiceButton: "" };
+  const result = await invoke("ensure_device_voice_runtime", { input: { interactive: false, control } });
+  if (result?.deferred || result?.unmapped) return { ...result, running: false };
+  if (result?.ok === false && result.running === false && result.message) return result;
+  if (result?.ok !== true || result.running !== true || !/^(?:sw[123]|encoder_button)\.hold$/.test(result.voiceButton)) {
+    throw new Error(result?.message || "设备语音暂不可用，请检查设备连接和语音识别配置。");
+  }
+  return result;
 }
 
-export async function waitForVoiceBridge(ensure, current, signal, sleep = wait) {
-  for (let attempt = 0; current() && !signal.aborted; attempt++) {
-    try {
-      const result = await ensure({ fresh: true });
-      if (result?.running) return;
-      throw new Error(result?.message || "本地 Bridge 未启动");
-    } catch (error) {
-      if (!current() || signal.aborted) return;
-      if (attempt >= retryDelays.length) throw error;
-      await sleep(retryDelays[attempt], signal);
-    }
-  }
+// Legacy boards use only the encoder long press. An unknown reply is not
+// evidence of either a binding or its removal.
+export function legacyVoiceBinding(reply, boardDeviceId, scope) {
+  if (!boardDeviceId || reply?.ok !== true || reply.boardDeviceId !== boardDeviceId) return null;
+  const bindings = (reply.config ?? reply).bindings;
+  if (!Array.isArray(bindings)) return null;
+  const presses = bindings.filter(binding => binding?.event === "button.encoder.long_press");
+  if (presses.length !== 1 || !presses[0].action) return null;
+  return { scope, mapped: presses[0].action === "voice_ptt" };
 }
 
 // A stop always follows a start that already reached the transport. Recheck

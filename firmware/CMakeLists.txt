@@ -1,3 +1,7 @@
+# [Input] ESP-IDF environment, project sources, optional target-specific version override, and Git build identity.
+# [Output] Versioned ESP32-P4 firmware project with target-isolated protocol/build metadata.
+# [Pos] Firmware build entry for firmware.
+# [Sync] If this file changes, update `firmware/.folder.md` and README.md.
 
 cmake_minimum_required(VERSION 3.16)
 # Export the real ESP-IDF compilation context for SDK object checks.

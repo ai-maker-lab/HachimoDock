@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildMotionRecoveryPrompt, continueActionPose } from "./action-motion.js";
+import { actionMotionGoal, buildMotionRecoveryPrompt, continueActionPose } from "./action-motion.js";
 import { CUSTOM_GENERATION_FAMILIES } from "./families.js";
 import { buildReferencePromptResponse } from "./prompts.js";
 import { SUBJECT_MOTION_POLICY_EN, withSubjectMotionPolicy } from "./motion-semantics.js";
@@ -34,6 +34,16 @@ test("each custom action has distinct timed motion and a safe whole-form alterna
     assert.doesNotMatch(text, /眨眼|挥手|舔|跳出画面|[a-z]+\.[a-z]+/);
     assert.ok(text.length < 360);
   }
+});
+
+test("review targets preserve each action's intent without requiring the generator's exact choreography", () => {
+  const goals = CUSTOM_GENERATION_FAMILIES.map(({family}) => actionMotionGoal(family));
+  assert.equal(new Set(goals).size, 11);
+  assert.ok(goals.every(text => text.includes("等效动作")));
+  assert.match(actionMotionGoal("welcome"), /迎接或致意.*仅有待机起伏不够/);
+  assert.doesNotMatch(actionMotionGoal("welcome"), /转向观众|再舒展/);
+  assert.match(actionMotionGoal("idle.default"), /细微但可辨认/);
+  assert.throws(() => actionMotionGoal("__proto__"), /未知动作/);
 });
 
 test("start-pose feedback selects fixed advice without forwarding review instructions", () => {

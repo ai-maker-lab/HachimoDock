@@ -114,6 +114,13 @@ C/C++ 数据布局和 SSK1 资源配额。打包与测试使用链接了同一�
 场景。用原生 640×480 绘制。把昂贵的一次性工作限制在多个帧预算内；静态资源
 优先用宿主已有接口。模块字节数、线性内存、绘图配额和执行预算分别检查。
 
+在产品仓库使用目标固件的同一 WAMR 源码构建检查器：
+
+```sh
+WAMR_ROOT=/path/to/wamr cmake -S firmware/tools/wasm-host-check -B /tmp/petui-wasm-check
+cmake --build /tmp/petui-wasm-check --config Release
+```
+
 客户端自带同源检查器。用 `petui verify-wasm game.hachiapp --trace game.trace` 检查最终包。
 打包、导入和同步前检查初始化和连续 120 帧。构建时还会执行项目的交互回放。
 项目根目录中的 `game.trace` 由构建自动读取，也可用 `--trace` 指定文件。
@@ -162,6 +169,151 @@ WASM 包必须导入下表中至少一个接口，使用任一接口也必须声
 
 凭据字符串及配对的表单字段和草稿都须以空串开始。任何分支的 `set` 只能给它们赋空串，`persist.vars` 不能包含这些变量。
 设备状态、Dashboard、文本和表单表面绑定会隐藏这些值；可绑定状态整数向用户说明读写结果。
+
+## 电脑输入
+
+设备按键和触屏直接处理本地事件。仅在需要电脑输入时，在包含任何 SDK 头文件前定义 `HACHI_DESKTOP_INPUT`。值 1 接收敲击增量，2 接收用户在组件详情提交的文字，3 同时接收。编译器写入名为 `hachi-input-v1` 的 WASM 自定义节，正文为一个字节。未声明时不接收这些事件。
+
+设备须支持 `widgetDesktopInput=hachi-input-v1`。保持桌面客户端运行，通过 USB 或已配对的 Wi-Fi 连接。支持自动连接的客户端会确认前台组件及其会话，值 1 和 3 无需进入详情页开关跟随。离开组件即停止接收，重新打开会建立新会话。仅声明文字时不启动敲击跟随。旧设备和离线环境仍可运行独立功能。
+
+`HACHI_DESKTOP_ACTIVITY` 的 a 为 0 时只保活，1 至 8 表示这批新增的敲击次数。空闲时约每 2 秒保活。macOS 和 Windows 支持跨应用的匿名敲击增量。缺少系统计数的环境可在练习区试敲。增量不携带具体键位或输入内容。通常 b 为 0。启用 [受保护的键位反馈](#受保护的键位反馈) 后，兼容组件收到的 b 可为 `HACHI_ACTIVITY_HOST_EFFECT`，用来跳过重复绘制或播放。
+
+需要具体键位时，在包含任何 SDK 头文件前定义 `HACHI_DESKTOP_KEYS 1`，将 `HACHI_DESKTOP_INPUT` 设为 2 或 3，再引入 `hachi_input.h`。编译器额外写入 `hachi-keys-v1` 自定义节，正文为一个值为 1 的字节。单独开启文字通道不会启用键名。
+
+先将组件同步到设备，在设备前台打开与本机版本一致的组件，再查 `petui tool-info`。
+
+- 有 `desktopWindowKeys: 1` 时，保持 HachimoDock 主窗口可见且处于前台，在「我的组件」或该组件详情页的普通空白处直接按键，无需专用输入框。桌面 0.1.318 起，桌宠伙伴、形象画廊、智能家居和其它设置的普通空白处也支持。编辑区、交互控件、其他组件详情和敏感页面不发送键名。输入法组字、长按自动重复和已被系统或页面拦截的快捷键也不发送键名。窗口失焦、隐藏、最小化或切换到其他应用时停止发送键名。
+- 无此字段时，支持键位的旧客户端仍需用户主动聚焦组件详情的键位区，离开该区即停止。对不支持键位的客户端保留设备按键、触屏或匿名敲击等可用操作。
+
+`HACHI_DESKTOP_TEXT` 共用同一通道传送键名和用户点击「发送文字」后提交的文字。用静态 `hachi_input_text_t` 组装跨帧的 UTF-8 字节块，单条最多 192 字节。字节块可能切开中文或 emoji。仅在 `hachi_input_text_push` 返回 1 后调用 `hachi_input_key`。
+
+- 返回非空指针时，消息含一个物理键名及可选的修饰键前缀，如 `KeyA`、`shift+ArrowRight`。前缀按 `ctrl`、`alt`、`shift`、`meta` 的顺序出现。组合键由组件解释，不要记录按键序列或尝试还原文字。模式 3 用 `HACHI_DESKTOP_ACTIVITY` 的正增量累计次数，键名只用于定位键帽等反馈。两类事件可能分批到达，不要相加或逐条配对。
+- 返回空指针时，按用户提交的普通文字处理。文字可含换行和制表符，开头须避开由制表符、`HACHI-KEY/1`、制表符组成的保留前缀。
+
+若要分开处理主键与修饰键，调用 `hachi_input_key_code(&pending, &mods)`。例如合成消息 `ctrl+shift+KeyA` 返回 `KeyA`，并将 `mods` 设为 `HACHI_MOD_CTRL | HACHI_MOD_SHIFT`。按位检查 `HACHI_MOD_CTRL`（1）、`HACHI_MOD_ALT`（2）、`HACHI_MOD_SHIFT`（4）、`HACHI_MOD_META`（8），标志不区分左右。不需要标志时，第二个参数可传 `0`。返回值借用本条消息的缓冲区，须在接收下一条消息前用完。
+
+普通文字、未完成的消息、重复或乱序的修饰键、未知键名均返回空指针，输出标志清零。需要同时处理普通文字时，用原有 `hachi_input_key` 区分保留前缀，忽略带标记但解析失败的输入。只点亮已确定的对应键帽。匿名增量只驱动节奏反馈，不猜测键位。
+
+键名消息不重发，等待确认期间不缓存后续按键。设备回执仅确认接收，组件应自行更新处理状态。切换组件会丢弃未完成的传输。
+
+下面的示例用合成回放检查 A 键反馈。单按时点亮 A，修饰键恰好为 Ctrl 和 Shift 时显示组合标志。显示时长与累计次数相互独立。
+
+    #define HACHI_DESKTOP_INPUT 3
+    #define HACHI_DESKTOP_KEYS 1
+    #include "hachi_input.h"
+    static hachi_activity_link_t link_state;
+    static hachi_input_text_t pending;
+    static unsigned now_ms, taps;
+    static unsigned flash_ms, chord;
+    void hachi_init(void) { hachi_canvas640(); }
+    void hachi_event(int type, int a, int b) {
+        int delta = hachi_activity_receive(&link_state, now_ms, type, a, b);
+        if (delta > 0) taps += (unsigned)delta;
+        if (type == HACHI_DESKTOP_TEXT && hachi_input_text_push(&pending, a, b)) {
+            unsigned mods;
+            const char *code = hachi_input_key_code(&pending, &mods);
+            if (code && code[0] == 'K' && code[1] == 'e' && code[2] == 'y' &&
+                code[3] == 'A' && !code[4]) {
+                chord = mods == (HACHI_MOD_CTRL | HACHI_MOD_SHIFT);
+                flash_ms = 160;
+            }
+        }
+    }
+    void hachi_frame(int dt) {
+        unsigned elapsed = (unsigned)dt & ~HACHI_FRAME_CONTINUATION_FLAG;
+        now_ms += elapsed;
+        int online = hachi_activity_connected(&link_state, now_ms);
+        hachi_rect(20, 20, 160, 40, flash_ms ? 0xffb649 : 0xdedede);
+        if (flash_ms && chord) hachi_text(30, 30, 16, 0x202020, "Ctrl+Shift+A", 12);
+        else hachi_text(30, 30, 16, 0x202020, "A", 1);
+        flash_ms = flash_ms > elapsed ? flash_ms - elapsed : 0;
+        if (online) {
+            static char digits[10];
+            unsigned value = taps, i = sizeof digits;
+            do { digits[--i] = (char)('0' + value % 10); } while ((value /= 10));
+            hachi_text(20, 80, 16, 0x202020, digits + i, sizeof digits - i);
+        }
+    }
+
+`hachi_activity_receive` 返回 -1 时忽略，返回 0 时只更新连接。使用同一毫秒时钟，首次收到有效事件后显示已连接，连续 6.5 秒没有事件时恢复等待。累计、速度、连击、动画和声音由组件定义。需要随敲击发声时，每批按实际增量计数，只在正增量时触发短音。可选用 40 毫秒短音和 60 毫秒最短间隔，静音或已有优先音效时跳过，不累积补播。一次回调至多请求一次普通音效。默认组件音效强度 80%，保留用户的静音选择，不改变系统音量。
+
+离线回放可逐行使用 `desktop-activity 0`、`desktop-activity 3`、`desktop-text 示例文字`，再用 `frame 33` 和实际显示断言校验。声明了键位时，另测一条 `desktop-text` 消息，正文依次写入制表符、`HACHI-KEY/1`、制表符和 `KeyA`。模式 3 应显示对应键位，累计仍为 3。确认保活不计数也不响，批量事件不丢计数，静音有效，停手不补响。另测原有按键和触屏。
+
+在上例中将合成键名改成 `ctrl+shift+KeyA`，追加 `frame 33`、`text Ctrl+Shift+A` 和 `text 3`，确认组合反馈正确。等高亮结束后，分别回放带标记的 `shift+ctrl+KeyA`、`ctrl+ctrl+KeyA` 和没有标记的普通文字 `ctrl+shift+KeyA`，都不应触发组合反馈。
+
+组件同时展示高亮和敲击动作时，用同一个物理键映射同时确定键帽与动作落点。用合成回放覆盖连续重复同键、左右区域交替、组合键，以及多个物理键共用一个键帽的情况。在同一帧检查亮起的键帽、动作落点和显示标签，确认动作落在点亮的键上。分别回放匿名增量先到和具体键位先到的顺序，确保同一次敲击只累计一次，音效不会因两条消息重复播放。只有匿名增量时仍可按节奏做动作和发声。
+
+分别通过 USB、已配对的 Wi-Fi 实测。验证设备打开组件后自动跟随，在「我的组件」和当前详情的空白处按键有反馈。桌面 0.1.318 起，也在上述四个页面验证。再检查编辑框、交互控件、敏感页面、窗口失焦、其他应用、版本不一致及切换组件时均无键名，普通文字仅在主动发送后到达，断线重连不重放。按声明的输入模式和客户端能力选择适用项。
+
+## 受保护的键位反馈
+
+在组件包中声明每个物理键的显示位置和可选精灵。先核对 `petui tool-info` 的 `desktopKeyboardView: 1` 和设备握手的 `widgetKeyboardView`。用户可在 Mac 或 Windows 客户端的「其它设置 → 键盘检测」开启或关闭，授权在客户端重启后保留，对同一已授权设备自动恢复。Mac 还需系统输入监控权限。显示与播放经 USB 或配对 Wi-Fi 触发。设备前台组件、授权或传输会话切换时，旧效果会过期。组件仍以匿名增量计数。独立显示层的内容不进入组件脚本、逻辑截图或导出数据。
+
+`keys[].usage` 是键盘输入适配器的匹配字段。适配器读取组件声明，把键位解析为具体的素材引用、位置、动作图层和采样选择，再交给通用播放器。播放器按收到的效果参数在设备上合成画面并播放采样，按键名称和物理键位留在输入适配器。以后增加输入来源时，可以为该来源单独实现适配器，复用同一素材播放机制。目前这套组件声明支持电脑键盘来源。
+
+以下声明中，`usage: 44` 表示 USB HID Keyboard/Keypad 页的空格键。全部位置以设备 640×480 横向画布为准。键帽颜色用 RGB565，键帽标签可省略，或用最多 8 个可打印 ASCII 字符。每个键仍需独立的 HID usage。多个键可共享同一个键帽区域并指定不同的标签。
+
+```json
+{
+  "durationMs": 180,
+  "sprites": ["paw.png"],
+  "audio": {
+    "slot": 5,
+    "banks": [{"firstSample": 5, "variants": 3}, null]
+  },
+  "keys": [
+    {
+      "usage": 44,
+      "x": 243, "y": 423, "w": 211, "h": 25,
+      "color": 65353,
+      "sprite": {"index": 1, "x": 317, "y": 394}
+    }
+  ]
+}
+```
+
+- `durationMs` 为 40 至 300 毫秒，最多声明 128 项。精灵用与声明同目录或其子目录的 PNG，最多 4 张，每张不超过 64×48。精灵编号从 1 开始，位置由组件指定，单个键可省略精灵。完整 WASM 上限为 192 KiB。
+- `audio` 可省略，或声明最多 8 组包内 HAB1 采样。每组连续采样 1 至 4 个。用 `null` 表示静音组选项。一个组件存档槽（0–7）决定当前组，槽的值从 0 开始，超界和未保存时使用第 0 组。组件可通过设备摇杆等交互修改该槽，落点与音色资源由组件作者设计。沿用 `hachi_sample` 的音频资源契约，组件可用它提供主动试听。
+- 在 `HACHI_DESKTOP_ACTIVITY` 中照常累计 `a`。当 `b == HACHI_ACTIVITY_HOST_EFFECT` 时，设备负责显示和播放，组件跳过自己的匿名反馈。保留旧设备或用户关闭键盘检测时的 `b == 0` 分支。
+
+### 受保护的动作图层
+
+设备报告 `widgetKeyboardViewProfile: 4` 时，声明 `motionLayers` 可为移动精灵配置停靠位置、落点和动作时长。每个图层显示一个活动姿态。同一图层收到新反馈时，新的落点替换上一个。键盘适配器从匹配项取出 `highlightSprite` 和对应位置，播放器直接绘制作者提供的素材。键帽外观和文字也在素材内制作。以下例子使用 211×25 的空格高亮贴图、62×42 的爪和 44×44 的笔刷。
+
+```json
+{
+  "durationMs": 180,
+  "sprites": ["space-lit.png", "paw.png", "arm.png"],
+  "motionLayers": [
+    {
+      "homeSprite": 2, "brushSprite": 3, "brushSpacing": 6,
+      "attackMs": 30, "holdMs": 75, "releaseMs": 120,
+      "homeX": 347, "homeY": 362, "anchorX": 404, "anchorY": 292
+    }
+  ],
+  "keys": [
+    {
+      "usage": 44, "x": 243, "y": 423, "w": 211, "h": 25,
+      "highlightSprite": 1, "sprite": {"index": 2, "lane": 1, "x": 368, "y": 394}
+    }
+  ]
+}
+```
+
+- 精灵和图层均从 1 开始编号。最多 64 个素材和 4 个动作图层。高亮精灵最多 255×64，尺寸须与键帽区域一致。停靠和落点精灵最多 64×56。可选笔刷最多 48×48，按声明间距 4 至 16 像素从锚点铺到移动精灵。无笔刷时可省略笔刷和间距。
+- `attackMs` 为 20 至 120、`holdMs` 为 0 至 160、`releaseMs` 为 20 至 150 毫秒，三段合计不超过 300 毫秒。键帽各自按 `durationMs` 保持。纯高亮键可省略 `sprite`。
+- 除同目录 PNG 外，v4 可用含 `wasmDataOffset`、`byteLength`、`width` 和 `height` 的对象复用已经编入模块的原精灵。文件偏移指向最终 WASM 中唯一 data 段的不可变 `hachi_sprite` 像素编码。重编后重新生成偏移。
+- 收到 `a == 0` 的状态事件时，用 `b == HACHI_ACTIVITY_HOST_EFFECT` 切换图层归属。保护期间组件继续绘制背景、键盘底图和界面，移动元素交给动作图层，避免静止和移动两套精灵重叠。收到 `b == 0` 后恢复组件自身绘制。组件仅能获知当前模式和匿名活动量。
+
+用技能随附的 Python 打包工具把声明和精灵打进编译好的 WASM。声明 JSON 和 PNG 放在组件打包目录外。打包前在组件中心准备本机 PetUI 工具。
+
+```sh
+python3 "<PetUI技能目录>/scripts/pack_hachiapp.py" /path/to/component /path/to/output.hachiapp \
+  --wasm app.wasm --keyboard-view keyboard-view.json
+"$petui" verify-wasm /path/to/output.hachiapp
+```
+
+合成回归覆盖未声明的键、不同键复用相同键帽、同一键连续敲击、卡在上次会话的输入、切换音色或静音，以及退出保护模式后的恢复。用真实 Mac 和 Windows 各验证前台、其他应用、桌面，并分别检查 USB 和配对 Wi-Fi。离线回放无法检验实体键盘权限、设备实际显示或声音。
 
 ## WASM 宿主能力
 
@@ -269,3 +421,21 @@ WASM 的动作名由设备 ABI 定义。`buttons.json.action` 使用 `lab.left`�
 - 支持字段类型：`text`（明文 UTF-8，空字符串擦除槽位回退设备默认）、`select`（选项 `value`）、`multi_select`（逗号分隔 `value` 列表）、`toggle`（`"1"` / `"0"`）。
 - PC 客户端在「组件详情页」自动按 `pc/wasm-config.json` 渲染通用表单，不按组件 ID 写特例；保存时先写本机缓存，并在设备通过 USB 或已配对 Wi-Fi 连接且宣告 `widgetWasmConfig="p4-wasm-config-v1"` 时实时下发到设备。
 - WASM 在 `hachi_init` 与周期轮询中调用 `hachi_credential_read(slot, buf, cap)` 读取配置；设备端修改对应项时也可调用 `hachi_credential_write` 回写，保持双端同步。`pc/wasm-config.json` 不发送至设备，绝不阻断旧固件安装组件。
+
+
+### 组件 USB 导航
+
+先核对 `petui tool-info` 和目标设备 hello 的 `widgetUsbHid` 都为 `p4-confirmed-navigation-v1`。使用 ESP32-P4 原生 USB 数据口连接电脑。仅接 UART、Wi-Fi 或蓝牙时无法发送原生 HID 报告。
+
+在 `buttons.json` 中声明单步操作，可参考下面的翻页器。
+
+```json
+[
+  {"event":"button.sw1.short_press","control":"SW1","label":"上一页","action":"usb-hid.page-up"},
+  {"event":"button.sw2.short_press","control":"SW2","label":"下一页","action":"usb-hid.page-down"}
+]
+```
+
+只支持 SW1、SW2、SW3 的实体短按。全局返回键优先。每次请求都要等设备显示确认框，再短按 1 键或轻触确认。2 键或取消放弃请求。10 秒后、离开前台、切页或 USB 重连后重新请求。操作会作用于当前电脑焦点，先用空白文档或测试窗口验收。
+
+允许的 `usb-hid.` 后缀为 `page-up`、`page-down`、`left`、`right`、`up`、`down`、`scroll-up`、`scroll-down`、`move-left`、`move-right`、`move-up`、`move-down`。方向键和翻页键单次按下后自动释放。滚轮每次一格，指针每次相对移动 12 单位。无任意按键、修饰键、文字、鼠标点击、按住连发或脚本接口。

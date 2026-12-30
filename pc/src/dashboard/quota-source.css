@@ -1,0 +1,14 @@
+.quota-source :is(select, textarea) {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 9px;
+  border: 1px solid var(--quota-rule);
+  border-radius: 7px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+  background: var(--quota-tag);
+  color: var(--quota-title);
+}
+.quota-source textarea { resize: vertical; user-select: text; }
+.quota-source button:disabled { opacity: .6; cursor: progress; }

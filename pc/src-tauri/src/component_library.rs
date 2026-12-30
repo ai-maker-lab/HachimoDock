@@ -1,4 +1,11 @@
-
+/*
+ * [Input] Content-addressed petui publications plus ~/.claw-pet legacy draft roots.
+ * [Output] Content-addressed formal local component library with one-time lossless
+ *          legacy migration, atomic staging/publish, shared selection for UI and host services,
+ *          strict deletion guards, bounded ZIP extraction, and scene/sprite preview metadata.
+ * [Pos] Local component-library ownership node in pc/src-tauri/src
+ * [Sync] If this file changes, update pc/.folder.md.
+ */
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -17,7 +24,8 @@ const LEGACY_DRAFTS_DIR_NAME: &str = "component-drafts";
 const COMPONENTS_DIR_NAME: &str = "components";
 const COMPONENT_STAGING_DIR_NAME: &str = ".staging";
 const COMPONENT_LIBRARY_DIR_NAME: &str = "library";
-static LIBRARY_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Serialized imports also have unique times when the wall clock has coarse resolution.
+static LIBRARY_MUTATION: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
 static BUNDLED_CONTENT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String,String)>>> = std::sync::OnceLock::new();
 const LEGACY_MIGRATION_MARKER: &str = ".legacy-component-migration-v1.json";
 // Import budgets exceed the bounded widget/sprite contract while preventing ZIP bombs.
@@ -41,6 +49,8 @@ pub struct ComponentLibraryEntry {
     pub is_bundled_copy: bool,
     pub mtime_ms: u64,
     pub created_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_user_import_at_ms: Option<u64>,
     pub dashboard: HashMap<String, String>,
     pub device_center_title: Option<String>,
     pub cover_data_url: Option<String>,
@@ -59,6 +69,8 @@ pub struct ComponentLibraryEntry {
     pub pc_application: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wasm_config: Option<serde_json::Value>,
+    pub desktop_input: u8,
+    pub desktop_keys: bool,
     pub instrument_source: Option<String>,
     pub scene_engine: Option<String>,
     pub game_preset: Option<String>,
@@ -179,6 +191,10 @@ fn metadata_timestamp_ms(value: Option<SystemTime>) -> u64 {
 
 fn metadata_created_at_ms(metadata: &fs::Metadata) -> u64 {
     metadata_timestamp_ms(metadata.created().ok().or_else(|| metadata.modified().ok()))
+}
+
+fn next_user_import_at_ms(now: u64, previous: u64) -> u64 {
+    now.max(previous.saturating_add(1))
 }
 
 fn components_root(home: &Path) -> PathBuf {
@@ -621,6 +637,16 @@ fn entry_from_directory(path: &Path) -> Result<ComponentLibraryEntry, String> {
         };
     let pc_application = if validation.ok {application_preview(path)}else{None};
     let pc_extension = if validation.ok {read_json_from_dir(path,"pc/extension.json")}else{None};
+    let (desktop_input, desktop_keys) = runtime.as_ref().filter(|_| validation.ok)
+            .and_then(|v| v["hachiWasm"].as_str())
+            .and_then(|digest| {
+                let bytes = crate::clawpkg::read_clawpkg_source_file(&path.join("runtime/app.wasm"), crate::clawpkg::HACHI_MAX_MODULE_BYTES as u64).ok()?;
+                match crate::clawpkg::desktop_input_profile(&bytes)? {
+                    // Pre-ABI guest with a verified activity-only adapter on the device.
+                    (0, false) if digest == "cd715842f4be99be63466b5f2d78c396ff470c3c7209337cfd5cb32959cc3b59" => Some((1, false)),
+                    flags => Some(flags),
+                }
+            }).unwrap_or_default();
     Ok(ComponentLibraryEntry {
         feature_manifest: runtime.as_ref().filter(|_| validation.ok).map(|r| crate::petui_authoring::features::manifest(&id,r,pc_application.as_ref(),pc_extension.is_some())),
         id: id.clone(),
@@ -633,6 +659,7 @@ fn entry_from_directory(path: &Path) -> Result<ComponentLibraryEntry, String> {
         version_hash,
         mtime_ms: metadata_timestamp_ms(metadata.modified().ok()),
         created_at_ms: metadata_created_at_ms(&metadata),
+        last_user_import_at_ms: None,
         dashboard,
         device_center_title: runtime.as_ref().map(|widget| {
             widget["dashboard"]["title"].as_str()
@@ -671,6 +698,8 @@ fn entry_from_directory(path: &Path) -> Result<ComponentLibraryEntry, String> {
         app_runtime: if validation.ok {runtime.as_ref().filter(|v|v["surface"]["engine"]=="p4-app-surface-v1").cloned()}else{None},
         input_policy: if validation.ok {runtime.as_ref().and_then(|v|v.get("input")).cloned()}else{None},
         pc_application,
+        desktop_input,
+        desktop_keys,
         wasm_config: if validation.ok {
             read_json_from_dir(path, crate::wasm_config::PATH)
         } else {
@@ -703,16 +732,78 @@ fn publish_source_with_stager(
     home: &Path, source: &Path,
     stage: impl FnOnce(&Path, &Path) -> Result<(), String>,
 ) -> Result<ComponentLibraryEntry, String> {
-    publish_with_receipt(home, source, stage, None)
+    publish_with_receipt(home, source, stage, None, true)
 }
 
 fn publish_with_receipt(
     home: &Path, source: &Path,
     stage: impl FnOnce(&Path, &Path) -> Result<(), String>,
     receipt: Option<crate::petui_authoring::CheckedWasm>,
+    user_import: bool,
 ) -> Result<ComponentLibraryEntry, String> {
-    let _guard=LIBRARY_MUTATION.lock().map_err(|_|"组件库繁忙")?;
-    let entry=publish_source_locked_with_stager(home, source, stage, receipt)?;
+    let mut last_user_import = LIBRARY_MUTATION.lock().map_err(|_| "组件库繁忙")?;
+    publish_with_receipt_locked(home, source, stage, receipt, user_import, &mut last_user_import)
+}
+
+// Capture an explicit choice (including a re-selection of identical bytes) or
+// the absence of a local package. Never keep a library lock across the network.
+pub(crate) struct DownloadBase {
+    pub(crate) entry: Option<ComponentLibraryEntry>,
+    id: String,
+    receipt: Option<[u8; 32]>,
+}
+
+pub(crate) fn download_base(home: &Path, id: &str) -> Result<DownloadBase, String> {
+    if !crate::component_extension::valid_id(id) { return Err("组件 ID 无效".into()); }
+    migrate_legacy_once(home)?;
+    let _guard = LIBRARY_MUTATION.lock().map_err(|_| "组件库繁忙")?;
+    let entry = installed_version(home, id)?.map(|v| checked_host_entry(id, v)).transpose()?;
+    if entry.as_ref().is_some_and(|e| !e.valid) {
+        return Err("本机组件不可用，请先核对本机版本".into());
+    }
+    let receipt = entry.as_ref().and_then(|e| link_receipt(home, id, &e.version_hash));
+    Ok(DownloadBase { id: id.to_owned(), entry, receipt })
+}
+
+pub(crate) fn publish_download(
+    home: &Path, id: &str, source: &Path, base: &DownloadBase,
+    before_import: impl FnOnce() -> Result<(), String>,
+) -> Result<ComponentLibraryEntry, String> {
+    let mut last_user_import = LIBRARY_MUTATION.lock().map_err(|_| "组件库繁忙")?;
+    let expected = base.entry.as_ref().map(|entry| entry.version_hash.as_str());
+    let current = installed_version(home, id)?.map(|v| package_content_hash(&v.path)).transpose()?;
+    if base.id != id || current.as_deref() != expected
+        || current.as_deref().and_then(|hash| link_receipt(home, id, hash)) != base.receipt {
+        return Err("下载期间本机组件已变化，已保留当前版本，请刷新后重新确认。".into());
+    }
+    // Only a current download may claim provenance and change the selection.
+    before_import()?;
+    publish_with_receipt_locked(home, source, stage_source_package, None, true, &mut last_user_import)
+}
+
+// Device submission follows the current formal selection. A path and its hash
+// can still be valid long after another revision has been selected.
+pub(crate) fn require_selected_for_install(source: &Path, id: &str) -> Result<(), String> {
+    // <home>/.claw-pet/components/library/<id>/<revision>
+    let Some(home) = source.ancestors().nth(5) else { return Ok(()); };
+    if source.ancestors().nth(2) != Some(library_root(home).as_path()) {
+        return Ok(()); // A direct file, draft or shipped resource.
+    }
+    if !crate::component_extension::valid_id(id) { return Err("组件 ID 无效".into()); }
+    let _guard = LIBRARY_MUTATION.lock().map_err(|_| "组件库繁忙")?;
+    if !installed_version(home, id)?.is_some_and(|v| v.path == source) {
+        return Err("本机组件已变化，请重新确认版本再同步。".into());
+    }
+    Ok(())
+}
+
+fn publish_with_receipt_locked(
+    home: &Path, source: &Path,
+    stage: impl FnOnce(&Path, &Path) -> Result<(), String>,
+    receipt: Option<crate::petui_authoring::CheckedWasm>,
+    user_import: bool, last_user_import: &mut u64,
+) -> Result<ComponentLibraryEntry, String> {
+    let (mut entry, changing_selection) = publish_source_locked_with_stager(home, source, stage, receipt, true)?;
     let acceptance=components_root(home).join("acceptance");
     fs::create_dir_all(&acceptance).map_err(|e|e.to_string())?;
     atomic_write_json(&acceptance.join(format!("{}.json",entry.version_hash)),&serde_json::json!({
@@ -722,7 +813,22 @@ fn publish_with_receipt(
     }))?;
     let selections=components_root(home).join("selected");
     fs::create_dir_all(&selections).map_err(|e|e.to_string())?;
-    atomic_write_json(&selections.join(format!("{}.json",entry.id)),&serde_json::json!({"hash":entry.version_hash,"importedAt":now_ms(),"selectionId":uuid::Uuid::new_v4().to_string()}))?;
+    let now = now_ms();
+    entry.last_user_import_at_ms = user_import.then(|| next_user_import_at_ms(now, *last_user_import));
+    let imported_at = entry.last_user_import_at_ms.unwrap_or(now);
+    let select = || atomic_write_json(&selections.join(format!("{}.json", entry.id)), &serde_json::json!({
+        "hash": entry.version_hash,
+        "importedAt": imported_at,
+        "lastUserImportAtMs": entry.last_user_import_at_ms,
+        "selectionId": uuid::Uuid::new_v4().to_string()
+    }));
+    if changing_selection {
+        crate::program_autostart::native::component_changed(&entry.id, false);
+        crate::component_composition::library_mutation(&entry.id, select)?;
+    } else {
+        select()?;
+    }
+    if user_import { *last_user_import = imported_at; }
     Ok(entry)
 }
 pub(crate) fn import_hachiapp(home: &Path, source: &Path) -> Result<ComponentLibraryEntry, String> {
@@ -748,7 +854,7 @@ pub(crate) fn import_built_package(
             atomic_write_json(&path, &serde_json::json!({"format":"hachiapp/1","id":info["id"]}))?;
         }
         Ok(())
-    }, receipt)
+    }, receipt, true)
 }
 
 fn stage_source_package(source: &Path, destination: &Path) -> Result<(), String> {
@@ -761,7 +867,7 @@ fn stage_source_package(source: &Path, destination: &Path) -> Result<(), String>
     }
 }
 fn publish_source_locked(home: &Path, source: &Path) -> Result<ComponentLibraryEntry, String> {
-    publish_source_locked_with_stager(home, source, stage_source_package, None)
+    publish_source_locked_with_stager(home, source, stage_source_package, None, false).map(|(entry, _)| entry)
 }
 // A per-call staging seam allows deterministic source-replacement tests. No
 // global hook exists; production always uses the real copy/extract stager.
@@ -769,7 +875,8 @@ fn publish_source_locked_with_stager(
     home: &Path, source: &Path,
     stage: impl FnOnce(&Path, &Path) -> Result<(), String>,
     receipt: Option<crate::petui_authoring::CheckedWasm>,
-) -> Result<ComponentLibraryEntry, String> {
+    selects: bool,
+) -> Result<(ComponentLibraryEntry, bool), String> {
     ensure_layout(home)?;
     let validation = crate::clawpkg::validate_clawpkg_at_path(source)?;
     if !validation.ok {
@@ -814,20 +921,33 @@ fn publish_source_locked_with_stager(
             if existing_hash != version_hash {
                 return Err(format!("正式组件目录哈希冲突: {}", destination.display()));
             }
-            return entry_from_directory(&destination);
+            let changing_selection = selects && !installed_version(home, &manifest.id).is_ok_and(|current| {
+                current.is_some_and(|v| v.address.or_else(|| package_content_hash(&v.path).ok())
+                    .as_ref() == Some(&version_hash))
+            });
+            return Ok((entry_from_directory(&destination)?, changing_selection));
         }
-        crate::program_autostart::native::component_changed(&manifest.id,false);
+        // If an older package is explicitly pinned it stays current until the
+        // selection file changes. Fence existing jobs at that exact commit.
+        let changing_selection = selects && matches!(selected_package(home, &manifest.id), Ok(Some(_)));
         fs::create_dir_all(&component_root).map_err(|error| error.to_string())?;
-        if let Err(error) = crate::component_composition::library_mutation(&manifest.id,||fs::rename(&staged_package, &destination).map_err(|e|e.to_string())) {
+        let publish = || fs::rename(&staged_package, &destination).map_err(|e| e.to_string());
+        let result = if changing_selection {
+            publish()
+        } else {
+            crate::program_autostart::native::component_changed(&manifest.id, false);
+            crate::component_composition::library_mutation(&manifest.id, publish)
+        };
+        if let Err(error) = result {
             if destination.exists() {
                 let existing_hash = package_content_hash(&destination)?;
                 if existing_hash == version_hash {
-                    return entry_from_directory(&destination);
+                    return Ok((entry_from_directory(&destination)?, selects));
                 }
             }
             return Err(format!("原子发布组件失败: {}", error));
         }
-        entry_from_directory(&destination)
+        Ok((entry_from_directory(&destination)?, changing_selection))
     })();
     let _ = fs::remove_dir_all(&job_root);
     publish_result
@@ -988,7 +1108,7 @@ fn migrate_legacy_once(home: &Path) -> Result<LegacyMigrationSummary, String> {
     };
     for root in roots.iter().filter(|root| root.exists()) {
         for candidate in legacy_candidates(root) {
-            match publish_source(home, &candidate) {
+            match publish_with_receipt(home, &candidate, stage_source_package, None, false) {
                 Ok(_) => summary.migrated_count += 1,
                 Err(error) => {
                     summary.skipped_count += 1;
@@ -1032,6 +1152,7 @@ struct SelectedPackage {
     path: PathBuf,
     hash: String,
     imported_at: u64,
+    last_user_import_at_ms: Option<u64>,
 }
 
 fn is_package_address(name: &str) -> bool {
@@ -1065,8 +1186,11 @@ fn selected_package(home: &Path, id: &str) -> Result<Option<SelectedPackage>, St
         else { return Ok(None); };
     let Some(hash) = selection["hash"].as_str().filter(|h| is_package_address(h))
         else { return Ok(None); };
+    let imported_at = selection["importedAt"].as_u64().unwrap_or_default();
     let selected = |path| SelectedPackage {
-        path, hash: hash.to_owned(), imported_at: selection["importedAt"].as_u64().unwrap_or_default(),
+        path, hash: hash.to_owned(), imported_at,
+        last_user_import_at_ms: selection["lastUserImportAtMs"].as_u64()
+            .filter(|time| *time != 0 && *time == imported_at),
     };
     let root = library_root(home).join(id);
     let path = root.join(hash);
@@ -1107,10 +1231,11 @@ fn scan_versions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<Componen
                 match preview_entry(&selected.path) {
                     Ok(mut entry) if entry.id == id && entry.version_hash == selected.hash => {
                         entry.created_at_ms = entry.created_at_ms.max(selected.imported_at);
+                        entry.last_user_import_at_ms = selected.last_user_import_at_ms;
                         components.push(entry);
                     }
                     Ok(_) => warnings.push(format!("{id} 组件清单与安装位置不符，请重新导入")),
-                    Err(error) => warnings.push(format!("当前组件版本不可用，请重新导入：{error}")),
+                    Err(error) => warnings.push(format!("{id}：当前组件版本不可用，请重新导入：{error}")),
                 }
                 continue;
             }
@@ -1148,14 +1273,25 @@ fn scan_versions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<Componen
             components.push(latest);
         }
     }
-    components.sort_by(|left, right| {
-        right
-            .created_at_ms
-            .cmp(&left.created_at_ms)
-            .then_with(|| right.mtime_ms.cmp(&left.mtime_ms))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_library(&mut components, |e| (&e.id, e.last_user_import_at_ms, e.created_at_ms, e.mtime_ms));
     Ok(components)
+}
+
+// The eight background slots follow the same order as the component center.
+fn sort_library<T>(items: &mut [T], rank: impl Fn(&T) -> (&str, Option<u64>, u64, u64)) {
+    items.sort_by(|left, right| {
+        let (left_id, left_import, left_created, left_mtime) = rank(left);
+        let (right_id, right_import, right_created, right_mtime) = rank(right);
+        right_import.cmp(&left_import).then_with(|| {
+            if left_import.is_some() {
+                // Separate processes may finish in the same millisecond.
+                return left_id.cmp(right_id);
+            }
+            right_created.cmp(&left_created)
+                .then_with(|| right_mtime.cmp(&left_mtime))
+                .then_with(|| left_id.cmp(right_id))
+        })
+    });
 }
 
 pub fn list(home: &Path) -> Result<ComponentLibrarySnapshot, String> {
@@ -1207,6 +1343,11 @@ fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
     if let Some((configured_home,root))=BUNDLED_HOST_ROOT.get(){
         if home==configured_home {ensure_bundled_for_host(home,root)?;}
     }
+    installed_version(home, id)
+}
+
+// Never initialize bundled content from inside LIBRARY_MUTATION.
+fn installed_version(home: &Path, id: &str) -> Result<Option<HostVersion>, String> {
     let root=library_root(home).join(id);
     if !fs::symlink_metadata(&root).is_ok_and(|m|m.is_dir()&&!m.file_type().is_symlink()){return Ok(None);}
     if let Some(SelectedPackage { path, hash, .. }) = selected_package(home, id)? {
@@ -1215,6 +1356,10 @@ fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
         if meta["id"] != id { return Err("组件清单 ID 与安装位置不符".into()); }
         return Ok(Some(HostVersion { path, address: Some(hash), version:meta["version"].as_str().unwrap_or_default().into() }));
     }
+    unselected_host_version(&root, id)
+}
+
+fn unselected_host_version(root: &Path, id: &str) -> Result<Option<HostVersion>, String> {
     let mut candidates = Vec::new();
     for (index, item) in fs::read_dir(root).map_err(|_|"无法读取组件库")?.enumerate() {
         if index == 128 { return Err("组件版本过多，无法确定当前版本".into()); }
@@ -1246,13 +1391,54 @@ fn latest_host_version(home:&Path,id:&str)->Result<Option<HostVersion>,String>{
     Ok(Some(best))
 }
 
-pub(crate) fn latest(home:&Path,id:&str)->Result<Option<ComponentLibraryEntry>,String>{
-    let Some(version) = latest_host_version(home, id)? else { return Ok(None); };
+/// Hints only. Resolve the installed application again before using its
+/// declaration. The 16 KiB limit mirrors app_services::parse for small services
+/// and rejects large book/calendar payloads before opening their files.
+pub(crate) fn small_service_candidates(home: &Path, service: &str) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct Hint { service: String }
+
+    migrate_legacy_once(home)?;
+    let root = library_root(home);
+    let mut candidates = Vec::new();
+    for item in fs::read_dir(root).map_err(|_| "无法读取组件库")?.flatten() {
+        if !item.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+        let Ok(id) = item.file_name().into_string() else { continue; };
+        if !crate::component_extension::valid_id(&id) { continue; }
+        // Select first. An older matching version cannot stand in for the
+        // current package, even if the latter has no PC service.
+        let (path, imported, user_import) = match selected_package(home, &id) {
+            Ok(Some(s)) => (s.path, s.imported_at, s.last_user_import_at_ms),
+            Ok(None) => match unselected_host_version(&item.path(), &id) {
+                Ok(Some(v)) => (v.path, 0, None),
+                _ => continue,
+            },
+            Err(_) => continue,
+        };
+        let pc = path.join("pc");
+        if !fs::symlink_metadata(&pc).is_ok_and(|m| m.is_dir()) { continue; }
+        let Ok(bytes) = crate::clawpkg::read_clawpkg_source_file(&pc.join("application.json"), 16 * 1024)
+            else { continue; };
+        if !serde_json::from_slice::<Hint>(&bytes).is_ok_and(|hint| hint.service == service) { continue; }
+        let Ok(stat) = fs::symlink_metadata(path) else { continue; };
+        if !stat.is_dir() { continue; }
+        candidates.push((id, user_import, metadata_created_at_ms(&stat).max(imported),
+                         metadata_timestamp_ms(stat.modified().ok())));
+    }
+    sort_library(&mut candidates, |(id, user, created, modified)| (id, *user, *created, *modified));
+    Ok(candidates.into_iter().map(|(id, ..)| id).collect())
+}
+
+fn checked_host_entry(id: &str, version: HostVersion) -> Result<ComponentLibraryEntry, String> {
     let entry = host_entry(&version.path)?;
     if entry.id != id || entry.version != version.version || version.address.is_some_and(|h| entry.version_hash != h) {
         return Err("组件内容已变化，请重新导入".into());
     }
-    Ok(Some(entry))
+    Ok(entry)
+}
+
+pub(crate) fn latest(home:&Path,id:&str)->Result<Option<ComponentLibraryEntry>,String>{
+    latest_host_version(home, id)?.map(|v| checked_host_entry(id, v)).transpose()
 }
 
 pub(crate) type HostApplication = (String, std::sync::Arc<crate::app_services::Declaration>, serde_json::Value);
@@ -1473,6 +1659,74 @@ mod tests {
     }
 
     #[test]
+    fn background_service_selects_before_matching_and_preserves_import_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = library_root(home);
+        let receipts = components_root(home).join("selected");
+        fs::create_dir_all(&receipts).unwrap();
+        let install = |id: &str, hash: &str, version: &str, service: &str| {
+            let path = root.join(id).join(hash);
+            fs::create_dir_all(path.join("pc")).unwrap();
+            atomic_write_json(&path.join("component.json"), &serde_json::json!({"id":id, "version":version})).unwrap();
+            atomic_write_json(&path.join("pc/application.json"), &serde_json::json!({"service":service})).unwrap();
+        };
+        let select = |id: &str, hash: &str, at: u64| {
+            atomic_write_json(&receipts.join(format!("{id}.json")), &serde_json::json!({
+                "hash":hash, "importedAt":at, "lastUserImportAtMs":at
+            })).unwrap();
+        };
+        let low = "1111111111111111";
+        let high = "2222222222222222";
+        install("first", low, "1.0.0", "weather");
+        install("first", high, "2.0.0", "other");
+        install("second", low, "1.0.0", "weather");
+        install("third", low, "1.0.0", "weather");
+        select("second", low, 10);
+        let scan = || small_service_candidates(home, "weather").unwrap();
+        assert_eq!(scan(), ["second", "third"]);
+        select("first", low, 20);
+        assert_eq!(scan(), ["first", "second", "third"]);
+        assert!(latest_application(home, "first").is_err(), "hints are not validated packages");
+        select("first", high, 30);
+        assert_eq!(scan(), ["second", "third"]);
+        select("first", "3333333333333333", 40);
+        assert_eq!(scan(), ["second", "third"], "missing selection follows newest version");
+    }
+
+    #[test]
+    fn background_service_bounds_hints_and_rejects_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let path = library_root(home).join("example/1234567890abcdef");
+        let pc = path.join("pc");
+        fs::create_dir_all(&pc).unwrap();
+        fs::write(path.join("component.json"), br#"{"id":"example","version":"1.0.0"}"#).unwrap();
+        let app = pc.join("application.json");
+        let scan = || small_service_candidates(home, "news").unwrap();
+        let mut bytes = br#"{"service":"news"}"#.to_vec();
+        bytes.resize(16 * 1024, b' ');
+        fs::write(&app, &bytes).unwrap();
+        assert_eq!(scan(), ["example"]);
+        bytes.push(b' ');
+        fs::write(&app, &bytes).unwrap();
+        assert!(scan().is_empty());
+        #[cfg(unix)] {
+            use std::os::unix::fs::symlink;
+            let external = home.join("external");
+            fs::create_dir(&external).unwrap();
+            fs::write(external.join("application.json"), br#"{"service":"news"}"#).unwrap();
+            fs::remove_file(&app).unwrap();
+            symlink(external.join("application.json"), &app).unwrap();
+            assert!(scan().is_empty());
+            fs::remove_file(app).unwrap();
+            fs::remove_dir(&pc).unwrap();
+            symlink(&external, pc).unwrap();
+            assert!(scan().is_empty());
+        }
+    }
+
+    #[test]
     fn ui_preview_cache_revalidates_changed_files() {
         let home=tempfile::tempdir().unwrap();
         let source=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../optional-clawpkgs/hachimi-weather");
@@ -1686,10 +1940,10 @@ mod tests {
         assert_eq!(first.len(),expected.len());
         assert!(first.iter().all(|c|c.valid),"{:?}",first.iter().filter(|c|!c.valid).map(|c|(&c.id,&c.validation_errors)).collect::<Vec<_>>());
         assert!(first.iter().all(|c|c.is_bundled_copy));
-        for id in ["hachimi-notes","cloud-hop","book-pocket","city-radio","decision-capsule","answer-book","hope-train","xiangqi","wasm-2046","wasm-piano"] {
+        for id in ["hachimi-notes","cloud-hop","book-pocket","city-radio","decision-capsule","answer-book","qiaoqiao-typing-cat","yuzu-onsen","xiangqi","wasm-2046","wasm-piano"] {
             assert!(first.iter().any(|c|c.id==id&&c.valid));
         }
-        assert!(!first.iter().any(|c|matches!(c.id.as_str(),"music-player"|"hachimi-agent"|"hachimi-desk"|"hachimi-home"|"hachimi-weather"|"daily-almanac"|"hachimi-garden"|"hachimi-break")));
+        assert!(!first.iter().any(|c|matches!(c.id.as_str(),"drink-reminder"|"token-usage"|"hope-train"|"music-player"|"hachimi-agent"|"hachimi-desk"|"hachimi-home"|"hachimi-weather"|"daily-almanac"|"hachimi-garden"|"hachimi-break")));
         let learn=first.iter().find(|c|c.id=="hachimi-learn").unwrap();
         assert_eq!(learn.name,"每日新知");assert!(learn.pc_application.is_some());
         assert_eq!(first.iter().find(|c|c.id=="two-key-pong").unwrap().author,"弹珠汽水");
@@ -1724,6 +1978,49 @@ mod tests {
         }
         // Importing resources must not create host recordings, todos or API settings.
         assert!(!home.path().join(".claw-pet/component-apps").exists());
+    }
+
+    #[test]
+    fn explicit_import_of_bundled_bytes_keeps_its_receipt_across_library_refresh() {
+        assert_eq!(next_user_import_at_ms(5, 4), 5);
+        assert_eq!(next_user_import_at_ms(5, 5), 6);
+        assert_eq!(next_user_import_at_ms(5, 6), 7);
+        let home = tempfile::tempdir().unwrap();
+        let seed = tempfile::tempdir().unwrap();
+        let authored = tempfile::tempdir().unwrap();
+        let shipped = seed.path().join("ordering-bundled-example");
+        write_package(&shipped, "ordering-bundled-example");
+        write_package(authored.path(), "ordering-authored-example");
+        ensure_bundled(home.path(), seed.path()).unwrap();
+        let seeded = list(home.path()).unwrap().components.remove(0);
+        assert!(seeded.is_bundled_copy);
+        assert!(seeded.last_user_import_at_ms.is_none());
+        let user_work = publish_source(home.path(), authored.path()).unwrap();
+        assert!(user_work.last_user_import_at_ms.is_some());
+
+        // Set the first action to an earlier known time without sleeping or
+        // depending on the host's directory timestamp precision.
+        let prior_receipt = components_root(home.path()).join("selected/ordering-authored-example.json");
+        let mut previous: serde_json::Value = serde_json::from_slice(&fs::read(&prior_receipt).unwrap()).unwrap();
+        previous["importedAt"] = 1.into();
+        previous["lastUserImportAtMs"] = 1.into();
+        atomic_write_json(&prior_receipt, &previous).unwrap();
+
+        let download = publish_source(home.path(), &shipped).unwrap();
+        let imported_at = download.last_user_import_at_ms.unwrap();
+        assert!(imported_at > 1);
+        assert_eq!(download.version_hash, seeded.version_hash);
+        assert_eq!(download.path, seeded.path);
+        assert!(download.is_bundled_copy);
+        ensure_bundled(home.path(), seed.path()).unwrap();
+
+        for entries in [list(home.path()).unwrap().components, list(home.path()).unwrap().components] {
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].id, download.id);
+            assert_eq!(entries[0].last_user_import_at_ms, Some(imported_at));
+            assert_eq!(entries[1].id, user_work.id);
+            assert_eq!(entries[1].last_user_import_at_ms, Some(1));
+        }
     }
 
     #[test]
@@ -1889,6 +2186,43 @@ mod tests {
     }
 
     #[test]
+    fn community_download_does_not_replace_a_new_local_choice_or_claim_its_provenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let source = temp.path().join("source");
+        let id = "download-guard";
+        write_package(&source, id);
+        let empty = download_base(&home, id).unwrap();
+        assert!(empty.entry.is_none());
+        let old = publish_source(&home, &source).unwrap();
+        let first = download_base(&home, id).unwrap();
+        let stale = |base: &DownloadBase| {
+            let result = publish_download(&home, id, &source, base, || panic!("stale provenance"));
+            assert!(result.unwrap_err().contains("本机组件已变化"));
+        };
+        stale(&empty);
+        // An intervening re-import gets a new receipt even for identical bytes.
+        publish_source(&home, &source).unwrap();
+        stale(&first);
+        let before = download_base(&home, id).unwrap();
+        let upgrade = temp.path().join("upgrade");
+        write_package(&upgrade, id);
+        let manifest = upgrade.join("component.json");
+        let data = fs::read_to_string(&manifest).unwrap().replace("1.0.0", "2.0.0");
+        fs::write(&manifest, data).unwrap();
+        let new = publish_source(&home, &upgrade).unwrap();
+        stale(&before);
+        assert_eq!(latest(&home, id).unwrap().unwrap().version_hash, new.version_hash);
+        assert!(require_selected_for_install(Path::new(&old.path), id).is_err());
+        assert!(require_selected_for_install(Path::new(&new.path), id).is_ok());
+        assert!(require_selected_for_install(&source, id).is_ok());
+        let fresh = download_base(&home, id).unwrap();
+        let mut recorded = false;
+        publish_download(&home, id, &upgrade, &fresh, || { recorded = true; Ok(()) }).unwrap();
+        assert!(recorded);
+    }
+
+    #[test]
     fn publish_list_and_delete_use_formal_content_addressed_paths() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
@@ -2044,6 +2378,7 @@ mod tests {
 
         let snapshot = list(&home).unwrap();
         assert_eq!(snapshot.migration.migrated_count, 1);
+        assert!(snapshot.components.iter().all(|entry| entry.last_user_import_at_ms.is_none()));
         assert_eq!(snapshot.components[0].id, "legacy-timer");
         assert!(source.exists());
         assert!(components_root(&home)

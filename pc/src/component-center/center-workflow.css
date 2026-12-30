@@ -10,9 +10,45 @@
 .component-trash-dialog article {border:1px solid var(--line);border-radius:12px;padding:14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .component-trash-dialog article p {color:var(--text-muted);font-size:12px;margin:0;flex:1}
 .component-trash-dialog .modal-body>p {color:var(--text-soft);font-size:13px;line-height:1.7;margin:0}
-.component-workflow-confirm {z-index:1200}
-.component-workflow-confirm .modal-card {width:min(440px,calc(100vw - 40px))}
-.component-workflow-confirm .modal-body p {line-height:1.7;color:var(--text-soft)}
+.modal-backdrop.component-workflow-confirm {
+  z-index: 1200;
+  align-items: center;
+}
+.component-workflow-confirm .modal-card {
+  width: min(440px, 100%);
+  padding: var(--space-5);
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.component-workflow-confirm .modal-card > :is(.modal-header, .modal-body, .modal-footer) {
+  padding: 0;
+}
+.component-workflow-confirm .modal-body {
+  min-height: 0;
+  font-size: var(--font-size-base);
+  line-height: var(--line-height-relaxed);
+  color: var(--text-soft);
+}
+.component-workflow-confirm .modal-body > p {
+  margin: 0;
+}
+.component-workflow-confirm .modal-body > .community-error {
+  margin-top: var(--space-3);
+  color: var(--danger);
+}
+.component-workflow-confirm .modal-footer {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+@media (max-width: 400px) {
+  .component-workflow-confirm .modal-footer > button {
+    flex: 1 0 auto;
+  }
+}
 .component-source-picker select:focus-visible,.component-library-toolbar>input:focus-visible,.component-library-toolbar>select:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
 @media(max-width:700px){.component-source-picker{grid-template-columns:1fr}.component-library-toolbar .component-library-filters{margin-left:0;width:100%}}
 

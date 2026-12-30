@@ -19,9 +19,21 @@ def test_pack_is_reproducible_exact_and_saves_at_least_three_kib():
     assert len(raw)==16384 and module.fnv(raw)==0x6d95b941
     assert module.header()==module.header()==(ROOT/'main/pet_p4_instrument_tone_packed.h').read_text()
     import zlib
-    packed=zlib.compress(raw,9)
-    assert len(packed)==7360 and zlib.decompress(packed)==raw
-    assert len(raw)-len(packed)>=3072
+    packed = zlib.compress(module.differences(raw), 9)
+    assert len(packed) < len(zlib.compress(raw, 9))
+    assert len(raw) - len(packed) >= 3072
+
+
+def test_fourth_differences_wrap_and_round_trip():
+    import itertools
+    import struct
+    samples = [0, 65535, 32768, 1, 32767, 0, 1, 65535] * 10
+    raw = struct.pack(f'<{len(samples)}H', *samples)
+    encoded = packer().differences(raw)
+    restored = [x for x, in struct.iter_unpack('<H', encoded)]
+    for _ in range(4):
+        restored = [x & 0xffff for x in itertools.accumulate(restored)]
+    assert restored == samples
 
 
 def test_real_boot_initializer_and_production_pcm_are_byte_exact_and_fail_closed(tmp_path):

@@ -144,3 +144,25 @@ test("opencode-remote-monitor schedules only one reconnect when mid-stream end/e
     stop();
   }
 });
+
+test("the documented remote file list boots both entry points in isolation", t => {
+  const { execFileSync } = require("node:child_process");
+  const docs = fs.readFileSync(path.join(__dirname, "../../../docs/agent-integration-audit.md"), "utf8");
+  const files = docs.match(/^tar -cf - (.+) \| ssh user@linux-host /m)[1].split(" ");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-remote-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const file of files) {
+    assert.match(file, /^(?:hooks|packages)\/[a-z0-9/-]+\.js$/);
+    const dest = path.join(dir, file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, "..", file), dest);
+  }
+  // No descriptor, credentials, or running server. Resolve both scripts from
+  // the copied tree, never from the developer's bridge or NODE_PATH.
+  const options = { cwd: dir, timeout: 5000, input: "{}", env: {
+    HOME: dir, USERPROFILE: dir, CLAWD_REMOTE: "1",
+    HACHIMODOCK_BRIDGE_CAPABILITY_DIR: dir,
+  }};
+  execFileSync(process.execPath, ["-e", "require('./hooks/opencode-remote-monitor')"], options);
+  execFileSync(process.execPath, ["hooks/clawd-hook.js", "UnknownEvent"], options);
+});

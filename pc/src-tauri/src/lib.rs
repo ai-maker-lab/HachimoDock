@@ -1,4 +1,58 @@
-
+/*
+ * [Input] Tauri commands invoked by the React Pet Manager client.
+ * [Output] Desktop runtime services for device pairing, single-instance bridge management,
+ *          local agent discovery, on-demand quota snapshots and atomic all-Agent petui Skill replacement,
+ *          Codex pet import, external/community help links,
+ *          controlled Codex Pets CLI installs, exact-board USB-only device
+ *          follow-source binding, background Bridge/voice lifecycle and
+ *          Session/audio commands that never wait on the window thread,
+ *          stale-state-safe, bounded local-file USB-first forwarding with Session-independent
+ *          current-followed-Agent daily Token telemetry, SSH state fallback, and
+ *          active speech sync plus immediate reconnect replay, a P4 host
+ *          heartbeat, and verified USB binding refresh, built-in
+ *          appearance default/override WAV cue sync plus P4 cached-slot reuse,
+ *          persistent USB transfer diagnostics, and serialized, exact-board
+ *          native-only appearance attempts,
+ *          USB desktop identity propagation,
+ *          foreground-Agent-first / device-bubble-fallback append-only-across-recordings visible-composer
+ *          voice drafts consumed only by an explicit same-board global Confirm action,
+ *          plus exact selected-card routing for authenticated Wi-Fi dictation,
+ *          formal local component latest-version listing/deletion with game/tool kind
+ *          and manifest descriptions for component-center card summaries, without a manual import command,
+ *          .clawpkg USB/SSH installs with per-component button-function
+ *          overrides plus explicit target-bound transactional removal and
+ *          live USB/SSH installed-component inventory,
+ *          runtime-aware Linux/P4 input configuration with
+ *          transfer-serialized reads/writes, backend-held ACK confirmation,
+ *          client-authoritative reconciliation, and configurable P4
+ *          two-page/enter/back navigation,
+ *          P4 hardware Agent-event injection,
+ *          Agent-switch-isolated selected-Session title/position/display-enable
+ *          and active-ID sync to the P4 display plus
+ *          explicit-action-only Codex/Claude Desktop task navigation,
+ *          and stale USB writer reconnect retry,
+ *          ACK-gated ESP32-P4 A/B firmware OTA with SHA-256 verification,
+ *          a version-guarded bundled-image update path with source-tree fallback
+ *          restricted to debug builds, and desktop progress events,
+ *          validated P4 device-microphone PCM with capture-start frozen
+ *          Agent/Session routing, utterance-correlated delivery events,
+ *          single-claim final recognition, cloud speech recognition, and
+ *          prompt-free owner-only macOS ASR credential-file initialization,
+ *          activation-gated, prefix-preserving, AX-node-rebindable live/final Codex/Claude visible-composer synchronization
+ *          plus Windows MiMo Desktop current-editor drafts and macOS MiMo Desktop/CLI caret insertion,
+ *          with Return/send reserved for the device Confirm action,
+ *          with non-prompting macOS Accessibility diagnostics and native system-consent requests at startup and protected operations,
+ *          without background fallback, managed bridge-only non-visible-agent voice injection, stale
+ *          LaunchAgent/legacy bridge cleanup with install-relative Node resources
+ *          and user PATH propagation for CLI shims, environment-relative coding-agent
+ *          discovery including Finder-standard macOS application directories and
+ *          Claude Desktop's newest bundled Code runtime, credential-preserving partial bridge-profile updates,
+ *          selected-agent adapter health self-restart, creation-time-sorted component
+ *          draft discovery, immutable app-local component sync snapshots, and
+ *          packaged bridge assets.
+ * [Pos] Tauri runtime node in pc/src-tauri/src
+ * [Sync] If this file changes, update `pc/.folder.md`.
+ */
 
 mod startup_policy;
 mod workbuddy_paths;
@@ -9,6 +63,8 @@ mod bridge_capability;
 #[cfg(any(windows, test))]
 mod bridge_listener;
 mod bridge_runtime;
+mod bridge_http;
+mod bridge_log_worker;
 #[cfg(target_os = "macos")]
 mod legacy_bridge_agent;
 mod dsh_desktop;
@@ -52,6 +108,9 @@ mod shared_location;
 mod location_profile;
 mod component_app;
 mod component_composition;
+mod agent_quota;
+#[cfg(any(target_os = "macos", windows))]
+mod directory_watch;
 mod local_telemetry;
 mod component_python;
 mod codex_accounts;
@@ -86,15 +145,26 @@ mod auth_provider;
 mod codex_composer;
 mod codex_import;
 mod component_library;
+mod component_desktop_input;
+mod desktop_activity;
+mod service_lifecycle;
+mod activity_lifecycle;
 mod devin_cloud;
 mod secure_config;
 mod lan_agent;
 mod firmware_rollback;
 mod shared_font;
+mod device_settings;
+mod sleep_wake;
 mod wireless_ota;
 #[cfg(target_os = "macos")]
 mod desktop_takeover_macos;
 mod desktop_window;
+mod desktop_update;
+mod desktop_login;
+mod desktop_navigation;
+#[cfg(target_os = "macos")]
+mod core_activation;
 #[cfg(any(windows, test))]
 mod windows_login;
 mod community;
@@ -112,6 +182,8 @@ mod smart_home_credentials;
 mod user_home;
 mod llm_network;
 mod model_issue;
+mod client_activity;
+mod diagnostic_export;
 mod generation_diagnostics;
 mod generation_http;
 #[cfg(test)]
@@ -127,6 +199,10 @@ mod ble_transport;
 #[cfg(test)]
 mod background_acceptance;
 mod desktop_agent;
+mod minimax_desktop;
+mod orca;
+#[cfg(all(test, target_os = "macos"))]
+mod minimax_voice_live;
 #[cfg(target_os = "macos")]
 mod realtime_audio_macos;
 mod reference_image;
@@ -137,6 +213,13 @@ mod device_voice_feedback;
 mod device_voice_confirmation;
 mod device_bindings;
 mod follow_transaction;
+mod follow_selection;
+mod follow_monitors;
+mod device_snapshot;
+mod device_write;
+mod voice_engine;
+use hachimi_core::firmware_policy;
+mod agent_session_feed;
 mod session_lease;
 mod usb_replay;
 mod usb_serial;
@@ -177,13 +260,6 @@ const DEVICE_BINDINGS_FILE_NAME: &str = "device-bindings.json";
 const BRIDGE_PROFILE_FILE_NAME: &str = "pet-bridge.json";
 const PET_SCREENS_FILE_NAME: &str = "pet-screens.json";
 const DEFAULT_NAMESPACE: &str = "desk";
-const DEFAULT_DESKTOP_DEVICE_ID: &str = "linux-pet-01";
-const DEFAULT_MQTT_URL: &str = "mqtt://broker.openclaw.example:1883";
-const DEFAULT_MQTT_USERNAME: &str = "device";
-// Public sources do not embed broker credentials. Runtime user settings remain supported.
-const BUNDLED_MQTT_URL: Option<&str> = None;
-const BUNDLED_MQTT_USERNAME: Option<&str> = None;
-const BUNDLED_MQTT_PASSWORD: Option<&str> = None;
 const DEFAULT_PET_CHANNEL_ID: &str = "openclaw";
 const DEFAULT_BRIDGE_PORT: u16 = 23333;
 const DEFAULT_AGENT_BUS_PORT: u16 = 8181;
@@ -197,9 +273,7 @@ const BUTTON_CONFIG_ACK_TIMEOUT_MESSAGE: &str =
 const DEFAULT_BOARD_RUNTIME_ROOT: &str = "/opt/board-runtime";
 const SSH_STATE_FALLBACK_ERROR_LOG_MS: u64 = 10_000;
 const SSH_STATE_FALLBACK_RETRY_MS: u64 = 30_000;
-const USB_AUTO_RETRY_MIN_SECS: u64 = 5;
-const USB_AUTO_RETRY_MAX_SECS: u64 = 60;
-const P4_SESSION_TERMINAL_HOLD_MS: u64 = 60_000;
+const P4_SESSION_TERMINAL_HOLD_MS: u64 = hachimi_agent::cards::HOLD_MS;
 const JSON_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
 
 fn desktop_build_info() -> serde_json::Value {
@@ -212,28 +286,6 @@ fn desktop_build_info() -> serde_json::Value {
             .parse::<u32>()
             .unwrap_or(0),
     })
-}
-
-fn bundled_value(value: Option<&'static str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn default_mqtt_url() -> String {
-    bundled_value(BUNDLED_MQTT_URL).unwrap_or_else(|| DEFAULT_MQTT_URL.to_string())
-}
-
-fn default_mqtt_username() -> String {
-    bundled_value(BUNDLED_MQTT_USERNAME).unwrap_or_else(|| DEFAULT_MQTT_USERNAME.to_string())
-}
-
-fn default_mqtt_password() -> String {
-    bundled_value(BUNDLED_MQTT_PASSWORD)
-        .or_else(|| env::var("PET_CLAW_MQTT_PASSWORD").ok())
-        .or_else(|| env::var("MQTT_PASSWORD").ok())
-        .unwrap_or_default()
 }
 
 fn default_appearance_audio_cue_name(family: &str) -> Option<&'static str> {
@@ -527,6 +579,7 @@ struct PcAudioBoardBinding {
     board_device_id: String,
     generation: u64,
     active_capture_id: Option<u64>,
+    active_hold: Option<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -585,6 +638,12 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetP4SessionBindingInput {
+    #[serde(default)]
+    cleared_at: u64,
+    #[serde(default)]
+    selected_at: u64,
+    #[serde(default)]
+    background_display: bool,
     #[serde(default)]
     stream_id: String,
     #[serde(default)]
@@ -655,7 +714,7 @@ fn validate_p4_session_transition_metadata(
     }
     let terminal = matches!(
         state,
-        "done" | "reply_complete" | "error" | "failed" | "complete" | "completed"
+        "done" | "reply_complete" | "error" | "failed" | "complete" | "completed" | "stopped"
     );
     if terminal_remaining_ms > 0 && !terminal {
         return Err("非终态设备会话不能携带终态保留时间".to_string());
@@ -690,24 +749,59 @@ fn agent_uses_visible_composer(agent_id: &str) -> bool {
     /* DeepSeek Harness desktop voice is the OS accessibility composer adapter
      * (see integrations/dsh-hachimodock/README.md); the plugin voice endpoints
      * are a legacy ticket flow and do not register a desktop voice owner. */
-    matches!(agent_id, "codex" | "claude-code" | "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder")
+    // The shared MiMo ID uses the retained UIA writer only on Windows.
+    // macOS captures a Desktop editor or verified CLI caret independently.
+    matches!(agent_id, "codex" | "claude-code")
+        || (agent_uses_current_composer_only(agent_id) && (agent_id != "mimocode" || cfg!(windows)))
 }
 
 fn agent_streams_voice_draft(agent_id: &str) -> bool {
     // Rich-text desktop editors use one final insertion, preserving the same
     // draft and selection rather than pasting every ASR hypothesis.
-    agent_uses_visible_composer(agent_id) && !matches!(agent_id, "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder")
+    agent_uses_visible_composer(agent_id) && !agent_uses_current_composer_only(agent_id)
+}
+
+// Only a scoped P4 USB button press supplies a positive feedback token.
+// macOS update_voice writes to the actual editor, so a cancelled hold must
+// preview partials exclusively on the device and in the desktop client.
+fn voice_streams_editor_updates(agent_id: &str, token: Option<u32>, wireless: bool) -> bool {
+    agent_streams_voice_draft(agent_id) && (wireless || token.unwrap_or_default() == 0)
+}
+
+#[test]
+fn cancellable_usb_button_partials_never_modify_the_original_editor_draft() {
+    for agent in ["codex", "claude-code"] {
+        assert!(!voice_streams_editor_updates(agent, Some(1), false));
+        assert!(!voice_streams_editor_updates(agent, Some(u32::MAX), false));
+        assert!(voice_streams_editor_updates(agent, None, false));
+        assert!(voice_streams_editor_updates(agent, Some(0), false));
+        assert!(voice_streams_editor_updates(agent, None, true));
+        assert!(voice_streams_editor_updates(agent, Some(1), true));
+    }
+    for agent in ["antigravity", "workbuddy", "deepseek-harness", "mimocode", "minimax"] {
+        assert!(!voice_streams_editor_updates(agent, Some(1), false));
+        assert!(!voice_streams_editor_updates(agent, None, true));
+    }
 }
 
 fn device_voice_platform_block_reason(agent_id: &str, platform: &str) -> Option<&'static str> {
+    if agent_id == "orca" && !matches!(platform, "macos" | "windows") {
+        return Some("Orca 按键语音支持 macOS 和 Windows 桌面版。");
+    }
+    if agent_id == "minimax" && !matches!(platform, "macos" | "windows") {
+        return Some("MiniMax Code 按键语音支持 macOS 和 Windows 桌面版。");
+    }
     if agent_id == "hermes" {
         return Some("Hermes 目前只支持状态跟随，暂不支持按键语音输入。");
     }
     if agent_id == "kiro" {
         return Some("Kiro 支持状态跟随，暂不支持按键语音输入。");
     }
-    if agent_id == "mico" {
-        return Some("MiCO 支持任务状态跟随，暂不支持按键语音输入。");
+    if agent_id == "pi" {
+        return Some("Pi 目前只支持状态跟随，暂不支持按键语音输入。");
+    }
+    if agent_id == "mico" && platform != "windows" {
+        return Some("MiCo 按键语音输入仅支持 Windows 桌面版。");
     }
     if agent_id == "opencode" {
         return Some("OpenCode 目前只支持状态跟随，暂不支持按键语音输入。");
@@ -718,13 +812,16 @@ fn device_voice_platform_block_reason(agent_id: &str, platform: &str) -> Option<
     if agent_id == "devin" && platform != "windows" {
         return Some("Devin 的按键语音输入仅支持 Windows Devin Desktop。");
     }
-    (agent_id == "mimocode" && platform != "macos").then_some(
-        "MiMoCode 的按键语音输入目前仅支持 macOS 终端；当前系统可使用状态跟随与设备实时对话。",
+    (agent_id == "mimocode" && !matches!(platform, "windows" | "macos")).then_some(
+        "MiMo 按键语音支持 Windows 和 macOS 上的 MiMo Desktop，以及 macOS 上的 MiMoCode 终端。当前系统仅支持状态跟随与设备实时对话。",
     )
 }
 
 fn visible_composer_agent_label(agent_id: &str) -> &'static str {
     match agent_id {
+        "mimocode" => "MiMo Desktop",
+        "mico" => "MiCo",
+        "orca" => "Orca",
         "workbuddy" => "WorkBuddy",
         "devin" => "Devin",
         "deepseek-harness" => "DeepSeek",
@@ -733,6 +830,7 @@ fn visible_composer_agent_label(agent_id: &str) -> &'static str {
         "qoder" => "Qoder",
         "doubao-work" => "豆包工作",
         "qianwen-work" => "千问办公",
+        "minimax" => "MiniMax Code",
         "cursor-agent" => "Cursor",
         "claude-code" => "Claude",
         _ => "ChatGPT（Codex）",
@@ -821,7 +919,7 @@ async fn write_workbuddy_voice_test_draft(text: String, app: tauri::AppHandle) -
         let _gate = desktop_agent::composer_gate()?;
         let active = active_device_voice_context().try_lock()
             .map_err(|_| "请先结束设备语音输入再测试".to_string())?;
-        if active.is_some() { return Err("请先停止语音监听，再测试草稿写入".into()); }
+        if active.is_some() { return Err("请等待当前语音输入结束后再测试草稿写入".into()); }
         drop(active);
         ensure_pending_voice_writer_released()?;
         let emitter = &app;
@@ -836,6 +934,7 @@ async fn write_workbuddy_voice_test_draft(text: String, app: tauri::AppHandle) -
         let session_queue_empty_at_start = true;
         let use_current_visible_session = true;
     let context = Arc::new(DeviceVoiceContext {
+        capture_order: next_device_voice_order(),
         emitter: emitter.clone(),
         utterance_id: utterance_id.to_string(),
         board_device_id: board_device_id.to_string(),
@@ -850,6 +949,7 @@ async fn write_workbuddy_voice_test_draft(text: String, app: tauri::AppHandle) -
         pending_final: Mutex::new(None),
         final_handled: AtomicBool::new(false),
         draft_confirmation: Default::default(),
+        following_capture: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         cleanup_started: AtomicBool::new(false),
         lifecycle: Arc::new(device_voice_lifecycle::DeviceVoiceLifecycle::new()),
@@ -936,6 +1036,18 @@ struct DeviceVoiceInput {
 }
 
 impl DeviceVoiceInput {
+    fn buffer(&mut self, pcm: Vec<u8>) -> Result<(), String> {
+        if self.closed { return Err("语音输入已结束".into()); }
+        if self.pending_bytes.saturating_add(pcm.len()) > DSH_PENDING_PCM_BYTES
+            || self.pending_pcm.len() >= DSH_PENDING_PCM_CHUNKS {
+            self.discard();
+            return Err("输入准备超过当前语音缓冲上限；本段已丢弃，请重新按住说话".into());
+        }
+        self.pending_bytes += pcm.len();
+        self.pending_pcm.push(pcm);
+        Ok(())
+    }
+
     fn discard(&mut self) {
         self.closed = true;
         self.pending_pcm.clear();
@@ -944,7 +1056,31 @@ impl DeviceVoiceInput {
     }
 }
 
+#[test]
+fn consecutive_recording_keeps_first_final_and_a_separate_ordered_bounded_prefix() {
+    let first = device_voice_confirmation::DraftConfirmation::default();
+    let mut next = DeviceVoiceInput::default();
+    assert!(!first.retire_for_new_capture());
+    assert!(first.can_buffer_next(true, true));
+    next.buffer(vec![1,2]).unwrap();
+    next.buffer(vec![3,4]).unwrap();
+    assert!(!first.publish_ready());
+    assert!(first.retire_for_new_capture());
+    assert_eq!(std::mem::take(&mut next.pending_pcm).concat(), vec![1,2,3,4]);
+    assert!(!first.ready());
+    let mut limit = DeviceVoiceInput::default();
+    limit.buffer(vec![0; DSH_PENDING_PCM_BYTES]).unwrap();
+    assert!(limit.buffer(vec![1]).is_err());
+    assert!(limit.closed && limit.pending_pcm.is_empty());
+}
+
+fn next_device_voice_order() -> u64 {
+    static ORDER: AtomicU64 = AtomicU64::new(1);
+    ORDER.fetch_add(1, Ordering::Relaxed)
+}
+
 struct DeviceVoiceContext {
+    capture_order: u64,
     emitter: tauri::AppHandle,
     utterance_id: String,
     board_device_id: String,
@@ -959,6 +1095,9 @@ struct DeviceVoiceContext {
     pending_final: Mutex<Option<(u64, String, Option<f64>)>>,
     final_handled: AtomicBool,
     draft_confirmation: device_voice_confirmation::DraftConfirmation,
+    // Only the writer is active. The next recording can buffer validated PCM
+    // while the previous Final is in flight, but cannot own an editor yet.
+    following_capture: Mutex<Option<Arc<DeviceVoiceContext>>>,
     cancelled: AtomicBool,
     cleanup_started: AtomicBool,
     lifecycle: Arc<device_voice_lifecycle::DeviceVoiceLifecycle>,
@@ -1081,6 +1220,32 @@ fn active_device_voice_context() -> &'static Mutex<Option<Arc<DeviceVoiceContext
     CONTEXT.get_or_init(|| Mutex::new(None))
 }
 
+// Always acquire the writer slot before a following_capture lock. This makes
+// the last PCM/End and the transition to the new writer see the same Arc.
+fn incoming_voice_capture() -> Option<Arc<DeviceVoiceContext>> {
+    let slot = active_device_voice_context().lock().ok()?;
+    let writer = slot.as_ref()?;
+    let next = writer.following_capture.lock().ok()?;
+    Some(next.as_ref().unwrap_or(writer).clone())
+}
+
+fn may_follow_voice_writer(old: &DeviceVoiceContext, next: &DeviceVoiceContext) -> bool {
+    // Never queue a send-only draft, a different route, or a different editor.
+    old.draft_confirmation.can_buffer_next(old.final_requested.load(Ordering::Acquire),
+        agent_uses_visible_composer(&old.target.agent_id)
+        && old.utterance_id != next.utterance_id
+        && old.board_device_id == next.board_device_id
+        && old.boot_id == next.boot_id && old.connection_id == next.connection_id
+        && match (&old.wireless_route, &next.wireless_route) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_owner(b),
+            _ => false,
+        }
+        && old.target.agent_id == next.target.agent_id
+        && old.target.session_id == next.target.session_id
+        && old.session_queue_empty_at_start == next.session_queue_empty_at_start)
+}
+
 // Independent of active: a failed newer round must not erase an old Unknown writer.
 fn pending_voice_writer() -> &'static Mutex<Option<Arc<DeviceVoiceContext>>> {
     static WRITER: OnceLock<Mutex<Option<Arc<DeviceVoiceContext>>>> = OnceLock::new();
@@ -1156,11 +1321,15 @@ fn register_device_voice_writer_startup(context: &Arc<DeviceVoiceContext>)
 fn device_voice_target_snapshot(board_device_id: &str) -> P4SessionBinding {
     let board_device_id = board_device_id.trim();
     let agent_id = resolve_usb_inject_agent_id();
-    if let Ok(binding) = p4_session_binding().lock() {
+    if let Some(binding) = p4_session_binding().lock().ok().map(|v| v.clone()) {
         if !board_device_id.is_empty() && binding.board_device_id == board_device_id
             && !agent_id.is_empty() && binding.agent_id == agent_id
         {
-            return binding.clone();
+            if !binding.session_id.is_empty() && !session_lease::usb_target_current(board_device_id, &agent_id, &binding.session_id) {
+                // Do not silently retarget a stale explicit selection to 'auto'.
+                return P4SessionBinding::default();
+            }
+            return binding;
         }
     }
     P4SessionBinding {
@@ -1186,11 +1355,14 @@ fn should_use_current_visible_session(
     agent_uses_visible_composer(agent_id)
         && (agent_is_frontmost
             || session_queue_empty
-            || matches!(agent_id, "workbuddy" | "devin" | "codex" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder"))
+            || agent_id == "codex"
+            || agent_uses_current_composer_only(agent_id))
 }
 
 pub(crate) fn agent_uses_current_composer_only(agent_id: &str) -> bool {
-    matches!(
+    (cfg!(windows) && agent_id == "mico")
+        || (cfg!(any(windows, target_os = "macos")) && agent_id == "orca")
+        || matches!(
         agent_id,
         "workbuddy"
             | "devin"
@@ -1198,6 +1370,7 @@ pub(crate) fn agent_uses_current_composer_only(agent_id: &str) -> bool {
             | "antigravity"
             | "doubao-work"
             | "qianwen-work"
+            | "minimax"
             | "trae"
             | "qoder"
             | "mimocode"
@@ -1229,7 +1402,7 @@ fn device_voice_bound_target_is_addressable(
     session_queue_empty: bool,
     target: &P4SessionBinding,
 ) -> bool {
-    !matches!(target.agent_id.as_str(), "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder")
+    !agent_uses_current_composer_only(&target.agent_id)
         && !session_queue_empty
         && !target.session_id.is_empty()
         && !target.session_title.is_empty()
@@ -1247,6 +1420,19 @@ fn device_voice_binding_matches(target: &P4SessionBinding, binding: &P4SessionBi
         && ((target.auto_follow && binding.auto_follow)
             || (binding.session_id == target.session_id
                 && binding.generation == target.generation))
+}
+
+// A MiMo display card cannot address a Desktop editor. Automatic status
+// updates may arrive during dictation, but an explicit selection change must
+// retire the old recording/confirmation even if the Agent ID is unchanged.
+#[cfg(any(windows, test))]
+fn mimo_voice_selection_matches(target: &P4SessionBinding, current: Option<&P4SessionBinding>) -> bool {
+    let explicit = |binding: &P4SessionBinding| !binding.auto_follow && !binding.session_id.is_empty();
+    let Some(binding) = current else { return !explicit(target); };
+    if explicit(target) || explicit(binding) {
+        return explicit(target) && explicit(binding) && device_voice_binding_matches(target, binding);
+    }
+    binding.board_device_id == target.board_device_id && binding.agent_id == target.agent_id
 }
 
 fn should_preserve_exact_auto_binding(
@@ -1268,8 +1454,15 @@ fn device_voice_target_is_current(context: &DeviceVoiceContext) -> bool {
     if context.cancelled.load(Ordering::SeqCst) || !context.lifecycle.admission_open() {
         return false;
     }
+    if !voice_engine::authorized(&context.board_device_id, &context.boot_id,
+        &context.connection_id, &context.target.agent_id) { return false; }
     if let Some(route) = &context.wireless_route {
         if !route.is_current() || resolve_usb_inject_agent_id() != context.target.agent_id { return false; }
+        #[cfg(windows)]
+        if context.target.agent_id == "mimocode" {
+            let binding = lan_agent::voice_target(&context.board_device_id, &context.boot_id);
+            return mimo_voice_selection_matches(&context.target, binding.as_ref());
+        }
         if !context.session_queue_empty_at_start
             && !agent_uses_current_composer_only(&context.target.agent_id)
         {
@@ -1279,7 +1472,7 @@ fn device_voice_target_is_current(context: &DeviceVoiceContext) -> bool {
                     && !target.session_id.is_empty());
         }
         if device_voice_uses_current_visible_session(context)
-            || context.target.agent_id == "mimocode"
+            || (cfg!(target_os = "macos") && context.target.agent_id == "mimocode")
             || context.target.session_id.is_empty()
         {
             return true;
@@ -1296,6 +1489,13 @@ fn device_voice_target_is_current(context: &DeviceVoiceContext) -> bool {
         {
             return false;
         }
+    }
+    #[cfg(windows)]
+    if context.target.agent_id == "mimocode" {
+        return p4_session_binding().lock().is_ok_and(|binding| {
+            let selection = (!binding.board_device_id.is_empty()).then_some(&*binding);
+            mimo_voice_selection_matches(&context.target, selection)
+        });
     }
     if device_voice_uses_current_visible_session(context) {
         if let Ok(binding) = p4_session_binding().lock() {
@@ -1442,7 +1642,9 @@ fn device_voice_feedback_mailbox(
         .then_some(mailbox)
 }
 
-fn publish_device_voice_feedback(context: &DeviceVoiceContext, phase: &str, revision: u64, text: &str) {
+fn publish_device_voice_feedback(
+    context: &DeviceVoiceContext, display: device_voice_feedback::Display<'_>, revision: u64,
+) {
     if context.feedback_epoch == 0 {
         return;
     }
@@ -1454,25 +1656,140 @@ fn publish_device_voice_feedback(context: &DeviceVoiceContext, phase: &str, revi
         boot: &context.boot_id,
         capture: &context.utterance_id,
         token: context.feedback_token.unwrap_or(0),
-        phase,
+        display,
         revision,
-        text,
         inserted: context.feedback_inserted.load(Ordering::Acquire),
     };
     if let (Some(payload), Some(mailbox)) = (projection.payload(), device_voice_feedback_mailbox()) {
         mailbox.publish(
             context.feedback_epoch,
             revision,
-            phase,
+            display.phase,
             DeviceVoiceFeedbackMessage {
                 emitter: context.emitter.clone(),
                 connection,
                 payload,
-                draft_sent: (phase == "draft_ready")
+                draft_sent: (display.phase == "draft_ready")
                     .then(|| context.feedback_draft_sent.clone())
                     .flatten(),
             },
         );
+    }
+}
+
+const ANTIGRAVITY_DRAFT_UNCONFIRMED: &str = "Antigravity 草稿写入未确认";
+const MINIMAX_DRAFT_UNCONFIRMED: &str = "MiniMax Code 草稿写入未确认";
+const DRAFT_UNCONFIRMED_CODE: &str = device_voice_feedback::DRAFT_UNCONFIRMED;
+
+fn device_voice_draft_unconfirmed(agent_id: &str, error: &str) -> bool {
+    // update_confirmed can time out after the editor received all or part of
+    // the suffix. Retire the recording without arming a confirm or replay.
+    let update_timeout = error.contains("语音草稿写入结果未确认");
+    match agent_id {
+        "antigravity" => error.contains(ANTIGRAVITY_DRAFT_UNCONFIRMED) || update_timeout,
+        "orca" => error.contains("Orca 草稿写入未确认") || update_timeout,
+        "minimax" => error.contains(MINIMAX_DRAFT_UNCONFIRMED)
+            || (cfg!(target_os = "macos") && update_timeout),
+        _ => false,
+    }
+}
+
+// Only fixed categories may leave the composer via diagnostics. A failed
+// post can include a secondary caret/focus error; uncertainty takes priority.
+fn device_voice_composer_error_kind(agent_id: &str, error: &str) -> &'static str {
+    if agent_id == "codex" {
+        // Match the fixed messages emitted by Get-CodexVoiceWindow and its
+        // UIA checks. The wrapping exception may contain user paths or text.
+        for (marker, kind) in [
+            ("未检测到 Codex 桌面版", "codex_desktop_missing"),
+            ("未找到正在运行的 codex", "codex_desktop_missing"),
+            ("没有可用的桌面窗口", "codex_window_missing"),
+            ("Open the intended Codex window", "codex_window_missing"),
+            ("检测到多个 Codex 窗口", "codex_window_ambiguous"),
+            ("恢复期间发现多个目标主窗口", "codex_window_ambiguous"),
+            ("Multiple Codex windows", "codex_window_ambiguous"),
+            ("无法确认 Codex 桌面主窗口", "codex_window_unverified"),
+            ("恢复期间原主窗口已无法确认", "codex_window_unverified"),
+            ("原 Codex 窗口已变化", "codex_window_changed"),
+            ("Codex 输入页面与原窗口不一致", "codex_window_changed"),
+            ("目标 Agent 主窗口已变化", "codex_window_changed"),
+            ("目标进程已变化", "codex_window_changed"),
+            ("Codex 对话窗口尚未恢复", "codex_restore_timeout"),
+            ("无法激活目标 Agent 窗口", "codex_activate_failed"),
+            ("主窗口无法切换到前台", "codex_activate_failed"),
+            ("已离开前台", "lost_foreground"),
+            ("已失去前台焦点", "lost_foreground"),
+            ("焦点已移出原输入框", "focus_rejected"),
+            ("原输入框未能保持焦点", "focus_rejected"),
+            ("Visible Agent 输入框未就绪", "codex_editor_missing"),
+            ("前台输入框无法定位", "codex_editor_missing"),
+            ("No writable visible semantic composer", "codex_editor_missing"),
+        ] {
+            if error.contains(marker) { return kind; }
+        }
+    }
+    if device_voice_draft_unconfirmed(agent_id, error) {
+        "draft_unconfirmed"
+    } else if agent_id == "minimax" && error.contains("MiniMax Code 原稿已变化") {
+        "draft_changed"
+    } else if agent_id == "minimax" && error.contains("MiniMax Code 无法确认末尾光标") {
+        "caret_unconfirmed"
+    } else if agent_id == "minimax" && error.contains("MiniMax Code 对话或输入焦点已变化") {
+        "composer_changed"
+    } else if error.contains("did not confirm")
+        || error.contains("未确认语音文字写入")
+        || error.contains("没有确认语音文本")
+    {
+        "readback_timeout"
+    } else if error.contains("edited outside")
+        || error.contains("草稿已被其他操作修改")
+        || error.contains("输入框已被手动修改")
+    {
+        "external_edit"
+    } else if error.contains("changed during") || error.contains("焦点或草稿已变化") {
+        "composer_changed"
+    } else if error.contains("keyboard focus") || error.contains("无法获得焦点") {
+        "focus_rejected"
+    } else if error.contains("已不在前台") || error.contains("foreground") {
+        "lost_foreground"
+    } else if error.contains("未确认") {
+        "bridge_timeout"
+    } else {
+        "other"
+    }
+}
+
+#[test]
+fn minimax_posted_voice_is_terminal_and_not_a_confirmable_draft() {
+    let update = "MiniMax Code macOS 前台语音更新失败: MiniMax Code 草稿写入未确认，MiniMax Code 无法确认末尾光标";
+    assert!(device_voice_draft_unconfirmed("minimax", update));
+    assert_eq!(device_voice_composer_error_kind("minimax", update), "draft_unconfirmed");
+    assert_eq!(DRAFT_UNCONFIRMED_CODE, "VISIBLE_COMPOSER_DRAFT_UNCONFIRMED");
+    let result = device_voice_feedback::display("error", "private draft", DRAFT_UNCONFIRMED_CODE);
+    assert_eq!(result.phase, "submit_unknown");
+    assert_eq!(result.draft_outcome, Some(device_voice_feedback::DraftOutcome::Unconfirmed));
+    assert_eq!(device_voice_draft_unconfirmed("minimax", "语音草稿写入结果未确认，请检查输入框"),
+        cfg!(target_os = "macos"));
+    for agent in ["workbuddy", "antigravity", "codex", "mimocode"] {
+        assert!(!device_voice_draft_unconfirmed(agent, update));
+    }
+    for error in ["Antigravity 草稿写入未确认", "COMPOSER_SUBMIT_UNCONFIRMED: MiniMax Code 提交结果未确认"] {
+        assert!(!device_voice_draft_unconfirmed("minimax", error));
+    }
+}
+
+#[test]
+fn minimax_prewrite_guards_are_redacted_and_distinct_from_a_post() {
+    for (message, kind) in [
+        ("MiniMax Code 原稿已变化", "draft_changed"),
+        ("MiniMax Code 无法确认末尾光标", "caret_unconfirmed"),
+        ("MiniMax Code 对话或输入焦点已变化", "composer_changed"),
+        ("unclassified", "other"),
+    ] {
+        let error = format!("{message} [private-draft-fixture]");
+        assert!(!device_voice_draft_unconfirmed("minimax", &error));
+        assert_eq!(device_voice_composer_error_kind("minimax", &error), kind);
+        assert_eq!(device_voice_composer_error_kind("workbuddy", &error), "other");
     }
 }
 
@@ -1482,9 +1799,10 @@ fn emit_device_voice_transcript(
     revision: u64,
     text: &str,
     is_final: bool,
-    ok: bool,
-    error: &str,
+    outcome: Result<(), (&str, &str)>,
 ) {
+    let ok = outcome.is_ok();
+    let (code, error) = outcome.err().unwrap_or_default();
     let composer_error = context
         .composer_error
         .lock()
@@ -1499,6 +1817,7 @@ fn emit_device_voice_transcript(
         "utteranceId": context.utterance_id,
         "transport": if context.wireless_route.is_some() { "wifi" } else { "usb" },
         "captureId": context.capture_id,
+        "captureOrder": context.capture_order,
         "connectionId": context.connection_id,
         "bootId": context.boot_id,
         "boardDeviceId": context.board_device_id,
@@ -1512,17 +1831,23 @@ fn emit_device_voice_transcript(
         "ok": ok,
         "confidence": confidence,
         "composerMode": device_voice_composer_mode(context),
+        "pasteOnly": cfg!(target_os = "macos") && context.target.agent_id == "antigravity",
         "finalAppend": agent_uses_visible_composer(&context.target.agent_id)
-            && !agent_streams_voice_draft(&context.target.agent_id),
+            && !voice_streams_editor_updates(&context.target.agent_id, context.feedback_token, context.wireless_route.is_some()),
         "composerError": composer_error,
         "error": error,
     });
     if matches!(context.lifecycle.stop_reason(), Ok(Some(device_voice_lifecycle::StopReason::DeliveryError(_)))) {
         event["failureDomain"] = serde_json::json!("delivery");
     }
-    publish_device_voice_feedback(context, phase, revision, text);
-    let _ = context.emitter.emit("voice-transcript", event.clone());
-    let _ = context.emitter.emit("usb-audio-stream", event);
+    if !code.is_empty() {
+        event["code"] = serde_json::json!(code);
+    }
+    if ok && phase == "submitted" && device_voice_session_id(context) == "current" {
+        session_lease::submission::current(context);
+    }
+    publish_device_voice_feedback(context, device_voice_feedback::display(phase, text, code), revision);
+    let _ = context.emitter.emit("voice-transcript", event);
 }
 
 fn complete_device_voice_context(context: &Arc<DeviceVoiceContext>) {
@@ -1561,9 +1886,10 @@ fn retire_changed_device_voice_transport(
         if context.draft_confirmation.claim_for_desktop_task() {
             record_device_voice_timing(context, "draft_detached", true);
             complete_device_voice_context(context);
+            notify_preserved_draft(context, "draft_released");
         }
     } else if context.wireless_route.is_none() {
-        fail_device_voice_context(context,
+        fail_device_voice_stage(context, device_voice_feedback::INTERRUPTED,
             "USB 设备已断开或重新连接，本段录音已停止；连接就绪后请重新按住说话");
     }
 }
@@ -1579,19 +1905,28 @@ fn wait_for_visible_composer_startup(context: &DeviceVoiceContext) {
     let Ok(complete) = context.composer_startup_complete.lock() else {
         return;
     };
-    if *complete {
-        return;
-    }
-    drop(
-        context
-            .composer_startup_ready
-            .wait_timeout(complete, VISIBLE_COMPOSER_PREPARE_WAIT),
-    );
+    let budget = VISIBLE_COMPOSER_PREPARE_WAIT;
+    // A short recording can finish while Windows is still reattaching the
+    // tray window. Allow the existing writer to finish its one startup attempt.
+    #[cfg(windows)]
+    let budget = if device_voice_uses_current_visible_session(context) {
+        Duration::from_secs(codex_composer::CODEX_COMPOSER_STARTUP_TIMEOUT_SECS)
+    } else {
+        budget
+    };
+    drop(context.composer_startup_ready.wait_timeout_while(complete, budget, |done| {
+        !*done && !context.cancelled.load(Ordering::SeqCst)
+    }));
 }
 
 fn retire_device_voice_input(context: &Arc<DeviceVoiceContext>) -> bool {
     let _ = context.lifecycle.close_admission();
     let first = !context.cancelled.swap(true, Ordering::SeqCst);
+    // A failed/detached writer must not start buffered input on a new target.
+    let waiting = context.following_capture.lock().ok().and_then(|mut next| next.take());
+    if let Some(next) = waiting {
+        fail_device_voice_context(&next, "上一段语音未完成，后续录音未写入，请核对原对话后重试。");
+    }
     context.composer_startup_ready.notify_all();
     if let Ok(mut input) = context.recognizer.lock() { input.discard(); }
     if let Ok(mut pending) = context.pending_final.lock() { pending.take(); }
@@ -1612,7 +1947,7 @@ fn stop_device_voice_context(
     reason: &str,
     emit_cancelled: bool,
 ) -> Result<(), String> {
-    retire_device_voice_input(context);
+    if !emit_cancelled { retire_device_voice_input(context); }
     finish_stopping_device_voice_context(context, reason, emit_cancelled)
 }
 
@@ -1623,7 +1958,7 @@ fn cancel_device_voice_context(context: &Arc<DeviceVoiceContext>, reason: &str) 
         context.final_handled.store(true, Ordering::SeqCst);
         let revision = context.latest_revision.load(Ordering::SeqCst);
         let text = context.latest_text.lock().map(|value| value.clone()).unwrap_or_default();
-        emit_device_voice_transcript(context, "cancelled", revision, &text, false, false, reason);
+        emit_device_voice_transcript(context, "cancelled", revision, &text, false, Err(("", reason)));
     }
     schedule_device_voice_cleanup(context, reason);
 }
@@ -1655,7 +1990,9 @@ fn release_completed_voice_for_desktop_task(board: &str) -> Result<(), &'static 
     // A submission already in flight is never interrupted or assumed complete.
     if !context.draft_confirmation.claim_for_desktop_task() { return Err("voice_busy"); }
     // Preserve the text exactly; task preflight still rejects a nonempty draft.
-    supersede_device_voice_context(&context).map_err(|_| "voice_release_failed")?;
+    let released = supersede_device_voice_context(&context);
+    notify_preserved_draft(&context, "draft_released");
+    released.map_err(|_| "voice_release_failed")?;
     ensure_pending_voice_writer_released().map_err(|_| "voice_release_failed")
 }
 
@@ -1705,7 +2042,7 @@ fn report_device_voice_delivery_failure(
     // Business uncertainty is terminal and must not be presented as a known
     // rejection. Ownership cleanup below remains identical: no submit replay.
     let phase = if code == "VISIBLE_COMPOSER_UNCONFIRMED" { "submit_unknown" } else { "error" };
-    emit_device_voice_transcript(context, phase, revision, text, true, false, error);
+    emit_device_voice_transcript(context, phase, revision, text, true, Err((code, error)));
     let _ = context.emitter.emit(
         "usb-input-action-result",
         serde_json::json!({
@@ -1713,6 +2050,10 @@ fn report_device_voice_delivery_failure(
             "pending": false,
             "view": "voice_input",
             "utteranceId": context.utterance_id,
+            "captureId": context.capture_id,
+            "connectionId": context.connection_id,
+            "bootId": context.boot_id,
+            "boardDeviceId": context.board_device_id,
             "text": text,
             "agentId": context.target.agent_id,
             "sessionId": device_voice_session_id(context),
@@ -1720,6 +2061,7 @@ fn report_device_voice_delivery_failure(
             "error": error,
             "code": code,
             "composerMode": device_voice_composer_mode(context),
+        "pasteOnly": cfg!(target_os = "macos") && context.target.agent_id == "antigravity",
             "composerError": error,
         }),
     );
@@ -1785,23 +2127,7 @@ fn finalize_device_voice_final(
     if let Ok(mut latest_confidence) = context.latest_confidence.lock() {
         *latest_confidence = confidence;
     }
-    let event = serde_json::json!({
-        "utteranceId": context.utterance_id,
-        "boardDeviceId": context.board_device_id,
-        "agentId": context.target.agent_id,
-        "sessionId": device_voice_session_id(&context),
-        "revision": revision,
-        "text": text,
-        "isFinal": true,
-        "phase": "finalizing",
-        "ok": true,
-        "confidence": confidence,
-        "composerMode": device_voice_composer_mode(&context),
-        "composerError": context.composer_error.lock().map(|v| v.clone()).unwrap_or_default(),
-    });
-    let _ = context.emitter.emit("voice-transcript", event.clone());
-    let _ = context.emitter.emit("usb-audio-stream", event);
-    publish_device_voice_feedback(&context, "finalizing", revision, &text);
+    emit_device_voice_transcript(&context, "finalizing", revision, &text, true, Ok(()));
 
     #[cfg(target_os = "macos")]
     if context.target.agent_id == "mimocode" {
@@ -1896,34 +2222,14 @@ fn finalize_device_voice_final(
             .as_ref()
             .map(|bridge| bridge.update_confirmed(revision, &text))
     });
+    let posted_only = cfg!(target_os = "macos") && context.target.agent_id == "antigravity";
     record_device_voice_timing(
         &context,
-        "draft_written",
-        matches!(composer_update, Some(Ok(()))),
+        if posted_only { "draft_posted" } else { "draft_written" },
+        matches!(composer_update, Some(Ok(_))),
     );
     if let Some(Err(error)) = &composer_update {
-        // Fixed category only; the raw error may quote draft text.
-        let kind = if error.contains("did not confirm")
-            || error.contains("未确认语音文字写入")
-            || error.contains("没有确认语音文本")
-        {
-            "readback_timeout"
-        } else if error.contains("edited outside")
-            || error.contains("草稿已被其他操作修改")
-            || error.contains("输入框已被手动修改")
-        {
-            "external_edit"
-        } else if error.contains("changed during") || error.contains("焦点或草稿已变化") {
-            "composer_changed"
-        } else if error.contains("keyboard focus") || error.contains("无法获得焦点") {
-            "focus_rejected"
-        } else if error.contains("已不在前台") || error.contains("foreground") {
-            "lost_foreground"
-        } else if error.contains("未确认") {
-            "bridge_timeout"
-        } else {
-            "other"
-        };
+        let kind = device_voice_composer_error_kind(&context.target.agent_id, error);
         realtime_chat_log::record(
             &context.utterance_id,
             "device_voice_timing",
@@ -1956,28 +2262,149 @@ fn finalize_device_voice_final(
         }
         return;
     };
-    if let Err(error) = update_result {
-        let agent_label = visible_composer_agent_label(&context.target.agent_id);
-        report_device_voice_delivery_failure(
-            &context,
-            revision,
-            &text,
-            &error,
-            &format!("{agent_label} 语音草稿写入失败"),
-            "VISIBLE_COMPOSER_DRAFT_FAILED",
-        );
-        return;
-    }
-    context.feedback_inserted.store(true, Ordering::Release);
-    publish_ready_device_voice_draft(&context, revision, &text);
+    let receipt = match update_result {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let agent_label = visible_composer_agent_label(&context.target.agent_id);
+            let (code, message) = if device_voice_draft_unconfirmed(&context.target.agent_id, &error) {
+                (DRAFT_UNCONFIRMED_CODE, format!("{agent_label} 草稿写入未确认，请先检查原输入框。尚未发送。"))
+            } else {
+                ("VISIBLE_COMPOSER_DRAFT_FAILED", format!("{agent_label} 语音草稿写入失败"))
+            };
+            report_device_voice_delivery_failure(&context, revision, &text, &error, &message, code);
+            return;
+        }
+    };
+    context.feedback_inserted.store(
+        draft_insertion_verified(receipt, posted_only), Ordering::Release,
+    );
+    finish_device_voice_draft(&context, revision, &text, receipt);
 }
 
 fn publish_ready_device_voice_draft(context: &Arc<DeviceVoiceContext>, revision: u64, text: &str) {
-    if !device_voice_finalization_target_is_current(context, "voice target changed before draft readiness") { return; }
-    emit_device_voice_transcript(context, "draft_ready", revision, text, true, true, "");
-    if context.draft_confirmation.publish_ready() {
-        submit_confirmed_device_voice_draft(context.clone());
+    finish_device_voice_draft(context, revision, text, codex_composer::DraftReceipt::Written);
+}
+
+fn draft_insertion_verified(receipt: codex_composer::DraftReceipt, posted_only: bool) -> bool {
+    !posted_only && receipt == codex_composer::DraftReceipt::Written
+}
+
+// Orca Chat only accepts drafts. Even a physical confirm queued during ASR
+// must retire with the recording, without emitting a submit request.
+fn terminal_draft_phase(agent: &str, receipt: codex_composer::DraftReceipt) -> Option<&'static str> {
+    use codex_composer::DraftReceipt::*;
+    match (agent, receipt) {
+        ("orca", Written) => Some("draft_inserted"),
+        ("orca", _) | (_, ManualReview) => Some("draft_posted"),
+        _ => None,
     }
+}
+
+#[test]
+fn orca_verified_and_unverified_drafts_never_arm_submit() {
+    use codex_composer::DraftReceipt::*;
+    assert_eq!(terminal_draft_phase("orca", Written), Some("draft_inserted"));
+    let result = device_voice_feedback::display("draft_inserted", "", "");
+    assert_eq!(result.phase, "submit_unknown");
+    assert_eq!(result.draft_outcome, Some(device_voice_feedback::DraftOutcome::Inserted));
+    assert!(draft_insertion_verified(Written, false));
+    assert!(!draft_insertion_verified(Written, true));
+    for receipt in [Posted, ManualReview] {
+        assert_eq!(terminal_draft_phase("orca", receipt), Some("draft_posted"));
+        assert!(!draft_insertion_verified(receipt, false));
+        assert!(!draft_insertion_verified(receipt, true));
+    }
+    assert_eq!(terminal_draft_phase("antigravity", Posted), None);
+    assert_eq!(terminal_draft_phase("antigravity", ManualReview), Some("draft_posted"));
+    assert_eq!(terminal_draft_phase("mico", Written), None);
+}
+
+fn finish_device_voice_draft(context: &Arc<DeviceVoiceContext>, revision: u64, text: &str, receipt: codex_composer::DraftReceipt) {
+    // The editor already returned a receipt. Losing the target now revokes
+    // the chance to submit, but cannot undo an insertion on the old target.
+    if !device_voice_target_is_current(context) {
+        let phase = terminal_draft_phase(&context.target.agent_id, receipt).unwrap_or("draft_released");
+        retire_draft_after_target_change(context, phase);
+        return;
+    }
+    // Serialize publishing with both capture admission and physical Confirm.
+    // A queued round owns the newest button token. Never arm its predecessor.
+    let submit = {
+        let Ok(mut active) = active_device_voice_context().lock() else { return };
+        if !active.as_ref().is_some_and(|c| Arc::ptr_eq(c, context))
+            || context.cancelled.load(Ordering::Acquire) { return; }
+        let next = context.following_capture.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(next) = next.filter(|n| !n.cancelled.load(Ordering::Acquire)) {
+            *active = Some(next.clone());
+            drop(active);
+            record_device_voice_timing(context, "draft_preserved_for_next", true);
+            start_admitted_voice_writer(next, Some(context.clone()));
+            return;
+        }
+        if let Some(phase) = terminal_draft_phase(&context.target.agent_id, receipt) {
+            context.draft_confirmation.retire_unconfirmed();
+            drop(active);
+            emit_device_voice_transcript(context, phase, revision, text, true, Ok(()));
+            complete_device_voice_context(context);
+            return;
+        }
+        context.draft_confirmation.publish_ready()
+    };
+    if !submit && !context.draft_confirmation.ready() && context.draft_confirmation.wireless_expired(Instant::now()) {
+        notify_preserved_draft(context, "draft_expired");
+        complete_device_voice_context(context);
+        return;
+    }
+    emit_device_voice_transcript(context, "draft_ready", revision, text, true, Ok(()));
+    if submit {
+        submit_confirmed_device_voice_draft(context.clone());
+    } else {
+        schedule_draft_expiry(context);
+    }
+}
+
+fn retire_draft_after_target_change(context: &Arc<DeviceVoiceContext>, phase: &str) {
+    if context.cancelled.load(Ordering::Acquire) || !context.lifecycle.admission_open() { return; }
+    context.draft_confirmation.retire_unconfirmed();
+    complete_device_voice_context(context);
+    notify_preserved_draft(context, phase);
+}
+
+fn notify_preserved_draft(context: &DeviceVoiceContext, phase: &str) {
+    let revision = context.latest_revision.load(Ordering::Acquire);
+    let text = context.latest_text.lock().map(|v| v.clone()).unwrap_or_default();
+    record_device_voice_timing(context, phase, true);
+    emit_device_voice_transcript(context, phase, revision, &text, true, Ok(()));
+}
+
+// A single timer per written draft. It owns neither the editor nor the audio
+// context and never synthesizes a press. The USB write receipt can arrive
+// after draft_ready, so re-read the actual deadline on wakeup.
+fn schedule_draft_expiry(context: &Arc<DeviceVoiceContext>) {
+    let weak = Arc::downgrade(context);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let Some(context) = weak.upgrade() else { return };
+            let Some(until) = context.draft_confirmation.deadline(context.feedback_draft_sent.as_deref()) else { return };
+            let remaining = until.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                let delay = remaining.min(device_voice_feedback::CONFIRM_WINDOW);
+                drop(context);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            let claimed = active_device_voice_context().lock().is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &context))
+                    && !context.cancelled.load(Ordering::Acquire)
+                    && context.draft_confirmation.claim_for_desktop_task()
+            });
+            if claimed {
+                complete_device_voice_context(&context);
+                notify_preserved_draft(&context, "draft_expired");
+            }
+            return;
+        }
+    });
 }
 
 fn input_event_matches_device_voice_confirm(
@@ -1989,6 +2416,11 @@ fn input_event_matches_device_voice_confirm(
 ) -> bool {
     if topic != "input/event"
         || payload.get("action").and_then(serde_json::Value::as_str) != Some("page_enter")
+        || payload.get("context").is_some_and(|v| v != "main")
+        || payload.get("gesture").is_some_and(|v| v != "short_press")
+        || (payload["_nativeUsbScope"]["runtime"] == "esp-p4"
+            && (payload["context"] != "main" || payload["gesture"] != "short_press"
+                || payload["handledLocally"] != false))
         || payload
             .get("handledLocally")
             .and_then(serde_json::Value::as_bool)
@@ -2002,6 +2434,22 @@ fn input_event_matches_device_voice_confirm(
         .get("boardDeviceId")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|payload_board_device_id| payload_board_device_id == board_device_id)
+}
+
+#[test]
+fn p4_draft_confirmation_requires_a_home_short_press_even_without_feedback() {
+    let mut press = serde_json::json!({"action":"page_enter","handledLocally":false,
+        "boardDeviceId":"board","_nativeUsbScope":{"runtime":"esp-p4"}});
+    let allowed = |p: &serde_json::Value| input_event_matches_device_voice_confirm("input/event", p, "board", true, false);
+    assert!(!allowed(&press));
+    press["context"] = "main".into();
+    press["gesture"] = "short_press".into();
+    assert!(allowed(&press));
+    press["gesture"] = "hold_end".into();
+    assert!(!allowed(&press));
+    press["gesture"] = "short_press".into();
+    press["context"] = "app".into();
+    assert!(!allowed(&press));
 }
 
 fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) -> bool {
@@ -2036,7 +2484,10 @@ fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) 
             return false;
         }
     } else {
-        if payload.get("voiceDraftVisible").is_some() || requested.is_some_and(|id| id != context.utterance_id) {
+        let scope=&payload["_nativeUsbScope"];
+        if (!context.connection_id.is_empty() && (scope["boardDeviceId"] != context.board_device_id
+            || scope["connectionId"] != context.connection_id || scope["bootId"] != context.boot_id))
+            || payload.get("voiceDraftVisible").is_some() || requested.is_some_and(|id| id != context.utterance_id) {
             return false;
         }
     }
@@ -2048,22 +2499,37 @@ fn confirm_pending_device_voice_draft(topic: &str, payload: &serde_json::Value) 
 }
 
 fn accept_device_voice_confirmation(context: Arc<DeviceVoiceContext>, allow_early: bool) -> bool {
-    if !active_device_voice_context().lock().is_ok_and(|slot|
-        slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &context)))
-        || context.cancelled.load(Ordering::Acquire) || !context.lifecycle.admission_open() {
-        return false;
-    }
-    match context.draft_confirmation.press(allow_early) {
+    let press = {
+        let Ok(slot) = active_device_voice_context().lock() else { return false };
+        if !slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &context))
+            || !context.following_capture.lock().is_ok_and(|next| next.is_none())
+            || context.cancelled.load(Ordering::Acquire) || !context.lifecycle.admission_open()
+            || context.draft_confirmation.deadline(context.feedback_draft_sent.as_deref())
+                .is_some_and(|until| Instant::now() >= until)
+        {
+            return false;
+        }
+        context.draft_confirmation.press(allow_early)
+    };
+    match press {
         device_voice_confirmation::Press::Rejected => false,
         device_voice_confirmation::Press::Consumed => true,
         device_voice_confirmation::Press::Submit => submit_confirmed_device_voice_draft(context),
     }
 }
 
+// A submit was already attempted. Never claim cancellation, update a new
+// session's lease or replay the request when its original route disappears.
+fn report_voice_submit_target_changed(context: &Arc<DeviceVoiceContext>, revision: u64, text: &str) {
+    if context.cancelled.load(Ordering::Acquire) || !context.lifecycle.admission_open() { return; }
+    let message = "发送期间目标已变化，请核对原对话，本次不会自动重发。";
+    report_device_voice_delivery_failure(context, revision, text, message, message, "VISIBLE_COMPOSER_UNCONFIRMED");
+}
+
 fn submit_confirmed_device_voice_draft(context: Arc<DeviceVoiceContext>) -> bool {
     if context.wireless_route.as_ref().is_some_and(|route| !route.confirmation_boot_is_current())
         || !device_voice_target_is_current(&context) {
-        cancel_device_voice_context(&context, "voice target changed before draft confirmation");
+        retire_draft_after_target_change(&context, "draft_released");
         return true;
     }
     let revision = context.latest_revision.load(Ordering::SeqCst);
@@ -2083,8 +2549,6 @@ fn submit_confirmed_device_voice_draft(context: Arc<DeviceVoiceContext>) -> bool
         );
         return true;
     }
-    emit_device_voice_transcript(&context, "submitting", revision, &text, true, true, "");
-
     #[cfg(target_os = "macos")]
     if context.target.agent_id == "mimocode" {
         let target = context
@@ -2106,9 +2570,10 @@ fn submit_confirmed_device_voice_draft(context: Arc<DeviceVoiceContext>) -> bool
         thread::spawn(
             move || {
                 if !device_voice_target_is_current(&context) {
-                    cancel_device_voice_context(&context, "voice target changed before MiMoCode confirmation");
+                    retire_draft_after_target_change(&context, "draft_released");
                     return;
                 }
+                emit_device_voice_transcript(&context, "submitting", revision, &text, true, Ok(()));
                 match codex_composer::submit_at_focused_text_target(&target) {
                 Ok(()) if device_voice_target_is_current(&context) => {
                     emit_device_voice_transcript(
@@ -2117,8 +2582,7 @@ fn submit_confirmed_device_voice_draft(context: Arc<DeviceVoiceContext>) -> bool
                         revision,
                         &text,
                         true,
-                        true,
-                        "",
+                        Ok(()),
                     );
                     let _ = context.emitter.emit(
                         "usb-input-action-result",
@@ -2137,10 +2601,7 @@ fn submit_confirmed_device_voice_draft(context: Arc<DeviceVoiceContext>) -> bool
                     );
                     complete_device_voice_context(&context);
                 }
-                Ok(()) => cancel_device_voice_context(
-                    &context,
-                    "voice target changed during MiMoCode draft confirmation",
-                ),
+                Ok(()) => report_voice_submit_target_changed(&context, revision, &text),
                 Err(error) => report_device_voice_delivery_failure(
                     &context,
                     revision,
@@ -2155,6 +2616,7 @@ fn submit_confirmed_device_voice_draft(context: Arc<DeviceVoiceContext>) -> bool
         return true;
     }
 
+    emit_device_voice_transcript(&context, "submitting", revision, &text, true, Ok(()));
     if !agent_uses_visible_composer(&context.target.agent_id) {
         submit_device_voice_via_agent_bus(context, text);
         return true;
@@ -2195,8 +2657,7 @@ fn submit_confirmed_device_voice_draft(context: Arc<DeviceVoiceContext>) -> bool
                     revision,
                     &text,
                     true,
-                    true,
-                    "",
+                    Ok(()),
                 );
                 let _ = context.emitter.emit(
                     "usb-input-action-result",
@@ -2216,11 +2677,7 @@ fn submit_confirmed_device_voice_draft(context: Arc<DeviceVoiceContext>) -> bool
                 complete_device_voice_context(&context);
             }
             VisibleComposerSubmitOutcome::Submitted => {
-                let agent_label = visible_composer_agent_label(&context.target.agent_id);
-                cancel_device_voice_context(
-                    &context,
-                    &format!("voice target changed before {agent_label} draft confirmation"),
-                );
+                report_voice_submit_target_changed(&context, revision, &text);
             }
             VisibleComposerSubmitOutcome::ExplicitFailure(error) => {
                 let agent_label = visible_composer_agent_label(&context.target.agent_id);
@@ -2257,7 +2714,46 @@ fn is_deepseek_draft_send_press(topic: &str, payload: &serde_json::Value) -> boo
         && payload["context"] == "main"
         && payload["handledLocally"] == false
         && payload.get("voiceUtteranceId").is_none()
+        && payload.get("voiceFeedbackToken").is_none()
         && payload.get("voiceDraftVisible").is_none()
+}
+
+// Firmware numbers input events with a wrapping unsigned 32-bit counter.
+// One native connection owns the foreground composer at a time.
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Default)]
+struct DeepSeekPressCursor {
+    board: String,
+    connection: String,
+    boot: String,
+    seq: Option<u32>,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl DeepSeekPressCursor {
+    fn admit(&mut self, board: &str, connection: &str, boot: &str, seq: u32) -> bool {
+        if self.board == board && self.connection == connection && self.boot == boot {
+            if self.seq.is_some_and(|last| !matches!(seq.wrapping_sub(last), 1..=0x7fff_ffff)) {
+                return false;
+            }
+        }
+        *self = Self { board: board.into(), connection: connection.into(), boot: boot.into(), seq: Some(seq) };
+        true
+    }
+}
+
+#[test]
+fn deepseek_press_is_once_per_scope_including_counter_rollover() {
+    let mut gate = DeepSeekPressCursor::default();
+    assert!(gate.admit("a", "1", "first", u32::MAX));
+    assert!(!gate.admit("a", "1", "first", u32::MAX));
+    assert!(gate.admit("a", "1", "first", 0));
+    assert!(!gate.admit("a", "1", "first", u32::MAX));
+    assert!(gate.admit("a", "1", "second", 0));
+    assert!(gate.admit("a", "2", "second", 0));
+    assert!(gate.admit("b", "2", "second", 0));
+    assert!(gate.admit("b", "2", "second", 9));
+    assert!(!gate.admit("b", "2", "second", 8));
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -2283,6 +2779,35 @@ fn confirm_current_deepseek_draft(
     {
         return false;
     }
+    if let Some(scope) = payload.get("_nativeUsbScope") {
+        if scope["boardDeviceId"] != board || scope["connectionId"] != expected.connection_id
+            || scope["bootId"] != expected.boot_id {
+            return true;
+        }
+    }
+    // Older peers omit seq. Preserve that single-press path, but reject
+    // malformed counters or replay before opening any composer adapter.
+    if let Some(raw) = payload.get("seq") {
+        static LAST: OnceLock<Mutex<DeepSeekPressCursor>> = OnceLock::new();
+        let Some(seq) = raw.as_u64().and_then(|n| u32::try_from(n).ok()) else { return true; };
+        if !LAST.get_or_init(Default::default).lock().is_ok_and(|mut cursor|
+            cursor.admit(board, &expected.connection_id, &expected.boot_id, seq)) {
+            return true;
+        }
+    }
+    // A manual SW1 confirmation has no utterance. Announce its identity
+    // before the worker starts so an older completion cannot win a race.
+    static NEXT_CONFIRM: AtomicU64 = AtomicU64::new(1);
+    let order = NEXT_CONFIRM.fetch_add(1, Ordering::Relaxed);
+    let confirmation = serde_json::json!({
+        "boardDeviceId": board, "connectionId": expected.connection_id,
+        "bootId": expected.boot_id, "seq": payload["seq"].as_u64().unwrap_or(order),
+        "order": order,
+    });
+    let _ = emitter.emit("usb-input-action-result", serde_json::json!({
+        "pending": true, "view": "voice_input", "agentId": AGENT,
+        "manualConfirmation": confirmation,
+    }));
     let emitter = emitter.clone();
     thread::spawn(move || {
         let manager = emitter.state::<usb_serial::UsbSerialManager>();
@@ -2324,6 +2849,7 @@ fn confirm_current_deepseek_draft(
             "pending": false,
             "view": "voice_input",
             "agentId": AGENT,
+            "manualConfirmation": confirmation,
             "message": result.err().unwrap_or_else(|| "已触发 DeepSeek 输入框提交".into()),
         }));
     });
@@ -2371,6 +2897,15 @@ fn visible_composer_startup_is_target_changed(error: &str) -> bool {
     error == "DESKTOP_TASK_TARGET_CHANGED" || error.starts_with("DESKTOP_TASK_TARGET_CHANGED:")
 }
 
+fn composer_startup_failure_metadata(agent: &str, error: &str, elapsed_ms: u64) -> serde_json::Value {
+    serde_json::json!({
+        "stage": "composer_failed",
+        "ok": false,
+        "elapsedMs": elapsed_ms,
+        "errorKind": device_voice_composer_error_kind(agent, error),
+    })
+}
+
 fn fail_visible_composer_startup(context: &Arc<DeviceVoiceContext>, error: &str) {
     if visible_composer_startup_is_target_changed(error) {
         cancel_device_voice_context(context, error);
@@ -2380,28 +2915,43 @@ fn fail_visible_composer_startup(context: &Arc<DeviceVoiceContext>, error: &str)
     retire_device_voice_input(context);
     if matches!(won, Ok(true)) {
         context.final_handled.store(true, Ordering::SeqCst);
+        // Correlate with the other timing samples for this recording. Never
+        // include exception text, account names, paths or transcripts in the metadata.
+        realtime_chat_log::record(
+            &context.utterance_id,
+            "device_voice_timing",
+            composer_startup_failure_metadata(
+                &context.target.agent_id, error, context.started_at.elapsed().as_millis() as u64,
+            ),
+        );
         if let Ok(mut composer_error) = context.composer_error.lock() { *composer_error = error.into(); }
         let revision = context.latest_revision.fetch_add(1, Ordering::SeqCst) + 1;
         let text = context.latest_text.lock().map(|value| value.clone()).unwrap_or_default();
-        emit_device_voice_transcript(context, "error", revision, &text, false, false, error);
+        emit_device_voice_transcript(context, "error", revision, &text, false,
+            Err(("VISIBLE_COMPOSER_UNAVAILABLE", error)));
     }
     schedule_device_voice_cleanup(context, error);
 }
 
 fn fail_device_voice_context(context: &Arc<DeviceVoiceContext>, error: &str) {
+    fail_device_voice_stage(context, "VOICE_SETUP_FAILED", error);
+}
+
+fn fail_device_voice_stage(context: &Arc<DeviceVoiceContext>, code: &str, error: &str) {
     if !claim_device_voice_final(&context.final_handled) { return; }
     let won = context.lifecycle.stop_once(device_voice_lifecycle::StopReason::Error(error.into()));
     retire_device_voice_input(context);
     if matches!(won, Ok(true)) {
         let revision = context.latest_revision.fetch_add(1, Ordering::SeqCst) + 1;
         let text = context.latest_text.lock().map(|value| value.clone()).unwrap_or_default();
-        emit_device_voice_transcript(context, "error", revision, &text, false, false, error);
+        emit_device_voice_transcript(context, "error", revision, &text, false, Err((code, error)));
     }
     schedule_device_voice_cleanup(context, error);
 }
 
 fn start_device_voice_context(
     emitter: &tauri::AppHandle,
+    capture_order: u64,
     board_device_id: &str,
     utterance_id: &str,
     capture_id: &str,
@@ -2421,12 +2971,21 @@ fn start_device_voice_context(
     } else {
         device_voice_target_snapshot(board_device_id)
     });
+    if !voice_engine::authorized(board_device_id, boot_id, connection_id, &target.agent_id) {
+        let _ = emitter.emit("voice-transcript", serde_json::json!({
+            "phase":"error","ok":false,"boardDeviceId":board_device_id,"captureId":capture_id,
+            "code":"VOICE_SETUP_FAILED","connectionId":connection_id,"bootId":boot_id,"captureOrder":capture_order,
+            "utteranceId":utterance_id,"error":"语音按键尚未就绪，请核对设备与 Agent 后重新按住说话。"
+        }));
+        return;
+    }
     // Publish the capture before doing any desktop work. The USB reader can
     // then drain incoming PCM into the existing bounded pending queue.
     let use_current_visible_session = voice_needs_current_composer(
         &target, false, session_queue_empty_at_start, wireless_route.is_some(),
     );
     let context = Arc::new(DeviceVoiceContext {
+        capture_order,
         emitter: emitter.clone(),
         utterance_id: utterance_id.to_string(),
         board_device_id: board_device_id.to_string(),
@@ -2441,6 +3000,7 @@ fn start_device_voice_context(
         pending_final: Mutex::new(None),
         final_handled: AtomicBool::new(false),
         draft_confirmation: Default::default(),
+        following_capture: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         cleanup_started: AtomicBool::new(false),
         lifecycle: Arc::new(device_voice_lifecycle::DeviceVoiceLifecycle::new()),
@@ -2469,6 +3029,10 @@ fn start_device_voice_context(
         fail_device_voice_context(&context, "暂无可跟随的 Agent，请在客户端检测并选择 Agent 后再试。");
         return;
     }
+    let _update_permit = match desktop_update::begin_work() {
+        Ok(permit) => permit,
+        Err(error) => { fail_device_voice_context(&context, &error); return; }
+    };
     // The desktop task gate can include a slow release acknowledgement.
     // A USB receive callback must reject this new capture rather than wait.
     let composer_gate = match desktop_agent::try_composer_gate() {
@@ -2480,13 +3044,39 @@ fn start_device_voice_context(
         fail_device_voice_context(&context,"Codex 桌面任务正在发送，请稍后再使用按键语音输入");
         return;
     }
-    record_device_voice_timing(&context, "context_started", true);
-
-    let previous = active_device_voice_context()
-        .lock()
-        .ok()
-        .and_then(|mut active| active.replace(context.clone()));
+    let previous = {
+        let Ok(mut active) = active_device_voice_context().lock() else {
+            drop(composer_gate);
+            fail_device_voice_context(&context, "语音状态不可用，请稍后重试");
+            return;
+        };
+        if let Some(old) = active.as_ref().filter(|old| !old.cancelled.load(Ordering::Acquire)) {
+            if !old.draft_confirmation.retire_for_new_capture() {
+                let queued = may_follow_voice_writer(old, &context)
+                    && old.following_capture.lock().is_ok_and(|mut next| {
+                        if next.is_some() || old.cancelled.load(Ordering::Acquire) { return false; }
+                        *next = Some(context.clone());
+                        true
+                    });
+                drop(active);
+                drop(composer_gate);
+                if queued {
+                    record_device_voice_timing(&context, "capture_buffered", true);
+                } else {
+                    fail_device_voice_stage(&context, "VOICE_INPUT_BUSY",
+                        "上一段语音仍在处理，本次未录入，请等待草稿出现后再录音。");
+                }
+                return;
+            }
+        }
+        active.replace(context.clone())
+    };
     drop(composer_gate);
+    start_admitted_voice_writer(context, previous);
+}
+
+fn start_admitted_voice_writer(context: Arc<DeviceVoiceContext>, previous: Option<Arc<DeviceVoiceContext>>) {
+    record_device_voice_timing(&context, "context_started", true);
     // Stop old cloud input immediately, but never wait for a desktop release
     // acknowledgement on the USB reader (Windows may take up to 8 seconds).
     let previous = previous.map(|previous| {
@@ -2527,6 +3117,11 @@ fn start_device_voice_context(
                         &format!("上一段语音仍在写入，原草稿已保留，请稍后重试：{error}"));
                     return;
                 }
+            }
+            if !voice_engine::bound(&startup_context.board_device_id, &startup_context.target.agent_id,
+                startup_context.wireless_route.is_some()) {
+                cancel_device_voice_context(&startup_context, "设备绑定或 Agent 已变化，请重新按住说话");
+                return;
             }
             let agent_is_frontmost = prepare_device_voice_agent(&startup_context);
             if !device_voice_round_is_current(&startup_context) {
@@ -2569,6 +3164,12 @@ fn prepare_device_voice_agent(context: &DeviceVoiceContext) -> bool {
     let frontmost = codex_composer::CodexComposerBridge::is_agent_frontmost(agent_id);
     #[cfg(target_os = "macos")]
     {
+        // WorkBuddy always uses the current editor. Its Begin worker owns
+        // activation and window restoration in parallel with ASR. A generic
+        // wake here used to wait 2.5s before Begin repeated the same wait.
+        if agent_id == "workbuddy" {
+            return frontmost;
+        }
         let active = frontmost || codex_composer::CodexComposerBridge::wake_for_device_voice(
             agent_id, || device_voice_target_is_current(context),
         );
@@ -2585,7 +3186,9 @@ fn device_voice_round_is_current(context: &Arc<DeviceVoiceContext>) -> bool {
     !context.cancelled.load(Ordering::SeqCst)
         && !context.final_handled.load(Ordering::SeqCst)
         && active_device_voice_context().lock().is_ok_and(|active|
-            active.as_ref().is_some_and(|current| Arc::ptr_eq(current, context)))
+            active.as_ref().is_some_and(|current| Arc::ptr_eq(current, context)
+                || current.following_capture.lock().is_ok_and(|next|
+                    next.as_ref().is_some_and(|n| Arc::ptr_eq(n, context)))))
         && device_voice_target_is_current(context)
 }
 
@@ -2599,7 +3202,8 @@ fn arm_device_voice_finish_timeout(context: &Arc<DeviceVoiceContext>) {
         if !timeout_context.final_handled.load(Ordering::SeqCst)
             && !timeout_context.cancelled.load(Ordering::SeqCst)
         {
-            fail_device_voice_context(&timeout_context, "[ASR] 等待识别最终文本超时，请重新说一次");
+            fail_device_voice_stage(&timeout_context, device_voice_feedback::RECOGNITION_FAILED,
+                "[ASR] 等待识别最终文本超时，请重新说一次");
         }
     });
 }
@@ -2624,7 +3228,7 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
         fail_device_voice_context(&context, "无法定位设备选中的会话，语音草稿未写入。");
         return;
     }
-    emit_device_voice_transcript(&context, "listening", 0, "", false, true, "");
+    emit_device_voice_transcript(&context, "listening", 0, "", false, Ok(()));
 
     #[cfg(target_os = "macos")]
     if context.target.agent_id == "mimocode" {
@@ -2660,7 +3264,7 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
             let _ = permit.finish_startup(device_voice_lifecycle::WriterState::NoWriter);
             mark_visible_composer_startup_complete(&startup);
             if device_voice_target_is_current(&startup) && !startup.final_handled.load(Ordering::SeqCst) {
-                emit_device_voice_transcript(&startup, "listening", 0, "", false, true, "");
+                emit_device_voice_transcript(&startup, "listening", 0, "", false, Ok(()));
             }
         }).is_err() {
             if let Ok(mut slot) = permit.lock() {
@@ -2725,7 +3329,8 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                     } else if !event.ok {
                         eprintln!(
                             "[device-voice] {} visible composer {} failed: {}",
-                            callback_agent_id, event.phase, event.error
+                            callback_agent_id, event.phase,
+                            device_voice_composer_error_kind(&callback_agent_id, &event.error)
                         );
                         context.composer_visible.store(false, Ordering::SeqCst);
                         if let Ok(mut composer_error) = context.composer_error.lock() {
@@ -2752,14 +3357,13 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                         revision,
                         &text,
                         false,
-                        true,
-                        "",
+                        Ok(()),
                     );
                 });
                 let start_bound = |callback: Arc<
                     dyn Fn(codex_composer::CodexComposerEvent) + Send + Sync,
                 >| {
-                    if matches!(startup_context.target.agent_id.as_str(), "workbuddy" | "devin" | "deepseek-harness" | "antigravity" | "doubao-work" | "qianwen-work" | "trae" | "qoder") {
+                    if agent_uses_current_composer_only(&startup_context.target.agent_id) {
                         Err(format!("请打开 {} 的目标对话后再开始语音输入", visible_composer_agent_label(&startup_context.target.agent_id)))
                     } else if startup_context.target.agent_id == "claude-code" {
                         codex_composer::CodexComposerBridge::start_claude(
@@ -2787,8 +3391,17 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                 {
                     let current_callback = callback.clone();
                     #[cfg(target_os = "macos")]
+                    let voice_owner = Arc::downgrade(&startup_context);
+                    #[cfg(target_os = "macos")]
                     let current_result = codex_composer::CodexComposerBridge::start_current_retained(
                         &startup_context.target.agent_id, move |event| current_callback(event),
+                        // update_confirmed can hold the composer lock. Check only in-memory
+                        // recording authority here. ASR finalization is not cancellation.
+                        move || voice_owner.upgrade().is_some_and(|owner| {
+                            !owner.cancelled.load(Ordering::Acquire) && owner.lifecycle.admission_open()
+                                && voice_engine::authorized(&owner.board_device_id, &owner.boot_id,
+                                    &owner.connection_id, &owner.target.agent_id)
+                        }),
                     ).map(|startup| {
                         current_startup_error = startup.readiness.err();
                         startup.bridge
@@ -2806,7 +3419,8 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                         Ok(composer) => Ok(composer),
                         Err(current_error) if bound_target_is_addressable && startup_context.target.agent_id != "codex" => {
                             eprintln!(
-                                "[device-voice] current visible composer unavailable, falling back to device session: {current_error}"
+                                "[device-voice] current visible composer unavailable, falling back to device session: {}",
+                                device_voice_composer_error_kind(&startup_context.target.agent_id, &current_error)
                             );
                             startup_context
                                 .use_current_visible_session
@@ -2861,7 +3475,9 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                             let admitted = startup_permit.finish_startup(device_voice_lifecycle::WriterState::Ready);
                             if matches!(admitted, Ok(true)) && !startup_context.final_handled.load(Ordering::SeqCst) {
                                 let latest = startup_context.latest_text.lock().map(|text| text.clone()).unwrap_or_default();
-                                if agent_streams_voice_draft(&startup_context.target.agent_id) && !latest.trim().is_empty() {
+                                if voice_streams_editor_updates(&startup_context.target.agent_id,
+                                    startup_context.feedback_token, startup_context.wireless_route.is_some())
+                                    && !latest.trim().is_empty() {
                                     if let Ok(slot) = startup_context.composer.try_lock() {
                                         if startup_context.lifecycle.admission_open() {
                                             if let Some(bridge) = slot.as_ref() { let _ = bridge.update(startup_context.latest_revision.load(Ordering::SeqCst), &latest); }
@@ -2909,7 +3525,7 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
             };
         }
         mark_visible_composer_startup_complete(&context);
-    } else if context.target.agent_id != "mimocode" {
+    } else if !(cfg!(target_os = "macos") && context.target.agent_id == "mimocode") {
         mark_visible_composer_startup_complete(&context);
     }
 
@@ -2925,7 +3541,7 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
         match event {
             pc_audio::StreamingSpeechEvent::Ready => {
                 record_device_voice_timing(&context, "asr_ready", true);
-                emit_device_voice_transcript(&context, "listening", 0, "", false, true, "")
+                emit_device_voice_transcript(&context, "listening", 0, "", false, Ok(()))
             }
             pc_audio::StreamingSpeechEvent::Partial {
                 revision,
@@ -2942,7 +3558,8 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                 if let Ok(mut latest_confidence) = context.latest_confidence.lock() {
                     *latest_confidence = confidence;
                 }
-                if agent_streams_voice_draft(&context.target.agent_id) {
+                if voice_streams_editor_updates(&context.target.agent_id, context.feedback_token,
+                    context.wireless_route.is_some()) {
                     if let Ok(composer) = context.composer.try_lock() {
                         if let Some(composer) = composer.as_ref().filter(|_| context.lifecycle.admission_open()) {
                             if let Err(error) = composer.update(revision, &text) {
@@ -2954,7 +3571,7 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                         }
                     }
                 }
-                emit_device_voice_transcript(&context, "partial", revision, &text, false, true, "");
+                emit_device_voice_transcript(&context, "partial", revision, &text, false, Ok(()));
             }
             pc_audio::StreamingSpeechEvent::Final {
                 revision,
@@ -2963,7 +3580,8 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
             } => {
                 record_device_voice_timing(&context, "asr_final", !text.trim().is_empty());
                 if text.trim().is_empty() {
-                    fail_device_voice_context(&context, "[ASR] 未检测到有效语音，请重新说一次");
+                    fail_device_voice_stage(&context, device_voice_feedback::RECOGNITION_FAILED,
+                        "[ASR] 未检测到有效语音，请重新说一次");
                 } else {
                     stage_device_voice_final(context, revision, text, confidence);
                 }
@@ -2973,7 +3591,7 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
                 if let Ok(mut streaming_error) = context.streaming_error.lock() {
                     *streaming_error = error.clone();
                 }
-                fail_device_voice_context(&context, &error);
+                fail_device_voice_stage(&context, device_voice_feedback::RECOGNITION_FAILED, &error);
             }
         }
     }) {
@@ -3011,23 +3629,20 @@ fn continue_device_voice_context_start(context: Arc<DeviceVoiceContext>, agent_i
             match installed {
                 Ok(true) => arm_device_voice_finish_timeout(&context),
                 Ok(false) => {}
-                Err(error) => fail_device_voice_context(&context, &error),
+                Err(error) => fail_device_voice_stage(&context, device_voice_feedback::RECOGNITION_FAILED, &error),
             }
         }
         Err(error) => {
             if let Ok(mut streaming_error) = context.streaming_error.lock() {
                 *streaming_error = error.clone();
             }
-            fail_device_voice_context(&context, &error);
+            fail_device_voice_stage(&context, device_voice_feedback::RECOGNITION_FAILED, &error);
         }
     }
 }
 
 fn push_device_voice_chunk(chunk: usb_audio::ValidatedUsbAudioChunk) {
-    let context = active_device_voice_context()
-        .lock()
-        .ok()
-        .and_then(|active| active.clone());
+    let context = incoming_voice_capture();
     let Some(context) = context else {
         return;
     };
@@ -3039,6 +3654,9 @@ fn push_device_voice_chunk(chunk: usb_audio::ValidatedUsbAudioChunk) {
         || context.cancelled.load(Ordering::SeqCst)
     {
         return;
+    }
+    if chunk.sequence == 0 {
+        observe_voice_switch_lock(&context, VoiceSwitchBlock::Recording);
     }
     push_device_voice_pcm(&context, chunk.sequence, chunk.pcm);
 }
@@ -3063,14 +3681,7 @@ fn push_device_voice_pcm(context: &Arc<DeviceVoiceContext>, sequence: u64, pcm: 
         if let Some(recognizer) = input.recognizer.as_ref() {
             return recognizer.push_pcm(&pcm);
         }
-        if input.pending_bytes.saturating_add(pcm.len()) > DSH_PENDING_PCM_BYTES
-            || input.pending_pcm.len() >= DSH_PENDING_PCM_CHUNKS {
-            input.discard();
-            return Err("输入准备超过当前语音缓冲上限；本段已丢弃，请重新按住说话".into());
-        }
-        input.pending_bytes += pcm.len();
-        input.pending_pcm.push(pcm);
-        Ok(())
+        input.buffer(pcm)
     })();
     let push_error = pushed.err();
     if let Some(error) = push_error {
@@ -3078,15 +3689,12 @@ fn push_device_voice_pcm(context: &Arc<DeviceVoiceContext>, sequence: u64, pcm: 
         if let Ok(mut streaming_error) = context.streaming_error.lock() {
             *streaming_error = error.clone();
         }
-        fail_device_voice_context(&context, &error);
+        fail_device_voice_stage(&context, device_voice_feedback::RECOGNITION_FAILED, &error);
     }
 }
 
 fn finish_device_voice_context(completed: usb_audio::CompletedUsbAudio) {
-    let context = active_device_voice_context()
-        .lock()
-        .ok()
-        .and_then(|active| active.clone());
+    let context = incoming_voice_capture();
     let Some(context) = context else {
         return;
     };
@@ -3099,7 +3707,7 @@ fn finish_device_voice_context(completed: usb_audio::CompletedUsbAudio) {
         // A late completion has no authority over a newer active capture.
         return;
     }
-    finish_device_voice_capture(&context, !completed.pcm.is_empty());
+    finish_device_voice_capture(&context, completed.total_bytes != 0);
 }
 
 fn finish_device_voice_capture(context: &Arc<DeviceVoiceContext>, has_pcm: bool) {
@@ -3108,7 +3716,7 @@ fn finish_device_voice_capture(context: &Arc<DeviceVoiceContext>, has_pcm: bool)
     if context.final_handled.load(Ordering::SeqCst) || context.cancelled.load(Ordering::SeqCst) { return; }
     record_device_voice_timing(context, "audio_end", has_pcm);
     if !has_pcm {
-        fail_device_voice_context(&context, "设备没有返回可识别的麦克风音频");
+        fail_device_voice_stage(&context, device_voice_feedback::RECORDING_FAILED, "设备没有返回可识别的麦克风音频");
         return;
     }
     if context.target.agent_id == "deepseek-harness" && !device_voice_round_is_current(&context) {
@@ -3138,12 +3746,14 @@ fn finish_device_voice_capture(context: &Arc<DeviceVoiceContext>, has_pcm: bool)
         let pending_final = context.pending_final.lock().ok().and_then(|mut pending| pending.take());
         if let Some((revision, text, confidence)) = pending_final {
             stage_device_voice_final(context.clone(), revision, text, confidence);
+        } else if matches!(finished, Ok(true)) && !context.final_handled.load(Ordering::SeqCst) {
+            observe_voice_switch_lock(context, VoiceSwitchBlock::Recognizing);
         }
     }
     match finished {
         Ok(true) => arm_device_voice_finish_timeout(&context),
         Ok(false) => {}
-        Err(error) => fail_device_voice_context(&context, &error),
+        Err(error) => fail_device_voice_stage(&context, device_voice_feedback::RECOGNITION_FAILED, &error),
     }
 }
 
@@ -3154,10 +3764,17 @@ fn p4_session_binding_for_board(board_device_id: &str) -> Option<P4SessionBindin
         || binding.board_device_id != board_device_id
         || binding.agent_id.is_empty()
         || binding.session_id.is_empty()
+        || !session_lease::usb_target_current(board_device_id, &binding.agent_id, &binding.session_id)
     {
         return None;
     }
     Some(binding)
+}
+
+fn stale_explicit_usb_binding(board: &str) -> bool {
+    let Some(target)=p4_session_binding().lock().ok().map(|b| b.clone()) else {return true};
+    target.board_device_id==board && !target.session_id.is_empty()
+        && !session_lease::usb_target_current(board, &target.agent_id, &target.session_id)
 }
 
 fn usb_session_binding_allows(
@@ -3165,8 +3782,11 @@ fn usb_session_binding_allows(
     source: &str,
     payload: &serde_json::Value,
 ) -> bool {
+    if let Some(allowed) = session_lease::ble_display_allows(board_device_id, source, payload) {
+        return allowed;
+    }
     let Some(binding) = p4_session_binding_for_board(board_device_id) else {
-        return true;
+        return !stale_explicit_usb_binding(board_device_id);
     };
     let source = normalize_agent_id(source).unwrap_or_else(|| source.trim().to_ascii_lowercase());
     let session_id = payload
@@ -3184,6 +3804,7 @@ fn resolve_usb_inject_target(board_device_id: &str) -> (String, String) {
             return (selected, binding.session_id);
         }
     }
+    if stale_explicit_usb_binding(board_device_id) { return Default::default(); }
     (selected, "auto".to_string())
 }
 
@@ -3201,6 +3822,7 @@ fn take_pc_audio_binding_for_capture(capture_id: u64) -> Option<PcAudioBoardBind
         return None;
     }
     binding.active_capture_id = None;
+    binding.active_hold = None;
     Some(binding.clone())
 }
 
@@ -3584,6 +4206,11 @@ fn handle_incoming_usb_message_with_voice_feedback(
     payload: serde_json::Value,
     voice_feedback: Option<Arc<DeviceVoiceContext>>,
 ) {
+    if topic == "system/sleeping" {
+        // The serial nonce stays in Rust. React takes a fresh local snapshot.
+        let _ = emitter.emit("usb-message", serde_json::json!({"topic":"availability"}));
+        return;
+    }
     if topic == "input/voice-shortcut-result" {
         let _ = emitter.emit("usb-voice-shortcut-result", payload);
         return;
@@ -3613,6 +4240,11 @@ fn handle_incoming_usb_message_with_voice_feedback(
 
     if (topic.starts_with("audio/")||topic=="protocol/ack")&&component_notes::route(&topic,&payload){return;}
     if topic.starts_with("audio/") {
+        // A delayed realtime Begin belongs only to its original conversation.
+        // If that owner has stopped, do not reinterpret it as Agent dictation.
+        if topic == "audio/begin" && payload["_nativeUsbScope"]["runtime"] == "esp-p4"
+            && (payload["conversation"] == true || payload["conversationSessionId"].as_str().is_some_and(|s| !s.is_empty()))
+        { return; }
         let (relay_event, validated_chunk, completed_audio) = match usb_audio_relay().lock() {
             Ok(mut relay) => {
                 let scope = &payload["_nativeUsbScope"];
@@ -3651,7 +4283,37 @@ fn handle_incoming_usb_message_with_voice_feedback(
                 serde_json::json!({"topic": topic, "payload": payload}),
             );
         }
-        if let Some(event) = relay_event {
+        if let Some(mut event) = relay_event {
+            if topic == "audio/error" && event["phase"] == "cancelled" && event["code"] == "ptt_cancelled" {
+                // The relay matched the native connection, boot and session.
+                // Close only this capture before a late ASR callback can write.
+                if let Some(active) = incoming_voice_capture().filter(|c| !c.capture_id.is_empty()
+                    && event["captureId"] == c.capture_id && c.wireless_route.is_none())
+                {
+                    event["agentId"] = serde_json::json!(active.target.agent_id);
+                    cancel_device_voice_context(&active, "录音已取消，原草稿已保留。");
+                }
+                let _ = emitter.emit("usb-audio-stream", event.clone());
+                let _ = emitter.emit("usb-audio-result", event);
+                return;
+            }
+            // The stream error can reach the UI before the native transcript.
+            // Attribute both to the same capture, even if the selection changes.
+            let failed_capture = if event["ok"] == false {
+                let code = device_voice_feedback::relay_failure(&topic, event["error"].as_str().unwrap_or_default());
+                // Preserve the firmware's own audio/error code.
+                event["voiceFailureCode"] = serde_json::json!(code);
+                incoming_voice_capture()
+                    .filter(|active| !active.capture_id.is_empty()
+                        && event["captureId"].as_str() == Some(active.capture_id.as_str()))
+                    .map(|active| (active, code))
+            } else { None };
+            if let Some((active, _)) = &failed_capture {
+                event["agentId"] = serde_json::json!(active.target.agent_id);
+            }
+            if topic == "audio/begin" && event["duplicate"] != true {
+                event["captureOrder"] = serde_json::json!(next_device_voice_order());
+            }
             // Publish the admitted capture before startup can synchronously
             // reject it. Otherwise a fast Error can race ahead of Begin and
             // be mistaken by the UI for a stale recording.
@@ -3665,10 +4327,20 @@ fn handle_incoming_usb_message_with_voice_feedback(
             {
                 let board = event["boardDeviceId"].as_str().unwrap_or_default();
                 let target = device_voice_target_snapshot(board);
+                if target.board_device_id.is_empty() || stale_explicit_usb_binding(board) {
+                    session_lease::require_renderer_for_input();
+                    let _ = emitter.emit("voice-transcript", serde_json::json!({
+                        "phase":"error","ok":false,"boardDeviceId":board,"code":"VOICE_SETUP_FAILED",
+                        "captureId":event["captureId"],"utteranceId":event["utteranceId"],
+                        "error":"会话已变化，请核对后重新按住说话。"
+                    }));
+                    return;
+                }
                 if let Some(agent) = payload["targetAgentId"].as_str() {
                     if agent != target.agent_id || payload["targetSessionId"].as_str().is_some_and(|id| id != target.session_id) {
                         let _ = emitter.emit("voice-transcript", serde_json::json!({
-                            "phase": "error", "boardDeviceId": board,
+                            "phase":"error","ok":false,"boardDeviceId":board,"code":"VOICE_SETUP_FAILED",
+                            "captureId":event["captureId"],"utteranceId":event["utteranceId"],
                             "error": "所选会话正在同步，请重新按住说话。"
                         }));
                         return;
@@ -3677,6 +4349,7 @@ fn handle_incoming_usb_message_with_voice_feedback(
                 eprintln!("[device-voice] validated audio capture began");
                 start_device_voice_context(
                     emitter,
+                    event["captureOrder"].as_u64().unwrap_or_default(),
                     event
                         .get("boardDeviceId")
                         .and_then(|value| value.as_str())
@@ -3694,23 +4367,11 @@ fn handle_incoming_usb_message_with_voice_feedback(
                         .then(|| device_voice_feedback::token(&payload["voiceFeedbackToken"])),
                     Some(target),
                 );
-            } else if event["ok"] == false {
-                let active = active_device_voice_context()
-                    .lock()
-                    .ok()
-                    .and_then(|active| active.clone());
-                if let Some(active) = active.filter(|active|
-                    !active.capture_id.is_empty()
-                        && event["captureId"].as_str() == Some(active.capture_id.as_str()))
-                {
-                    fail_device_voice_context(
-                        &active,
-                        event
-                            .get("error")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("device microphone reported an error"),
-                    );
-                }
+            } else if let Some((active, code)) = failed_capture {
+                fail_device_voice_stage(
+                    &active, code,
+                    event["error"].as_str().unwrap_or("device microphone reported an error"),
+                );
             }
         }
         if let Some(chunk) = validated_chunk {
@@ -3722,12 +4383,31 @@ fn handle_incoming_usb_message_with_voice_feedback(
         return;
     }
 
-    let pc_audio_context = pc_audio_board_binding().lock().ok().and_then(|binding| {
-        pc_audio::fallback_gesture_for_board(&topic, &payload, &binding.board_device_id)
-            .map(|action| (action, binding.clone()))
+    let pc_audio_context = pc_audio_board_binding().lock().ok().and_then(|mut binding| {
+        let action = pc_audio::fallback_gesture_for_board(&topic, &payload, &binding.board_device_id)?;
+        let scope = &payload["_nativeUsbScope"];
+        let hold = (payload["control"].as_str().unwrap_or_default().to_owned(), scope["connectionId"].as_str()?.to_owned(),
+            scope["bootId"].as_str().unwrap_or_default().to_owned());
+        if action != "start" && (binding.active_capture_id.is_none() || binding.active_hold.as_ref() != Some(&hold)) {
+            return None;
+        }
+        let owner=binding.clone();
+        if action == "cancel" {
+            // Revoke before the microphone timeout worker can claim this PCM.
+            binding.active_capture_id=None;
+            binding.active_hold=None;
+        }
+        Some((action, owner, hold))
     });
-    if let Some((action, binding_snapshot)) = pc_audio_context {
+    if let Some((action, binding_snapshot, hold)) = pc_audio_context {
         if action == "start" {
+            let Ok(_update_permit) = desktop_update::begin_work() else {
+                let event = serde_json::json!({"phase":"begin", "ok":false, "source":"pc-microphone",
+                    "error":"客户端正在安装更新，请在重启后再录音。"});
+                let _ = emitter.emit("usb-audio-stream", event.clone());
+                let _ = emitter.emit("usb-audio-result", event);
+                return;
+            };
             ensure_pc_audio_completion_monitor(emitter);
             let event = match pc_audio_capture().lock() {
                 Ok(mut capture) => capture.start(),
@@ -3745,6 +4425,7 @@ fn handle_incoming_usb_message_with_voice_feedback(
                             && binding.generation == binding_snapshot.generation
                         {
                             binding.active_capture_id = Some(capture_id);
+                            binding.active_hold = Some(hold);
                         }
                     }
                 }
@@ -3760,7 +4441,13 @@ fn handle_incoming_usb_message_with_voice_feedback(
             let result = binding_snapshot.active_capture_id.and_then(|capture_id|
                 pc_audio_capture().lock().ok().and_then(|mut capture|
                     capture.stop_with_pcm_for_capture(capture_id)));
-            if let Some(result) = result {
+            if action == "cancel" {
+                drop(result);
+                let event=serde_json::json!({"phase":"cancelled","ok":false,"source":"pc-microphone",
+                    "captureId":binding_snapshot.active_capture_id,"error":"录音已取消，原草稿已保留。"});
+                let _=emitter.emit("usb-audio-stream",event.clone());
+                let _=emitter.emit("usb-audio-result",event);
+            } else if let Some(result) = result {
                 if let Some(binding) = take_pc_audio_binding_for_capture(result.capture_id) {
                     process_pc_audio_capture_result(emitter, result, binding);
                 } else {
@@ -3771,6 +4458,13 @@ fn handle_incoming_usb_message_with_voice_feedback(
         }
     }
 
+    if topic == "input/event" {
+        desktop_navigation::observe(emitter, &payload);
+    }
+    if topic == "input/event" &&
+        matches!(payload["action"].as_str(), Some("session_next" | "session_previous" | "session_clear")) {
+        session_lease::usb_input(&payload);
+    }
     let _ = emitter.emit(
         "usb-message",
         serde_json::json!({"topic": topic, "payload": payload}),
@@ -3890,7 +4584,6 @@ fn handle_incoming_usb_message_with_voice_feedback(
                 );
                 return;
             }
-            if let Some(voice) = &voice_feedback { complete_device_voice_context(voice); }
             let input_text = agent_input.text.clone();
             let input_view = agent_input.view;
             let pending_agent_id = route_agent_id.clone();
@@ -3955,8 +4648,9 @@ fn handle_incoming_usb_message_with_voice_feedback(
                         .and_then(|value| value.as_bool())
                         .unwrap_or(false);
                     if let Some(voice) = &voice_feedback {
-                        publish_device_voice_feedback(voice, if queued { "queued" } else { "submitted" },
-                            voice.latest_revision.load(Ordering::Acquire), &input_text);
+                        let phase = if queued { "queued" } else { "submitted" };
+                        publish_device_voice_feedback(voice, device_voice_feedback::Display::plain(phase, &input_text),
+                            voice.latest_revision.load(Ordering::Acquire));
                     }
                     let message = if queued {
                         response
@@ -3994,8 +4688,9 @@ fn handle_incoming_usb_message_with_voice_feedback(
                         || lower.contains("timed out")
                         || lower.contains("failed on 23333");
                     if let Some(voice) = &voice_feedback {
-                        publish_device_voice_feedback(voice, if transient { "submit_unknown" } else { "error" },
-                            voice.latest_revision.load(Ordering::Acquire), &input_text);
+                        let phase = if transient { "submit_unknown" } else { "error" };
+                        publish_device_voice_feedback(voice, device_voice_feedback::Display::plain(phase, &input_text),
+                            voice.latest_revision.load(Ordering::Acquire));
                     }
                     let _ = emitter.emit(
                         "usb-input-action-result",
@@ -4014,6 +4709,8 @@ fn handle_incoming_usb_message_with_voice_feedback(
                     eprintln!("[usb-device-input] forward failed: {}", error);
                 }
             }
+            // Hold the frozen route until the single submission attempt ends.
+            if let Some(voice) = &voice_feedback { complete_device_voice_context(voice); }
         });
     }
 }
@@ -4037,7 +4734,7 @@ const BRIDGE_WINDOWS_LAUNCH_SCRIPT_FILE_NAME: &str = "run-status-bridge.ps1";
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
-const KNOWN_USB_STATE_SOURCES: [&str; 16] = [
+const KNOWN_USB_STATE_SOURCES: [&str; 19] = [
     "claude-code",
     "codex",
     "openclaw",
@@ -4049,11 +4746,14 @@ const KNOWN_USB_STATE_SOURCES: [&str; 16] = [
     "cursor-agent",
     "doubao-work",
     "qianwen-work",
+    "minimax",
     "trae",
     "qoder",
     "kiro",
     "opencode",
     "mico",
+    "pi",
+    "orca",
 ];
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
@@ -4134,6 +4834,8 @@ struct BridgeProfileFile {
     version: u8,
     updated_at: u64,
     desktop_device_id: String,
+    // Preserve old device configuration on disk, including exact password bytes.
+    // Only the namespace is still used by device follow commands.
     mqtt_url: String,
     mqtt_namespace: String,
     mqtt_username: String,
@@ -4177,7 +4879,7 @@ struct SshStateFallbackTarget {
 #[serde(rename_all = "camelCase")]
 struct BridgeProfileInput {
     desktop_device_id: String,
-    mqtt_url: String,
+    mqtt_url: Option<String>,
     mqtt_namespace: Option<String>,
     mqtt_username: Option<String>,
     mqtt_password: Option<String>,
@@ -4192,10 +4894,7 @@ struct BridgeProfileResponse {
     version: u8,
     updated_at: u64,
     desktop_device_id: String,
-    mqtt_url: String,
     mqtt_namespace: String,
-    mqtt_username: String,
-    mqtt_password: String,
     pet_channel_id: String,
     enabled_agents: Vec<String>,
     selected_agent_id: String,
@@ -4214,6 +4913,7 @@ struct EnsureBridgeRuntimeInput {
 #[serde(rename_all = "camelCase", default)]
 struct EnsureVoiceRuntimeInput {
     force_restart: bool,
+    status_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4288,6 +4988,9 @@ struct ResolvedVoiceServiceAssets {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentSelectionInput {
+    #[serde(default)]
+    membership_only: bool,
+    expected_enabled_agents: Option<Vec<String>>,
     enabled_agents: Vec<String>,
     selected_agent_id: Option<String>,
 }
@@ -4664,8 +5367,8 @@ async fn dispatch_remote_cli_binding(
         let connection_generation = follow_connection_generation(
             &usb_status, &board_device_id, &input.expected_connection_id, &input.expected_boot_id)?;
 
-        require_idle_agent_switch(Some(&board_device_id))?;
         let initial_sessions = lan_agent::initial_follow_sessions(&target_source, input.initial_sessions.as_ref())?;
+        let _switch = require_idle_agent_switch(Some(&board_device_id))?;
         let payload = serde_json::json!({
             "command": "remote_cli_binding.update",
             "enabled": true,
@@ -4679,12 +5382,12 @@ async fn dispatch_remote_cli_binding(
         let mut intent = follow_transaction::Intent::begin(
             &board_device_id, &usb_status.boot_id, Some(usb_status.connection_id.clone()),
             &target_source, input.enabled_agents)?;
-        // Persisting intent may block. Recheck the boot and voice owner before IO.
+        // Persisting intent may block. Recheck the boot while holding the voice gate.
         follow_connection_generation(&usb_manager.link_status(), &board_device_id,
             &input.expected_connection_id, &input.expected_boot_id)?;
-        require_idle_agent_switch(Some(&board_device_id))?;
         let mut warning = None;
-        if !previous_source.is_empty() && previous_source != target_source {
+        if !usb_status.runtime.eq_ignore_ascii_case("esp-p4")
+            && !previous_source.is_empty() && previous_source != target_source {
             let disabled_payload = build_disabled_usb_state_payload(&previous_source);
             let disabled_topic = format!("state/{previous_source}");
             if let Err(error) =
@@ -4739,6 +5442,7 @@ async fn dispatch_remote_cli_binding(
                     if audio_binding.board_device_id == board_device_id {
                         audio_binding.generation = audio_binding.generation.wrapping_add(1).max(1);
                         audio_binding.active_capture_id = None;
+                        audio_binding.active_hold = None;
                     }
                 }
             }
@@ -4891,6 +5595,7 @@ fn notify_usb_board_disconnected(emitter: &tauri::AppHandle, disconnected_board_
             binding.generation = binding.generation.wrapping_add(1).max(1);
             binding.board_device_id.clear();
             binding.active_capture_id = None;
+            binding.active_hold = None;
         }
     }
     let _ = emitter.emit("usb-disconnected", ());
@@ -4934,6 +5639,7 @@ fn remove_device_binding_blocking(
     if !matches { return Err("确认期间设备连接已改变，未解绑。请核对设备后重试。".into()); }
     file.forget(board);
     file.commit(&bindings_path)?;
+    voice_engine::forget(board);
     program_autostart::native::unbound(board);
     if !file.bindings.iter().any(|item| !is_preview_board_device_id(&item.board_device_id)) {
         let _ = clear_bridge_profile_blocking();
@@ -5023,9 +5729,14 @@ async fn audio_bridge_signal(
 ) -> Result<serde_json::Value, String> {
     let manager = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        // P4 uses the same identity-bound voice engine for USB and Wi-Fi.
+        // This compatibility command only controls the older PC relay.
+        if manager.status().runtime == "esp-p4" {
+            return Err("请通过设备语音设置核对当前按键和 Agent。".into());
+        }
         audio_bridge_signal_blocking(
             boardDeviceId, action, pcIp, pcPort, listenPort, captureDev, playDev,
-            voiceButton, expectedConnectionId, manager,
+            voiceButton, expectedConnectionId, None, manager,
         )
     })
     .await
@@ -5043,6 +5754,7 @@ fn audio_bridge_signal_blocking(
     playDev: Option<String>,
     voiceButton: Option<String>,
     expectedConnectionId: Option<String>,
+    expected_boot: Option<&str>,
     usb_manager: usb_serial::UsbSerialManager,
 ) -> Result<serde_json::Value, String> {
     let action = action.trim().to_lowercase();
@@ -5065,6 +5777,18 @@ fn audio_bridge_signal_blocking(
         .ok_or("设备尚未完成连接确认，未提交麦克风配置。")?;
     let p4_usb_connected =
         usb_status.connected && usb_status.runtime.eq_ignore_ascii_case("esp-p4");
+    if p4_usb_connected != expected_boot.is_some()
+        || expected_boot.is_some_and(|boot| boot.is_empty() || boot != usb_status.boot_id)
+        || expectedConnectionId.is_none() {
+        return Err("设备启动身份已变化，未提交麦克风配置。".into());
+    }
+    if !p4_usb_connected && action == "start" {
+        voice_engine::allow_legacy_start(false)?;
+        if !voice_engine::is_legacy(&usb_status.runtime) || usb_status.transport == "ble"
+            || session_lease::bound_agent(&boardDeviceId).is_none() {
+            return Err("旧版语音通道需要已绑定的 USB 设备和当前 Agent。".into());
+        }
+    }
 
     // Build the JSON object consumed by the USB-connected board runtime.
     let mut obj = serde_json::Map::new();
@@ -5143,8 +5867,7 @@ fn audio_bridge_signal_blocking(
     }
     drop(relay);
     if !terminated_capture.is_null() {
-        let active = active_device_voice_context().lock().ok()
-            .and_then(|active| active.clone());
+        let active = incoming_voice_capture();
         if let Some(active) = active.filter(|active|
             terminated_capture["captureId"].as_str() == Some(active.capture_id.as_str()))
         {
@@ -5162,6 +5885,7 @@ fn audio_bridge_signal_blocking(
                 if let Ok(mut binding) = pc_audio_board_binding().lock() {
                     binding.generation = binding.generation.wrapping_add(1).max(1);
                     binding.active_capture_id = None;
+                    binding.active_hold = None;
                     binding.board_device_id.clear();
                 }
             }
@@ -5269,6 +5993,7 @@ fn set_p4_session_binding_blocking(
     usb_manager: usb_serial::UsbSerialManager,
 ) -> Result<P4SessionBinding, String> {
     let _session_gate = p4_session_update_gate().lock().map_err(|_| "session update gate unavailable".to_string())?;
+    if !agent_session_feed::renderer_present() { return Err("管理窗口已关闭，请刷新会话".into()); }
     if read_bridge_profile(&get_bridge_profile_path()?)?.is_some_and(|p| p.pending_follow.is_some()) {
         return Err(follow_transaction::PENDING.into());
     }
@@ -5524,7 +6249,7 @@ fn set_p4_session_binding_blocking(
             });
         usb_manager.send_session_current_for_connection(&board_device_id, connection_id, &device_snapshot)?;
         session_lease::remember(&board_device_id, &input.expected_boot_id, Some(connection_id),
-            &input.stream_id, input.cursor, &device_snapshot);
+            &input.stream_id, input.cursor, &device_snapshot, input.background_display, input.cleared_at, input.selected_at);
         if result.agent_id == "antigravity" {
             *antigravity_empty_snapshot().lock().map_err(|_| "session snapshot unavailable")? = empty_snapshot;
         }
@@ -5534,10 +6259,12 @@ fn set_p4_session_binding_blocking(
     // A changed target must not let an already-recorded PC microphone capture
     // inject into the previously selected session.
     if target_changed {
+        agent_session_feed::bridge_changes::binding_changed();
         if let Ok(mut audio_binding) = pc_audio_board_binding().lock() {
             if !board_device_id.is_empty() && audio_binding.board_device_id == board_device_id {
                 audio_binding.generation = audio_binding.generation.wrapping_add(1).max(1);
                 audio_binding.active_capture_id = None;
+                audio_binding.active_hold = None;
             }
         }
     }
@@ -5711,6 +6438,9 @@ async fn button_config_signal(
     .await
     .map_err(|error| error.to_string())??;
 
+    if command_topic == "input/config" {
+        voice_engine::buttons_changed();
+    }
     Ok(serde_json::json!({
         "ok": true,
         "boardDeviceId": boardDeviceId,
@@ -6098,6 +6828,11 @@ fn merge_bridge_profile_input(
     existing: BridgeProfileFile,
     input: BridgeProfileInput,
 ) -> BridgeProfileFile {
+    // No broker data is returned to the renderer. An omitted or blank form
+    // field therefore cannot be treated as a request to erase a legacy value.
+    let legacy = |value: Option<String>, saved: String| {
+        value.filter(|s| !s.trim().is_empty()).unwrap_or(saved)
+    };
     let mqtt_namespace = input.mqtt_namespace.unwrap_or_else(|| {
         if existing.mqtt_namespace.is_empty() {
             DEFAULT_NAMESPACE.to_string()
@@ -6116,10 +6851,10 @@ fn merge_bridge_profile_input(
         version: 1,
         updated_at: current_timestamp_ms(),
         desktop_device_id: input.desktop_device_id,
-        mqtt_url: input.mqtt_url,
+        mqtt_url: legacy(input.mqtt_url, existing.mqtt_url),
         mqtt_namespace,
-        mqtt_username: input.mqtt_username.unwrap_or(existing.mqtt_username),
-        mqtt_password: input.mqtt_password.unwrap_or(existing.mqtt_password),
+        mqtt_username: legacy(input.mqtt_username, existing.mqtt_username),
+        mqtt_password: legacy(input.mqtt_password, existing.mqtt_password),
         pet_channel_id,
         enabled_agents: input.enabled_agents.unwrap_or(existing.enabled_agents),
         selected_agent_id: input
@@ -6145,27 +6880,32 @@ async fn save_bridge_profile(input: BridgeProfileInput) -> Result<BridgeProfileR
 }
 
 fn save_bridge_profile_blocking(input: BridgeProfileInput) -> Result<BridgeProfileResponse, String> {
+    let _session_gate = p4_session_update_gate().lock().map_err(|_| follow_transaction::PENDING)?;
     let _profile_gate = bridge_profile_write_gate().lock().map_err(|_| "profile update unavailable".to_string())?;
     let config_path = get_bridge_profile_path()?;
     let existing = read_bridge_profile(&config_path)?.unwrap_or_default();
     if existing.pending_follow.is_some() && (input.selected_agent_id.is_some() || input.enabled_agents.is_some()) {
         return Err(follow_transaction::PENDING.into());
     }
-    let profile = merge_bridge_profile_input(existing, input);
+    let existing = normalize_bridge_profile(existing);
+    let editing_selection = input.enabled_agents.is_some() || input.selected_agent_id.is_some();
+    let profile = merge_bridge_profile_input(existing.clone(), input);
 
     if profile.desktop_device_id.is_empty() {
         return Err("Desktop ID 不能为空。".to_string());
     }
-
-    if profile.mqtt_url.is_empty() {
-        return Err("MQTT URL 不能为空。".to_string());
+    if editing_selection && !follow_selection::valid_queue(&profile.enabled_agents, &profile.selected_agent_id) {
+        return Err("请保留有效的跟随目标。".into());
     }
+    let _switch = (existing.selected_agent_id != profile.selected_agent_id)
+        .then(|| require_idle_agent_switch(None)).transpose()?;
 
     if let Some(parent_dir) = config_path.parent() {
         ensure_private_directory(parent_dir)?;
     }
 
     device_bindings::write_json(&config_path, &profile)?;
+    if editing_selection { follow_monitors::refresh(); }
 
     Ok(build_bridge_profile_response(&config_path, profile))
 }
@@ -6215,6 +6955,7 @@ fn clear_bridge_profile_blocking() -> Result<BridgeProfileResponse, String> {
     let _lifecycle_guard = bridge_runtime_lifecycle_lock()
         .lock()
         .map_err(|_| "Bridge 生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
+    bridge_http::cancel_recovery();
     let config_path = get_bridge_profile_path()?;
     let runtime_paths = resolve_bridge_runtime_paths(&config_path)?;
 
@@ -6250,7 +6991,72 @@ fn load_agent_selection() -> Result<AgentSelectionResponse, String> {
     })
 }
 
-fn require_idle_agent_switch(board: Option<&str>) -> Result<(), String> {
+// Retain the gate through the route commit. The USB reader uses try_lock:
+// a new capture cannot slip between the idle check and the device write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VoiceSwitchBlock { Recording, Recognizing, WritingOrSending }
+
+fn voice_switch_block(final_requested: bool, final_handled: bool, ready: bool) -> Option<VoiceSwitchBlock> {
+    if final_handled {
+        return (!ready).then_some(VoiceSwitchBlock::WritingOrSending);
+    }
+    Some(if final_requested { VoiceSwitchBlock::Recognizing } else { VoiceSwitchBlock::Recording })
+}
+
+fn current_voice_switch_block(context: &DeviceVoiceContext) -> Option<VoiceSwitchBlock> {
+    if context.cancelled.load(Ordering::SeqCst) || !context.lifecycle.admission_open() {
+        return None;
+    }
+    voice_switch_block(context.final_requested.load(Ordering::SeqCst),
+        context.final_handled.load(Ordering::SeqCst), context.draft_confirmation.ready())
+}
+
+// Record the actual gate state once at each transport boundary. This only
+// observes admission, never takes a draft, switches target or simulates a key.
+fn observe_voice_switch_lock(context: &DeviceVoiceContext, expected: VoiceSwitchBlock) {
+    let stage = match expected {
+        VoiceSwitchBlock::Recording => "switch_lock_recording",
+        VoiceSwitchBlock::Recognizing => "switch_lock_recognizing",
+        VoiceSwitchBlock::WritingOrSending => return,
+    };
+    record_device_voice_timing(context, stage, current_voice_switch_block(context) == Some(expected));
+}
+
+fn reject_busy_switch(context: &DeviceVoiceContext) -> Result<(), String> {
+    let Some(block) = current_voice_switch_block(context) else { return Ok(()); };
+    let (stage, message) = match block {
+        VoiceSwitchBlock::Recording => ("switch_blocked_recording", "正在录音，请等语音写入完成后再切换 Agent。"),
+        VoiceSwitchBlock::Recognizing => ("switch_blocked_recognizing", "正在识别，请等语音写入完成后再切换 Agent。"),
+        VoiceSwitchBlock::WritingOrSending => ("switch_blocked_writing", "正在处理语音草稿，请稍后再切换 Agent。"),
+    };
+    record_device_voice_timing(context, stage, true);
+    Err(message.into())
+}
+
+// Check when the user clicks, before slow session discovery. Success here
+// grants no lease. The committing path must still recheck under composer_gate.
+#[tauri::command]
+fn check_agent_switch() -> Result<(), String> {
+    let active = active_device_voice_context().lock()
+        .map_err(|_| "无法确认语音状态")?.clone();
+    if let Some(context) = active { reject_busy_switch(&context)?; }
+    Ok(())
+}
+
+#[test]
+fn switch_preflight_never_releases_an_unfinished_or_claimed_voice_draft() {
+    use VoiceSwitchBlock::*;
+    for ready in [false, true] {
+        assert_eq!(voice_switch_block(false, false, ready), Some(Recording));
+        assert_eq!(voice_switch_block(true, false, ready), Some(Recognizing));
+    }
+    for requested in [false, true] {
+        assert_eq!(voice_switch_block(requested, true, false), Some(WritingOrSending));
+        assert_eq!(voice_switch_block(requested, true, true), None);
+    }
+}
+
+fn require_idle_agent_switch(board: Option<&str>) -> Result<std::sync::MutexGuard<'static, ()>, String> {
     if realtime_chat::status().active {
         return Err("请先结束实时对话，再切换 Agent。".into());
     }
@@ -6266,17 +7072,19 @@ fn require_idle_agent_switch(board: Option<&str>) -> Result<(), String> {
             retire_changed_device_voice_transport(&context, &manager);
         }
         if !context.cancelled.load(Ordering::SeqCst) && context.lifecycle.admission_open() {
+            reject_busy_switch(&context)?;
             // A written draft can outlive the device confirmation UI. Retire its
             // writer on navigation and atomically exclude a racing confirm.
             let board = board.ok_or("请先完成当前语音，再调整跟随队列。")?;
-            return release_completed_voice_for_desktop_task(board)
+            release_completed_voice_for_desktop_task(board)
                 .map_err(|reason| match reason {
                     "voice_busy" => "语音正在录入或发送，请稍后再切换 Agent。".to_owned(),
                     _ => "旧语音输入通道尚未释放，请稍后重试。".to_owned(),
-                });
+                })?;
         }
     }
-    ensure_pending_voice_writer_released()
+    ensure_pending_voice_writer_released()?;
+    Ok(_gate)
 }
 
 fn persist_agent_selection(input: AgentSelectionInput, only_if_unset: bool) -> Result<AgentSelectionResponse, String> {
@@ -6285,8 +7093,8 @@ fn persist_agent_selection(input: AgentSelectionInput, only_if_unset: bool) -> R
     let config_path = get_bridge_profile_path()?;
     let mut profile = read_bridge_profile(&config_path)?.unwrap_or_default();
     if profile.pending_follow.is_some() { return Err(follow_transaction::PENDING.into()); }
+    profile = normalize_bridge_profile(profile);
     if only_if_unset {
-        profile = normalize_bridge_profile(profile);
         if !profile.selected_agent_id.is_empty() {
             return Ok(AgentSelectionResponse {
                 enabled_agents: profile.enabled_agents,
@@ -6298,11 +7106,8 @@ fn persist_agent_selection(input: AgentSelectionInput, only_if_unset: bool) -> R
     }
     profile.version = 1;
     profile.updated_at = current_timestamp_ms();
-    let selected = input.selected_agent_id.as_deref().unwrap_or("");
-    if input.enabled_agents.len() > 3 || (!selected.is_empty() && !input.enabled_agents.iter().any(|id| id == selected)) {
-        return Err("请选择队列中的 Agent，最多跟随三个。".into());
-    }
-    if profile.selected_agent_id != selected || profile.enabled_agents != input.enabled_agents { require_idle_agent_switch(None)?; }
+    let switching = follow_selection::switches_target(&profile, &input)?;
+    let _switch = switching.then(|| require_idle_agent_switch(None)).transpose()?;
     profile.enabled_agents = input.enabled_agents;
     profile.selected_agent_id = input.selected_agent_id.unwrap_or_default();
     profile = normalize_bridge_profile(profile);
@@ -6311,6 +7116,7 @@ fn persist_agent_selection(input: AgentSelectionInput, only_if_unset: bool) -> R
         ensure_private_directory(parent_dir)?;
     }
     device_bindings::write_json(&config_path, &profile)?;
+    follow_monitors::refresh();
 
     Ok(AgentSelectionResponse {
         enabled_agents: profile.enabled_agents,
@@ -6337,9 +7143,9 @@ fn bridge_runtime_lifecycle_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn voice_runtime_lifecycle_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+fn voice_runtime_lifecycle_lock() -> &'static Mutex<voice_engine::legacy_bus::Service> {
+    static LOCK: OnceLock<Mutex<voice_engine::legacy_bus::Service>> = OnceLock::new();
+    LOCK.get_or_init(Default::default)
 }
 
 #[tauri::command]
@@ -6356,9 +7162,20 @@ fn ensure_bridge_runtime_blocking(
     app_handle: tauri::AppHandle,
     input: Option<EnsureBridgeRuntimeInput>,
 ) -> Result<BridgeRuntimeStatusResponse, String> {
+    ensure_bridge_runtime_guarded(app_handle, input, None)
+}
+
+fn ensure_bridge_runtime_guarded(
+    app_handle: tauri::AppHandle,
+    input: Option<EnsureBridgeRuntimeInput>,
+    recovery: Option<bridge_http::Ticket>,
+) -> Result<BridgeRuntimeStatusResponse, String> {
     let _lifecycle_guard = bridge_runtime_lifecycle_lock()
         .lock()
         .map_err(|_| "Bridge 生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
+    if bridge_http::exiting() || recovery.as_ref().is_some_and(|ticket| !ticket.current()) {
+        return Err("原服务已停止或被替换。".into());
+    }
     let force_restart = input.unwrap_or_default().force_restart;
     let lifecycle_started = Instant::now();
     let config_path = get_bridge_profile_path()?;
@@ -6370,13 +7187,10 @@ fn ensure_bridge_runtime_blocking(
     }
     let _profile_gate = bridge_profile_write_gate().lock().map_err(|_| "profile update unavailable".to_string())?;
     let raw_profile = read_bridge_profile(&config_path)?.unwrap_or_default();
-    // Check if the profile was explicitly saved (has a real desktop_device_id),
-    // not just filled in by defaults.
-    let has_saved_profile = !raw_profile.desktop_device_id.is_empty();
     let mut profile = apply_bridge_profile_defaults(normalize_bridge_profile(raw_profile));
     let runtime_paths = resolve_bridge_runtime_paths(&config_path)?;
 
-    if !has_saved_profile {
+    if profile.desktop_device_id.is_empty() {
         // Try to recover profile from device bindings so the bridge can start
         // even if pet-bridge.json was deleted (e.g. after unbind + re-pair).
         let bindings_path = get_home_dir()?
@@ -6385,22 +7199,13 @@ fn ensure_bridge_runtime_blocking(
         let bindings = load_device_bindings_inner(&bindings_path)?;
         if let Some(binding) = bindings
             .iter()
-            .find(|item| !is_preview_board_device_id(&item.board_device_id))
+            .find(|item| !is_preview_board_device_id(&item.board_device_id)
+                && !normalize_topic_segment(item.desktop_device_id.clone(), "").is_empty())
         {
-            profile = apply_bridge_profile_defaults(normalize_bridge_profile(BridgeProfileFile {
-                version: 1,
-                updated_at: current_timestamp_ms(),
-                desktop_device_id: binding.desktop_device_id.clone(),
-                mqtt_url: default_mqtt_url(),
-                mqtt_namespace: DEFAULT_NAMESPACE.to_string(),
-                mqtt_username: default_mqtt_username(),
-                mqtt_password: default_mqtt_password(),
-                pet_channel_id: DEFAULT_PET_CHANNEL_ID.to_string(),
-                enabled_agents: profile.enabled_agents,
-                selected_agent_id: profile.selected_agent_id,
-                dsh_approval_timeout_ms: None,
-                pending_follow: profile.pending_follow,
-            }));
+            // A partial legacy file can still hold device routing data.
+            // Recover the missing desktop identity without rebuilding it.
+            profile.desktop_device_id = normalize_topic_segment(binding.desktop_device_id.clone(), "");
+            profile.updated_at = current_timestamp_ms();
             let _ = device_bindings::write_json(&config_path, &profile);
         } else if lan_agent::paired() {
             // An authenticated LAN pairing can establish the desktop profile
@@ -6438,6 +7243,7 @@ fn ensure_bridge_runtime_blocking(
     let auto_start_installed = false;
 
     if force_restart {
+        bridge_http::cancel_recovery();
         stop_managed_bridge(&runtime_paths.pid_path)?;
         realtime_chat_log::record(
             "",
@@ -6468,17 +7274,20 @@ fn ensure_bridge_runtime_blocking(
 
     let mut mode = if running { "ready" } else { "launching" };
     let mut message = if running {
-        format!("bridge 已连接，正在发布到 {}。", build_topic_base(&profile))
+        "本地 Agent 桥接服务已连接。".to_string()
     } else {
-        format!("正在拉起 bridge，并连接到 {}。", build_topic_base(&profile))
+        "正在启动本地 Agent 桥接服务。".to_string()
     };
 
     if !running {
         let launch = launch_bridge_runtime(&node_path, &bridge_assets, &profile, &runtime_paths)?;
         (running, pid) = (launch.pid.is_some(), launch.pid);
+        if let Some(id) = pid {
+            bridge_http::supervise(app_handle.clone(), id);
+        }
         mode = if running { "ready" } else { "error" };
         message = if running {
-            format!("bridge 已启动，正在发布到 {}。", build_topic_base(&profile))
+            "本地 Agent 桥接服务已启动。".to_string()
         } else {
             format!(
                 "Bridge 已尝试启动。{} 日志：{}",
@@ -6527,6 +7336,7 @@ fn stop_bridge_runtime_blocking(
     let _lifecycle_guard = bridge_runtime_lifecycle_lock()
         .lock()
         .map_err(|_| "Bridge 生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
+    bridge_http::cancel_recovery();
     let config_path = get_bridge_profile_path()?;
     let profile = apply_bridge_profile_defaults(normalize_bridge_profile(
         read_bridge_profile(&config_path)?.unwrap_or_default(),
@@ -6544,9 +7354,9 @@ fn stop_bridge_runtime_blocking(
     stop_legacy_bridge_runtime();
     let mode = "inactive";
     let message = if had_child {
-        format!("已断开 {} 的 MQTT bridge。", build_topic_base(&profile))
+        "已停止本地 Agent 桥接服务。".to_string()
     } else {
-        "当前没有正在运行的本地 MQTT bridge。".to_string()
+        "本地 Agent 桥接服务未运行。".to_string()
     };
 
     Ok(build_bridge_runtime_status(
@@ -6583,6 +7393,7 @@ async fn save_custom_speech_stage(input: custom_speech::Input) -> Result<custom_
     let stage = input.stage;
     tauri::async_runtime::spawn_blocking(move || custom_speech::save(input))
         .await.map_err(|_| "[CREDENTIALS] 保存语音配置任务中断")?
+        .inspect(|_| if matches!(stage, custom_speech::Stage::Asr) { voice_engine::credentials_changed(); })
         .map_err(|e| model_issue::local(stage.source(),e))
 }
 
@@ -6597,6 +7408,7 @@ async fn save_speech_settings(
 ) -> Result<volcengine_asr::DeviceAsrSettingsStatus, String> {
     tauri::async_runtime::spawn_blocking(move || voice_chat_settings::save_speech(input))
         .await.map_err(|_| "[CREDENTIALS] 保存语音凭据任务中断，请检查本机配置后重试")?
+        .inspect(|_| voice_engine::credentials_changed())
 }
 
 #[tauri::command]
@@ -6605,6 +7417,7 @@ async fn save_device_asr_settings(
 ) -> Result<volcengine_asr::DeviceAsrSettingsStatus, String> {
     tauri::async_runtime::spawn_blocking(move || volcengine_asr::save_settings(input))
         .await.map_err(|_| "[CREDENTIALS] 保存识别凭据任务中断，请检查本机配置后重试")?
+        .inspect(|_| voice_engine::credentials_changed())
 }
 
 #[tauri::command]
@@ -6634,10 +7447,25 @@ async fn probe_device_tts(config: doubao_tts::DoubaoTtsConfig) -> Result<u128, S
 }
 
 #[tauri::command]
-fn ensure_device_voice_runtime(
+async fn ensure_device_voice_runtime(
+    window: tauri::WebviewWindow,
+    app_handle: tauri::AppHandle,
     input: Option<EnsureDeviceVoiceRuntimeInput>,
 ) -> Result<serde_json::Value, String> {
-    let interactive = input.map(|value| value.interactive).unwrap_or(true);
+    let interactive = input.as_ref().map(|v| v.interactive).unwrap_or(true);
+    if let Some(control) = input.and_then(|v| v.control) {
+        return voice_engine::control(app_handle, window, control).await;
+    }
+    if interactive { voice_engine::require_visible(&window)?; }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut reply = device_voice_readiness(interactive)?;
+        voice_engine::append_status(&app_handle, &mut reply);
+        Ok(reply)
+    })
+        .await.map_err(|_|"读取设备语音状态失败")?
+}
+
+fn device_voice_readiness(interactive: bool) -> Result<serde_json::Value, String> {
     let status = if interactive {
         volcengine_asr::settings_status()?
     } else {
@@ -6661,14 +7489,22 @@ fn ensure_device_voice_runtime(
 #[serde(rename_all = "camelCase")]
 struct EnsureDeviceVoiceRuntimeInput {
     interactive: bool,
+    control: Option<voice_engine::Control>,
 }
 
 #[tauri::command]
 async fn ensure_voice_runtime(
+    window: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
     input: Option<EnsureVoiceRuntimeInput>,
 ) -> Result<VoiceRuntimeStatusResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || ensure_voice_runtime_blocking(app_handle, input))
+    tauri::async_runtime::spawn_blocking(move || {
+        if input.as_ref().is_some_and(|request| request.status_only) {
+            return voice_engine::legacy_status(&app_handle);
+        }
+        voice_engine::require_visible(&window)?;
+        ensure_voice_runtime_blocking(app_handle, Some(input.unwrap_or_default()))
+    })
         .await
         .map_err(|error| error.to_string())?
 }
@@ -6677,12 +7513,15 @@ fn ensure_voice_runtime_blocking(
     app_handle: tauri::AppHandle,
     input: Option<EnsureVoiceRuntimeInput>,
 ) -> Result<VoiceRuntimeStatusResponse, String> {
-    let _lifecycle_guard = voice_runtime_lifecycle_lock()
+    let mut service = voice_runtime_lifecycle_lock()
         .lock()
         .map_err(|_| "语音服务生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
+    let manual = input.is_some();
     let force_restart = input.unwrap_or_default().force_restart;
     let config_path = get_bridge_profile_path()?;
     let profile = normalize_bridge_profile(read_bridge_profile(&config_path)?.unwrap_or_default());
+    let origin = voice_engine::require_legacy(&app_handle, &profile.selected_agent_id)?;
+    voice_engine::allow_legacy_start(manual)?;
     let runtime_paths = resolve_voice_runtime_paths(&config_path)?;
     let voice_assets_result = resolve_voice_service_assets(&app_handle);
     let fallback_assets = ResolvedVoiceServiceAssets {
@@ -6696,13 +7535,8 @@ fn ensure_voice_runtime_blocking(
     // every job dispatch. Just report inactive and let the front-end
     // try again once the user has picked an agent.
     if profile.selected_agent_id.trim().is_empty() {
-        let pid = read_pid(&runtime_paths.pid_path);
-        if pid.is_some() {
-            stop_managed_process(&runtime_paths.pid_path);
-        }
-        if probe_voice_service_running(DEFAULT_VOICE_SERVICE_PORT) {
-            stop_process_on_port(DEFAULT_VOICE_SERVICE_PORT);
-        }
+        voice_engine::legacy_bus::require_idle(&app_handle)?;
+        service.stop()?;
         let _ = fs::remove_file(&runtime_paths.agent_id_path);
         return Ok(build_voice_runtime_status(
             &profile,
@@ -6736,57 +7570,37 @@ fn ensure_voice_runtime_blocking(
 
     let voice_assets = voice_assets_result?;
     let node_path = resolve_node_path(&app_handle)?;
-
-    // Best-effort: write the launch script for manual debugging even if
-    // we end up not spawning anything below. A future user-initiated
-    // selection will pick up the existing script.
-    let _ = write_voice_launch_script(
-        &runtime_paths.launch_script_path,
-        &runtime_paths.log_path,
-        &voice_assets,
-        &node_path,
-        &profile,
-    );
-
+    // The legacy relay can be polled before Bridge startup. Let the next
+    // poll retry if the parent has not published its actual endpoint yet.
+    let endpoint = voice_engine::legacy_bus::Endpoint::current()?;
+    let confirm_change = || {
+        let guard = endpoint.pin()?;
+        if voice_engine::require_legacy(&app_handle, &profile.selected_agent_id)? != origin {
+            return Err("语音设备已切换，未启动旧连接的服务。".to_string());
+        }
+        voice_engine::allow_legacy_start(false)?;
+        voice_engine::legacy_bus::require_idle(&app_handle)?;
+        Ok(guard)
+    };
     let mut running = probe_voice_service_running(DEFAULT_VOICE_SERVICE_PORT);
-    let had_pid_file = read_pid(&runtime_paths.pid_path).is_some();
-    let mut pid = read_live_managed_pid(&runtime_paths.pid_path);
-    if had_pid_file && pid.is_none() {
-        let _ = fs::remove_file(&runtime_paths.agent_id_path);
-    }
-    let launched_agent_id = fs::read_to_string(&runtime_paths.agent_id_path)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let agent_changed =
-        (running || pid.is_some()) && launched_agent_id != profile.selected_agent_id;
-
-    if force_restart || agent_changed {
-        if pid.is_some() {
-            stop_managed_process(&runtime_paths.pid_path);
-        }
-        if probe_voice_service_running(DEFAULT_VOICE_SERVICE_PORT) {
-            stop_process_on_port(DEFAULT_VOICE_SERVICE_PORT);
-        }
-        let _ = fs::remove_file(&runtime_paths.agent_id_path);
-        thread::sleep(Duration::from_millis(180));
-        running = false;
-        pid = None;
-    }
-
-    if !running {
-        if let Some(existing_pid) = pid.filter(|candidate| process_exists(*candidate)) {
+    let mut pid = service.live_pid()?;
+    if let Some(existing_pid) = pid {
+        let replace = force_restart || service.changed(&profile.selected_agent_id, &endpoint);
+        if !running && !replace {
             running = wait_for_voice_service_ready(DEFAULT_VOICE_SERVICE_PORT, 6, 250);
-            if !running {
-                eprintln!(
-                    "[voice-runtime] managed voice-service {existing_pid} is alive but unresponsive; replacing it"
-                );
-                stop_managed_process(&runtime_paths.pid_path);
-                let _ = fs::remove_file(&runtime_paths.agent_id_path);
-                thread::sleep(Duration::from_millis(180));
-                pid = None;
-            }
         }
+        if replace || !running {
+            let guard = confirm_change()?;
+            service.stop()?;
+            drop(guard);
+            let _ = fs::remove_file(&runtime_paths.agent_id_path);
+            eprintln!("[voice-runtime] retired voice-service {existing_pid}");
+            thread::sleep(Duration::from_millis(180));
+            running = probe_voice_service_running(DEFAULT_VOICE_SERVICE_PORT);
+            pid = None;
+        }
+    } else if read_live_managed_pid(&runtime_paths.pid_path).is_none() {
+        let _ = fs::remove_file(&runtime_paths.agent_id_path);
     }
 
     if running && pid.is_none() {
@@ -6794,29 +7608,50 @@ fn ensure_voice_runtime_blocking(
     }
 
     if !running {
+        let guard = confirm_change()?;
+        // Pin one URL for both the diagnostic script and the actual child.
+        let bus_url = endpoint.url();
+        let _ = write_voice_launch_script(
+            &runtime_paths.launch_script_path,
+            &runtime_paths.log_path,
+            &voice_assets,
+            &node_path,
+            &profile,
+            &bus_url,
+        );
         let started_pid = start_voice_service_direct(
             &node_path,
             &voice_assets,
             &profile,
             &runtime_paths.log_path,
             &runtime_paths.pid_path,
+            &bus_url,
         )?;
+        service.remember(started_pid, &runtime_paths.pid_path, &profile.selected_agent_id, &endpoint);
+        drop(guard);
         if let Err(error) = write_private_file(
             &runtime_paths.agent_id_path,
             profile.selected_agent_id.as_bytes(),
         ) {
-            stop_managed_process(&runtime_paths.pid_path);
+            service.stop()?;
             return Err(error);
         }
         pid = Some(started_pid);
         running = wait_for_voice_service_ready(DEFAULT_VOICE_SERVICE_PORT, 50, 200);
         if !running {
-            stop_managed_process(&runtime_paths.pid_path);
+            if !voice_engine::closing() {
+                voice_engine::legacy_bus::require_idle(&app_handle)?;
+            }
+            service.stop()?;
             let _ = fs::remove_file(&runtime_paths.agent_id_path);
             pid = None;
         }
     }
 
+    if running && (voice_engine::require_legacy(&app_handle, &profile.selected_agent_id)? != origin
+        || voice_engine::legacy_bus::Endpoint::current()? != endpoint || service.live_pid()? != pid) {
+        return Err("语音连接已变化，等待重新核验。".into());
+    }
     let mode = if running { "ready" } else { "error" };
     let message = if running {
         format!(
@@ -6841,28 +7676,25 @@ async fn stop_voice_runtime(app_handle: tauri::AppHandle) -> Result<VoiceRuntime
 }
 
 fn stop_voice_runtime_blocking(app_handle: tauri::AppHandle) -> Result<VoiceRuntimeStatusResponse, String> {
-    let _lifecycle_guard = voice_runtime_lifecycle_lock()
+    let mut service = voice_runtime_lifecycle_lock()
         .lock()
         .map_err(|_| "语音服务生命周期锁异常，请重启 Pet Manager 后重试。".to_string())?;
+    voice_engine::pause_legacy();
     let config_path = get_bridge_profile_path()?;
     let profile = normalize_bridge_profile(read_bridge_profile(&config_path)?.unwrap_or_default());
     let runtime_paths = resolve_voice_runtime_paths(&config_path)?;
     let voice_assets = resolve_voice_service_assets(&app_handle).ok();
-    let pid_before = read_pid(&runtime_paths.pid_path);
+    let pid_before = service.live_pid()?;
     let running_before = probe_voice_service_running(DEFAULT_VOICE_SERVICE_PORT);
 
     if pid_before.is_some() {
-        stop_managed_process(&runtime_paths.pid_path);
-        thread::sleep(Duration::from_millis(180));
-    }
-    if probe_voice_service_running(DEFAULT_VOICE_SERVICE_PORT) {
-        stop_process_on_port(DEFAULT_VOICE_SERVICE_PORT);
+        service.stop()?;
         thread::sleep(Duration::from_millis(180));
     }
     let _ = fs::remove_file(&runtime_paths.agent_id_path);
 
     let running_after = probe_voice_service_running(DEFAULT_VOICE_SERVICE_PORT);
-    let pid_after = read_pid(&runtime_paths.pid_path);
+    let pid_after = service.live_pid()?;
     let (mode, message) = if running_after {
         (
             "error",
@@ -6986,6 +7818,12 @@ fn get_full_path_from_registry() -> Option<String> {
 /// Discover npm's global bin directory by running `npm config get prefix`.
 /// Returns `<prefix>/bin` on unix, `<prefix>` on Windows (npm puts .cmd there directly).
 fn get_npm_global_bin() -> Option<PathBuf> {
+    // A custom Windows prefix can point at global shims even if npm itself
+    // isn't on the GUI process's inherited PATH.
+    #[cfg(windows)]
+    if let Some(prefix) = env::var_os("NPM_CONFIG_PREFIX").map(PathBuf::from).filter(|dir| dir.is_dir()) {
+        return Some(prefix);
+    }
     // `npm config get prefix` costs ~2 s on Windows and ran for every CLI
     // lookup, i.e. twice per Bridge restart on each Agent follow switch. The
     // configured prefix does not change while the app runs; cache only the
@@ -7016,61 +7854,57 @@ fn get_npm_global_bin() -> Option<PathBuf> {
     }
 }
 
+// npm installs a POSIX shell script, a PowerShell script and a .cmd shim
+// side by side. Only return entry points supported by the Windows launcher.
+fn resolve_cli_entry(candidate: &Path, windows: bool) -> Option<PathBuf> {
+    if !windows {
+        return candidate.is_file().then(|| candidate.to_owned());
+    }
+    let extensions = ["exe", "cmd", "bat", "com"];
+    if let Some(ext) = candidate.extension() {
+        if extensions.iter().any(|suffix| ext.eq_ignore_ascii_case(suffix)) {
+            return candidate.is_file().then(|| candidate.to_owned());
+        }
+        if !ext.eq_ignore_ascii_case("ps1") {
+            return None;
+        }
+    }
+    candidate.file_name()?;
+    extensions.into_iter()
+        .map(|extension| candidate.with_extension(extension))
+        .find(|path| path.is_file())
+}
+
+fn find_executable_in(
+    name: &str, extra_paths: &[&str], windows: bool,
+    npm_bin: impl FnOnce() -> Option<PathBuf>,
+    search_dirs: impl FnOnce() -> Vec<PathBuf>,
+) -> Option<String> {
+    let resolve = |path: &Path| resolve_cli_entry(path, windows);
+    // Preserve directory priority and don't run npm or a login shell on a hit.
+    extra_paths.iter().find_map(|p| resolve(Path::new(p)))
+        .or_else(|| npm_bin().and_then(|dir| resolve(&dir.join(name))))
+        .or_else(|| search_dirs().iter().find_map(|dir| resolve(&dir.join(name))))
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
 fn find_executable(name: &str, extra_paths: &[&str]) -> Option<String> {
-    // 1. Check explicit extra paths first
-    for path in extra_paths {
-        let full = PathBuf::from(path);
-        if full.is_file() {
-            return Some(full.to_string_lossy().to_string());
-        }
-    }
-
-    let executable_names = {
-        #[cfg(windows)]
-        {
-            let mut names = vec![name.to_string()];
-            let lower = name.to_ascii_lowercase();
-            if !(lower.ends_with(".exe")
-                || lower.ends_with(".cmd")
-                || lower.ends_with(".bat")
-                || lower.ends_with(".com"))
-            {
-                names.push(format!("{name}.exe"));
-                names.push(format!("{name}.cmd"));
-                names.push(format!("{name}.bat"));
+    find_executable_in(name, extra_paths, cfg!(windows), get_npm_global_bin, || {
+        let search_path = get_full_shell_path()
+            .or_else(|| env::var("PATH").ok())
+            .unwrap_or_default();
+        let mut dirs: Vec<_> = env::split_paths(&search_path).collect();
+        if cfg!(windows) {
+            // A terminal can supply additional entries missing from the registry.
+            if let Some(inherited) = env::var_os("PATH") {
+                for dir in env::split_paths(&inherited) {
+                    if !dirs.contains(&dir) { dirs.push(dir); }
+                }
             }
-            names
+            dirs.retain(|dir| !dir.as_os_str().is_empty());
         }
-        #[cfg(not(windows))]
-        {
-            vec![name.to_string()]
-        }
-    };
-
-    // 2. Check npm global bin (handles custom prefix like ~/.npm-global)
-    if let Some(npm_bin) = get_npm_global_bin() {
-        for executable_name in &executable_names {
-            let candidate = npm_bin.join(executable_name);
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().to_string());
-            }
-        }
-    }
-
-    // 3. Search using the user's full shell PATH (not just the GUI app's minimal PATH)
-    let search_path = get_full_shell_path()
-        .or_else(|| env::var("PATH").ok())
-        .unwrap_or_default();
-    for dir in env::split_paths(&std::ffi::OsString::from(&search_path)) {
-        for executable_name in &executable_names {
-            let candidate = dir.join(executable_name);
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().to_string());
-            }
-        }
-    }
-
-    None
+        dirs
+    })
 }
 
 fn require_host_command(name: &str, purpose: &str) -> Result<String, String> {
@@ -7297,6 +8131,13 @@ fn macos_codex_app_cli_candidates(home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn find_codex_executable(home: Option<&Path>) -> Option<String> {
+    #[cfg(windows)]
+    if let Ok(override_path) = env::var("CODEX_CLI_PATH") {
+        let candidate = Path::new(override_path.trim().trim_matches('"'));
+        if let Some(path) = resolve_cli_entry(candidate, true) {
+            return Some(path.to_string_lossy().into_owned());
+        }
+    }
     // The desktop app and its bundled CLI are released together. Prefer that
     // compatible CLI over an older global npm installation, while still
     // letting Codex inherit the user's active profile and model configuration.
@@ -7568,7 +8409,7 @@ fn detect_codex() -> DetectedAgent {
 /// status-bridge identity file.
 ///
 /// `~/.status-bridge/openclaw-device.json` is created by the bundled status
-/// bridge on first launch (it is only a local MQTT device identity), so its
+/// bridge on first launch (it is only a local device identity), so its
 /// presence must never be reported as an installed OpenClaw CLI/Gateway.
 fn openclaw_detection(
     cli_path: Option<&str>,
@@ -7752,24 +8593,25 @@ fn devin_config_dir(home: &Path) -> PathBuf {
 fn detect_workbuddy() -> DetectedAgent {
     let home = get_home_dir().unwrap_or_default();
     let root = workbuddy_config_dir(&home);
-    let mut apps: Vec<PathBuf> = Vec::new();
+    let custom = std::env::var_os("WORKBUDDY_INSTALL_DIR")
+        .filter(|p| !p.is_empty()).map(PathBuf::from);
     #[cfg(target_os = "macos")]
-    apps.extend([PathBuf::from("/Applications/WorkBuddy.app"), home.join("Applications/WorkBuddy.app")]);
+    let apps = workbuddy_paths::mac_apps(custom, &home);
     #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") { apps.push(PathBuf::from(local).join("Programs/WorkBuddy/WorkBuddy.exe")); }
-        if let Some(programs) = std::env::var_os("ProgramFiles") { apps.push(PathBuf::from(programs).join("WorkBuddy/WorkBuddy.exe")); }
-    }
-    if let Some(dir) = std::env::var_os("WORKBUDDY_INSTALL_DIR") {
-        apps.push(PathBuf::from(dir).join(if cfg!(windows) { "WorkBuddy.exe" } else { "WorkBuddy" }));
-    }
+    let apps = workbuddy_paths::windows_apps(
+        custom,
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+    );
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let apps = custom.into_iter().map(|dir| dir.join("WorkBuddy"));
     let app = apps.into_iter().find(|p| p.exists());
     let ready = root.as_ref().is_ok_and(|path| path.is_dir());
     let detected = app.is_some() || ready;
     DetectedAgent {
         id: "workbuddy".into(), label: "WorkBuddy".into(), detected, ready,
         status: if ready { "ready" } else if detected { "needs_setup" } else { "not_found" }.into(),
-        detail: if ready { "支持形象与任务状态跟随；启用后自动安装状态 Hook，暂不支持语音输入" }
+        detail: if ready { "支持形象与任务状态跟随，启用后自动安装状态 Hook" }
             else if detected { "已安装 WorkBuddy；请先启动一次，再重新扫描并启用状态跟随" }
             else { "未检测到 WorkBuddy" }.into(),
         command_path: app.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -8104,6 +8946,8 @@ fn detect_desktop_work_agent(id: &str, name: &str, apps: &[&str]) -> DetectedAge
     let config = if id == "trae" {
         home.as_ref().and_then(|root| [".trae-cn", ".trae"].iter()
             .map(|dir| root.join(dir)).find(|p| p.is_dir()))
+    } else if id == "minimax" {
+        minimax_desktop::activity_root(home.as_deref())
     } else if id == "qianwen-work" {
         if cfg!(target_os = "macos") {
             home.as_ref().and_then(|root| {
@@ -8293,18 +9137,91 @@ fn detect_cursor() -> DetectedAgent {
     }
 }
 
-// Inspect metadata only. A directory, device or symlink is not a daemon log.
+// Detection only inspects metadata. Do not follow links or Windows junctions
+// when looking for an installation or a profile's activity log.
+fn mico_metadata(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return None; } // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    (!meta.file_type().is_symlink()).then_some(meta)
+}
+
 fn mico_daemon_log(root: &Path) -> Option<PathBuf> {
-    fs::read_dir(root.join("profiles")).ok()?
+    let profiles = root.join("profiles");
+    if !mico_metadata(&profiles)?.is_dir() { return None; }
+    fs::read_dir(profiles).ok()?
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| mico_metadata(&entry.path()).is_some_and(|meta| meta.is_dir()))
         .filter_map(|entry| {
             let file = entry.path().join("daemon.log");
-            let meta = fs::symlink_metadata(&file).ok()?;
+            let meta = mico_metadata(&file)?;
             meta.is_file().then(|| (meta.modified().ok(), file))
         })
         .max()
         .map(|(_, file)| file)
+}
+
+fn detect_pi() -> DetectedAgent {
+    let detected = bridge_log_worker::pi::installed();
+    DetectedAgent {
+        id: "pi".into(),
+        label: "Pi".into(),
+        detected,
+        ready: detected,
+        status: if detected { "ready" } else { "not_found" }.into(),
+        detail: if detected {
+            "只读跟随 Pi 编码会话，今日 Token 计入组件的 Agent 用量，暂不支持语音输入"
+        } else {
+            "尚未找到 Pi 会话目录"
+        }.into(),
+        command_path: String::new(),
+        config_path: String::new(),
+        activity_path: String::new(),
+        can_sync_hook: false,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn mico_desktop_in(programs: &Path) -> Option<PathBuf> {
+    ["@micodesktop", "MiCo", "MiCo Desktop"].iter().find_map(|name| {
+        let dir = programs.join(name);
+        if !mico_metadata(&dir)?.is_dir() { return None; }
+        let desktop = dir.join("MiCo.exe");
+        if !mico_metadata(&desktop)?.is_file() { return None; }
+        let resources = dir.join("resources");
+        let bin = resources.join("bin");
+        if !mico_metadata(&resources)?.is_dir() || !mico_metadata(&bin)?.is_dir() {
+            return None;
+        }
+        mico_metadata(&bin.join("mico.exe"))?.is_file().then_some(desktop)
+    })
+}
+
+fn mico_detection(root: Option<&Path>, desktop: Option<PathBuf>) -> DetectedAgent {
+    let path = root.and_then(mico_daemon_log);
+    let (status, detail) = if path.is_some() {
+        ("ready", "跟随 MiCo Desktop 任务状态")
+    } else if desktop.is_some() {
+        ("runtime_unavailable", "已安装 MiCo Desktop，后台服务尚未就绪。请打开 MiCo 并启动一次任务后重新扫描。")
+    } else {
+        ("not_found", "尚未找到 MiCo Desktop 或本地运行日志。")
+    };
+    DetectedAgent {
+        id: "mico".into(),
+        label: "MiCO".into(),
+        detected: desktop.is_some() || path.is_some(),
+        ready: path.is_some(),
+        status: status.into(),
+        detail: detail.into(),
+        command_path: desktop.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        config_path: root.filter(|p| mico_metadata(p).is_some_and(|m| m.is_dir()))
+            .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        activity_path: path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+        can_sync_hook: false,
+    }
 }
 
 fn detect_mico() -> DetectedAgent {
@@ -8312,20 +9229,19 @@ fn detect_mico() -> DetectedAgent {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| get_home_dir().ok().map(|home| home.join(".mico")));
-    let path = root.as_deref().and_then(mico_daemon_log);
-    let detected = path.is_some();
-    DetectedAgent {
-        id: "mico".into(),
-        label: "MiCO".into(),
-        detected,
-        ready: detected,
-        status: if detected { "ready" } else { "not_found" }.into(),
-        detail: if detected { "跟随 MiCO Desktop 任务状态" } else { "尚未找到 MiCO Desktop 运行日志" }.into(),
-        command_path: String::new(),
-        config_path: String::new(),
-        activity_path: path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
-        can_sync_hook: false,
-    }
+    #[cfg(windows)]
+    let desktop = {
+        let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        [
+            local.as_ref().map(|p| p.join("Programs")),
+            local,
+            env::var_os("ProgramFiles").map(PathBuf::from),
+            env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+        ].into_iter().flatten().filter(|p| p.is_absolute()).find_map(|p| mico_desktop_in(&p))
+    };
+    #[cfg(not(windows))]
+    let desktop = None;
+    mico_detection(root.as_deref(), desktop)
 }
 
 fn detect_opencode() -> DetectedAgent {
@@ -8489,10 +9405,14 @@ fn detect_local_agents_inner(devin_cloud_enabled: bool) -> Result<AgentDiscovery
         detect_kiro(),
         detect_opencode(),
         detect_mico(),
+        orca::detect(),
+        detect_pi(),
         #[cfg(not(target_os = "linux"))]
         detect_desktop_work_agent("doubao-work", "豆包工作", &["DoubaoWork"]),
         #[cfg(not(target_os = "linux"))]
         detect_desktop_work_agent("qianwen-work", "千问办公", &["QwenWorkCN", "QwenWork"]),
+        #[cfg(not(target_os = "linux"))]
+        detect_desktop_work_agent("minimax", "MiniMax Code", &["MiniMax Code", "MiniMax Agent"]),
         detect_desktop_work_agent("trae", "TRAE", &["Trae CN", "Trae"]),
         detect_desktop_work_agent("qoder", "Qoder", &["Qoder CN", "Qoder"]),
     ];
@@ -8751,10 +9671,20 @@ async fn usb_connect(
     app_handle: tauri::AppHandle,
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
     port_name: String,
+    rescan_only: Option<bool>,
 ) -> Result<usb_serial::UsbConnectionStatus, String> {
     let manager = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ownership = manager.try_firmware_connection_guard()?;
+        // Auto-connect can win the race after the renderer enumerates ports.
+        // Inspect again under the same guard, before probing a different port
+        // can retire the current reader and its push-to-talk session.
+        if rescan_only == Some(true) {
+            let current = manager.status();
+            if current.reusable_for_rescan() {
+                return Ok(current);
+            }
+        }
         let emitter = app_handle.clone();
         manager.connect(&port_name, move |topic, payload| {
             handle_incoming_usb_message(&emitter, topic, payload);
@@ -8976,17 +9906,20 @@ struct DesktopUsbStatus {
     #[serde(flatten)]
     status: usb_serial::UsbConnectionStatus,
     scan_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sleep_wake: Option<serde_json::Value>,
 }
 
 #[tauri::command]
 async fn usb_get_status(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
 ) -> Result<DesktopUsbStatus, String> {
-    let status = usb_manager.link_status();
-    let scan_state = if status.connected { "connected" } else {
+    let sleep_wake = usb_manager.sleeping_device();
+    let status = if sleep_wake.is_some() { usb_manager.status() } else { usb_manager.link_status() };
+    let scan_state = if sleep_wake.is_some() { "sleeping" } else if status.connected { "connected" } else {
         *USB_SCAN_STATE.lock().map_err(|e| e.to_string())?
     };
-    Ok(DesktopUsbStatus { status, scan_state })
+    Ok(DesktopUsbStatus { status, scan_state, sleep_wake })
 }
 
 #[cfg(target_os = "macos")]
@@ -9236,10 +10169,19 @@ fn start_ble_transport(
                 return;
             };
             let topic = topic.to_string();
-            let payload = parsed
+            let mut payload = parsed
                 .get("payload")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
+            // Transport identity is native metadata. A BLE message may not
+            // supply a synthetic USB navigation scope or a retired generation.
+            if let Some(object) = payload.as_object_mut() {
+                object.remove("_nativeUsbScope");
+                object.remove("_nativeBleGeneration");
+                if topic == "input/event" {
+                    object.insert("_nativeBleGeneration".into(), generation.to_string().into());
+                }
+            }
             if !usb_line.handle_ble_message(generation, &topic, &payload) {
                 return;
             }
@@ -9260,8 +10202,9 @@ fn start_ble_transport(
             }
         },
         move |event| match event {
-            ble_transport::imp::BleEvent::Connected => {}
+            ble_transport::imp::BleEvent::Connected => client_activity::native("ble", "connected", "ok"),
             ble_transport::imp::BleEvent::Secure(generation) => {
+                client_activity::native("ble", "secure", "info");
                 // Only send bind immediately when USB is idle; while physical USB owns
                 // the board, `ensure_ble_bind_when_usb_idle` self-heals once USB unplugs.
                 LAST_BLE_BIND_AT_MS.store(0, Ordering::Release);
@@ -9270,6 +10213,7 @@ fn start_ble_transport(
                 }
             }
             ble_transport::imp::BleEvent::Disconnected(old_generation) => {
+                client_activity::native("ble", "disconnected", "info");
                 LAST_BLE_BIND_AT_MS.store(0, Ordering::Release);
                 usb_ev.ble_disconnected(old_generation);
                 if !usb_ev.status().connected {
@@ -9277,11 +10221,13 @@ fn start_ble_transport(
                 }
             }
             ble_transport::imp::BleEvent::PairingRemoved => {
+                client_activity::native("ble", "pairing_removed", "info");
                 eprintln!("[ble] peer removed pairing information; re-pairing required in macOS Bluetooth settings");
             }
         },
     ));
     let _ = BLE_TRANSPORT.set(transport.clone());
+    agent_session_feed::bridge_changes::binding_changed();
     usb_manager.set_ble_backend(Arc::new(MacBleBackend(transport.clone())));
     transport.start_central();
 }
@@ -9312,6 +10258,81 @@ fn validate_bubble_opacity(opacity: u8) -> Result<u8, String> {
         return Err("气泡透明度仅支持 40% 到 100% 之间的整数".to_string());
     }
     Ok(opacity)
+}
+
+#[tauri::command]
+async fn component_activity_control(
+    component_id: String, action: String, mode: Option<service_lifecycle::Mode>, idle_days: Option<u8>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || activity_lifecycle::control(&component_id, &action, mode, idle_days))
+        .await.map_err(|_| "本机统计任务中断".to_owned())?
+}
+
+#[tauri::command]
+async fn component_keyboard_view(
+    window: tauri::WebviewWindow,
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 HachimoDock 主窗口设置键盘检测".into());
+    }
+    let usb = usb_manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
+        use component_desktop_input::keyboard_view;
+        match action.as_str() {
+            "status" => {}
+            "disable" => keyboard_view::disable()?,
+            "enable" => {
+                if !matches!(window.is_visible(), Ok(true)) || !matches!(window.is_focused(), Ok(true)) {
+                    return Err("请返回 HachimoDock 设置后开启键盘检测".into());
+                }
+                let target = keyboard_view::authorization_target(&usb)?;
+                let result = window.dialog().message("允许键盘检测一直保持开启，直到你主动关闭？切到其他应用时，按键反馈也能显示在这台已连接的设备上。组件只收到敲击次数。")
+                    .title("开启键盘检测")
+                    .buttons(MessageDialogButtons::OkCancelCustom("开启".into(), "取消".into()))
+                    .blocking_show_with_result();
+                if matches!(&result, MessageDialogResult::Custom(value) if value == "开启")
+                    || matches!(result, MessageDialogResult::Ok)
+                {
+                    keyboard_view::authorize(&usb, target)?;
+                }
+            }
+            _ => return Err("无效的键盘检测操作".into()),
+        }
+        Ok(keyboard_view::status())
+    }).await.map_err(|_| "键盘检测设置未完成".to_owned())?
+}
+
+#[tauri::command]
+async fn component_desktop_input(
+    window: tauri::WebviewWindow,
+    usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
+    widget_id: String,
+    expected_board_device_id: String,
+    action: String,
+    text: Option<String>,
+    expected_key_session: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let usb = usb_manager.inner().clone();
+    let received = std::time::Instant::now();
+    tauri::async_runtime::spawn_blocking(move || {
+        if action == "key" {
+            // Use the invoking webview, never a label or focus supplied by JS.
+            // Discard delayed events after one input transport deadline.
+            return component_desktop_input::send_key(
+                &usb, &widget_id, &expected_board_device_id, text.as_deref(),
+                expected_key_session.as_deref(),
+                || window.label() == "main"
+                    && matches!(window.is_visible(), Ok(true))
+                    && matches!(window.is_minimized(), Ok(false))
+                    && matches!(window.is_focused(), Ok(true))
+                    && received.elapsed() < std::time::Duration::from_millis(600),
+            );
+        }
+        component_desktop_input::command(usb, widget_id, expected_board_device_id, action, text)
+    }).await.map_err(|_| "组件输入任务中断".to_owned())?
 }
 
 #[tauri::command]
@@ -9516,8 +10537,9 @@ async fn usb_get_diagnostics(
     let manager = usb_manager.inner().clone();
     let mut report = tauri::async_runtime::spawn_blocking(move || {
         if component_sync == Some(true) {
-            return manager.component_sync_audio_status(&expected_board_device_id)
-                .map(|audio| serde_json::json!({"syncAudio":audio}));
+            let audio=manager.component_sync_audio_status(&expected_board_device_id)
+                .unwrap_or_else(|_| usb_serial::component_install_audio::unavailable("无法确认设备音频状态或连接，尚未开始同步。请重新检查。"));
+            return Ok(serde_json::json!({"syncAudio":audio}));
         }
         manager.query_diagnostics(&expected_board_device_id)
     })
@@ -9618,7 +10640,9 @@ async fn usb_reset_input_config(
 ) -> Result<serde_json::Value, String> {
     let manager = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        manager.reset_input_config(&expected_board_device_id)
+        let reply = manager.reset_input_config(&expected_board_device_id)?;
+        voice_engine::buttons_changed();
+        Ok(reply)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -9635,52 +10659,7 @@ async fn usb_reboot_device(
         .map_err(|error| error.to_string())?
 }
 
-fn parse_firmware_version(value: &str) -> Option<Vec<u64>> {
-    let normalized = value.trim().trim_start_matches(['v', 'V']);
-    let core = normalized
-        .split_once('-')
-        .map_or(normalized, |(core, _)| core);
-    let parts = core
-        .split('.')
-        .map(str::parse::<u64>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
-    }
-    Some(parts)
-}
-
-/// Build revision `-rNNN` of a P4 label (`0.7.103-p4-r144`, `0.7.103-p4-r142-framework`).
-/// Labels without one count as revision 0, so a revisioned build of the same numeric
-/// core is newer than an unrevisioned one. Mirrors `pc/src/lib/firmware-version.js`.
-fn parse_firmware_revision(value: &str) -> u64 {
-    value
-        .trim()
-        .split('-')
-        .skip(1)
-        .find_map(|segment| {
-            let digits = segment.strip_prefix('r')?;
-            if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            digits.parse::<u64>().ok()
-        })
-        .unwrap_or(0)
-}
-
-fn compare_firmware_versions(left: &str, right: &str) -> Result<VersionOrdering, String> {
-    let mut left_parts = parse_firmware_version(left)
-        .ok_or_else(|| format!("invalid device firmware version: {left}"))?;
-    let mut right_parts = parse_firmware_version(right)
-        .ok_or_else(|| format!("invalid bundled firmware version: {right}"))?;
-    let width = left_parts.len().max(right_parts.len());
-    left_parts.resize(width, 0);
-    right_parts.resize(width, 0);
-    Ok(left_parts
-        .cmp(&right_parts)
-        .then_with(|| parse_firmware_revision(left).cmp(&parse_firmware_revision(right))))
-}
+use firmware_policy::{compare_firmware_versions, parse_firmware_revision};
 
 fn bundled_p4_firmware_path(app_handle: &tauri::AppHandle, resource: &str) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
@@ -9700,6 +10679,7 @@ fn bundled_p4_firmware_path(app_handle: &tauri::AppHandle, resource: &str) -> Re
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BundledFirmwareInfo {
+    firmware_disposition: firmware_policy::Disposition,
     board_model: Option<&'static str>,
     current_version: String,
     version: String,
@@ -9774,6 +10754,9 @@ async fn resolve_bundled_firmware(
         _ => return Err("USB 设备板型已切换".into()),
     }
     Ok((path, BundledFirmwareInfo {
+        firmware_disposition: firmware_policy::disposition(
+            &status.firmware, Some(&version), rollback_blocked, firmware_policy::Link::Usb,
+        ),
         board_model: board.map(usb_serial::P4BoardModel::as_str),
         current_version: status.firmware,
         version,
@@ -9813,6 +10796,7 @@ async fn run_usb_firmware_update(
     let rollback_directory = firmware_rollback::directory(&app_handle.path().app_data_dir().map_err(|e| e.to_string())?);
     tauri::async_runtime::spawn_blocking(move || {
         let _update = firmware_rollback::start_update()?;
+        if crate::desktop_update::busy() { return Err("正在更新客户端，请稍后再升级固件".into()); }
         let mut result = manager.update_firmware(
             &firmware_path,
             &expected_board_device_id,
@@ -10231,6 +11215,7 @@ async fn usb_sync_appearance(
     expected_boot_id: Option<String>,
     request_id: Option<String>,
 ) -> Result<UsbSyncAppearanceResult, String> {
+    let _update_permit = crate::desktop_update::begin_work()?;
     let status = usb_manager.link_status();
     let is_ble = status.connected && status.transport == "ble";
     if (!audio_only.unwrap_or(false) && status.connected
@@ -10316,6 +11301,9 @@ async fn usb_sync_appearance(
     let builtin_protected = status.capabilities["appearance"]["builtinProtected"] == true;
     let ble_appearance_chunks = status.capabilities["bleAppearanceChunks"] == true;
     let system_cues_supported = status.capabilities["appearance"]["systemCues"] == true;
+    // Own the request before any asynchronous file checks. Cancellation
+    // during inspection must survive the hand-off to the transfer worker.
+    let request = usb_manager.claim_appearance_sync(request_id)?;
     let preflight_data_dir = app_local_data_dir.clone();
     let (appearance_dir, use_device_builtin) = tauri::async_runtime::spawn_blocking(move || -> Result<(PathBuf, bool), String> {
         let appearance_dir = if protected_builtin {
@@ -10362,23 +11350,22 @@ async fn usb_sync_appearance(
     .await
     .map_err(|error| error.to_string())??;
 
-    usb_manager.begin_owned_appearance_sync(request_id)?;
-    // The preflight can outlive a replug. Recheck after taking ownership,
+    usb_manager.ensure_appearance_sync_not_cancelled(None)?;
+    // The preflight can outlive a replug. Recheck after inspection,
     // before any worker or native transport can use the stale intent.
     if serial_connected {
         let live = usb_manager.link_status();
         if !live.connected || live.board_device_id != expected_board_device_id
             || live.connection_id != status.connection_id || live.boot_id != status.boot_id {
-            usb_manager.finish_appearance_sync();
             return Err("设备连接已变化，请重新确认设备。".into());
         }
     }
-    let mgr = usb_manager.inner().clone();
-    let worker_mgr = mgr.clone();
+    let worker_mgr = usb_manager.inner().clone();
     let dir = appearance_dir.clone();
     let data_dir = app_local_data_dir.clone();
     let emitter = app_handle.clone();
     let worker_result = tauri::async_runtime::spawn_blocking(move || {
+        let _request = request;
         let expected_scope = serial_scope.as_ref().map(|(id, boot)| (*id, boot.as_str()));
         let sync_result = match sync_runtime {
             UsbAppearanceSyncRuntime::EspP4 => {
@@ -10401,9 +11388,10 @@ async fn usb_sync_appearance(
                                 }),
                             );
                         },
-                        move |stage| {
-                            let _ = stage_emitter
-                                .emit("usb-sync-progress", serde_json::json!({ "stage": stage }));
+                        move |stage, erase_percent| {
+                            let _ = stage_emitter.emit("usb-sync-progress", serde_json::json!({
+                                "stage": stage, "erasePercent": erase_percent,
+                            }));
                         },
                     )
                 } else {
@@ -10467,7 +11455,6 @@ async fn usb_sync_appearance(
         }
     })
     .await;
-    mgr.finish_appearance_sync();
     worker_result.map_err(|e| e.to_string())?
 }
 
@@ -10545,12 +11532,6 @@ const SKILL_TARGETS: &[SkillTarget] = &[
 ];
 
 const SKILL_NAME: &str = "petui";
-const LEGACY_SKILL_NAMES: &[&str] = &[
-    "petAgent-ui-generator",
-    "petagent-ui-generator",
-    "petui-agent",
-];
-
 /// Locate the on-disk `skills/petui` directory the
 /// install_widget_skill command copies into each coding agent's home.
 ///
@@ -10613,99 +11594,13 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
     Ok(count)
 }
 
-fn petui_skill_matches(source: &Path, installed: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(source) else { return false };
-    entries.into_iter().all(|entry| {
-        let Ok(entry) = entry else { return false };
-        let name = entry.file_name();
-        if name == "__pycache__" || name == ".DS_Store" || Path::new(&name).extension().is_some_and(|ext| ext == "pyc") {
-            return true;
-        }
-        let target = installed.join(name);
-        let Ok(kind) = entry.file_type() else { return false };
-        if kind.is_dir() {
-            fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir())
-                && petui_skill_matches(&entry.path(), &target)
-        } else if kind.is_file() {
-            fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
-                && fs::read(entry.path()).is_ok_and(|source| fs::read(target).is_ok_and(|bytes| bytes == source))
-        } else {
-            true
-        }
-    })
-}
-
-fn install_skill_into_agent(
-    src: &std::path::Path,
-    agent_home: &std::path::Path,
-    agent_label: &str,
-) -> Result<SkillInstallEntry, String> {
-    let skills_root = agent_home.join("skills");
-    std::fs::create_dir_all(&skills_root).map_err(|e| format!("create skills root: {}", e))?;
-    let dst = skills_root.join(SKILL_NAME);
-    let has_previous = fs::symlink_metadata(&dst).is_ok();
-    let overwrote = has_previous
-        || LEGACY_SKILL_NAMES
-            .iter()
-            .any(|legacy_name| skills_root.join(legacy_name).exists());
-    let operation_id = uuid::Uuid::new_v4();
-    let staging = skills_root.join(format!(".{SKILL_NAME}.install-{operation_id}"));
-    let backup = skills_root.join(format!(".{SKILL_NAME}.backup-{operation_id}"));
-    let file_count = match copy_dir_recursive(src, &staging) {
-        Ok(count) => count,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(format!("拷贝到临时目录失败: {error}"));
-        }
-    };
-    if has_previous {
-        std::fs::rename(&dst, &backup).map_err(|error| {
-            let _ = std::fs::remove_dir_all(&staging);
-            format!("备份旧 skill 目录失败: {error}")
-        })?;
-    }
-    if let Err(error) = std::fs::rename(&staging, &dst) {
-        let restore_error = if has_previous {
-            std::fs::rename(&backup, &dst).err()
-        } else {
-            None
-        };
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(match restore_error {
-            Some(restore_error) => {
-                format!("切换新版 skill 失败: {error}；恢复旧版也失败: {restore_error}")
-            }
-            None => format!("切换新版 skill 失败，已保留旧版: {error}"),
-        });
-    }
-    if has_previous {
-        let previous = fs::symlink_metadata(&backup).map_err(|e| e.to_string())?;
-        let result = if previous.is_dir() { fs::remove_dir_all(&backup) } else { fs::remove_file(&backup) };
-        result.map_err(|error| format!("新版已安装，但清理旧 skill 备份失败: {error}"))?;
-    }
-    for legacy_name in LEGACY_SKILL_NAMES {
-        let legacy = skills_root.join(legacy_name);
-        if legacy.exists() {
-            std::fs::remove_dir_all(&legacy)
-                .map_err(|e| format!("清理旧 skill 目录 {} 失败: {}", legacy.display(), e))?;
-        }
-    }
-    Ok(SkillInstallEntry {
-        agent: agent_label.to_string(),
-        home_dir: agent_home
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("?")
-            .to_string(),
-        target_path: dst.display().to_string(),
-        file_count,
-        overwrote,
-    })
-}
+mod petui_skill;
+use petui_skill::{install_skill_into_agent, PetuiSkill};
 
 fn sync_widget_skills(src: &Path, home: &Path) -> Result<InstallWidgetSkillResult, String> {
     static SYNC: Mutex<()> = Mutex::new(());
     let _lock = SYNC.lock().map_err(|_| "PetUI Skill 正在更新")?;
+    let snapshot = PetuiSkill::capture(src).map_err(|e| format!("读取 PetUI Skill 失败: {e}"))?;
     fs::create_dir_all(home.join(".agents")).map_err(|e| e.to_string())?;
 
     let mut installed: Vec<SkillInstallEntry> = Vec::new();
@@ -10735,20 +11630,7 @@ fn sync_widget_skills(src: &Path, home: &Path) -> Result<InstallWidgetSkillResul
             });
             continue;
         }
-        let skills = home_subdir.join("skills");
-        let current = skills.join(SKILL_NAME);
-        if fs::symlink_metadata(&current).is_ok_and(|meta| meta.is_dir())
-            && !LEGACY_SKILL_NAMES.iter().any(|name| skills.join(name).exists())
-            && petui_skill_matches(src, &current)
-            && petui_skill_matches(&current, src)
-        {
-            installed.push(SkillInstallEntry {
-                agent: target.agent.into(), home_dir: target.home_dir.into(),
-                target_path: current.display().to_string(), file_count: 0, overwrote: false,
-            });
-            continue;
-        }
-        match install_skill_into_agent(src, &home_subdir, target.agent) {
+        match install_skill_into_agent(&snapshot, &home_subdir, target.agent) {
             Ok(entry) => installed.push(entry),
             Err(e) => skipped.push(SkillSkipEntry {
                 agent: target.agent.to_string(),
@@ -10786,14 +11668,16 @@ async fn prepare_petui_authoring(app: tauri::AppHandle) -> Result<serde_json::Va
     let home = get_home_dir()?;
     tauri::async_runtime::spawn_blocking(move || {
         let skills = sync_widget_skills(&skill, &home)?;
-        if !skills.installed.iter().any(|entry| entry.home_dir == ".agents") {
-            return Err("无法更新共享 PetUI Skill".into());
-        }
+        let skill_path = if skills.installed.iter().any(|entry| entry.home_dir == ".agents") {
+            home.join(".agents/skills/petui")
+        } else {
+            skill.clone()
+        };
         let command = petui_authoring::install_launcher(&home, &skill)?;
         petui_authoring::ensure_healthy(&skill)?;
         Ok(serde_json::json!({
             "command": command,
-            "skillPath": home.join(".agents/skills/petui"),
+            "skillPath": skill_path,
             "skillWarnings": skills.skipped.iter().filter(|entry| entry.reason.starts_with("拷贝失败"))
                 .map(|entry| format!("{}：{}", entry.agent, entry.reason)).collect::<Vec<_>>(),
         }))
@@ -10858,9 +11742,19 @@ struct InstallClawpkgInput {
 struct InstallClawpkgResult {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    sync_audio: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     manifest: Option<crate::clawpkg::ClawpkgManifestPreview>,
     errors: Vec<String>,
     transferred_bytes: usize,
+}
+
+impl InstallClawpkgResult {
+    fn blocked(audio: serde_json::Value) -> Self {
+        Self { ok:false, manifest:None, transferred_bytes:0,
+            errors:vec![audio["message"].as_str().unwrap_or("设备音频状态未确认").to_owned()],
+            sync_audio:Some(audio) }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -10875,6 +11769,10 @@ struct RemoveWidgetInput {
     clear_device_save_confirmed: bool,
     #[serde(default)]
     board_device_id: String,
+    #[serde(default)]
+    connection_id: String,
+    #[serde(default)]
+    boot_id: String,
     #[serde(default)]
     ssh_host: String,
 }
@@ -11372,6 +12270,7 @@ async fn install_clawpkg_over_usb(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
     input: InstallClawpkgInput,
 ) -> Result<InstallClawpkgResult, String> {
+    let _update_permit = crate::desktop_update::begin_work()?;
     /* connection precondition */
     let status = usb_manager.link_status();
     if !status.connected {
@@ -11393,6 +12292,7 @@ async fn install_clawpkg_over_usb(
     .map_err(|error| error.to_string())??;
     if !validation.ok {
         return Ok(InstallClawpkgResult {
+            sync_audio: None,
             ok: false,
             manifest: validation.manifest,
             errors: validation.errors,
@@ -11408,15 +12308,8 @@ async fn install_clawpkg_over_usb(
         return Err("请先导入组件包，再从「我的组件」同步服务桥组件。".into());
     }
 
-    // Recheck immediately before any transaction. UI preflight alone is not a grant.
-    let manager = usb_manager.inner().clone();
-    let board = status.board_device_id.clone();
-    let audio = tauri::async_runtime::spawn_blocking(move || manager.component_sync_audio_status(&board))
-        .await.map_err(|e|e.to_string())??;
-    if audio["blocked"] == true {
-        return Err(audio["message"].as_str().unwrap_or("请先停止播放或结束语音，再重新检查并同步。").into());
-    }
-
+    // The blocking writer owns both the producer reservation and transfer
+    // lock from the final audio probe through the last device acknowledgement.
     let widget_id = manifest.id.clone();
 
     /* Dispatch on clawpkg shape:
@@ -11434,29 +12327,31 @@ async fn install_clawpkg_over_usb(
         let overrides = input.binding_overrides.clone();
         let center_title = input.center_title;
         let wid = widget_id.clone();
-        let expected_board=input.expected_board_device_id.clone().unwrap_or(status.board_device_id);
-        let (files, bytes) =
-            tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u64), String> {
-                if let Some(expected) = input.expected_version_hash.as_deref() {
-                    if component_library::package_content_hash(&src)? != expected {
-                        return Err("组件内容与打开的试玩版本不一致，请刷新组件详情后同步".into());
-                    }
+        return tauri::async_runtime::spawn_blocking(move || -> Result<InstallClawpkgResult, String> {
+            if let Some(expected) = input.expected_version_hash.as_deref() {
+                if component_library::package_content_hash(&src)? != expected {
+                    return Err("组件内容与打开的试玩版本不一致，请刷新组件详情后同步".into());
                 }
-                mgr.install_widget_clawpkg_with_title(&expected_board,Some(&status.connection_id),&wid,&src,&overrides,center_title.as_ref(),|current,total,sent|{
-                    let _=app.emit("component-install-progress",serde_json::json!({"componentId":wid,"boardDeviceId":expected_board,"current":current,"total":total,"bytes":sent}));
-                })
+                component_library::require_selected_for_install(&src, &wid)?;
+            }
+            let install = match mgr.begin_component_install(&status) {
+                Ok(install) => install,
+                Err(audio) => return Ok(InstallClawpkgResult::blocked(audio)),
+            };
+            let result = install.directory(&wid,&src,&overrides,center_title.as_ref(),|current,total,sent|{
+                let _=app.emit("component-install-progress",serde_json::json!({"componentId":wid,"boardDeviceId":status.board_device_id,"current":current,"total":total,"bytes":sent}));
+            });
+            let (files, bytes) = match result {
+                Err(error) if error==usb_serial::component_install_audio::BEGIN_BUSY =>
+                    return Ok(InstallClawpkgResult::blocked(usb_serial::component_install_audio::occupied())),
+                other => other?,
+            };
+            Ok(InstallClawpkgResult {
+                ok:true, sync_audio:None, manifest:Some(manifest),
+                errors:vec![format!("widget OTA done: {} files, {} bytes (base64)",files,bytes)],
+                transferred_bytes:bytes as usize,
             })
-            .await
-            .map_err(|e| e.to_string())??;
-        return Ok(InstallClawpkgResult {
-            ok: true,
-            manifest: Some(manifest),
-            errors: vec![format!(
-                "widget OTA done: {} files, {} bytes (base64)",
-                files, bytes
-            )],
-            transferred_bytes: bytes as usize,
-        });
+        }).await.map_err(|e|e.to_string())?;
     }
 
     /* Legacy zip path: render dashboard string + send payload_write */
@@ -11492,18 +12387,17 @@ async fn install_clawpkg_over_usb(
         .map_err(|e| format!("serialize screen switch: {}", e))?;
     switch_line.push('\n');
     let mgr = usb_manager.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        mgr.install_static_widget(&status.board_device_id, &status.connection_id, &write_line, &switch_line)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-
-    Ok(InstallClawpkgResult {
-        ok: true,
-        manifest: Some(manifest),
-        errors: vec![],
-        transferred_bytes: payload_bytes,
-    })
+    tauri::async_runtime::spawn_blocking(move || -> Result<InstallClawpkgResult, String> {
+        let install=match mgr.begin_component_install(&status) {
+            Ok(install)=>install,
+            Err(audio)=>return Ok(InstallClawpkgResult::blocked(audio)),
+        };
+        install.dashboard(&write_line, &switch_line)?;
+        Ok(InstallClawpkgResult {
+            ok:true, sync_audio:None, manifest:Some(manifest),
+            errors:vec![], transferred_bytes:payload_bytes,
+        })
+    }).await.map_err(|e|e.to_string())?
 }
 
 /// Push a .clawpkg (directory OR zip) to a LAN-attached device over SSH.
@@ -11543,10 +12437,12 @@ struct InstallClawpkgSshInput {
 async fn install_clawpkg_over_ssh(
     input: InstallClawpkgSshInput,
 ) -> Result<InstallClawpkgResult, String> {
+    let _update_permit = crate::desktop_update::begin_work()?;
     let src_path = std::path::PathBuf::from(&input.clawpkg_path);
     let validation = crate::clawpkg::validate_clawpkg_at_path(&src_path)?;
     if !validation.ok {
         return Ok(InstallClawpkgResult {
+            sync_audio: None,
             ok: false,
             manifest: validation.manifest,
             errors: validation.errors,
@@ -11628,6 +12524,7 @@ async fn install_clawpkg_over_ssh(
             if component_library::package_content_hash(&stage_widget)? != expected {
                 return Err("组件内容与打开的试玩版本不一致，请刷新组件详情后同步".into());
             }
+            component_library::require_selected_for_install(&src, &widget_id)?;
         }
         let wasm = stage_widget.join("runtime/app.wasm");
         if wasm.is_file() {
@@ -11740,6 +12637,7 @@ async fn install_clawpkg_over_ssh(
         };
 
         Ok(InstallClawpkgResult {
+            sync_audio: None,
             ok: true,
             manifest: Some(manifest),
             errors: vec![],
@@ -11825,6 +12723,7 @@ async fn remove_widget_from_device(
     usb_manager: tauri::State<'_, usb_serial::UsbSerialManager>,
     input: RemoveWidgetInput,
 ) -> Result<RemoveWidgetResult, String> {
+    let _update_permit = crate::desktop_update::begin_work()?;
     let component_id = input.component_id.trim().to_string();
     if !is_safe_widget_id(&component_id) {
         return Err("组件 ID 非法；只允许小写字母、数字、- 和 _。".to_string());
@@ -11907,11 +12806,16 @@ async fn remove_widget_from_device(
             }
         ));
     }
+    if input.connection_id.is_empty() || status.connection_id != input.connection_id || status.boot_id != input.boot_id {
+        return Err("设备连接已变化，请重新确认移除。".into());
+    }
     let manager = usb_manager.inner().clone();
     let widget_id = component_id.clone();
     let board_device_id = expected_board_device_id;
     tauri::async_runtime::spawn_blocking(move || {
-        manager.remove_widget_with_save_policy(&board_device_id, &widget_id, preserve_save)
+        manager.remove_widget_on_link(&board_device_id, &widget_id, preserve_save, &input.connection_id, &input.boot_id)?;
+        activity_lifecycle::forget(&widget_id, Some(&board_device_id));
+        Ok::<(),String>(())
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -12173,7 +13077,7 @@ async fn load_generation_provider_configs(app: tauri::AppHandle) -> Result<serde
     }).await.map_err(|_|"读取生成配置失败")?
 }
 #[tauri::command]
-async fn save_generation_provider_config(app: tauri::AppHandle,provider_id:String,mut config:serde_json::Value)->Result<(),String>{
+async fn save_generation_provider_config(app: tauri::AppHandle,provider_id:String,mut config:serde_json::Value)->Result<String,String>{
     if config.get("apiKey").and_then(|v|v.as_str())==Some(service_credentials::ARK_HANDLE) {
         if let Some(object)=config.as_object_mut(){object.remove("apiKey");}
     }
@@ -12331,9 +13235,12 @@ fn normalize_agent_id(value: &str) -> Option<String> {
         "qianwen-work" | "qianwen" | "qwenwork" | "qwenworkcn" | "qwen-work" => {
             Some("qianwen-work".to_string())
         }
+        "minimax" | "minimax code" | "minimax-code" | "minimax agent" | "minimax-agent" => Some("minimax".to_string()),
         "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => Some("qoder".to_string()),
         "kiro" | "kiro-ide" | "kiro-cli" => Some("kiro".to_string()),
         "mico" => Some("mico".to_string()),
+        "orca" => Some("orca".to_string()),
+        "pi" => Some("pi".to_string()),
         "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
             Some("opencode".to_string())
         }
@@ -12671,1162 +13578,11 @@ fn send_state_via_ssh_fallback(source: &str, payload: &serde_json::Value) -> Res
     }
 }
 
-fn enabled_usb_filter_signature(enabled_agents: &HashSet<String>) -> String {
-    let mut sources: Vec<&str> = enabled_agents.iter().map(String::as_str).collect();
-    sources.sort_unstable();
-    sources.join(",")
-}
-
-fn disabled_usb_sources_for_filter(
-    previous_enabled_agents: &HashSet<String>,
-    next_enabled_agents: &HashSet<String>,
-) -> HashSet<String> {
-    let mut disabled_sources = HashSet::new();
-    if next_enabled_agents.is_empty() {
-        return disabled_sources;
-    }
-
-    for source in previous_enabled_agents.difference(next_enabled_agents) {
-        disabled_sources.insert(source.clone());
-    }
-    for source in KNOWN_USB_STATE_SOURCES {
-        if !next_enabled_agents.contains(source) {
-            disabled_sources.insert(source.to_string());
-        }
-    }
-
-    disabled_sources
-}
-
-fn recent_bridge_json_paths(directory: &Path, now_ms: u64) -> Vec<PathBuf> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-    let mut candidates = Vec::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
-        }
-
-        let modified_ms = entry
-            .metadata()
-            .ok()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis() as u64);
-        if modified_ms
-            .is_some_and(|modified| now_ms.saturating_sub(modified) > USB_STATE_MAX_AGE_MS)
-        {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        candidates.push((modified_ms.unwrap_or(0), path));
-    }
-
-    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    candidates.truncate(USB_BRIDGE_SCAN_MAX_FILES);
-    candidates.into_iter().map(|(_, path)| path).collect()
-}
-
-fn usb_state_payload_is_fresh(path: &Path, payload: &serde_json::Value, now_ms: u64) -> bool {
-    if let Some(ts_ms) = payload
-        .get("tsMs")
-        .and_then(|value| value.as_u64())
-        .filter(|value| *value > 0)
-    {
-        return now_ms.saturating_sub(ts_ms) <= USB_STATE_MAX_AGE_MS;
-    }
-
-    let modified = match fs::metadata(path).and_then(|metadata| metadata.modified()) {
-        Ok(value) => value,
-        Err(_) => return false,
-    };
-
-    match SystemTime::now().duration_since(modified) {
-        Ok(age) => age.as_millis() <= u128::from(USB_STATE_MAX_AGE_MS),
-        Err(_) => true,
-    }
-}
-
-fn retain_fresh_usb_state_payload(path: &Path, payload: &serde_json::Value, now_ms: u64) -> bool {
-    if usb_state_payload_is_fresh(path, payload, now_ms) {
-        return true;
-    }
-    let _ = fs::remove_file(path);
-    false
-}
-
-fn usb_state_source_from_file_stem(raw_source: &str) -> String {
-    let source = raw_source.split("--session-").next().unwrap_or(raw_source);
-    normalize_agent_id(source).unwrap_or_else(|| source.to_string())
-}
-
-fn usb_source_allowed_by_follow(source: &str, selected_agent: &Option<String>) -> bool {
-    selected_agent.as_deref() == Some(source)
-}
-
-fn score_usb_state(state: &str) -> i32 {
-    match state {
-        "error" => 60,
-        "waiting_user" => 55,
-        "working" | "tool_running" | "thinking" => 50,
-        "speaking" => 40,
-        "done" => 15,
-        "idle" | "sleeping" => 10,
-        _ => 5,
-    }
-}
-
-fn score_usb_state_with_age(state: &str, ts_ms: u64, now_ms: u64) -> i32 {
-    let age_ms = if ts_ms > 0 { now_ms.saturating_sub(ts_ms) } else { 0 };
-    match state {
-        "error" if age_ms > 20_000 => 12,
-        "done" if age_ms > 15_000 => 10,
-        _ => score_usb_state(state),
-    }
-}
-
-fn usb_state_owner_process_alive(payload: &serde_json::Value, state: &str, ts_ms: u64, now_ms: u64) -> bool {
-    if !matches!(state, "working" | "tool_running" | "thinking" | "waiting_user") {
-        return true;
-    }
-    if ts_ms > 0 && now_ms.saturating_sub(ts_ms) < 5_000 {
-        return true;
-    }
-    if payload
-        .get("host")
-        .and_then(|v| v.as_str())
-        .is_some_and(|h| !h.trim().is_empty())
-    {
-        return true;
-    }
-    let pid = ["agentPid", "agent_pid", "sourcePid", "source_pid"]
-        .into_iter()
-        .find_map(|key| payload.get(key).and_then(|v| v.as_u64()))
-        .filter(|pid| *pid > 1 && *pid <= i32::MAX as u64);
-    let Some(pid) = pid else {
-        return true;
-    };
-    #[cfg(unix)]
-    {
-        let rc = unsafe { libc::kill(pid as i32, 0) };
-        if rc == 0 {
-            return true;
-        }
-        let err = std::io::Error::last_os_error().raw_os_error();
-        err == Some(libc::EPERM)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-fn score_usb_source(source: &str) -> i32 {
-    match source {
-        // Codex keeps the long-standing top slot. DeepSeek Harness is a
-        // first-class local agent routed through the same session bus, so it
-        // sits just below Codex and above the other integrations; this only
-        // breaks exact state/ts ties between sources.
-        "codex" => 30,
-        "deepseek-harness" => 25,
-        "claude-code" => 20,
-        "cursor-agent" => 18,
-        "kiro" => 16,
-        "opencode" => 14,
-        "mimocode" => 15,
-        "workbuddy" => 15,
-        "openclaw" => 10,
-        "antigravity" => 5,
-        _ => 0,
-    }
-}
-
-fn should_replace_usb_source_state(
-    existing: Option<(i32, u64)>,
-    candidate_state_score: i32,
-    candidate_ts_ms: u64,
-) -> bool {
-    match existing {
-        Some((state_score, ts_ms)) => {
-            candidate_state_score > state_score
-                || (candidate_state_score == state_score && candidate_ts_ms > ts_ms)
-        }
-        None => true,
-    }
-}
-
-fn first_non_empty_string_field(payload: &serde_json::Value, keys: &[&str]) -> Option<String> {
-    keys.iter()
-        .find_map(|key| payload.get(key).and_then(|value| value.as_str()))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string())
-}
-
-#[allow(dead_code)]
-fn usb_source_display_name(source: &str) -> String {
-    match source.trim().to_ascii_lowercase().as_str() {
-        "codex" => "ChatGPT（Codex）".to_string(),
-        "claude" | "claude-code" => "Claude".to_string(),
-        "openclaw" => "OpenClaw".to_string(),
-        "mimo" | "mimo-code" | "mimocode" => "MiMoCode".to_string(),
-        "deepseek-harness" | "deepseek" | "dsh" => "DeepSeek Harness".to_string(),
-        "workbuddy" | "work-buddy" => "WorkBuddy".to_string(),
-        "devin" | "devin-desktop" | "devin desktop" => "Devin".to_string(),
-        "hermes" => "Hermes Agent".to_string(),
-        "antigravity" => "Antigravity".to_string(),
-        "cursor" | "cursor-agent" | "cursor agent" => "Cursor".to_string(),
-        "doubao-work" => "豆包工作".into(),
-        "qianwen-work" | "qianwen" | "qwenwork" | "qwenworkcn" | "qwen-work" => "千问办公".into(),
-        "trae" => "TRAE".into(),
-        "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "Qoder".into(),
-        "kiro" | "kiro-ide" | "kiro-cli" => "Kiro".to_string(),
-        "mico" => "MiCO".to_string(),
-        "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
-            "OpenCode".to_string()
-        }
-        other if !other.is_empty() => other.to_string(),
-        _ => "桌宠".to_string(),
-    }
-}
-
-fn usb_state_display_text(state: &str) -> Option<&'static str> {
-    match state {
-        "idle" => Some("休息中"),
-        "working" | "thinking" | "tool_running" => Some("工作中"),
-        "speaking" => Some("回复中"),
-        "waiting_user" => Some("等待操作"),
-        "done" => Some("已完成"),
-        "error" => Some("出错了"),
-        "sleeping" => Some("已暂停"),
-        _ => None,
-    }
-}
-
-fn build_usb_restore_speech_text(source: &str, payload: &serde_json::Value) -> Option<String> {
-    if let Some(text) = first_non_empty_string_field(
-        payload,
-        &[
-            "displayText",
-            "display_text",
-            "speechText",
-            "speech_text",
-            "displayContent",
-            "display_content",
-            "content",
-            "text",
-            "message",
-        ],
-    ) {
-        return Some(text);
-    }
-
-    // "openclaw" is gateway-level fallback state; avoid overriding device text with
-    // generic idle text when restoring from test speech.
-    if source.eq_ignore_ascii_case("openclaw") {
-        return None;
-    }
-
-    let state = payload
-        .get("state")
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let state_text = usb_state_display_text(&state)?;
-    Some(state_text.to_string())
-}
-
-fn build_usb_speech_payload_from_state(
-    _source: &str,
-    _payload: &serde_json::Value,
-) -> Option<serde_json::Value> {
-    None
-}
-
-fn build_usb_active_speech_text(_source: &str, _payload: &serde_json::Value) -> Option<String> {
-    None
-}
-
-fn pick_best_usb_bridge_state(
-    exclude_speaking: bool,
-    board_device_id: &str,
-) -> Option<(String, serde_json::Value)> {
-    pick_best_bridge_state(exclude_speaking, |source,payload| usb_session_binding_allows(board_device_id,source,payload))
-}
-fn pick_best_bridge_state(exclude_speaking:bool, allows:impl Fn(&str,&serde_json::Value)->bool)->Option<(String,serde_json::Value)>{
-    let tmp = env::var("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env::temp_dir());
-    let state_dir = tmp.join("pet-manager-bridge-state");
-    let selected_agent = normalize_agent_id(&resolve_usb_inject_agent_id());
-    selected_agent.as_ref()?;
-    let now_ms = current_timestamp_ms();
-    let paths = recent_bridge_json_paths(&state_dir, now_ms);
-
-    let mut best_source = String::new();
-    let mut best_payload: Option<serde_json::Value> = None;
-    let mut best_state_score = i32::MIN;
-    let mut best_source_score = i32::MIN;
-    let mut best_ts_ms = 0u64;
-
-    for path in paths {
-        let raw_source = match path.file_stem().and_then(|s| s.to_str()) {
-            Some(s) => s,
-            None => continue,
-        };
-        let source = usb_state_source_from_file_stem(raw_source);
-        if !usb_source_allowed_by_follow(&source, &selected_agent) {
-            continue;
-        }
-
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c.trim().to_string(),
-            Err(_) => continue,
-        };
-        let payload = match serde_json::from_str::<serde_json::Value>(&content) {
-            Ok(payload) => payload,
-            Err(_) => continue,
-        };
-        if !retain_fresh_usb_state_payload(&path, &payload, now_ms) {
-            continue;
-        }
-        if !allows(&source, &payload) {
-            continue;
-        }
-
-        let state = payload
-            .get("state")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if exclude_speaking && state == "speaking" {
-            continue;
-        }
-        let ts_ms = payload
-            .get("tsMs")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
-        if !usb_state_owner_process_alive(&payload, &state, ts_ms, now_ms) {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        let current_state_score = score_usb_state_with_age(&state, ts_ms, now_ms);
-        let current_source_score = score_usb_source(&source);
-
-        let is_better = current_state_score > best_state_score
-            || (current_state_score == best_state_score && ts_ms > best_ts_ms)
-            || (current_state_score == best_state_score
-                && ts_ms == best_ts_ms
-                && current_source_score > best_source_score);
-        if is_better {
-            best_source = source.clone();
-            best_payload = Some(compact_usb_state_payload(&source, &payload));
-            best_state_score = current_state_score;
-            best_source_score = current_source_score;
-            best_ts_ms = ts_ms;
-        }
-    }
-
-    best_payload.map(|payload| (best_source, payload))
-}
-
-fn pick_usb_bridge_state_for_source(
-    expected_source: &str,
-    exclude_speaking: bool,
-    board_device_id: &str,
-) -> Option<(String, serde_json::Value)> {
-    let expected = normalize_agent_id(expected_source)
-        .unwrap_or_else(|| expected_source.trim().to_ascii_lowercase());
-    if expected.is_empty() {
-        return None;
-    }
-
-    let tmp = env::var("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env::temp_dir());
-    let state_dir = tmp.join("pet-manager-bridge-state");
-    let now_ms = current_timestamp_ms();
-    let paths = recent_bridge_json_paths(&state_dir, now_ms);
-
-    let mut best_payload: Option<serde_json::Value> = None;
-    let mut best_ts_ms = 0u64;
-
-    for path in paths {
-        let raw_source = match path.file_stem().and_then(|s| s.to_str()) {
-            Some(s) => s,
-            None => continue,
-        };
-        let normalized_source = usb_state_source_from_file_stem(raw_source);
-        if normalized_source != expected {
-            continue;
-        }
-
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c.trim().to_string(),
-            Err(_) => continue,
-        };
-        let payload = match serde_json::from_str::<serde_json::Value>(&content) {
-            Ok(payload) => payload,
-            Err(_) => continue,
-        };
-        if !retain_fresh_usb_state_payload(&path, &payload, now_ms) {
-            continue;
-        }
-        if !usb_session_binding_allows(board_device_id, &normalized_source, &payload) {
-            continue;
-        }
-        let state = payload
-            .get("state")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if exclude_speaking && state == "speaking" {
-            continue;
-        }
-        let ts_ms = payload
-            .get("tsMs")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
-        if best_payload.is_none() || ts_ms >= best_ts_ms {
-            best_ts_ms = ts_ms;
-            best_payload = Some(compact_usb_state_payload(&normalized_source, &payload));
-        }
-    }
-
-    best_payload.map(|payload| (expected, payload))
-}
-
-fn replay_usb_active_state(usb_manager: &usb_serial::UsbSerialManager, owner: &usb_serial::UsbConnectionStatus, generation: u64) -> Result<(), String> {
-    if !usb_replay::same_connection(&usb_manager.link_status(), owner) {
-        return Ok(());
-    }
-    let board_device_id = &owner.board_device_id;
-    let selected_agent = resolve_usb_inject_agent_id();
-    if selected_agent.is_empty() { return Ok(()); }
-    let cached = usb_replay::load(owner).filter(|(source, payload)|
-        source == &selected_agent &&
-        (!owner.runtime.eq_ignore_ascii_case("esp-p4")
-            || usb_manager.session_follow_target_is_current(board_device_id, &owner.connection_id, source))
-            && usb_session_binding_allows(board_device_id, source, payload));
-    let same_source_non_speaking = cached
-        .as_ref()
-        .and_then(|(source, _)| pick_usb_bridge_state_for_source(source, true, &board_device_id));
-    let same_source_any = cached
-        .as_ref()
-        .and_then(|(source, _)| pick_usb_bridge_state_for_source(source, false, &board_device_id));
-
-    let (source, payload) = match same_source_non_speaking
-        .or(same_source_any)
-        .or(cached)
-        .or_else(|| pick_best_usb_bridge_state(true, &board_device_id))
-        .or_else(|| pick_best_usb_bridge_state(false, &board_device_id))
-    {
-        Some(pair) => pair,
-        None => return Ok(()),
-    };
-
-    usb_manager.send_approval_bound(board_device_id, generation, &format!("state/{source}"), &payload)?;
-
-    if !owner.runtime.eq_ignore_ascii_case("esp-p4") {
-        let mut active_payload = payload.clone();
-        if let Some(object) = active_payload.as_object_mut() {
-            object.insert("activeTopic".to_string(), serde_json::json!(true));
-            object.insert("source".to_string(), serde_json::json!(source.clone()));
-        }
-        usb_manager.send_approval_bound(board_device_id, generation, "state/active", &active_payload)?;
-    }
-    if let Some(restore_text) = build_usb_restore_speech_text(&source, &payload) {
-        let speech = serde_json::json!({"text":restore_text, "source":source, "sessionId":payload["sessionId"]});
-        usb_manager.send_approval_bound(board_device_id, generation, "speech/text", &speech)?;
-    }
-    usb_replay::store(owner, &source, &payload);
-    eprintln!(
-        "[usb-forwarder] replayed state/active(source={}) after speech",
-        source
-    );
-    Ok(())
-}
-
-fn forward_current_state_after_usb_connect(
-    usb_manager: &usb_serial::UsbSerialManager,
-) -> Result<(), String> {
-    let status = usb_manager.link_status();
-    if !status.connected || status.board_device_id.trim().is_empty()
-        || !device_bindings::background_allowed(&status.board_device_id) {
-        return Ok(());
-    }
-    let Some((source, payload)) = pick_best_usb_bridge_state(true, &status.board_device_id)
-        .or_else(|| pick_best_usb_bridge_state(false, &status.board_device_id))
-    else {
-        return Ok(());
-    };
-
-    usb_manager.send_state(&source, &payload)?;
-    if !status.runtime.eq_ignore_ascii_case("esp-p4") {
-        let mut active_payload = payload.clone();
-        if let Some(object) = active_payload.as_object_mut() {
-            object.insert("activeTopic".to_string(), serde_json::json!(true));
-            object.insert("source".to_string(), serde_json::json!(source.clone()));
-        }
-        usb_manager.send_state("active", &active_payload)?;
-    }
-    usb_replay::store(&status, &source, &payload);
-    eprintln!(
-        "[usb-auto] replayed current state/{} and state/active after connect",
-        source
-    );
-    Ok(())
-}
-
-fn forward_usb_speech_updates(
-    usb_manager: &usb_serial::UsbSerialManager,
-    speech_dir: &Path,
-    board_device_id: &str,
-    selected_agent: &Option<String>,
-    last_speech_signatures: &mut std::collections::HashMap<String, String>,
-    now_ms: u64,
-) {
-    let mut seen_sources: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for path in recent_bridge_json_paths(speech_dir, now_ms) {
-        let source = match path.file_stem().and_then(|s| s.to_str()) {
-            Some(stem) => usb_state_source_from_file_stem(stem),
-            None => continue,
-        };
-        if !usb_source_allowed_by_follow(&source, selected_agent) {
-            continue;
-        }
-        seen_sources.insert(source.clone());
-
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content.trim().to_string(),
-            Err(_) => continue,
-        };
-        let payload = match serde_json::from_str::<serde_json::Value>(&content) {
-            Ok(payload) => payload,
-            Err(_) => continue,
-        };
-        if !usb_session_binding_allows(board_device_id, &source, &payload) {
-            continue;
-        }
-
-        if let Some(expires_at_ms) = payload.get("expiresAtMs").and_then(|value| value.as_u64()) {
-            if expires_at_ms > 0 && expires_at_ms < now_ms {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-        }
-
-        let signature = serde_json::to_string(&payload).unwrap_or_else(|_| content.clone());
-        if last_speech_signatures.get(&source).map(|s| s.as_str()) == Some(signature.as_str()) {
-            continue;
-        }
-
-        match usb_manager.send("speech/text", &payload) {
-            Ok(_) => {
-                last_speech_signatures.insert(source.clone(), signature);
-                eprintln!(
-                    "[usb-forwarder] sent speech/text(source={}) -> {:?}",
-                    source,
-                    payload
-                        .get("displayContent")
-                        .or_else(|| payload.get("content"))
-                        .or_else(|| payload.get("text"))
-                );
-            }
-            Err(e) => eprintln!("[usb-forwarder] send_speech error: {}", e),
-        }
-    }
-
-    last_speech_signatures.retain(|source, _| seen_sources.contains(source));
-}
-
-/// Keep the board's host lease alive independently from state and speech scans.
-fn start_usb_host_heartbeat(usb_manager: usb_serial::UsbSerialManager) {
-    thread::spawn(move || {
-        let mut fail_streak = 0u64;
-        let mut generation = String::new();
-        loop {
-            thread::sleep(Duration::from_secs(2));
-            let voice = active_device_voice_context().try_lock().ok()
-                .and_then(|active| active.clone());
-            if let Some(context) = voice {
-                retire_changed_device_voice_transport(&context, &usb_manager);
-            }
-            let status = usb_manager.link_status();
-            ble_transport::set_macos_app_nap_suppressed(status.connected || lan_agent::paired());
-            let is_usb = status.transport == "usb";
-            if status.connection_id != generation {
-                generation = status.connection_id;
-                fail_streak = 0;
-            }
-            if !status.connected || (is_usb && usb_manager.board_wedged()) {
-                fail_streak = 0;
-                continue;
-            }
-            match usb_manager.send(
-                "system/heartbeat",
-                &serde_json::json!({ "tsMs": current_timestamp_ms() }),
-            ) {
-                Ok(()) => {
-                    fail_streak = 0;
-                }
-                Err(error) => {
-                    // Rejected operations (e.g. an exclusive transfer) are not failed serial writes.
-                    if !error.starts_with("Live serial write failed:") {
-                        fail_streak = 0;
-                        continue;
-                    }
-                    fail_streak += 1;
-                    // Wedge detection: repeated write failures combined with a
-                    // fully silent RX path mean the board (or its UART bridge)
-                    // is silent. A driver returning only timeouts may never end its reader.
-                    let rx_age_ms =
-                        current_timestamp_ms().saturating_sub(usb_manager.last_rx_activity_ms());
-                    if is_usb && fail_streak >= 5 && rx_age_ms >= 30_000
-                        && usb_manager.retire_silent_heartbeat_generation(&generation, 30_000) {
-                        eprintln!(
-                            "[usb-heartbeat] board wedged: {} consecutive failed heartbeats, RX silent {}ms; retired connection for rescan",
-                            fail_streak, rx_age_ms
-                        );
-                    } else {
-                        eprintln!("[usb-heartbeat] send failed: {}", error);
-                    }
-                }
-            }
-        }
-    });
-}
-
-/// Background thread: poll bridge state files and forward to device via USB serial.
-fn start_usb_state_forwarder(usb_manager: usb_serial::UsbSerialManager) {
-    thread::spawn(move || {
-        // macOS: os.tmpdir() in Node uses $TMPDIR (user-specific), not /tmp
-        let tmp = env::var("TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| env::temp_dir());
-        let state_dir = tmp.join("pet-manager-bridge-state");
-        let speech_dir = tmp.join("pet-manager-bridge-speech");
-        let mut last_enabled_refresh_ms: u64 = 0;
-        let mut enabled_agents: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut selected_agent: Option<String> = None;
-        let mut last_source_signatures: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut last_speech_signatures: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut last_active_signature = String::new();
-        let mut last_active_speech_text = String::new();
-        let mut last_stats_signature = String::new();
-        let mut last_disabled_filter_signature = String::new();
-        let mut last_ssh_fallback_signature = String::new();
-        let mut last_ssh_fallback_attempt_ms: u64 = 0;
-        let mut last_ssh_fallback_error_ms: u64 = 0;
-        let mut last_connection_id = String::new();
-        loop {
-            thread::sleep(Duration::from_millis(800));
-
-            let now_ms = current_timestamp_ms();
-            #[cfg(target_os = "macos")]
-            ensure_ble_bind_when_usb_idle(&usb_manager, now_ms);
-
-            let status = usb_manager.link_status();
-            if !status.connected {
-                if !last_connection_id.is_empty() {
-                    last_source_signatures.clear();
-                    last_speech_signatures.clear();
-                    last_active_signature.clear();
-                    last_active_speech_text.clear();
-                    last_stats_signature.clear();
-                    last_disabled_filter_signature.clear();
-                    last_ssh_fallback_signature.clear();
-                    last_ssh_fallback_attempt_ms = 0;
-                    last_connection_id.clear();
-                }
-                if resolve_ssh_state_fallback_target().is_some() {
-                    if let Some((source, payload)) = pick_best_usb_bridge_state(true, "")
-                        .or_else(|| pick_best_usb_bridge_state(false, ""))
-                    {
-                        let signature = format!(
-                            "{}|{}",
-                            source,
-                            serde_json::to_string(&payload).unwrap_or_default()
-                        );
-                        let retry_due = now_ms.saturating_sub(last_ssh_fallback_attempt_ms)
-                            >= SSH_STATE_FALLBACK_RETRY_MS;
-                        if signature != last_ssh_fallback_signature || retry_due {
-                            last_ssh_fallback_signature = signature;
-                            last_ssh_fallback_attempt_ms = now_ms;
-                            match send_state_via_ssh_fallback(&source, &payload) {
-                                Ok(()) => {
-                                    eprintln!(
-                                        "[state-forwarder] ssh fallback sent source={} -> {:?}",
-                                        source,
-                                        payload.get("state")
-                                    );
-                                }
-                                Err(error) => {
-                                    if now_ms.saturating_sub(last_ssh_fallback_error_ms)
-                                        > SSH_STATE_FALLBACK_ERROR_LOG_MS
-                                    {
-                                        eprintln!("[state-forwarder] ssh fallback skipped: {}", error);
-                                        last_ssh_fallback_error_ms = now_ms;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if !device_bindings::background_allowed(&status.board_device_id) {
-                last_connection_id.clear();
-                continue;
-            }
-            if last_connection_id != status.connection_id {
-                last_source_signatures.clear();
-                last_speech_signatures.clear();
-                last_active_signature.clear();
-                last_active_speech_text.clear();
-                last_stats_signature.clear();
-                last_disabled_filter_signature.clear();
-                last_ssh_fallback_signature.clear();
-                last_ssh_fallback_attempt_ms = 0;
-                last_connection_id = status.connection_id.clone();
-            }
-
-            if now_ms.saturating_sub(last_enabled_refresh_ms) > 2500 {
-                let previous_enabled_agents = enabled_agents.clone();
-                let mut next_enabled_agents: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let mut next_selected_agent: Option<String> = None;
-                if let Ok(config_path) = get_bridge_profile_path() {
-                    if let Ok(Some(profile)) = read_bridge_profile(&config_path) {
-                        let normalized =
-                            apply_bridge_profile_defaults(normalize_bridge_profile(profile));
-                        if normalized.pending_follow.is_some() {
-                            last_enabled_refresh_ms = 0;
-                            continue;
-                        }
-                        next_selected_agent = normalize_agent_id(&normalized.selected_agent_id);
-                        next_enabled_agents = normalized
-                            .enabled_agents
-                            .into_iter()
-                            .filter_map(|id| normalize_agent_id(&id))
-                            .collect();
-                    }
-                }
-                let next_filter_signature = enabled_usb_filter_signature(&next_enabled_agents);
-                if next_filter_signature != last_disabled_filter_signature || selected_agent != next_selected_agent {
-                    last_source_signatures.clear();
-                    last_speech_signatures.clear();
-                    last_active_signature.clear();
-                    last_active_speech_text.clear();
-                    last_stats_signature.clear();
-                }
-                if !next_enabled_agents.is_empty()
-                    && next_filter_signature != last_disabled_filter_signature
-                {
-                    for source in disabled_usb_sources_for_filter(
-                        &previous_enabled_agents,
-                        &next_enabled_agents,
-                    ) {
-                        let disabled_payload = build_disabled_usb_state_payload(&source);
-                        match usb_manager.send_state(&source, &disabled_payload) {
-                            Ok(_) => {
-                                last_source_signatures.remove(&source);
-                                last_speech_signatures.remove(&source);
-                                eprintln!("[usb-forwarder] cleared disabled state/{}", source);
-                            }
-                            Err(e) => {
-                                eprintln!("[usb-forwarder] clear disabled state error: {}", e)
-                            }
-                        }
-                    }
-                    last_disabled_filter_signature = next_filter_signature;
-                } else if next_enabled_agents.is_empty() {
-                    last_disabled_filter_signature.clear();
-                }
-                enabled_agents = next_enabled_agents;
-                selected_agent = next_selected_agent;
-                last_enabled_refresh_ms = now_ms;
-            }
-
-            if selected_agent.as_deref().is_some_and(|agent|
-                !usb_manager.session_follow_target_is_current(&status.board_device_id, &status.connection_id, agent)
-            ) {
-                last_enabled_refresh_ms = 0;
-                continue;
-            }
-
-            forward_usb_speech_updates(
-                &usb_manager,
-                &speech_dir,
-                &status.board_device_id,
-                &selected_agent,
-                &mut last_speech_signatures,
-                now_ms,
-            );
-
-            let mut seen_sources: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let mut best_payload_by_source: std::collections::HashMap<
-                String,
-                (serde_json::Value, String, i32, u64),
-            > = std::collections::HashMap::new();
-            let mut best_state_score = i32::MIN;
-            let mut best_source_score = i32::MIN;
-            let mut best_ts_ms = 0u64;
-            let mut best_source = String::new();
-            let mut best_payload: Option<serde_json::Value> = None;
-            let mut best_signature = String::new();
-            let mut best_stats_payload: Option<serde_json::Value> = None;
-            let mut best_stats_ts_ms = 0u64;
-
-            for path in recent_bridge_json_paths(&state_dir, now_ms) {
-                let raw_source = match path.file_stem().and_then(|s| s.to_str()) {
-                    Some(s) => s,
-                    None => continue,
-                };
-                let source = usb_state_source_from_file_stem(raw_source);
-                if !usb_source_allowed_by_follow(&source, &selected_agent) {
-                    continue;
-                }
-                let content = match fs::read_to_string(&path) {
-                    Ok(c) => c.trim().to_string(),
-                    Err(_) => continue,
-                };
-
-                // Parse and forward via USB — device-side does its own state normalization
-                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if !retain_fresh_usb_state_payload(&path, &payload, now_ms) {
-                        continue;
-                    }
-                    let ts_ms = payload
-                        .get("tsMs")
-                        .and_then(|value| value.as_u64())
-                        .unwrap_or(0);
-                    if ts_ms >= best_stats_ts_ms {
-                        if let Some(stats_payload) =
-                            compact_usb_daily_stats_payload(&source, &payload)
-                        {
-                            best_stats_payload = Some(stats_payload);
-                            best_stats_ts_ms = ts_ms;
-                        }
-                    }
-                    if !usb_session_binding_allows(&status.board_device_id, &source, &payload) {
-                        continue;
-                    }
-
-                    let compact_payload = compact_usb_state_payload(&source, &payload);
-                    let compact_signature =
-                        serde_json::to_string(&compact_payload).unwrap_or_else(|_| content.clone());
-
-                    let state = payload
-                        .get("state")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-
-                    let current_state_score = score_usb_state(&state);
-                    let current_source_score = score_usb_source(&source);
-                    let existing_source_score = best_payload_by_source
-                        .get(&source)
-                        .map(|(_, _, state_score, state_ts_ms)| (*state_score, *state_ts_ms));
-                    let replace_source_payload = should_replace_usb_source_state(
-                        existing_source_score,
-                        current_state_score,
-                        ts_ms,
-                    );
-                    if replace_source_payload {
-                        best_payload_by_source.insert(
-                            source.clone(),
-                            (
-                                compact_payload.clone(),
-                                compact_signature.clone(),
-                                current_state_score,
-                                ts_ms,
-                            ),
-                        );
-                    }
-
-                    let is_better = current_state_score > best_state_score
-                        || (current_state_score == best_state_score && ts_ms > best_ts_ms)
-                        || (current_state_score == best_state_score
-                            && ts_ms == best_ts_ms
-                            && current_source_score > best_source_score);
-                    if is_better {
-                        best_source = source.clone();
-                        best_payload = Some(compact_payload);
-                        best_state_score = current_state_score;
-                        best_source_score = current_source_score;
-                        best_ts_ms = ts_ms;
-                        best_signature = compact_signature;
-                    }
-                }
-            }
-
-            if let Some(stats_payload) = best_stats_payload {
-                let stats_signature = serde_json::to_string(&stats_payload).unwrap_or_default();
-                if stats_signature != last_stats_signature {
-                    match usb_manager.send("runtime/stats", &stats_payload) {
-                        Ok(_) => {
-                            last_stats_signature = stats_signature;
-                            eprintln!(
-                                "[usb-forwarder] sent runtime/stats(source={})",
-                                stats_payload
-                                    .get("source")
-                                    .and_then(|value| value.as_str())
-                                    .unwrap_or("")
-                            );
-                        }
-                        Err(error) => {
-                            eprintln!("[usb-forwarder] send runtime/stats error: {}", error)
-                        }
-                    }
-                }
-            }
-
-            for (source, (compact_payload, compact_signature, _, _)) in best_payload_by_source {
-                seen_sources.insert(source.clone());
-                if last_source_signatures.get(&source).map(|s| s.as_str())
-                    == Some(compact_signature.as_str())
-                {
-                    continue;
-                }
-                match usb_manager.send_state(&source, &compact_payload) {
-                    Ok(_) => {
-                        last_source_signatures.insert(source.clone(), compact_signature);
-                        eprintln!(
-                            "[usb-forwarder] sent state/{} -> {:?}",
-                            source,
-                            compact_payload.get("state")
-                        );
-                        if let Some(speech_payload) =
-                            build_usb_speech_payload_from_state(&source, &compact_payload)
-                        {
-                            let speech_signature =
-                                serde_json::to_string(&speech_payload).unwrap_or_default();
-                            if last_speech_signatures.get(&source).map(|s| s.as_str())
-                                != Some(speech_signature.as_str())
-                            {
-                                match usb_manager.send("speech/text", &speech_payload) {
-                                    Ok(_) => {
-                                        last_speech_signatures
-                                            .insert(source.clone(), speech_signature);
-                                        eprintln!(
-                                            "[usb-forwarder] sent speech/text(source={}) from state -> {:?}",
-                                            source,
-                                            speech_payload
-                                                .get("displayContent")
-                                                .or_else(|| speech_payload.get("content"))
-                                                .or_else(|| speech_payload.get("text"))
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[usb-forwarder] send_speech error: {}", e)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => eprintln!("[usb-forwarder] send_state error: {}", e),
-                }
-            }
-
-            last_source_signatures.retain(|source, _| seen_sources.contains(source));
-
-            let base_payload = match best_payload {
-                Some(payload) => payload,
-                None => continue,
-            };
-            let mut active_payload = base_payload.clone();
-            if let Some(object) = active_payload.as_object_mut() {
-                object.insert("activeTopic".to_string(), serde_json::json!(true));
-                object.insert("source".to_string(), serde_json::json!(best_source.clone()));
-            }
-
-            let active_signature = format!("{}|{}", best_source, best_signature);
-            if active_signature == last_active_signature {
-                continue;
-            }
-
-            // P4 interprets state/<name> as a real agent. Its named frame
-            // already went out above; the legacy alias would rename it "active".
-            if status.runtime.eq_ignore_ascii_case("esp-p4") {
-                if last_source_signatures.get(&best_source) == Some(&best_signature) {
-                    last_active_signature = active_signature;
-                    usb_replay::store(&status, &best_source, &base_payload);
-                }
-                continue;
-            }
-            match usb_manager.send_state("active", &active_payload) {
-                Ok(_) => {
-                    last_active_signature = active_signature;
-                    usb_replay::store(&status, &best_source, &base_payload);
-                    if let Some(speech_text) =
-                        build_usb_active_speech_text(&best_source, &base_payload)
-                    {
-                        if speech_text != last_active_speech_text {
-                            match usb_manager.send_speech(&speech_text) {
-                                Ok(_) => {
-                                    last_active_speech_text = speech_text.clone();
-                                    eprintln!(
-                                        "[usb-forwarder] sent speech(active source={})",
-                                        best_source
-                                    );
-                                }
-                                Err(error) => {
-                                    eprintln!("[usb-forwarder] send active speech error: {}", error)
-                                }
-                            }
-                        }
-                    }
-                    eprintln!(
-                        "[usb-forwarder] sent state/active(source={}) -> {:?}",
-                        best_source,
-                        active_payload.get("state")
-                    );
-                }
-                Err(e) => eprintln!("[usb-forwarder] send_state error: {}", e),
-            }
-        }
-    });
-}
-
-fn usb_auto_probe_key(device: &usb_serial::UsbDeviceInfo) -> String {
-    format!(
-        "{}|{:04x}|{:04x}|{}",
-        device.port_name.to_ascii_lowercase(),
-        device.vid,
-        device.pid,
-        device.serial_number.trim().to_ascii_lowercase()
-    )
-}
-
-fn usb_auto_retry_delay(failure_count: u32) -> Duration {
-    let exponent = failure_count.saturating_sub(1).min(6);
-    let seconds = USB_AUTO_RETRY_MIN_SECS
-        .saturating_mul(1u64 << exponent)
-        .min(USB_AUTO_RETRY_MAX_SECS);
-    Duration::from_secs(seconds)
-}
-
-fn prioritize_usb_port(
-    devices: &mut [usb_serial::UsbDeviceInfo],
-    preferred_port: Option<&str>,
-    failed: &HashMap<String, (u32, Instant)>,
-) {
-    // A port name is only a scheduling hint. Every candidate must still complete the handshake.
-    devices.sort_by_key(|device| (
-        failed.get(&usb_auto_probe_key(device)).map(|(_, due)| *due),
-        !preferred_port.is_some_and(|port| device.port_name.eq_ignore_ascii_case(port)),
-    ));
-}
-
-/// Background thread: auto-connect USB serial on startup and reconnect on disconnect.
-fn start_usb_auto_connect(usb_manager: usb_serial::UsbSerialManager, app_handle: tauri::AppHandle) {
-    thread::spawn(move || {
-        let mut failed_probes: HashMap<String, (u32, Instant)> = HashMap::new();
-        let mut preferred_port = load_device_bindings().unwrap_or_default().iter().rev()
-            .find_map(|binding| binding.wifi_ssid.strip_prefix("USB(")?.strip_suffix(')').map(str::to_owned));
-        let mut was_connected = false;
-        // Wait for app to initialize
-        thread::sleep(Duration::from_secs(2));
-        loop {
-            let status = usb_manager.status();
-            if !status.connected {
-                let Ok(mut devices) = usb_manager.try_scan_devices() else {
-                    set_usb_scan_state("scanFailed");
-                    thread::sleep(Duration::from_secs(3));
-                    continue;
-                };
-                if was_connected {
-                    // A failed USB bridge can remain enumerated at the old path.
-                    if let Some(previous) = devices.iter().find(|dev| Some(dev.port_name.as_str()) == preferred_port.as_deref()) {
-                        failed_probes.entry(usb_auto_probe_key(previous)).or_insert((0, Instant::now()));
-                    }
-                    was_connected = false;
-                }
-                prioritize_usb_port(&mut devices, preferred_port.as_deref(), &failed_probes);
-                let present_keys: HashSet<String> =
-                    devices.iter().map(usb_auto_probe_key).collect();
-                failed_probes.retain(|key, _| present_keys.contains(key));
-                if devices.is_empty() { set_usb_scan_state("missing"); }
-                for dev in devices {
-                    let probe_key = usb_auto_probe_key(&dev);
-                    if failed_probes.get(&probe_key).is_some_and(|(_, due)| Instant::now() < *due) {
-                        continue;
-                    }
-                    if !failed_probes.contains_key(&probe_key) { set_usb_scan_state("probing"); }
-                    let port_name = dev.port_name.clone();
-                    let emitter = app_handle.clone();
-                    let result = usb_manager.connect_for_auto(&port_name, move |topic, payload| {
-                        handle_incoming_usb_message(&emitter, topic, payload);
-                    });
-                    match result {
-                        Ok(false) => { set_usb_scan_state("deferred"); break; }
-                        Ok(true) => {
-                            set_usb_scan_state("scanning");
-                            was_connected = true;
-                            preferred_port = Some(port_name.clone());
-                            failed_probes.remove(&probe_key);
-                            let verified = usb_manager.status();
-                            eprintln!(
-                                "[usb-auto] connected to {} runtime={} board={}",
-                                port_name, verified.runtime, verified.board_device_id
-                            );
-                            if let Err(error) =
-                                persist_connected_usb_binding(&port_name, &verified.board_device_id)
-                            {
-                                if error != device_bindings::MANUAL_REQUIRED {
-                                    eprintln!("[usb-auto] failed to refresh binding for {}: {}", verified.board_device_id, error);
-                                }
-                                break;
-                            }
-                            program_autostart::native::connected(&usb_manager);
-                            if let Err(error) =
-                                forward_current_state_after_usb_connect(&usb_manager)
-                            {
-                                eprintln!(
-                                    "[usb-auto] failed to replay bridge state after connect: {}",
-                                    error
-                                );
-                            }
-                            break;
-                        }
-                        Err(e) => {
-                            let failure_count = failed_probes
-                                .get(&probe_key)
-                                .map(|(count, _)| count.saturating_add(1))
-                                .unwrap_or(1);
-                            let retry_delay = usb_auto_retry_delay(failure_count);
-                            failed_probes
-                                .insert(probe_key, (failure_count, Instant::now() + retry_delay));
-                            eprintln!("[usb-auto] rejected {}: {}", port_name, e);
-                            set_usb_scan_state(if e.contains("quarantin") || e.contains("journal") {
-                                "deferred"
-                            } else if e.starts_with("failed to open ") {
-                                "openFailed"
-                            } else { "unresponsive" });
-                            // Re-enumerate on the next pass instead of probing stale names.
-                            break;
-                        }
-                    }
-                }
-            } else if !status.port_name.is_empty() && !status.board_device_id.is_empty() {
-                was_connected = true;
-                preferred_port = Some(status.port_name);
-            }
-            thread::sleep(Duration::from_secs(3));
-        }
-    });
-}
+mod agent_delivery;
+use agent_delivery::*;
+
+mod usb_discovery;
+use usb_discovery::start_usb_auto_connect;
 
 #[tauri::command]
 fn frontend_startup_generation(window: tauri::WebviewWindow, supervisor: tauri::State<'_,startup_supervision::Supervisor>) -> Result<serde_json::Value,String> {
@@ -13845,6 +13601,41 @@ fn set_keep_awake_mode(block_sleep: bool) -> Result<(), String> {
 }
 
 pub fn run() {
+    let background = std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--background"));
+    run_host(false, !background);
+}
+
+pub fn client_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// A statusLine subprocess must never start a window, device runtime or tray.
+pub fn handle_claude_status_line() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--claude-quota-statusline")) {
+        return false;
+    }
+    if args.next().is_some_and(|arg| arg != "--quiet") || args.next().is_some() {
+        std::process::exit(2);
+    }
+    agent_quota::status_line();
+    true
+}
+
+/// The standalone binary owns the tray and device lifetimes. A second
+/// launch can request a window but must never start a second device owner.
+#[cfg(feature = "embedded-ui")]
+pub fn run_standalone(show: bool) {
+    run_host(true, show);
+}
+
+fn run_host(standalone: bool, show: bool) {
+    #[cfg(target_os = "macos")]
+    if !cfg!(feature = "composer-diagnostic")
+        && std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--after-desktop-update"))
+        && core_activation::signal(show) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     if !cfg!(feature = "composer-diagnostic") && !desktop_takeover_macos::prepare_launch() {
         return;
@@ -13859,7 +13650,7 @@ pub fn run() {
             let _ = windows_login::retire_if_unbound();
             return;
         }
-        match windows_login::instance::claim(login) {
+        match windows_login::instance::claim(login || !show) {
             Ok(None) => return,
             Ok(event) => event,
             Err(_) => {
@@ -13876,6 +13667,16 @@ pub fn run() {
     let owns_runtime = std::sync::Arc::new(AtomicBool::new(false));
     let owns_runtime_at_setup = owns_runtime.clone();
 
+    let background = !cfg!(feature = "composer-diagnostic")
+        && cfg!(any(windows, target_os = "macos")) && (login || !show);
+    #[cfg(not(target_os = "macos"))]
+    let _ = standalone;
+    let mut context = tauri::generate_context!();
+    if background {
+        if let Some(main) = context.config_mut().app.windows.iter_mut().find(|w|w.label=="main") {
+            main.create=false;
+        }
+    }
     let app = tauri::Builder::default()
         .manage(startup_supervision::Supervisor::default())
         .plugin(tauri_plugin_fs::init())
@@ -13883,6 +13684,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .on_page_load(|webview, payload| {
             if webview.label()=="main" && matches!(payload.event(),tauri::webview::PageLoadEvent::Started) {
+                client_activity::native("desktop", "webview_start", "info");
                 if let Some(supervisor)=webview.app_handle().try_state::<startup_supervision::Supervisor>() {
                     supervisor.navigate();
                 }
@@ -13913,6 +13715,14 @@ pub fn run() {
             if usb_transfer_log.is_err() {
                 // Another launch may have won the journal lock after discovery.
                 // Leave the window hidden and do not start USB or the sidecars.
+                #[cfg(target_os = "macos")]
+                for _ in 0..6 {
+                    if core_activation::signal(show) {
+                        app.handle().exit(0);
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
                 eprintln!("[desktop-launch] USB safety storage unavailable");
                 #[cfg(windows)]
                 if !login {
@@ -13922,7 +13732,11 @@ pub fn run() {
                 return Ok(());
             }
             owns_runtime_at_setup.store(true, Ordering::Release);
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                client_activity::configure(&dir);
+            }
             if device_bindings_path().and_then(|path| device_bindings::BindingFile::initialize(&path)).is_err() {
+                client_activity::native("desktop", "binding_storage", "error");
                 eprintln!("[desktop-launch] device binding permissions unavailable");
             }
             #[cfg(target_os = "macos")]
@@ -13933,7 +13747,10 @@ pub fn run() {
             let authoring_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = prepare_petui_authoring(authoring_app).await {
+                    client_activity::native("petui", "prepare", "error");
                     eprintln!("[petui-prepare] {error}");
+                } else {
+                    client_activity::native("petui", "prepare", "ok");
                 }
             });
             if let Err(error) = sync_usb_desktop_device_id(&usb_for_auto) {
@@ -13945,6 +13762,7 @@ pub fn run() {
             }));
             lan_agent::start(app.handle().clone(), usb_for_auto.clone());
             start_usb_host_heartbeat(usb_for_auto.clone());
+            agent_quota::start_background(app.handle().clone());
             start_usb_state_forwarder(usb_for_auto.clone());
             session_lease::start(usb_for_auto.clone());
             dsh_approval::start(usb_for_auto.clone());
@@ -13963,8 +13781,16 @@ pub fn run() {
             if let Err(error)=&tray {
                 eprintln!("[desktop-tray] unavailable; keeping foreground close/exit behavior: {}",error);
             }
-            if !login || tray.is_err() {
+            if background {
+                desktop_window::residency::start_background(app.handle());
+            } else if !login || tray.is_err() {
                 desktop_window::fit(app.handle(),true);
+            }
+            #[cfg(target_os = "macos")]
+            if standalone {
+                // Do not accept activation until exclusive USB journal
+                // ownership and all tray creation decisions have completed.
+                core_activation::listen(app.handle().clone())?;
             }
             #[cfg(windows)]
             if let Some(event) = restore_event {
@@ -14004,24 +13830,25 @@ pub fn run() {
             component_media::configure(app.path().app_data_dir()?,usb_for_auto.clone());
             component_app::configure(app.path().app_data_dir()?,usb_for_auto.clone(),app.handle().clone());
             lan_agent::component_events::start(usb_for_auto.clone());
+            #[cfg(windows)]
+            component_desktop_input::windows_activity::install(app)?;
+            component_desktop_input::start(usb_for_auto.clone())?;
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                if let Err(error) = component_desktop_input::keyboard_view::configure(dir, usb_for_auto.clone()) {
+                    eprintln!("[keyboard-detection] {error}");
+                }
+            }
             smart_home::configure_storage_dir(app.path().app_data_dir()?)
                 .map_err(std::io::Error::other)?;
             realtime_chat_log::configure(&app.path().app_local_data_dir()?)
                 .map_err(std::io::Error::other)?;
-            // Warm the cached CLI search inputs off the UI thread so the first
-            // Bridge restart (Agent follow switch) does not pay for them.
-            thread::spawn(|| {
-                let _ = get_npm_global_bin();
-                let _ = get_full_shell_path();
-            });
+            // Resolve tool paths lazily. An unconfigured launch should not
+            // start a login shell or npm just to warm unused CLI caches.
             let handle = app.handle().clone();
             start_usb_auto_connect(usb_for_auto, handle.clone());
             start_p4_ready_migration(handle.clone());
-            // Pull up the MQTT bridge so the moment a board comes online we
-            // can capture its `hello` and write the device binding without
-            // forcing the user through SetupWizard. ensure_bridge_runtime
-            // is a no-op when pet-bridge.json doesn't have a saved desktop
-            // id.
+            // Start local Agent monitors once a desktop identity or device
+            // pairing is available. Rust owns the device transports.
             thread::spawn(move || {
                 thread::sleep(Duration::from_secs(3));
                 if let Err(error) = ensure_bridge_runtime_blocking(
@@ -14033,20 +13860,31 @@ pub fn run() {
                     eprintln!("[bridge-auto] start skipped: {}", error);
                 }
             });
-            // NOTE: voice-service is intentionally NOT auto-started here.
-            // The voice worker bakes VOICE_AGENT_ID (the user's selected
-            // coding agent) into its env at spawn time, so starting it
-            // before the front-end has resolved selectedAgentId would
-            // crash the worker on the very first dispatch with
-            // "VOICE_AGENT_ID is required". The front-end calls
-            // `ensure_voice_runtime` itself once detect_local_agents has
-            // settled and a non-empty selection is persisted in
-            // pet-bridge.json — see DeviceDashboard.jsx.
+            voice_engine::start(app.handle().clone());
             Ok(())
         })
         .manage(usb_manager)
         .invoke_handler(tauri::generate_handler![
+            client_activity::record_client_activity,
+            diagnostic_export::export_diagnostic_logs,
+            agent_quota::agent_quota_snapshot,
+            agent_quota::agent_quota_refresh,
+            agent_quota::agent_quota_set_source,
+            #[cfg(not(windows))]
+            agent_quota::agent_quota_connect,
+            agent_quota::agent_quota_claude_command,
             local_bridge_request,
+            desktop_login::desktop_login_status,
+            desktop_navigation::take_usb_navigation,
+            desktop_login::set_desktop_login,
+            desktop_update::check_desktop_update,
+            desktop_update::install_desktop_update,
+            desktop_update::cancel_desktop_update,
+            agent_session_feed::subscribe_agent_session_feed,
+            agent_session_feed::unsubscribe_agent_session_feed,
+            device_snapshot::device_connection_snapshot,
+            device_write::device_update_firmware,
+            device_write::device_install_component,
             lan_agent::lan_agent_pair,
             lan_agent::lan_agent_discover,
             lan_agent::lan_agent_pair_confirm,
@@ -14054,6 +13892,7 @@ pub fn run() {
             lan_agent::lan_agent_pair_status,
             lan_agent::lan_device_status,
             lan_agent::lan_connection_snapshot,
+            lan_agent::navigation::take_wifi_navigation,
             lan_agent::lan_follow_agent,
             lan_agent::test_message::send_device_test_message,
             lan_agent::appearance::lan_sync_appearance,
@@ -14066,10 +13905,7 @@ pub fn run() {
             lan_agent::lan_panel_control,
             lan_agent::component::lan_component_preview,
             lan_agent::component::repair_component_thumbnail,
-            lan_agent::component::lan_component_install,
             lan_agent::reboot::lan_reboot,
-            lan_agent::ota::lan_update_bundled_firmware,
-            lan_agent::ota::lan_update_firmware_file,
             lan_agent::trust::lan_trust_usb,
             lan_agent::lan_agent_sessions,
             appearance_recovery_ipc::usb_reconcile_appearance_unknown,
@@ -14104,7 +13940,6 @@ pub fn run() {
             smart_home::smart_home_cancel,
             smart_home::smart_home_chat,
             realtime_chat::realtime_chat_start,
-            lan_agent::press::lan_realtime_toggle,
             realtime_chat::realtime_chat_stop,
             realtime_chat::realtime_chat_status,
             realtime_chat::persona_voice_preview,
@@ -14146,6 +13981,7 @@ pub fn run() {
             request_codex_accessibility_permission,
             set_p4_session_binding,
             set_keep_awake_mode,
+            check_agent_switch,
             dispatch_remote_cli_binding,
             load_bridge_profile,
             save_bridge_profile,
@@ -14188,6 +14024,14 @@ pub fn run() {
             usb_device_volume,
             usb_set_screen_page,
             usb_set_bubble_opacity,
+            device_settings::usb_set_sleep_schedule,
+            sleep_wake::usb_wake_sleeping_device,
+            sleep_wake::usb_wake_and_disable_sleep,
+            sleep_wake::usb_wake_and_set_sleep_schedule,
+            device_settings::usb_set_boot_target,
+            component_activity_control,
+            component_desktop_input,
+            component_keyboard_view,
             wasm_component_config_read,
             wasm_component_config_save,
             usb_activate_installed_widget,
@@ -14215,9 +14059,7 @@ pub fn run() {
             usb_reset_input_config,
             usb_reboot_device,
             usb_get_bundled_firmware_info,
-            usb_update_firmware,
             shared_font::ensure_device_bubble_font,
-            usb_update_bundled_firmware,
             prepare_p4_appearance,
             list_appearance_sources,
             usb_serial::appearance_edit::replace_appearance_family,
@@ -14226,7 +14068,6 @@ pub fn run() {
             usb_cancel_appearance_sync,
             usb_sync_appearance,
             resolve_builtin_clawpkg_path,
-            install_clawpkg_over_usb,
             install_clawpkg_over_ssh,
             list_device_widgets,
             remove_widget_from_device,
@@ -14250,7 +14091,7 @@ pub fn run() {
             release_clawpkg_sync_snapshot,
             purge_clawpkg_sync_cache
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building pet-manager tauri application");
 
     app.run(move |app_handle, event| {
@@ -14258,7 +14099,9 @@ pub fn run() {
         // stop the user's regular Pet Manager or its voice/USB connection.
         if cfg!(feature = "composer-diagnostic") { return; }
         match event {
-            RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. } => {
+            RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. }
+                if !label.starts_with("quota-official-") => {
+                if label=="main" { client_activity::native("desktop", "webview_close", "info"); }
                 if label=="main" && desktop_window::hide_main(app_handle){
                     api.prevent_close();
                 }else if desktop_window::request_exit(app_handle){api.prevent_close();}
@@ -14266,13 +14109,22 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => desktop_window::show_main(app_handle),
             RunEvent::WindowEvent { event: tauri::WindowEvent::ScaleFactorChanged { .. }, .. } => desktop_window::fit(app_handle,false),
-            RunEvent::ExitRequested { api, .. } => {
-                if desktop_window::request_exit(app_handle){api.prevent_exit();}
+            RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == "main" => {
+                client_activity::native("desktop", "webview_destroyed", "info");
+                agent_quota::release(app_handle);
+                desktop_window::residency::destroyed(app_handle);
+            },
+            RunEvent::ExitRequested { api, code, .. } => {
+                if desktop_window::residency::suppress_last_window_exit(code)
+                    || desktop_window::request_exit(app_handle){api.prevent_exit();}
             },
             RunEvent::Exit => {
                 app_handle.state::<startup_supervision::Supervisor>().close();
                 if owns_runtime.load(Ordering::Acquire) {
+                    app_handle.state::<usb_serial::UsbSerialManager>().shutdown();
                     stop_background_runtimes_on_exit();
+                    client_activity::native("desktop", "exit", "info");
+                    client_activity::flush();
                 }
                 realtime_chat_log::flush();
             },
@@ -14313,6 +14165,9 @@ pub fn dump_codex_accessibility_tree() -> Result<Vec<String>, String> {
 }
 
 fn stop_background_runtimes_on_exit() {
+    bridge_http::shutdown();
+    voice_engine::shutdown();
+    component_desktop_input::keyboard_view::shutdown();
     static STOPPED: AtomicBool = AtomicBool::new(false);
     if STOPPED.swap(true, Ordering::SeqCst) {
         return;
@@ -14321,24 +14176,20 @@ fn stop_background_runtimes_on_exit() {
     pc_fetch::host::shutdown();
     keep_awake::stop_on_exit();
 
+    // The exit flag interrupts readiness waits. Serialize final cleanup with
+    // any spawn that had already crossed its last admission check.
+    let _guard = bridge_runtime_lifecycle_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(windows)]
     {
-        // Retained child handles below also cover job assignment failures.
         terminate_windows_background_job();
     }
-
-    let Ok(config_path) = get_bridge_profile_path() else {
-        return;
-    };
-
-    if let Ok(runtime_paths) = resolve_bridge_runtime_paths(&config_path) {
-        let _ = stop_managed_bridge(&runtime_paths.pid_path);
-        stop_legacy_bridge_runtime();
+    let paths = get_bridge_profile_path().and_then(|path| resolve_bridge_runtime_paths(&path));
+    if let Ok(paths) = paths {
+        let _ = stop_managed_bridge(&paths.pid_path);
+    } else {
+        let _ = retire_managed_bridge();
     }
-
-    if let Ok(runtime_paths) = resolve_voice_runtime_paths(&config_path) {
-        stop_managed_process(&runtime_paths.pid_path);
-    }
+    stop_legacy_bridge_runtime();
 }
 
 impl BridgeRuntimeStatusResponse {
@@ -14412,10 +14263,7 @@ fn normalize_bridge_profile(mut profile: BridgeProfileFile) -> BridgeProfileFile
         0
     };
     profile.desktop_device_id = normalize_topic_segment(profile.desktop_device_id, "");
-    profile.mqtt_url = profile.mqtt_url.trim().to_string();
     profile.mqtt_namespace = normalize_topic_segment(profile.mqtt_namespace, DEFAULT_NAMESPACE);
-    profile.mqtt_username = profile.mqtt_username.trim().to_string();
-    profile.mqtt_password = profile.mqtt_password.trim().to_string();
     profile.pet_channel_id = normalize_pet_channel_id(profile.pet_channel_id);
     // Joystick cycling follows the order chosen on the desktop.
     profile.enabled_agents = profile
@@ -14464,24 +14312,8 @@ fn normalize_bridge_profile(mut profile: BridgeProfileFile) -> BridgeProfileFile
 }
 
 fn apply_bridge_profile_defaults(mut profile: BridgeProfileFile) -> BridgeProfileFile {
-    if profile.desktop_device_id.is_empty() {
-        profile.desktop_device_id = DEFAULT_DESKTOP_DEVICE_ID.to_string();
-    }
-
-    if profile.mqtt_url.is_empty() {
-        profile.mqtt_url = default_mqtt_url();
-    }
-
     if profile.mqtt_namespace.is_empty() {
         profile.mqtt_namespace = DEFAULT_NAMESPACE.to_string();
-    }
-
-    if profile.mqtt_username.is_empty() {
-        profile.mqtt_username = default_mqtt_username();
-    }
-
-    if profile.mqtt_password.is_empty() {
-        profile.mqtt_password = default_mqtt_password();
     }
 
     if profile.pet_channel_id.is_empty() {
@@ -14499,10 +14331,8 @@ fn apply_bridge_profile_defaults(mut profile: BridgeProfileFile) -> BridgeProfil
 
 fn bridge_profile_has_saved_values(profile: &BridgeProfileFile) -> bool {
     !profile.desktop_device_id.trim().is_empty()
-        || !profile.mqtt_url.trim().is_empty()
-        || !profile.mqtt_namespace.trim().is_empty()
-        || !profile.mqtt_username.trim().is_empty()
-        || !profile.mqtt_password.trim().is_empty()
+        || !profile.selected_agent_id.trim().is_empty()
+        || !profile.enabled_agents.is_empty()
 }
 
 fn build_bridge_profile_response(
@@ -14515,10 +14345,7 @@ fn build_bridge_profile_response(
         version: profile.version,
         updated_at: profile.updated_at,
         desktop_device_id: profile.desktop_device_id,
-        mqtt_url: profile.mqtt_url,
         mqtt_namespace: profile.mqtt_namespace,
-        mqtt_username: profile.mqtt_username,
-        mqtt_password: profile.mqtt_password,
         pet_channel_id: profile.pet_channel_id,
         enabled_agents: profile.enabled_agents,
         selected_agent_id: profile.selected_agent_id,
@@ -14547,10 +14374,12 @@ fn selected_agent_to_channel_id(value: &str) -> String {
         "hermes" => "hermes".to_string(),
         "antigravity" => "antigravity".to_string(),
         "cursor-agent" => "cursor-agent".to_string(),
-        id @ ("doubao-work" | "qianwen-work" | "trae") => id.to_string(),
+        id @ ("doubao-work" | "qianwen-work" | "minimax" | "trae") => id.to_string(),
         "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "qoder".to_string(),
         "kiro" | "kiro-ide" | "kiro-cli" => "kiro".to_string(),
         "mico" => "mico".to_string(),
+        "orca" => "orca".to_string(),
+        "pi" => "pi".to_string(),
         "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
             "opencode".to_string()
         }
@@ -14571,12 +14400,15 @@ fn normalize_pet_channel_id(value: String) -> String {
         "antigravity" => "antigravity".to_string(),
         "cursor" | "cursor-agent" | "cursor agent" => "cursor-agent".to_string(),
         id @ ("doubao-work" | "trae") => id.to_string(),
+        "minimax" | "minimax code" | "minimax-code" | "minimax agent" | "minimax-agent" => "minimax".to_string(),
         "qianwen-work" | "qianwen" | "qwenwork" | "qwenworkcn" | "qwen-work" => {
             "qianwen-work".to_string()
         }
         "qoder" | "qoder-cn" | "qoder cn" | "qodercli" | "qoderclicn" => "qoder".to_string(),
         "kiro" | "kiro-ide" | "kiro-cli" => "kiro".to_string(),
         "mico" => "mico".to_string(),
+        "orca" => "orca".to_string(),
+        "pi" => "pi".to_string(),
         "opencode" | "open-code" | "open code" | "opencode-cli" | "opencode-v2" => {
             "opencode".to_string()
         }
@@ -14594,7 +14426,7 @@ fn build_bridge_runtime_status(
     message: String,
 ) -> BridgeRuntimeStatusResponse {
     BridgeRuntimeStatusResponse {
-        configured: !profile.desktop_device_id.is_empty() && !profile.mqtt_url.is_empty(),
+        configured: !profile.desktop_device_id.trim().is_empty(),
         running: false,
         pid: None,
         topic_base: build_topic_base(profile),
@@ -14777,8 +14609,9 @@ fn write_voice_launch_script(
     voice_assets: &ResolvedVoiceServiceAssets,
     node_path: &Path,
     profile: &BridgeProfileFile,
+    bus_url: &str,
 ) -> Result<(), String> {
-    let env_exports = build_voice_agent_env_exports(profile);
+    let env_exports = build_voice_agent_env_exports(profile, bus_url);
     let node_modules = voice_assets.resource_root.join("node_modules");
     let script = format!(
         "#!/bin/sh\nset -eu\nunset NODE_OPTIONS\nmkdir -p {logs_dir}\ncd {resource_root}\nexport NODE_PATH={node_modules}${{NODE_PATH:+:$NODE_PATH}}\nexport VOICE_SERVICE_HOST={host}\nexport VOICE_SERVICE_PORT={port}\nexport VOICE_SERVICE_CORS_ORIGINS={cors}\n{env_exports}\nexec {node_path} {entry_path} >> {log_path} 2>&1\n",
@@ -14829,13 +14662,32 @@ fn node_dir_for_path(node_path: &Path) -> Option<&Path> {
         .filter(|path| !path.as_os_str().is_empty())
 }
 
+// Empty filters on pre-migration profiles mean all Agents. Do not
+// drop a selected adapter during a pending change of the enabled list.
+fn bridge_cli_path(profile: &BridgeProfileFile, agent: &str, find: impl FnOnce() -> Option<String>) -> Option<String> {
+    (profile.selected_agent_id == agent || agent_enabled_env(profile, agent) == "true")
+        .then(find).flatten()
+}
+
+fn bridge_needs_shell(profile: &BridgeProfileFile) -> bool {
+    // Only skip shell initialization for known log/cloud-only configurations.
+    // New adapters retain the normal CLI search until audited.
+    profile.enabled_agents.is_empty() || profile.enabled_agents.iter().map(String::as_str)
+        .chain(std::iter::once(profile.selected_agent_id.as_str()))
+        .any(|agent| !matches!(agent, "" | "devin" | "doubao-work" | "qianwen-work" | "minimax" | "orca"))
+}
+
 fn merged_host_path(preferred_dir: Option<&Path>) -> Option<std::ffi::OsString> {
+    host_path(true, preferred_dir)
+}
+
+fn host_path(include_shell: bool, preferred_dir: Option<&Path>) -> Option<std::ffi::OsString> {
     let mut directories = Vec::<PathBuf>::new();
     if let Some(path) = preferred_dir {
         push_unique_path(&mut directories, path.to_path_buf());
     }
 
-    if let Some(paths) = get_full_shell_path().map(std::ffi::OsString::from) {
+    if let Some(paths) = include_shell.then(get_full_shell_path).flatten().map(std::ffi::OsString::from) {
         for path in env::split_paths(&paths) {
             push_unique_path(&mut directories, path);
         }
@@ -14865,13 +14717,13 @@ fn write_launch_script(
         .map(|path| shell_quote(path.to_string_lossy().as_ref()))
         .collect::<Vec<_>>()
         .join(" ");
-    let search_path = merged_host_path(node_dir_for_path(node_path))
+    let search_path = host_path(bridge_needs_shell(profile), node_dir_for_path(node_path))
         .map(|path| shell_quote(path.to_string_lossy().as_ref()))
         .unwrap_or_else(|| "''".to_string());
-    let codex_cli_export = find_codex_executable(get_home_dir().ok().as_deref())
+    let codex_cli_export = bridge_cli_path(profile, "codex", || find_codex_executable(get_home_dir().ok().as_deref()))
         .map(|path| format!("export CODEX_CLI_PATH={}\n", shell_quote(&path)))
         .unwrap_or_default();
-    let claude_cli_export = find_claude_executable(get_home_dir().ok().as_deref())
+    let claude_cli_export = bridge_cli_path(profile, "claude-code", || find_claude_executable(get_home_dir().ok().as_deref()))
         .map(|path| format!("export CLAUDE_CLI_PATH={}\n", shell_quote(&path)))
         .unwrap_or_default();
     let bridge_port_export = format!(
@@ -14879,7 +14731,7 @@ fn write_launch_script(
         shell_quote(&DEFAULT_BRIDGE_PORT.to_string())
     );
     let script = format!(
-        "#!/bin/sh\nset -eu\nunset NODE_OPTIONS\nmkdir -p {logs_dir}\nBRIDGE_ROOT=''\nfor candidate in {bridge_root_candidates}; do\n  if [ -f \"$candidate/{entry_relative_path}\" ]; then\n    BRIDGE_ROOT=\"$candidate\"\n    break\n  fi\ndone\nif [ -z \"$BRIDGE_ROOT\" ]; then\n  printf '%s\\n' 'bridge resources not found in any detected local path' >> {log_path}\n  exit 1\nfi\ncd \"$BRIDGE_ROOT/{workspace_relative_path}\"\nexport PATH={search_path}\nexport NODE_PATH=\"$BRIDGE_ROOT/{workspace_relative_path}/node_modules${{NODE_PATH:+:$NODE_PATH}}\"\n{codex_cli_export}{claude_cli_export}export MQTT_URL={mqtt_url}\nexport MQTT_USERNAME={mqtt_username}\nexport MQTT_PASSWORD={mqtt_password}\nexport STATUS_NAMESPACE={namespace}\nexport STATUS_DEVICE_ID={device_id}\nexport STATUS_BRIDGE_LOCAL_STATE_DIR={local_state_dir}\nexport CLAWD_BRIDGE_PORT={bridge_port}\nexport AGENT_BUS_PORT={agent_bus_port}\nexport PET_MANAGER_MANAGED_BRIDGE=1\nexport CLAWD_ENABLED_AGENTS={enabled_agents}\nexport CLAWD_SELECTED_AGENT_ID={selected_agent_id}\nexport CLAWD_ENABLE_ANTIGRAVITY_MONITOR={antigravity_enabled}\nexport CLAWD_DEVIN_CLOUD_ENABLED={devin_cloud_enabled}\nexport CLAWD_ENABLE_CLAUDE_LOG_MONITOR={claude_enabled}\nexport CLAWD_SYNC_HOOKS={claude_enabled}\nexport CLAWD_ENABLE_CODEX_MONITOR={codex_enabled}\nexport CLAWD_CODEX_SESSION_DIR={codex_session_dir}\nexport OPENCLAW_ENABLE={openclaw_enabled}\nexport CLAWD_ENABLE_MIMOCODE={mimocode_enabled}\nexec {node_path} \"$BRIDGE_ROOT/{entry_relative_path}\" >> {log_path} 2>&1\n",
+        "#!/bin/sh\nset -eu\nunset NODE_OPTIONS\nmkdir -p {logs_dir}\nBRIDGE_ROOT=''\nfor candidate in {bridge_root_candidates}; do\n  if [ -f \"$candidate/{entry_relative_path}\" ]; then\n    BRIDGE_ROOT=\"$candidate\"\n    break\n  fi\ndone\nif [ -z \"$BRIDGE_ROOT\" ]; then\n  printf '%s\\n' 'bridge resources not found in any detected local path' >> {log_path}\n  exit 1\nfi\ncd \"$BRIDGE_ROOT/{workspace_relative_path}\"\nexport PATH={search_path}\nexport NODE_PATH=\"$BRIDGE_ROOT/{workspace_relative_path}/node_modules${{NODE_PATH:+:$NODE_PATH}}\"\n{codex_cli_export}{claude_cli_export}export STATUS_BRIDGE_LOCAL_STATE_DIR={local_state_dir}\nexport CLAWD_BRIDGE_PORT={bridge_port}\nexport AGENT_BUS_PORT={agent_bus_port}\nexport PET_MANAGER_MANAGED_BRIDGE=1\nexport CLAWD_ENABLED_AGENTS={enabled_agents}\nexport CLAWD_SELECTED_AGENT_ID={selected_agent_id}\nexport CLAWD_ENABLE_ANTIGRAVITY_MONITOR={antigravity_enabled}\nexport CLAWD_DEVIN_CLOUD_ENABLED={devin_cloud_enabled}\nexport CLAWD_ENABLE_CLAUDE_LOG_MONITOR={claude_enabled}\nexport CLAWD_SYNC_HOOKS={claude_enabled}\nexport CLAWD_ENABLE_CODEX_MONITOR={codex_enabled}\nexport CLAWD_CODEX_SESSION_DIR={codex_session_dir}\nexport OPENCLAW_ENABLE={openclaw_enabled}\nexport CLAWD_ENABLE_MIMOCODE={mimocode_enabled}\nexec {node_path} \"$BRIDGE_ROOT/{entry_relative_path}\" >> {log_path} 2>&1\n",
         logs_dir = shell_quote(
             log_path
                 .parent()
@@ -14892,11 +14744,6 @@ fn write_launch_script(
         search_path = search_path,
         codex_cli_export = codex_cli_export,
         claude_cli_export = claude_cli_export,
-        mqtt_url = shell_quote(&profile.mqtt_url),
-        mqtt_username = shell_quote(&profile.mqtt_username),
-        mqtt_password = shell_quote(&profile.mqtt_password),
-        namespace = shell_quote(&profile.mqtt_namespace),
-        device_id = shell_quote(&profile.desktop_device_id),
         local_state_dir = shell_quote(
             env::var("STATUS_BRIDGE_LOCAL_STATE_DIR")
                 .unwrap_or_default()
@@ -14946,7 +14793,7 @@ fn build_windows_bridge_launcher_script(
     let node_path = child_process_path(node_path);
     let workspace_root = child_process_path(&bridge_assets.workspace_root);
     let node_modules = workspace_root.join("node_modules");
-    let search_path = merged_host_path(node_dir_for_path(&node_path)).unwrap_or_default();
+    let search_path = host_path(bridge_needs_shell(profile), node_dir_for_path(&node_path)).unwrap_or_default();
     let error_log_path = runtime_paths.log_path.with_extension("error.log");
     format!(
         "$ErrorActionPreference = 'Stop'\r\n\
@@ -14954,11 +14801,6 @@ New-Item -ItemType Directory -Force -Path {logs_dir} | Out-Null\r\n\
 $env:NODE_OPTIONS = $null\r\n\
 $env:PATH = {search_path}\r\n\
 $env:NODE_PATH = {node_modules}\r\n\
-$env:MQTT_URL = {mqtt_url}\r\n\
-$env:MQTT_USERNAME = {mqtt_username}\r\n\
-$env:MQTT_PASSWORD = {mqtt_password}\r\n\
-$env:STATUS_NAMESPACE = {namespace}\r\n\
-$env:STATUS_DEVICE_ID = {device_id}\r\n\
 $env:STATUS_BRIDGE_LOCAL_STATE_DIR = {local_state_dir}\r\n\
 $env:CLAWD_BRIDGE_PORT = {bridge_port}\r\n\
 $env:CLAWD_BRIDGE_STRICT_PORT = '1'\r\n\
@@ -14990,11 +14832,6 @@ Set-Content -LiteralPath {pid_path} -Value $process.Id -Encoding ascii\r\n",
         ),
         search_path = powershell_quote(search_path.to_string_lossy().as_ref()),
         node_modules = powershell_path_quote(&node_modules),
-        mqtt_url = powershell_quote(&profile.mqtt_url),
-        mqtt_username = powershell_quote(&profile.mqtt_username),
-        mqtt_password = powershell_quote(&profile.mqtt_password),
-        namespace = powershell_quote(&profile.mqtt_namespace),
-        device_id = powershell_quote(&profile.desktop_device_id),
         local_state_dir = powershell_quote(
             env::var("STATUS_BRIDGE_LOCAL_STATE_DIR")
                 .unwrap_or_default()
@@ -15110,12 +14947,33 @@ fn terminate_windows_background_job() {
     }
 }
 
+// Managed Node workers only serve the local Agent bus and voice runtime.
+// Removing explicit exports is insufficient if a terminal launched the app
+// with legacy broker settings. Scrub the child command, never the host.
+fn remove_legacy_bridge_env(command: &mut Command) {
+    for key in [
+        "MQTT_URL", "MQTT_USERNAME", "MQTT_PASSWORD", "PET_CLAW_MQTT_PASSWORD",
+        "PET_MANAGER_BUNDLED_MQTT_URL", "PET_MANAGER_BUNDLED_MQTT_USERNAME",
+        "PET_MANAGER_BUNDLED_MQTT_PASSWORD", "STATUS_NAMESPACE", "STATUS_DEVICE_ID",
+    ] {
+        command.env_remove(key);
+    }
+}
+
+fn allow_bridge_start() -> Result<(), String> {
+    if bridge_http::exiting() {
+        return Err("客户端正在退出。".into());
+    }
+    Ok(())
+}
+
 fn start_bridge_process(
     script_path: &Path,
     log_path: &Path,
     pid_path: &Path,
     node_path: &Path,
 ) -> Result<u32, String> {
+    allow_bridge_start()?;
     #[cfg(unix)]
     {
         let _ = node_path;
@@ -15126,8 +14984,11 @@ fn start_bridge_process(
         let _ = log_path;
         let _ = fs::remove_file(pid_path);
         let launched = std::time::SystemTime::now();
-        let status = command_for_host("powershell.exe")
+        let mut command = command_for_host("powershell.exe");
+        remove_legacy_bridge_env(&mut command);
+        let status = command
             .env("PET_MANAGER_PARENT_PID", std::process::id().to_string())
+            .env("PET_MANAGER_NATIVE_USAGE", "1")
             .args([
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -15165,6 +15026,7 @@ fn start_voice_service_direct(
     profile: &BridgeProfileFile,
     log_path: &Path,
     pid_path: &Path,
+    bus_url: &str,
 ) -> Result<u32, String> {
     if let Some(parent) = log_path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -15194,11 +15056,12 @@ fn start_voice_service_direct(
     command.arg(&executable_path);
     command.current_dir(&resource_root);
     command.env_remove("NODE_OPTIONS");
+    remove_legacy_bridge_env(&mut command);
     command.env("NODE_PATH", node_path_env);
     command.env("VOICE_SERVICE_HOST", DEFAULT_VOICE_SERVICE_HOST);
     command.env("VOICE_SERVICE_PORT", DEFAULT_VOICE_SERVICE_PORT.to_string());
     command.env("VOICE_SERVICE_CORS_ORIGINS", VOICE_SERVICE_ALLOWED_CORS_ORIGINS);
-    for (key, value) in build_voice_agent_env_pairs(profile) {
+    for (key, value) in build_voice_agent_env_pairs(profile, bus_url) {
         command.env(key, value);
     }
     command.stdin(Stdio::null());
@@ -15232,8 +15095,9 @@ fn start_bridge_direct(
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
 
-    let stdout = open_private_append_file(log_path)?;
-    let stderr = stdout.try_clone().map_err(|error| error.to_string())?;
+    let stderr = open_private_append_file(log_path)?;
+    let listeners = bridge_http::Listeners::bind(ports)
+        .map_err(|_| "无法监听本地 Agent 服务端口。".to_string())?;
 
     let node_path = child_process_path(node_path);
     let workspace_root = child_process_path(&bridge_assets.workspace_root);
@@ -15252,30 +15116,24 @@ fn start_bridge_direct(
 
     let mut command = command_for_host(&node_path);
     command.arg(&entry_path);
-    #[cfg(windows)]
-    let bootstrap = {
-        command.arg("--managed-stdio-capability");
-        bridge_capability::managed::fresh()?
-    };
+    command.args(["--managed-stdio-capability", "--managed-http-stdio"]);
+    let bootstrap = bridge_capability::managed::fresh()?;
     command.current_dir(&workspace_root);
     command.env("PET_MANAGER_PARENT_PID", std::process::id().to_string());
     command.env("PET_MANAGER_MANAGED_BRIDGE", "1");
+    command.env("PET_MANAGER_NATIVE_USAGE", "1");
     command.env_remove("NODE_OPTIONS");
-    if let Some(path_env) = merged_host_path(node_dir_for_path(&node_path)) {
+    if let Some(path_env) = host_path(bridge_needs_shell(profile), node_dir_for_path(&node_path)) {
         command.env("PATH", path_env);
     }
     command.env("NODE_PATH", node_path_env);
-    if let Some(codex_cli_path) = find_codex_executable(get_home_dir().ok().as_deref()) {
+    if let Some(codex_cli_path) = bridge_cli_path(profile, "codex", || find_codex_executable(get_home_dir().ok().as_deref())) {
         command.env("CODEX_CLI_PATH", codex_cli_path);
     }
-    if let Some(claude_cli_path) = find_claude_executable(get_home_dir().ok().as_deref()) {
+    if let Some(claude_cli_path) = bridge_cli_path(profile, "claude-code", || find_claude_executable(get_home_dir().ok().as_deref())) {
         command.env("CLAUDE_CLI_PATH", claude_cli_path);
     }
-    command.env("MQTT_URL", &profile.mqtt_url);
-    command.env("MQTT_USERNAME", &profile.mqtt_username);
-    command.env("MQTT_PASSWORD", &profile.mqtt_password);
-    command.env("STATUS_NAMESPACE", &profile.mqtt_namespace);
-    command.env("STATUS_DEVICE_ID", &profile.desktop_device_id);
+    remove_legacy_bridge_env(&mut command);
     command.env("CLAWD_BRIDGE_PORT", ports.hook.to_string());
     command.env("CLAWD_BRIDGE_STRICT_PORT", "1");
     command.env("AGENT_BUS_PORT", ports.bus.to_string());
@@ -15331,36 +15189,31 @@ fn start_bridge_direct(
             "false"
         },
     );
-    command.stdin(if cfg!(windows) { Stdio::piped() } else { Stdio::null() });
-    command.stdout(Stdio::from(stdout));
-    command.stderr(Stdio::from(stderr));
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(stderr));
     #[cfg(unix)]
-    {
-        command.process_group(0);
-    }
-    let child = command.spawn().map_err(|error| error.to_string())?;
+    command.process_group(0);
+    allow_bridge_start()?;
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
     #[cfg(windows)]
-    {
-        let mut child = child;
-        if let Err(error) = assign_child_to_windows_background_job(&child) {
-            eprintln!("[bridge-runtime] {error}");
-        }
-        let written = child.stdin.take().is_some_and(|pipe| serde_json::to_writer(pipe, &bootstrap).is_ok());
-        if !written {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Bridge 私有启动通道写入失败。".into());
-        }
-        let pid = remember_runtime_child(child, pid_path)?;
-        if let Err(error) = bridge_capability::managed::set(pid, bootstrap) {
-            bridge_runtime::register(pid, ports);
-            stop_managed_bridge(pid_path)?;
-            return Err(error);
-        }
-        return Ok(pid);
+    if let Err(error) = assign_child_to_windows_background_job(&child) {
+        eprintln!("[bridge-runtime] {error}");
     }
-    #[cfg(not(windows))]
-    remember_runtime_child(child, pid_path)
+    if bridge_http::install(listeners, &mut child, bootstrap.clone()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Bridge 私有启动通道初始化失败。".into());
+    }
+    let pid = child.id();
+    if let Err(e) = remember_runtime_child(child, pid_path) {
+        bridge_http::stop(pid);
+        return Err(e);
+    }
+    if let Err(error) = bridge_capability::managed::set(pid, bootstrap) {
+        bridge_runtime::register(pid, ports);
+        stop_managed_bridge(pid_path)?;
+        return Err(error);
+    }
+    Ok(pid)
 }
 
 struct BridgeLaunch {
@@ -15374,6 +15227,7 @@ fn launch_bridge_runtime(
     profile: &BridgeProfileFile,
     runtime_paths: &BridgeRuntimePaths,
 ) -> Result<BridgeLaunch, String> {
+    allow_bridge_start()?;
     let ports = bridge_runtime::Ports::for_launch()?;
     let direct_failure = match start_bridge_direct(
         node_path,
@@ -15406,11 +15260,12 @@ fn launch_bridge_runtime(
     };
 
     // A process can claim a port between our bind check and Node startup.
+    allow_bridge_start()?;
     let ports = bridge_runtime::Ports::for_launch()?;
     #[cfg(target_os = "windows")]
     let fallback_script_path = {
-        // Only stage the credential-bearing fallback when direct startup
-        // actually failed. TempPath removes it on all return paths.
+        // Only stage the fallback when direct startup actually failed.
+        // TempPath removes it on all return paths.
         let temp = tempfile::Builder::new().suffix(".ps1").tempfile_in(&runtime_paths.config_dir)
             .map_err(|error| error.to_string())?.into_temp_path();
         let launcher = build_windows_bridge_launcher_script(runtime_paths, profile, bridge_assets, node_path, ports);
@@ -15474,7 +15329,9 @@ fn start_bridge_via_sh(
 
     let mut command = command_for_host("sh");
     command.arg(script_path);
+    remove_legacy_bridge_env(&mut command);
     command.env("PET_MANAGER_PARENT_PID", std::process::id().to_string());
+    command.env("PET_MANAGER_NATIVE_USAGE", "1");
     command.env_remove("NODE_OPTIONS");
     command.stdin(Stdio::null());
     command.stdout(Stdio::from(stdout));
@@ -15488,7 +15345,7 @@ fn start_bridge_via_sh(
     remember_runtime_child(child, pid_path)
 }
 
-fn build_voice_agent_env_pairs(profile: &BridgeProfileFile) -> Vec<(&'static str, String)> {
+fn build_voice_agent_env_pairs(profile: &BridgeProfileFile, bus_url: &str) -> Vec<(&'static str, String)> {
     // The voice service no longer hosts an LLM provider — turns are routed
     // through agent-session-bus (started by the bridge sidecar on
     // VOICE_BUS_URL, default http://127.0.0.1:8181) which dispatches them
@@ -15497,10 +15354,7 @@ fn build_voice_agent_env_pairs(profile: &BridgeProfileFile) -> Vec<(&'static str
     // gone — see docs/voice-architecture.md.
 
     let mut pairs = vec![
-        // Forwarded so the board (over MQTT) and the voice worker can each
-        // tell which agent the user picked. Voice consumes this as
-        // VOICE_AGENT_ID; the original name is kept for back-compat with
-        // existing pet-manager bridge consumers.
+        // Keep both names for compatibility with older voice workers.
         (
             "LOCAL_AGENT_SELECTED_AGENT_ID",
             profile.selected_agent_id.clone(),
@@ -15510,17 +15364,7 @@ fn build_voice_agent_env_pairs(profile: &BridgeProfileFile) -> Vec<(&'static str
             "PET_MANAGER_ENABLED_AGENT_IDS",
             profile.enabled_agents.join(","),
         ),
-        // The bus speaks HTTP+SSE on the bridge sidecar's port. The bridge
-        // sidecar binds AGENT_BUS_PORT (default 8181) on 127.0.0.1 from the
-        // same Node process that already holds the MQTT relay, so this URL
-        // is always loopback-only and shares the bridge's lifecycle.
-        (
-            "VOICE_BUS_URL",
-            std::env::var("VOICE_BUS_URL").unwrap_or_else(|_| {
-                let ports = bridge_runtime::ready().map_or(bridge_runtime::Ports::DEFAULT, |c| c.ports);
-                format!("http://127.0.0.1:{}", ports.bus)
-            }),
-        ),
+        ("VOICE_BUS_URL", bus_url.to_owned()),
         // Empty / "auto" means the bus picks the user's most recent session
         // for the selected agent (see resolveActive() — 永远续最近). Pet-
         // manager UI may override this to a specific session id when the
@@ -15542,20 +15386,12 @@ fn build_voice_agent_env_pairs(profile: &BridgeProfileFile) -> Vec<(&'static str
     pairs
 }
 
-fn build_voice_agent_env_exports(profile: &BridgeProfileFile) -> String {
-    build_voice_agent_env_pairs(profile)
+fn build_voice_agent_env_exports(profile: &BridgeProfileFile, bus_url: &str) -> String {
+    build_voice_agent_env_pairs(profile, bus_url)
         .into_iter()
         .map(|(key, value)| format!("export {key}={}\n", shell_quote(&value)))
         .collect::<Vec<_>>()
         .join("")
-}
-
-/// Stop only retained owned handles among listeners. Port ownership or a stale
-/// PID file alone never authorizes terminating a process.
-fn stop_process_on_port(port: u16) {
-    for pid in find_listening_pids_on_port(port) {
-        let _ = stop_process(pid);
-    }
 }
 
 fn stop_legacy_bridge_runtime() {
@@ -15806,23 +15642,22 @@ fn remember_runtime_child(child: std::process::Child, pid_path: &Path) -> Result
     Ok(pid)
 }
 
-fn stop_managed_bridge(pid_path: &Path) -> Result<(), String> {
+fn retire_managed_bridge() -> Result<Option<bridge_runtime::Instance>, String> {
     let previous = bridge_runtime::retire()?;
-    #[cfg(windows)]
     bridge_capability::managed::clear();
     if let Some(child) = previous {
+        bridge_http::stop(child.pid);
+    }
+    Ok(previous)
+}
+
+fn stop_managed_bridge(pid_path: &Path) -> Result<(), String> {
+    if let Some(child) = retire_managed_bridge()? {
         if read_pid(pid_path) == Some(child.pid) {
             let _ = fs::remove_file(pid_path);
         }
     }
     Ok(())
-}
-
-fn stop_managed_process(pid_path: &Path) {
-    if let Some(pid) = read_pid(pid_path) {
-        let _ = stop_process(pid);
-    }
-    let _ = fs::remove_file(pid_path);
 }
 
 fn stop_process(pid: u32) -> bool {
@@ -16014,14 +15849,17 @@ fn probe_voice_service_running(port: u16) -> bool {
 
 fn wait_for_bridge_ready(child: bridge_runtime::Instance, attempts: usize, sleep_ms: u64) -> bool {
     for attempt in 0..attempts {
-        if !managed_runtime::is_live(child.pid) {
+        if bridge_http::exiting() || !managed_runtime::is_live(child.pid) {
             return false;
         }
-        if probe_bridge_running(child.ports.hook)
+        if bridge_http::available(child) && probe_bridge_running(child.ports.hook)
             && probe_agent_bus_running(child.ports.bus)
             && child.owns_listeners()
         {
-            return bridge_runtime::publish(child);
+            let published = !bridge_http::exiting() && bridge_runtime::publish(child);
+            #[cfg(not(test))]
+            if published { follow_monitors::refresh(); }
+            return published;
         }
         if attempt + 1 < attempts {
             thread::sleep(Duration::from_millis(sleep_ms));
@@ -16032,6 +15870,9 @@ fn wait_for_bridge_ready(child: bridge_runtime::Instance, attempts: usize, sleep
 
 fn wait_for_voice_service_ready(port: u16, attempts: usize, sleep_ms: u64) -> bool {
     for _ in 0..attempts {
+        if voice_engine::closing() {
+            return false;
+        }
         if probe_voice_service_running(port) {
             return true;
         }
@@ -16158,2292 +15999,8 @@ fn current_timestamp_ms() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-
-    #[test]
-    fn keyboard_conditional_wire_is_exact_and_fits_existing_lan_frame() {
-        use serde_json::{from_value, json};
-        for wire in [json!({"slot":19,"setChord":65535,"expectedChord":65535}),
-                     json!({"slot":0,"setChord":0,"expectedChord":0}),
-                     json!({"setEnabled":true,"expectedEnabled":false})] {
-            let update = from_value(wire.clone()).unwrap();
-            let payload = super::bluetooth_keyboard_payload(None, None, None, Some(update)).unwrap();
-            assert_eq!(payload, wire);
-            assert!(payload.to_string().len() <= 64);
-            assert!(payload.get("enabled").is_none() && payload.get("chord").is_none());
-        }
-        for malformed in [json!({"slot":0,"setChord":4}), json!({"setEnabled":false}),
-                          json!({"setEnabled":true,"expectedEnabled":0}),
-                          json!({"slot":0,"setChord":4,"expectedChord":0,"enabled":false})] {
-            assert!(from_value::<super::ConditionalKeyboardUpdate>(malformed).is_err());
-        }
-        let mode = from_value(json!({"setEnabled":false,"expectedEnabled":true})).unwrap();
-        assert!(super::bluetooth_keyboard_payload(Some(false), None, None, Some(mode)).is_err());
-        let invalid = from_value(json!({"slot":20,"setChord":0,"expectedChord":0})).unwrap();
-        assert!(super::bluetooth_keyboard_payload(None, None, None, Some(invalid)).is_err());
-        for (mode, slot, chord, wire) in [
-            (None, None, None, json!({})),
-            (Some(false), None, None, json!({"enabled":false})),
-            (None, Some(4), Some(0), json!({"slot":4,"chord":0})),
-        ] {
-            assert_eq!(super::bluetooth_keyboard_payload(mode, slot, chord, None).unwrap(), wire);
-        }
-    }
-
-    #[test]
-    fn keyboard_conditional_ack_cannot_be_satisfied_by_an_old_read_or_legacy_write() {
-        use serde_json::json;
-        let old = json!({"ok":true});
-        assert!(super::verify_keyboard_update(old.clone(), false).is_ok());
-        assert!(super::verify_keyboard_update(old, true).is_err());
-        assert!(super::verify_keyboard_update(json!({"ok":true,"conditionalUpdate":"keyboard-cas-v1"}),true).is_err());
-        assert!(super::verify_keyboard_update(json!({"ok":false,"conditionalApplied":true,"conditionalUpdate":"keyboard-cas-v1"}),true).is_err());
-        assert!(super::verify_keyboard_update(json!({"ok":true,"conditionalApplied":true,"conditionalUpdate":"keyboard-cas-v1"}),true).is_ok());
-    }
-
-    #[test]
-    fn accepts_legacy_and_current_agent_bus_health_without_accepting_unrelated_services() {
-        for body in [
-            r#"{"ok": true, "service": "agent-session-bus"}"#,
-            r#"{"ok":true,"adapters":[],"activeRuns":0}"#,
-        ] {
-            assert!(agent_bus_health_matches(&format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}"
-            )));
-        }
-        assert!(!agent_bus_health_matches(
-            "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"service\":\"other\",\"adapters\":[]}"
-        ));
-        assert!(!agent_bus_health_matches(
-            "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"ok\":true,\"service\":\"agent-session-bus\"}"
-        ));
-        assert!(!agent_bus_health_matches(
-            "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}"
-        ));
-    }
-
-    #[test]
-    fn visible_composer_lookup_failure_is_not_a_target_switch_receipt() {
-        for error in ["No writable visible semantic composer was found", "NoTarget",
-            "No writable semantic composer", "Visible Agent composer unavailable",
-            "DESKTOP_TASK_TARGET_CHANGEDISH", "lookup failed: target changed label"] {
-            assert!(!super::visible_composer_startup_is_target_changed(error), "{error}");
-        }
-        assert!(super::visible_composer_startup_is_target_changed("DESKTOP_TASK_TARGET_CHANGED"));
-        assert!(super::visible_composer_startup_is_target_changed("DESKTOP_TASK_TARGET_CHANGED: exact owner changed"));
-    }
-
-    #[test]
-    fn startup_delivery_cause_survives_early_final_and_late_cancel_without_fake_release() {
-        use super::device_voice_lifecycle::{DeviceVoiceLifecycle, StopReason, WriterState, ReleaseRole};
-        let lifecycle = std::sync::Arc::new(DeviceVoiceLifecycle::new());
-        let permit = lifecycle.begin_startup().unwrap();
-        let final_handled = std::sync::atomic::AtomicBool::new(true);
-        assert!(final_handled.load(std::sync::atomic::Ordering::SeqCst));
-        // Startup uses first-stop, never the already claimed Final flag.
-        let reason = StopReason::DeliveryError("No writable semantic composer".into());
-        assert!(lifecycle.stop_once(reason.clone()).unwrap());
-        assert!(!lifecycle.stop_once(StopReason::Cancelled("preparing target".into())).unwrap());
-        assert_eq!(lifecycle.stop_reason().unwrap(), Some(reason));
-        assert_eq!(lifecycle.release_result().unwrap(), None);
-        assert!(!permit.finish_startup(WriterState::NoWriter).unwrap());
-        if let ReleaseRole::Owner(mut release) = lifecycle.release().unwrap() {
-            assert_eq!(release.wait_startup(std::time::Duration::ZERO).unwrap(), WriterState::NoWriter);
-            release.finish(Ok(())).unwrap();
-        } else { panic!("first actual release owns completion"); }
-        assert_eq!(lifecycle.release_result().unwrap(), Some(Ok(())));
-    }
-    use super::*;
-
-    #[test]
-    fn voice_draft_detaches_only_when_its_original_usb_scope_is_gone() {
-        let mut current = usb_serial::UsbSerialManager::new().status();
-        assert!(usb_voice_scope_detached("old", "7", "boot", &current));
-        assert!(!usb_voice_scope_detached("old", "", "boot", &current));
-        current.connected = true;
-        current.board_device_id = "old".into();
-        current.connection_id = "7".into();
-        current.boot_id = "boot".into();
-        assert!(!usb_voice_scope_detached("old", "7", "boot", &current));
-        assert!(usb_voice_scope_detached("old", "6", "boot", &current));
-        assert!(usb_voice_scope_detached("old", "7", "previous", &current));
-        current.board_device_id = "new".into();
-        assert!(usb_voice_scope_detached("old", "7", "boot", &current));
-    }
-
-    #[test]
-    fn desktop_task_only_releases_completed_same_board_voice_ownership() {
-        assert!(completed_voice_can_yield_to_task(true, true, true, false));
-        assert!(!completed_voice_can_yield_to_task(false, true, true, false));
-        assert!(!completed_voice_can_yield_to_task(true, false, true, false));
-        assert!(!completed_voice_can_yield_to_task(true, true, false, false));
-        assert!(!completed_voice_can_yield_to_task(true, true, true, true));
-        let claimed = AtomicBool::new(false);
-        assert!(claimed.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok());
-        // Confirm and release cannot both own the pending draft.
-        assert!(claimed.swap(true, Ordering::SeqCst));
-        assert!(claimed.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_bridge_stop_kills_windowless_node_without_the_soft_wait() {
-        assert!(process_exists(std::process::id()));
-        assert!(!process_exists(0));
-        // A windowless console child ignores taskkill without /F, like the Bridge.
-        let mut child = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = managed_runtime::remember(child).unwrap();
-        assert!(process_exists(pid));
-        let started = Instant::now();
-        assert!(stop_process(pid));
-        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-        assert!(!process_exists(pid));
-    }
-
-    #[test]
-    fn unsupported_mimo_voice_is_rejected_before_asr_without_disabling_other_agents() {
-        for platform in ["macos", "windows", "linux"] { assert!(device_voice_platform_block_reason("hermes", platform).is_some()); }
-        assert!(device_voice_platform_block_reason("mimocode", "windows").is_some());
-        assert!(device_voice_platform_block_reason("mimocode", "macos").is_none());
-        assert!(device_voice_platform_block_reason("devin", "macos").is_some());
-        assert!(device_voice_platform_block_reason("devin", "linux").is_some());
-        for id in ["codex", "claude-code", "openclaw", "workbuddy", "devin"] {
-            assert!(device_voice_platform_block_reason(id, "windows").is_none());
-        }
-        let source = include_str!("lib.rs");
-        let startup = source.split_once("\nfn start_device_voice_context(").unwrap().1
-            .split("\nfn ").next().unwrap();
-        // ASR now starts in the continuation worker, after the platform guard.
-        let guard = startup.find("device_voice_platform_block_reason").unwrap();
-        assert!(guard < startup.find("thread::Builder::new()").unwrap());
-        assert!(guard < startup.find("continue_device_voice_context_start(").unwrap());
-        let continuation = source.split_once("\nfn continue_device_voice_context_start(").unwrap().1
-            .split("\nfn ").next().unwrap();
-        assert!(continuation.contains("pc_audio::StreamingSpeechRecognizer::start"));
-    }
-
-    #[test]
-    fn workbuddy_channel_has_isolated_current_visible_composer() {
-        assert_eq!(normalize_agent_id("WorkBuddy").as_deref(), Some("workbuddy"));
-        assert_eq!(normalize_agent_id("work-buddy").as_deref(), Some("workbuddy"));
-        assert_eq!(selected_agent_to_channel_id("workbuddy"), "workbuddy");
-        assert_eq!(normalize_pet_channel_id("WorkBuddy".into()), "workbuddy");
-        assert_eq!(usb_source_display_name("workbuddy"), "WorkBuddy");
-        assert!(KNOWN_USB_STATE_SOURCES.contains(&"workbuddy"));
-        assert!(agent_uses_visible_composer("workbuddy"));
-        assert!(should_use_current_visible_session(false, false, "workbuddy"));
-        assert!(!should_locate_desktop_session(true, "workbuddy"));
-        assert!(!device_voice_bound_target_is_addressable(false, &P4SessionBinding {
-            agent_id: "workbuddy".into(), session_id: "id".into(), session_title: "title".into(),
-            session_title_unique: true, ..P4SessionBinding::default()
-        }));
-        let detected = detect_workbuddy();
-        assert_eq!(detected.id, "workbuddy");
-        assert_eq!(detected.label, "WorkBuddy");
-        assert!(detected.config_path.ends_with("settings.json"));
-    }
-
-    #[test]
-    fn kiro_channel_uses_the_hook_id_and_stays_state_only() {
-        assert_eq!(normalize_agent_id("Kiro").as_deref(), Some("kiro"));
-        assert_eq!(normalize_agent_id("kiro-cli").as_deref(), Some("kiro"));
-        assert_eq!(selected_agent_to_channel_id("kiro"), "kiro");
-        assert_eq!(normalize_pet_channel_id("Kiro".into()), "kiro");
-        assert_eq!(usb_source_display_name("kiro"), "Kiro");
-        assert_eq!(usb_state_source_from_file_stem("kiro--session-abc"), "kiro");
-        assert!(KNOWN_USB_STATE_SOURCES.contains(&"kiro"));
-        assert!(!agent_uses_visible_composer("kiro"));
-        for platform in ["macos", "windows", "linux"] { assert!(device_voice_platform_block_reason("kiro", platform).is_some()); }
-        let (detected, ready, status, _) = classify_kiro_detection(false, false);
-        assert!(!detected);
-        assert!(!ready);
-        assert_eq!(status, "not_found");
-        let (detected, ready, status, detail) = classify_kiro_detection(true, false);
-        assert!(detected);
-        assert!(!ready);
-        assert_eq!(status, "needs_hook");
-        assert!(detail.contains("~/.kiro/hooks"));
-        let (detected, ready, status, _) = classify_kiro_detection(true, true);
-        assert!(detected);
-        assert!(ready);
-        assert_eq!(status, "ready");
-        let detected = detect_kiro();
-        assert_eq!(detected.id, "kiro");
-        assert_eq!(detected.label, "Kiro");
-    }
-
-    #[test]
-    fn bubble_opacity_validation_enforces_firmware_bounds() {
-        for invalid in [0u8, 10, 39, 101, 255] {
-            assert!(validate_bubble_opacity(invalid).is_err());
-        }
-        for valid in [40u8, 55, 70, 85, 100] {
-            assert_eq!(validate_bubble_opacity(valid).unwrap(), valid);
-        }
-    }
-
-    #[test]
-    fn mico_channel_follows_local_logs_without_voice_or_hooks() {
-        assert_eq!(normalize_agent_id("MiCO").as_deref(), Some("mico"));
-        assert_eq!(selected_agent_to_channel_id("mico"), "mico");
-        assert_eq!(normalize_pet_channel_id("MiCO".into()), "mico");
-        assert_eq!(usb_source_display_name("mico"), "MiCO");
-        assert_eq!(usb_state_source_from_file_stem("mico--session-abc"), "mico");
-        assert!(KNOWN_USB_STATE_SOURCES.contains(&"mico"));
-        assert!(!agent_uses_visible_composer("mico"));
-        for platform in ["macos", "windows", "linux"] {
-            assert!(device_voice_platform_block_reason("mico", platform).is_some());
-        }
-        let home = tempfile::tempdir().unwrap();
-        let profile = home.path().join("profiles/desk");
-        fs::create_dir_all(profile.join("daemon.log")).unwrap();
-        assert!(mico_daemon_log(home.path()).is_none());
-        let other = home.path().join("profiles/work");
-        fs::create_dir_all(&other).unwrap();
-        fs::write(other.join("daemon.log"), b"{}\n").unwrap();
-        assert_eq!(mico_daemon_log(home.path()), Some(other.join("daemon.log")));
-    }
-
-    #[test]
-    fn opencode_channel_stays_state_only_and_is_registered() {
-        assert_eq!(normalize_agent_id("OpenCode").as_deref(), Some("opencode"));
-        assert_eq!(normalize_agent_id("open-code").as_deref(), Some("opencode"));
-        assert_eq!(normalize_agent_id("opencode-cli").as_deref(), Some("opencode"));
-        assert_eq!(selected_agent_to_channel_id("opencode"), "opencode");
-        assert_eq!(normalize_pet_channel_id("OpenCode".into()), "opencode");
-        assert_eq!(usb_source_display_name("opencode"), "OpenCode");
-        assert_eq!(usb_state_source_from_file_stem("opencode--session-abc"), "opencode");
-        assert!(KNOWN_USB_STATE_SOURCES.contains(&"opencode"));
-        assert!(!agent_uses_visible_composer("opencode"));
-        for platform in ["macos", "windows", "linux"] {
-            assert!(device_voice_platform_block_reason("opencode", platform).is_some());
-        }
-        let detected = detect_opencode();
-        assert_eq!(detected.id, "opencode");
-        assert_eq!(detected.label, "OpenCode");
-    }
-
-    #[test]
-    fn cursor_agent_uses_the_hook_id_and_cli_inject_path() {
-        assert_eq!(normalize_agent_id("Cursor").as_deref(), Some("cursor-agent"));
-        assert_eq!(normalize_agent_id("cursor-agent").as_deref(), Some("cursor-agent"));
-        assert_eq!(normalize_agent_id("Cursor Agent").as_deref(), Some("cursor-agent"));
-        assert_eq!(selected_agent_to_channel_id("cursor-agent"), "cursor-agent");
-        assert_eq!(normalize_pet_channel_id("cursor".into()), "cursor-agent");
-        assert_eq!(usb_source_display_name("cursor-agent"), "Cursor");
-        assert!(KNOWN_USB_STATE_SOURCES.contains(&"cursor-agent"));
-        assert!(!agent_uses_visible_composer("cursor-agent"));
-        let (detected, ready, status, detail) = classify_cursor_detection(None, false, false);
-        assert!(!detected);
-        assert!(!ready);
-        assert_eq!(status, "not_found");
-        assert!(detail.contains("hooks.json"));
-        let (detected, ready, status, detail) = classify_cursor_detection(Some("cursor-agent"), true, true);
-        assert!(detected);
-        assert!(ready);
-        assert_eq!(status, "ready");
-        assert!(detail.contains("CLI"));
-        let (detected, ready, status, _) = classify_cursor_detection(None, true, true);
-        assert!(detected);
-        assert!(!ready);
-        assert_eq!(status, "state_only");
-        let (_, ready, status, _) = classify_cursor_detection(Some("cursor-agent"), true, false);
-        assert!(!ready);
-        assert_eq!(status, "needs_hook");
-        let payload = serde_json::json!({"view":"voice_input","state":"测试","type":"voice_ptt_streaming_stt"});
-        let input = extract_usb_agent_input("input/action", &payload).unwrap();
-        for session in ["", "auto", "default", "new"] {
-            assert!(forward_usb_agent_input_to_bridge(&payload, &input, "cursor-agent", session)
-                .unwrap_err().contains("目标会话"));
-        }
-        let detected = detect_cursor();
-        assert_eq!(detected.id, "cursor-agent");
-        assert_eq!(detected.label, "Cursor");
-    }
-
-    #[test]
-    fn devin_channel_uses_current_visible_composer_and_cloud_source_identity() {
-        assert_eq!(normalize_agent_id("Devin").as_deref(), Some("devin"));
-        assert_eq!(normalize_agent_id("Devin Desktop").as_deref(), Some("devin"));
-        assert_eq!(selected_agent_to_channel_id("devin"), "devin");
-        assert_eq!(normalize_pet_channel_id("Devin".into()), "devin");
-        assert_eq!(usb_source_display_name("devin"), "Devin");
-        assert_eq!(usb_state_display_text("sleeping"), Some("已暂停"));
-        assert!(KNOWN_USB_STATE_SOURCES.contains(&"devin"));
-        assert!(agent_uses_visible_composer("devin"));
-        assert!(should_use_current_visible_session(false, false, "devin"));
-        assert!(!should_locate_desktop_session(true, "devin"));
-        assert!(!agent_streams_voice_draft("devin"));
-        assert!(!device_voice_bound_target_is_addressable(false, &P4SessionBinding {
-            agent_id: "devin".into(), session_id: "id".into(), session_title: "title".into(),
-            session_title_unique: true, ..P4SessionBinding::default()
-        }));
-        assert_eq!(
-            codex_composer::DEVIN_DESKTOP_EXE_NAME,
-            "devin.exe"
-        );
-    }
-
-    #[test]
-    fn deepseek_harness_aliases_preserve_bus_identity_and_final_only_visible_composer() {
-        assert_eq!(
-            normalize_agent_id("DeepSeek-Harness").as_deref(),
-            Some("deepseek-harness")
-        );
-        assert_eq!(
-            normalize_agent_id("deepseek").as_deref(),
-            Some("deepseek-harness")
-        );
-        assert_eq!(normalize_agent_id("DSH").as_deref(), Some("deepseek-harness"));
-        assert_eq!(
-            selected_agent_to_channel_id("deepseek-harness"),
-            "deepseek-harness"
-        );
-        assert_eq!(
-            normalize_pet_channel_id("DSH".into()),
-            "deepseek-harness"
-        );
-        assert_eq!(
-            usb_source_display_name("deepseek-harness"),
-            "DeepSeek Harness"
-        );
-        assert_eq!(usb_source_display_name("dsh"), "DeepSeek Harness");
-        assert!(KNOWN_USB_STATE_SOURCES.contains(&"deepseek-harness"));
-        // State/session routing keeps the DSH bus identity; voice uses its
-        // owned semantic composer and inserts one final draft, not partials.
-        assert!(agent_uses_visible_composer("deepseek-harness"));
-        assert!(!agent_streams_voice_draft("deepseek-harness"));
-        assert!(!should_locate_desktop_session(true, "deepseek-harness"));
-        assert!(device_voice_platform_block_reason("deepseek-harness", "windows").is_none());
-        assert!(device_voice_platform_block_reason("deepseek-harness", "macos").is_none());
-    }
-
-    #[test]
-    fn qianwen_work_channel_uses_current_visible_composer_and_aliases() {
-        assert_eq!(normalize_agent_id("qianwen-work").as_deref(), Some("qianwen-work"));
-        assert_eq!(normalize_agent_id("QwenWorkCN").as_deref(), Some("qianwen-work"));
-        assert_eq!(normalize_agent_id("qwen-work").as_deref(), Some("qianwen-work"));
-        assert_eq!(selected_agent_to_channel_id("qianwen-work"), "qianwen-work");
-        assert_eq!(normalize_pet_channel_id("QwenWorkCN".into()), "qianwen-work");
-        assert_eq!(usb_source_display_name("qianwen-work"), "千问办公");
-        assert_eq!(visible_composer_agent_label("qianwen-work"), "千问办公");
-        assert!(KNOWN_USB_STATE_SOURCES.contains(&"qianwen-work"));
-        assert!(agent_uses_visible_composer("qianwen-work"));
-        assert!(!agent_streams_voice_draft("qianwen-work"));
-        assert!(should_use_current_visible_session(false, false, "qianwen-work"));
-        assert!(!should_locate_desktop_session(true, "qianwen-work"));
-        assert!(!device_voice_bound_target_is_addressable(false, &P4SessionBinding {
-            agent_id: "qianwen-work".into(), session_id: "id".into(), session_title: "title".into(),
-            session_title_unique: true, ..P4SessionBinding::default()
-        }));
-        assert!(device_voice_platform_block_reason("qianwen-work", "windows").is_none());
-        assert!(device_voice_platform_block_reason("qianwen-work", "macos").is_none());
-        let detected = detect_desktop_work_agent("qianwen-work", "千问办公", &["QwenWorkCN", "QwenWork"]);
-        assert_eq!(detected.id, "qianwen-work");
-        assert_eq!(detected.label, "千问办公");
-        assert!(!detected.can_sync_hook);
-    }
-
-    #[test]
-    fn deepseek_harness_usb_source_ranks_between_codex_and_claude() {
-        let dsh_score = score_usb_source("deepseek-harness");
-        assert!(dsh_score < score_usb_source("codex"));
-        assert!(dsh_score > score_usb_source("claude-code"));
-        assert!(dsh_score > score_usb_source("openclaw"));
-
-        let selected = Some("deepseek-harness".to_string());
-        assert!(usb_source_allowed_by_follow(
-            "deepseek-harness",
-            &selected
-        ));
-        assert!(!usb_source_allowed_by_follow("codex", &selected));
-    }
-
-    #[test]
-    fn openclaw_status_bridge_identity_alone_is_not_an_installed_cli() {
-        let (detected, status, detail) = openclaw_detection(None, true);
-        assert!(!detected);
-        assert_eq!(status, "not_found");
-        assert!(detail.contains("状态桥身份"));
-    }
-
-    #[test]
-    fn openclaw_cli_detection_stays_ready_with_or_without_bridge_identity() {
-        for has_status_bridge_identity in [true, false] {
-            let (detected, status, _) =
-                openclaw_detection(Some("/tmp/openclaw"), has_status_bridge_identity);
-            assert!(detected);
-            assert_eq!(status, "ready");
-        }
-    }
-
-    #[test]
-    fn default_audio_cues_refresh_without_overwriting_uploaded_cues() {
-        let temp = tempfile::tempdir().unwrap();
-        let appearance = temp.path().join("appearance");
-        let clips = temp.path().join("clips");
-        fs::create_dir_all(appearance.join("videos")).unwrap();
-        fs::create_dir_all(&clips).unwrap();
-        fs::write(clips.join("done.wav"), b"new default").unwrap();
-        fs::write(appearance.join("videos/done.wav"), b"old default").unwrap();
-        let manifest = appearance.join("manifest.json");
-        fs::write(&manifest, r#"{"families":[{"family":"done","ok":true}]}"#).unwrap();
-        ensure_default_appearance_audio_cues(&appearance, &clips).unwrap();
-        assert_eq!(fs::read(appearance.join("videos/done.wav")).unwrap(), b"new default");
-        fs::write(&manifest, r#"{"families":[{"family":"done","ok":true,"audioPath":"videos/done.wav"}]}"#).unwrap();
-        fs::write(appearance.join("videos/done.wav"), b"user uploaded cue").unwrap();
-        ensure_default_appearance_audio_cues(&appearance, &clips).unwrap();
-        assert_eq!(fs::read(appearance.join("videos/done.wav")).unwrap(), b"user uploaded cue");
-    }
-
-    #[test]
-    fn protected_builtin_follow_selects_device_assets_without_audio_dependency() {
-        assert!(prefer_device_builtin_for_follow("builtin-terrier",true,true,true));
-        assert!(prefer_device_builtin_for_follow("builtin-terrier",true,false,false));
-        assert!(!prefer_device_builtin_for_follow("builtin-terrier",true,true,false));
-        assert!(!prefer_device_builtin_for_follow("custom-avatar",true,true,true));
-        assert!(!prefer_device_builtin_for_follow("builtin-terrier",false,true,true));
-    }
-
-    #[test]
-    fn builtin_slot_reuse_respects_audio_overrides_and_ignores_stale_prepared_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(!builtin_terrier_has_audio_overrides(tmp.path()).unwrap());
-        fs::create_dir_all(tmp.path().join("p4-ready")).unwrap();
-        assert!(!builtin_terrier_has_audio_overrides(tmp.path()).unwrap());
-        let path = tmp.path().join("audio-overrides.json");
-        fs::write(&path, r#"{"done":"audio-overrides/done.wav"}"#).unwrap();
-        assert!(builtin_terrier_has_audio_overrides(tmp.path()).unwrap());
-        fs::write(&path, "{}").unwrap();
-        assert!(!builtin_terrier_has_audio_overrides(tmp.path()).unwrap());
-        fs::write(&path, "broken").unwrap();
-        assert!(builtin_terrier_has_audio_overrides(tmp.path()).is_err());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_claude_discovery_prefers_newest_desktop_managed_runtime() {
-        let home = tempfile::tempdir().unwrap();
-        let runtime_root = home
-            .path()
-            .join("Library")
-            .join("Application Support")
-            .join("Claude")
-            .join("claude-code");
-        for version in ["2.1.9", "2.1.10", "2.2.0"] {
-            let executable = runtime_root
-                .join(version)
-                .join("claude.app")
-                .join("Contents")
-                .join("MacOS")
-                .join("claude");
-            fs::create_dir_all(executable.parent().unwrap()).unwrap();
-            fs::write(executable, version).unwrap();
-        }
-
-        let candidates = macos_claude_desktop_cli_candidates(Some(home.path()));
-        assert_eq!(
-            candidates
-                .first()
-                .and_then(|path| path.ancestors().nth(4))
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str()),
-            Some("2.2.0")
-        );
-        assert_eq!(
-            find_claude_executable(Some(home.path())).as_deref(),
-            candidates.first().and_then(|path| path.to_str())
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_agent_discovery_uses_user_and_system_application_directories() {
-        let home = tempfile::tempdir().unwrap();
-        let app = home.path().join("Applications").join("Claude.app");
-        fs::create_dir_all(&app).unwrap();
-        let directories = macos_application_directories(Some(home.path()));
-        assert!(directories.contains(&home.path().join("Applications")));
-        assert!(directories.iter().any(|path| {
-            path.parent() == Some(Path::new(std::path::MAIN_SEPARATOR_STR))
-                && path.file_name().and_then(|name| name.to_str()) == Some("Applications")
-        }));
-        assert_eq!(
-            find_claude_desktop_install(Some(home.path())).as_deref(),
-            app.to_str()
-        );
-    }
-
-    #[test]
-    fn dsh_detection_classifies_present_install() {
-        let detection = classify_dsh_detection(
-            Some(Path::new("DeepSeek Harness.app")),
-            Some(Path::new("dsh-cli")),
-            Some(Path::new("profile")),
-            Some("0.2.1-rc.5"),
-        );
-        assert!(detection.detected);
-        assert!(detection.ready);
-        assert_eq!(detection.status, "ready");
-        assert!(detection.detail.contains("DeepSeek Harness"));
-        assert!(detection.detail.contains("v0.2.1-rc.5"));
-        assert!(detection.detail.contains("dsh-cli"));
-    }
-
-    #[test]
-    fn dsh_detection_classifies_absent_install() {
-        let detection = classify_dsh_detection(None, None, None, None);
-        assert!(!detection.detected);
-        assert!(!detection.ready);
-        assert_eq!(detection.status, "not_found");
-        assert!(detection.detail.contains("未检测到 DeepSeek Harness"));
-    }
-
-    #[test]
-    fn dsh_detection_accepts_cli_or_profile_only_hosts() {
-        let cli_only = classify_dsh_detection(None, Some(Path::new("dsh-cli")), None, None);
-        assert!(cli_only.detected);
-        assert!(cli_only.detail.contains("CLI"));
-        assert!(cli_only.detail.contains("dsh-cli"));
-
-        let profile_only = classify_dsh_detection(None, None, Some(Path::new("profile")), None);
-        assert!(profile_only.detected);
-        assert!(profile_only.detail.contains("配置"));
-    }
-
-    #[test]
-    fn dsh_bundle_version_is_read_from_text_info_plist() {
-        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0">
-  <dict>
-    <key>CFBundleShortVersionString</key>
-    <string>0.2.1-rc.5</string>
-  </dict>
-</plist>"#;
-        assert_eq!(parse_dsh_plist_version(plist).as_deref(), Some("0.2.1-rc.5"));
-        assert_eq!(
-            parse_dsh_plist_version(r#"<plist version="1.0"><dict/></plist>"#),
-            None
-        );
-    }
-
-    #[test]
-    fn dsh_bundled_cli_lives_inside_app_bundle_resources() {
-        let cli = dsh_bundled_cli_path(Path::new("DeepSeek Harness.app"));
-        assert!(cli.ends_with(Path::new("Contents/Resources/runtime/cli/bin/dsh")));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_dsh_detection_uses_app_bundle_cli_and_desktop_profile() {
-        let home = tempfile::tempdir().unwrap();
-        let app = home.path().join("Applications").join("DeepSeek Harness.app");
-        let bundled_cli = dsh_bundled_cli_path(&app);
-        fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
-        fs::write(&bundled_cli, b"#!/bin/sh\n").unwrap();
-        fs::write(
-            app.join("Contents").join("Info.plist"),
-            br#"<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>9.9.9</string></dict></plist>"#,
-        )
-        .unwrap();
-        let profile = home.path().join(".dsh").join("profiles").join("desktop");
-        fs::create_dir_all(&profile).unwrap();
-
-        let detected = detect_dsh_with_home(Some(home.path()));
-        assert_eq!(detected.id, "deepseek-harness");
-        assert_eq!(detected.label, "DeepSeek Harness");
-        assert!(detected.detected);
-        assert!(detected.ready);
-        assert_eq!(
-            detected.command_path,
-            bundled_cli.to_string_lossy().into_owned()
-        );
-        assert_eq!(detected.config_path, profile.to_string_lossy().into_owned());
-        assert_eq!(detected.activity_path, app.to_string_lossy().into_owned());
-        assert!(detected.detail.contains("9.9.9"));
-    }
-
-    #[test]
-    fn bundled_firmware_version_comparison_is_numeric_and_suffix_tolerant() {
-        assert_eq!(
-            compare_firmware_versions("0.7.28-p4", "0.7.29-p4").unwrap(),
-            VersionOrdering::Less
-        );
-        assert_eq!(
-            compare_firmware_versions("v0.7.29", "0.7.29-p4").unwrap(),
-            VersionOrdering::Equal
-        );
-        assert_eq!(
-            compare_firmware_versions("0.8.0-p4", "0.7.29-p4").unwrap(),
-            VersionOrdering::Greater
-        );
-        assert!(compare_firmware_versions("unknown", "0.7.29-p4").is_err());
-        // Equal numeric cores are ordered by the -rNNN build revision.
-        assert_eq!(parse_firmware_revision("0.7.103-p4-r144"), 144);
-        assert_eq!(parse_firmware_revision("0.7.103-p4-r142-framework"), 142);
-        assert_eq!(parse_firmware_revision("0.7.34-p4"), 0);
-        assert_eq!(
-            compare_firmware_versions("0.7.103-p4-r142-framework", "0.7.103-p4-r144").unwrap(),
-            VersionOrdering::Less
-        );
-        assert_eq!(
-            compare_firmware_versions("0.7.103-p4-r144", "0.7.103-p4-r144").unwrap(),
-            VersionOrdering::Equal
-        );
-        assert_eq!(
-            compare_firmware_versions("0.7.103-p4-r66", "0.7.103-p4-r144").unwrap(),
-            VersionOrdering::Less
-        );
-        assert_eq!(
-            compare_firmware_versions("0.7.104-p4-r1", "0.7.103-p4-r144").unwrap(),
-            VersionOrdering::Greater
-        );
-    }
-
-    fn write_test_clawpkg_dir(path: &Path) {
-        fs::create_dir_all(path.join("runtime")).unwrap();
-        fs::create_dir_all(path.join("assets")).unwrap();
-        fs::write(
-            path.join("component.json"),
-            br#"{"id":"sync-snapshot","name":"Sync Snapshot","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        fs::write(
-            path.join("negative-screen.json"),
-            br#"{"dashboard":{"title":"Sync Snapshot"}}"#,
-        )
-        .unwrap();
-        fs::write(path.join("buttons.json"), b"[]").unwrap();
-        fs::write(path.join("runtime/widget.json"), br#"{"schema_version":1}"#).unwrap();
-        fs::write(path.join("share.json"), br#"{"title":"Sync Snapshot"}"#).unwrap();
-        fs::write(path.join("assets/.keep"), b"").unwrap();
-    }
-
-    #[test]
-    fn audio_begin_queue_state_is_backward_compatible_and_boolean_only() {
-        assert!(!audio_begin_session_queue_empty(&serde_json::json!({})));
-        assert!(!audio_begin_session_queue_empty(&serde_json::json!({
-            "sessionQueueEmpty": "true"
-        })));
-        assert!(audio_begin_session_queue_empty(&serde_json::json!({
-            "sessionQueueEmpty": true
-        })));
-    }
-
-    #[test]
-    fn voice_prefers_the_foreground_agent_and_keeps_empty_queue_fallback() {
-        assert!(should_use_current_visible_session(true, false, "codex"));
-        assert!(should_use_current_visible_session(
-            true,
-            false,
-            "claude-code"
-        ));
-        assert!(should_use_current_visible_session(false, true, "codex"));
-        assert!(should_use_current_visible_session(
-            false,
-            true,
-            "claude-code"
-        ));
-        assert!(should_use_current_visible_session(false, false, "codex"));
-        assert!(!should_use_current_visible_session(true, true, "openclaw"));
-
-        let stale_target = P4SessionBinding {
-            agent_id: "codex".to_string(),
-            session_id: "stale-session".to_string(),
-            session_title: "stale title".to_string(),
-            session_title_unique: true,
-            ..P4SessionBinding::default()
-        };
-        assert!(!device_voice_bound_target_is_addressable(
-            true,
-            &stale_target
-        ));
-        assert!(device_voice_bound_target_is_addressable(
-            false,
-            &stale_target
-        ));
-
-        let source = include_str!("lib.rs");
-        assert!(source.contains("CodexComposerBridge::is_agent_frontmost"));
-        assert!(source.contains("falling back to device session"));
-        assert!(source.contains("use_current_visible_session"));
-    }
-
-    #[test]
-    fn ptt_queues_capture_before_waiting_for_the_desktop_agent() {
-        let source = include_str!("lib.rs");
-        let start = source.split("fn start_device_voice_context(").nth(1).unwrap()
-            .split("fn prepare_device_voice_agent(").next().unwrap();
-        let publish = start.find("active.replace(context.clone())").unwrap();
-        let worker = start.find(".spawn(move ||").unwrap();
-        let prepare = start.find("prepare_device_voice_agent(&startup_context)").unwrap();
-        assert!(publish < worker && worker < prepare);
-        assert!(!start.contains("activate_agent("));
-        assert!(!start.contains("is_agent_frontmost("));
-    }
-
-    #[test]
-    fn wifi_voice_with_cards_keeps_the_selected_session_when_codex_is_frontmost() {
-        let target = P4SessionBinding {
-            agent_id: "codex".into(), session_id: "device-card".into(), ..Default::default()
-        };
-        assert!(!voice_needs_current_composer(&target, true, false, true));
-        assert!(!voice_needs_current_composer(&target, false, false, true));
-        assert!(voice_needs_current_composer(&target, true, true, true));
-        assert!(voice_needs_current_composer(&target, true, false, false));
-
-        let claude = P4SessionBinding {
-            agent_id: "claude-code".into(), session_id: "device-card".into(), ..Default::default()
-        };
-        assert!(!voice_needs_current_composer(&claude, true, false, true));
-        assert!(!voice_needs_current_composer(&claude, false, false, true));
-
-        for agent in [
-            "workbuddy", "devin", "deepseek-harness", "antigravity",
-            "doubao-work", "qianwen-work", "trae", "qoder",
-        ] {
-            let desktop = P4SessionBinding {
-                agent_id: agent.into(), session_id: "device-card".into(), ..Default::default()
-            };
-            assert!(
-                voice_needs_current_composer(&desktop, true, false, true),
-                "{agent} must use current visible composer over Wi-Fi even when cards exist",
-            );
-            assert!(
-                voice_needs_current_composer(&desktop, false, false, true),
-                "{agent} must wake current visible composer over Wi-Fi even when cards exist",
-            );
-        }
-    }
-
-    #[test]
-    fn queued_display_without_session_id_uses_validated_current_composer() {
-        let mut target = P4SessionBinding { agent_id: "codex".into(), ..Default::default() };
-        assert!(voice_needs_current_composer(&target, false, false, false));
-        assert!(!device_voice_bound_target_is_addressable(false, &target));
-        target.session_id = "known-session".into();
-        assert!(voice_needs_current_composer(&target, false, false, false));
-        assert!(!device_voice_bound_target_is_addressable(false, &target)); // no verified title
-        target.agent_id = "openclaw".into();
-        target.session_id.clear();
-        assert!(!voice_needs_current_composer(&target, false, false, false));
-    }
-
-    #[test]
-    fn ssh_component_override_accepts_combined_encoder_rotation() {
-        assert_eq!(canonical_binding_for_control("SW1 长按"), Some(("SW1", "button.sw1.long_press")));
-        assert_eq!(
-            canonical_binding_for_control("旋钮双向旋转"),
-            Some(("前方旋钮", "knob.rotate_cw / knob.rotate_ccw"))
-        );
-        assert_eq!(
-            canonical_binding_for_control("摇杆向上"),
-            Some(("前方摇杆", "joystick.up"))
-        );
-    }
-
-    #[test]
-    fn widget_delete_targets_reject_path_and_ssh_option_injection() {
-        assert!(is_safe_widget_id("token-usage"));
-        assert!(!is_safe_widget_id("1-token-usage"));
-        assert!(!is_safe_widget_id("-token-usage"));
-        assert!(!is_safe_widget_id("../token-usage"));
-        assert!(!is_safe_widget_id("Token Usage"));
-        assert_eq!(
-            normalize_widget_ssh_host("petagent@192.168.1.20").unwrap(),
-            Some("petagent@192.168.1.20".to_string())
-        );
-        assert!(normalize_widget_ssh_host("-oProxyCommand=bad").is_err());
-        assert!(normalize_widget_ssh_host("petagent@host;reboot").is_err());
-    }
-
-    #[test]
-    fn device_widget_inventory_normalizes_the_stable_frontend_contract() {
-        let raw = serde_json::json!({
-            "ok": true,
-            "boardDeviceId": "p4-board-a",
-            "runtime": "esp-p4",
-            "queriedAtMs": 17,
-            "activeWidgetId": "tomato-clock",
-            "supportsMultiple": false,
-            "maxInstalled": 1,
-            "items": [{
-                "id": "tomato-clock",
-                "name": null,
-                "kind": null,
-                "version": null,
-                "active": true,
-                "manifestState": "valid",
-                "removable": true
-            }],
-            "warnings": []
-        });
-
-        let inventory =
-            normalize_device_widget_inventory(&raw, "usb", "esp-p4", Some("p4-board-a")).unwrap();
-        assert!(inventory.ok);
-        assert_eq!(inventory.freshness, "live");
-        assert_eq!(inventory.transport, "usb");
-        assert_eq!(inventory.runtime, "esp-p4");
-        assert_eq!(inventory.board_device_id.as_deref(), Some("p4-board-a"));
-        assert_eq!(inventory.active_widget_id.as_deref(), Some("tomato-clock"));
-        assert!(!inventory.supports_multiple);
-        assert_eq!(inventory.max_installed, Some(1));
-        assert_eq!(inventory.items.len(), 1);
-        assert_eq!(inventory.items[0].name, None);
-        assert!(inventory.items[0].active);
-    }
-
-    #[test]
-    fn device_widget_inventory_rejects_a_different_usb_board_identity() {
-        let error = normalize_device_widget_inventory(
-            &serde_json::json!({
-                "ok": true,
-                "boardDeviceId": "board-b",
-                "items": []
-            }),
-            "usb",
-            "linux",
-            Some("board-a"),
-        )
-        .unwrap_err();
-        assert!(error.contains("身份不匹配"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ssh_inventory_scanner_excludes_previous_and_tombstone_directories() {
-        let root = tempfile::tempdir().unwrap();
-        let widgets = root.path().join("widgets");
-        fs::create_dir_all(widgets.join("active-widget")).unwrap();
-        fs::create_dir_all(widgets.join("other-widget")).unwrap();
-        fs::create_dir_all(widgets.join("old-widget.previous")).unwrap();
-        fs::create_dir_all(widgets.join(".deleting-active-widget")).unwrap();
-        fs::write(root.path().join(".active-widget"), "active-widget\n").unwrap();
-        fs::write(
-            root.path().join("device-config.json"),
-            r#"{"boardDeviceId":"board-ssh"}"#,
-        )
-        .unwrap();
-        fs::write(
-            widgets.join("active-widget").join("component.json"),
-            r#"{"id":"active-widget","name":"Active Widget","kind":"tool","version":"1.2.3"}"#,
-        )
-        .unwrap();
-
-        let mut command = Command::new("python3");
-        command.arg("-").arg(root.path());
-        let raw = run_widget_inventory_python(command).unwrap();
-        let inventory = normalize_device_widget_inventory(&raw, "ssh", "linux", None).unwrap();
-
-        assert_eq!(inventory.board_device_id.as_deref(), Some("board-ssh"));
-        assert_eq!(inventory.active_widget_id.as_deref(), Some("active-widget"));
-        assert_eq!(
-            inventory
-                .items
-                .iter()
-                .map(|item| item.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["active-widget", "other-widget"]
-        );
-        assert_eq!(inventory.items[0].name.as_deref(), Some("Active Widget"));
-        assert_eq!(inventory.items[0].kind.as_deref(), Some("tool"));
-        assert_eq!(inventory.items[0].version.as_deref(), Some("1.2.3"));
-        assert_eq!(inventory.items[1].manifest_state, "missing");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ssh_delete_of_an_inactive_widget_preserves_active_marker_and_page() {
-        let root = tempfile::tempdir().unwrap();
-        let widgets = root.path().join("widgets");
-        fs::create_dir_all(widgets.join("active-widget")).unwrap();
-        fs::create_dir_all(widgets.join("inactive-widget")).unwrap();
-        fs::write(root.path().join(".active-widget"), "active-widget\n").unwrap();
-        fs::write(root.path().join(".screen-page"), "stats").unwrap();
-
-        let inactive_script = ssh_widget_delete_inner_script("inactive-widget");
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(inactive_script)
-            .arg("sh")
-            .arg(root.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(!widgets.join("inactive-widget").exists());
-        assert_eq!(
-            fs::read_to_string(root.path().join(".active-widget")).unwrap(),
-            "active-widget\n"
-        );
-        assert_eq!(
-            fs::read_to_string(root.path().join(".screen-page")).unwrap(),
-            "stats"
-        );
-
-        let active_script = ssh_widget_delete_inner_script("active-widget");
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(active_script)
-            .arg("sh")
-            .arg(root.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(!widgets.join("active-widget").exists());
-        assert_eq!(
-            fs::read_to_string(root.path().join(".active-widget")).unwrap(),
-            ""
-        );
-        assert_eq!(
-            fs::read_to_string(root.path().join(".screen-page")).unwrap(),
-            "main"
-        );
-    }
-
-    #[test]
-    fn visible_composer_timeout_never_becomes_an_explicit_background_failure() {
-        let outcome = classify_visible_composer_submit(Err(
-            codex_composer::CodexComposerWaitError::CompletionTimeout,
-        ));
-
-        assert!(matches!(
-            outcome,
-            VisibleComposerSubmitOutcome::Unconfirmed(_)
-        ));
-
-        let start_outcome = classify_visible_composer_submit(Err(
-            codex_composer::CodexComposerWaitError::StartTimeout,
-        ));
-        assert!(matches!(
-            start_outcome,
-            VisibleComposerSubmitOutcome::Unconfirmed(_)
-        ));
-    }
-
-    #[test]
-    fn explicit_composer_failure_stays_on_the_foreground_delivery_path() {
-        let outcome = classify_visible_composer_submit(Ok(Err("composer rejected".to_string())));
-
-        assert_eq!(
-            outcome,
-            VisibleComposerSubmitOutcome::ExplicitFailure("composer rejected".to_string())
-        );
-    }
-
-    #[test]
-    fn composer_readback_uncertainty_stays_unconfirmed() {
-        let outcome = classify_visible_composer_submit(Ok(Err(
-            "ChatGPT（Codex）macOS 提交结果未确认；为避免重复发送".to_string(),
-        )));
-
-        assert!(matches!(
-            outcome,
-            VisibleComposerSubmitOutcome::Unconfirmed(_)
-        ));
-    }
-
-    #[test]
-    fn codex_receipt_absence_is_not_a_definite_send_failure() {
-        for error in [
-            "CODEX_SUBMIT_UNCONFIRMED: Codex 已尝试提交一次，尚未取得匹配的新消息回执",
-            "Codex 已执行一次发送，但尚未取得匹配的新消息回执",
-            "Codex 已执行一次发送，回执检查失败：消息回执流已变化",
-        ] {
-            assert!(matches!(classify_visible_composer_submit(Ok(Err(error.into()))),
-                VisibleComposerSubmitOutcome::Unconfirmed(_)));
-        }
-    }
-
-    #[test]
-    fn p4_session_display_defaults_on_and_accepts_explicit_off() {
-        let base = serde_json::json!({
-            "boardDeviceId": "p4-board-a",
-            "agentId": "codex",
-            "sessionId": "session-a"
-        });
-        let default_input: SetP4SessionBindingInput = serde_json::from_value(base.clone()).unwrap();
-        assert!(default_input.display_enabled);
-
-        let mut disabled = base;
-        disabled["displayEnabled"] = serde_json::json!(false);
-        let disabled_input: SetP4SessionBindingInput = serde_json::from_value(disabled).unwrap();
-        assert!(!disabled_input.display_enabled);
-    }
-
-    #[test]
-    fn p4_session_transition_metadata_is_backward_compatible_and_bounded() {
-        let legacy: P4SessionQueueInput = serde_json::from_value(serde_json::json!({
-            "id": "legacy",
-            "title": "Legacy",
-            "state": "working"
-        }))
-        .unwrap();
-        assert_eq!(legacy.transition_revision, 0);
-        assert_eq!(legacy.terminal_remaining_ms, 0);
-        assert!(validate_p4_session_transition_metadata("working", 0, 0).is_ok());
-        assert!(validate_p4_session_transition_metadata("done", 42, 60_000).is_ok());
-        assert!(validate_p4_session_transition_metadata("error", 42, 60_001).is_err());
-        assert!(validate_p4_session_transition_metadata("working", 42, 1).is_err());
-        assert!(validate_p4_session_transition_metadata("done", 0, 1).is_err());
-        assert!(
-            validate_p4_session_transition_metadata("done", JSON_SAFE_INTEGER_MAX + 1, 1,).is_err()
-        );
-    }
-
-    #[test]
-    fn desktop_build_identity_includes_version_git_state_and_protocol_schema() {
-        let build = desktop_build_info();
-        assert_eq!(build["version"], env!("CARGO_PKG_VERSION"));
-        assert!(build["buildId"]
-            .as_str()
-            .is_some_and(|value| value.starts_with(env!("CARGO_PKG_VERSION"))));
-        assert!(build["gitSha"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty()));
-        assert!(build["dirty"].is_boolean());
-        assert_eq!(build["protocolSchema"], 7);
-    }
-
-    #[test]
-    fn follow_reset_io_keeps_metadata_readable_and_unknown_does_not_commit() {
-        let binding = Mutex::new(P4SessionBinding {
-            board_device_id: "test-board".into(), agent_id: "workbuddy".into(),
-            session_id: "old-session".into(), generation: 4, ..P4SessionBinding::default()
-        });
-        let mut attempts = 0;
-        let failed = reset_p4_session_binding_after_send(&binding, "test-board", "codex", || {
-            attempts += 1;
-            assert!(binding.try_lock().is_ok(), "RX/ASR metadata read must not wait on wire IO");
-            Err("unknown serial result".into())
-        });
-        assert!(failed.is_err());
-        assert_eq!(attempts, 1, "unknown send must not replay");
-        assert_eq!(binding.lock().unwrap().agent_id, "workbuddy");
-        assert_eq!(binding.lock().unwrap().session_id, "old-session");
-        assert!(reset_p4_session_binding_after_send(&binding, "test-board", "codex", || {
-            assert!(binding.try_lock().is_ok());
-            Ok(())
-        }).unwrap());
-        assert_eq!(binding.lock().unwrap().agent_id, "codex");
-        assert!(binding.lock().unwrap().session_id.is_empty());
-        let mut restores = 0;
-        assert!(!reset_p4_session_binding_after_send(&binding, "test-board", "codex", || {
-            restores += 1;
-            Ok(())
-        }).unwrap());
-        assert_eq!(restores, 1, "restoring a saved target must refresh device sessions");
-    }
-
-    #[test]
-    fn queued_follow_cannot_rebind_to_a_reconnected_generation_of_the_same_board() {
-        let mut status = usb_serial::UsbSerialManager::new().status();
-        status.connected = true; status.runtime = "esp-p4".into();
-        status.board_device_id = "test-board".into();
-        status.connection_id = "101".into(); status.boot_id = "0123456789abcdef".into();
-        assert_eq!(follow_connection_generation(&status, "test-board", "101", "0123456789abcdef"), Ok(101));
-        status.connection_id = "102".into();
-        assert!(follow_connection_generation(&status, "test-board", "101", "0123456789abcdef").is_err());
-        status.connection_id = "101".into(); status.boot_id = "ffffffffffffffff".into();
-        assert!(follow_connection_generation(&status, "test-board", "101", "0123456789abcdef").is_err());
-        assert!(follow_connection_generation(&status, "test-board", "", "ffffffffffffffff").is_err());
-        assert!(follow_connection_generation(&status, "test-board", "0", "ffffffffffffffff").is_err());
-    }
-
-    #[test]
-    fn p4_agent_switch_resets_exact_session_and_voice_target() {
-        let mut current = P4SessionBinding {
-            board_device_id: "p4-board-a".to_string(),
-            agent_id: "codex".to_string(),
-            session_id: "codex-session-a".to_string(),
-            auto_follow: true,
-            session_title: "Codex task".to_string(),
-            session_cwd: "/tmp/codex".to_string(),
-            session_title_unique: true,
-            desktop_location: "located".to_string(),
-            desktop_location_error: "stale".to_string(),
-            generation: 7,
-        };
-
-        assert!(reset_p4_session_binding_for_agent(
-            &mut current,
-            "p4-board-a",
-            "claude-code",
-        ));
-        assert_eq!(current.agent_id, "claude-code");
-        assert!(current.session_id.is_empty());
-        assert!(!current.auto_follow);
-        assert!(current.session_title.is_empty());
-        assert!(current.session_cwd.is_empty());
-        assert!(!current.session_title_unique);
-        assert_eq!(current.desktop_location, "not_requested");
-        assert!(current.desktop_location_error.is_empty());
-        assert_eq!(current.generation, 8);
-
-        assert!(!reset_p4_session_binding_for_agent(
-            &mut current,
-            "p4-board-a",
-            "claude-code",
-        ));
-        assert_eq!(current.generation, 8);
-    }
-
-    #[test]
-    fn p4_session_title_uses_workspace_to_disambiguate_codex_tasks() {
-        let sessions = vec![
-            P4SessionQueueInput {
-                id: "one".to_string(),
-                title: "修复语音".to_string(),
-                cwd: r"D:\code\one".to_string(),
-                content: String::new(),
-                state: "working".to_string(),
-                transition_revision: 0,
-                terminal_remaining_ms: 0,
-            },
-            P4SessionQueueInput {
-                id: "two".to_string(),
-                title: "修复语音".to_string(),
-                cwd: r"D:\code\two".to_string(),
-                content: String::new(),
-                state: "idle".to_string(),
-                transition_revision: 0,
-                terminal_remaining_ms: 0,
-            },
-        ];
-
-        assert!(p4_session_target_is_unique(
-            "修复语音",
-            r"D:\code\one",
-            &sessions
-        ));
-        assert!(!p4_session_target_is_unique("修复语音", "", &sessions));
-    }
-
-    #[test]
-    fn duplicate_codex_titles_in_one_workspace_are_not_safe_to_locate() {
-        let sessions = vec![
-            P4SessionQueueInput {
-                id: "one".to_string(),
-                title: "修复语音".to_string(),
-                cwd: r"D:\code\one".to_string(),
-                content: String::new(),
-                state: "working".to_string(),
-                transition_revision: 0,
-                terminal_remaining_ms: 0,
-            },
-            P4SessionQueueInput {
-                id: "two".to_string(),
-                title: "修复语音".to_string(),
-                cwd: r"D:\code\one".to_string(),
-                content: String::new(),
-                state: "idle".to_string(),
-                transition_revision: 0,
-                terminal_remaining_ms: 0,
-            },
-        ];
-
-        assert!(!p4_session_target_is_unique(
-            "修复语音",
-            r"D:\code\one",
-            &sessions
-        ));
-    }
-
-    #[test]
-    fn only_explicit_desktop_session_actions_request_navigation() {
-        assert!(!should_locate_desktop_session(false, "codex"));
-        assert!(!should_locate_desktop_session(false, "claude-code"));
-        assert!(should_locate_desktop_session(true, "codex"));
-        assert!(should_locate_desktop_session(true, "claude-code"));
-        assert!(!should_locate_desktop_session(true, "openclaw"));
-    }
-
-    #[test]
-    fn auto_voice_keeps_its_starting_target_during_queue_refresh() {
-        let target = P4SessionBinding {
-            board_device_id: "board-p4".to_string(),
-            agent_id: "codex".to_string(),
-            session_id: "session-a".to_string(),
-            auto_follow: true,
-            session_title: "会话 A".to_string(),
-            generation: 7,
-            ..P4SessionBinding::default()
-        };
-        let refreshed_auto = P4SessionBinding {
-            session_id: "session-b".to_string(),
-            session_title: "会话 B".to_string(),
-            generation: 8,
-            ..target.clone()
-        };
-        assert!(device_voice_binding_matches(&target, &refreshed_auto));
-
-        let explicit_target = P4SessionBinding {
-            session_id: "session-a".to_string(),
-            auto_follow: false,
-            ..target
-        };
-        let changed_explicit = P4SessionBinding {
-            generation: 8,
-            ..explicit_target.clone()
-        };
-        assert!(!device_voice_binding_matches(
-            &explicit_target,
-            &changed_explicit
-        ));
-    }
-
-    #[test]
-    fn device_voice_agent_bus_route_uses_the_audio_begin_snapshot() {
-        let target = P4SessionBinding {
-            board_device_id: "board-p4".to_string(),
-            agent_id: "codex".to_string(),
-            session_id: "session-at-begin".to_string(),
-            auto_follow: true,
-            ..P4SessionBinding::default()
-        };
-        assert_eq!(
-            frozen_device_voice_inject_target(
-                "utterance-a",
-                "board-p4",
-                "utterance-a",
-                "board-p4",
-                &target,
-                false,
-            ),
-            Some(("codex".to_string(), "session-at-begin".to_string()))
-        );
-        assert_eq!(
-            frozen_device_voice_inject_target(
-                "utterance-old",
-                "board-p4",
-                "utterance-a",
-                "board-p4",
-                &target,
-                false,
-            ),
-            None
-        );
-        assert_eq!(
-            frozen_device_voice_inject_target(
-                "utterance-a",
-                "board-other",
-                "utterance-a",
-                "board-p4",
-                &target,
-                false,
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn device_voice_final_recognition_can_only_be_claimed_once() {
-        let final_handled = AtomicBool::new(false);
-        assert!(claim_device_voice_final(&final_handled));
-        assert!(!claim_device_voice_final(&final_handled));
-    }
-
-    #[test]
-    fn only_unhandled_confirm_for_the_same_board_submits_a_ready_voice_draft() {
-        let confirm = serde_json::json!({
-            "action": "page_enter",
-            "handledLocally": false,
-            "boardDeviceId": "board-p4",
-        });
-        assert!(input_event_matches_device_voice_confirm(
-            "input/event",
-            &confirm,
-            "board-p4",
-            true,
-            false,
-        ));
-        assert!(!input_event_matches_device_voice_confirm(
-            "input/event",
-            &serde_json::json!({ "action": "page_enter", "handledLocally": true, "boardDeviceId": "board-p4" }),
-            "board-p4",
-            true,
-            false,
-        ));
-        assert!(!input_event_matches_device_voice_confirm(
-            "input/event",
-            &serde_json::json!({ "action": "page_enter", "handledLocally": false, "boardDeviceId": "other" }),
-            "board-p4",
-            true,
-            false,
-        ));
-        assert!(!input_event_matches_device_voice_confirm(
-            "input/event",
-            &serde_json::json!({ "action": "page_enter", "handledLocally": false, "boardDeviceId": "board-p4" }),
-            "board-p4",
-            false,
-            false,
-        ));
-    }
-
-    #[test]
-    fn asr_final_stages_a_draft_and_does_not_call_the_submit_bridge() {
-        let source = include_str!("lib.rs");
-        let composer = include_str!("codex_composer.rs");
-        assert!(source.contains("fn stage_device_voice_final("));
-        assert!(source.contains("\"draft_ready\""));
-        assert!(source.contains("bridge.confirm(revision, &text)"));
-        assert!(!composer.contains("pub fn submit(&self"));
-        assert!(source.contains("bridge.update_confirmed(revision, &text)"));
-    }
-
-    #[test]
-    fn workbuddy_only_receives_final_voice_text() {
-        assert!(!agent_streams_voice_draft("workbuddy"));
-        assert!(agent_streams_voice_draft("codex"));
-        assert!(agent_streams_voice_draft("claude-code"));
-        assert!(!agent_streams_voice_draft("mimocode"));
-    }
-
-    #[test]
-    fn device_voice_starts_asr_without_waiting_for_visible_composer_setup() {
-        let source = include_str!("lib.rs");
-        let startup_thread = source
-            .find("pet-visible-composer-startup")
-            .expect("visible composer startup thread");
-        let recognizer_start = source
-            .find("pc_audio::StreamingSpeechRecognizer::start")
-            .expect("streaming recognizer startup");
-        assert!(startup_thread < recognizer_start);
-        assert!(source.contains("wait_for_visible_composer_startup(&context)"));
-        assert!(source.contains("composer_startup_ready: Condvar"));
-    }
-
-    #[test]
-    fn macos_current_voice_activates_stabilizes_and_rebinds_the_composer() {
-        let source = include_str!("codex_composer_macos.rs");
-        assert!(source.contains("NSApplicationActivationOptions::ActivateAllWindows"));
-        assert!(source.contains("AGENT_FRONTMOST_TIMEOUT"));
-        assert!(source.contains("COMPOSER_STABILITY_TIMEOUT"));
-        assert!(source.contains("COMPOSER_STABILITY_DELAY"));
-        assert!(source.contains("application == target.app"));
-        assert!(source.contains("pinned.composer = composer.clone()"));
-        assert!(source.contains("let target = find_current_visible_target(agent)"));
-        assert!(source.contains("set_attribute(&AXAttribute::value()"));
-        assert!(!source.contains("keyboard_fallback"));
-        assert!(!source.contains("PMF{}"));
-        assert!(!source.contains("verify_empty_composer_probe"));
-        assert!(!source.contains("输入框已有用户草稿，已拒绝覆盖"));
-        assert!(!source.contains("当前会话或输入框在语音输入期间发生变化"));
-    }
-
-    #[test]
-    fn unresolved_auto_refresh_preserves_the_last_exact_codex_task() {
-        let current = P4SessionBinding {
-            board_device_id: "board-p4".to_string(),
-            agent_id: "codex".to_string(),
-            session_id: "session-a".to_string(),
-            auto_follow: true,
-            ..P4SessionBinding::default()
-        };
-        assert!(should_preserve_exact_auto_binding(
-            &current, "board-p4", "codex", "", true
-        ));
-        assert!(!should_preserve_exact_auto_binding(
-            &current,
-            "board-p4",
-            "codex",
-            "session-b",
-            true
-        ));
-        assert!(!should_preserve_exact_auto_binding(
-            &current, "board-p4", "codex", "", false
-        ));
-    }
-
-    #[test]
-    fn p4_voice_button_accepts_all_three_switches() {
-        assert_eq!(
-            normalize_voice_button(Some("sw1.hold".into())).unwrap(),
-            "sw1.hold"
-        );
-        assert_eq!(
-            normalize_voice_button(Some("button.sw2.hold".into())).unwrap(),
-            "sw2.hold"
-        );
-        assert_eq!(
-            normalize_voice_button(Some("sw3".into())).unwrap(),
-            "sw3.hold"
-        );
-    }
-
-    #[test]
-    fn normalize_empty_bridge_profile_keeps_unbound_timestamp_zero() {
-        let profile = normalize_bridge_profile(BridgeProfileFile::default());
-
-        assert_eq!(profile.updated_at, 0);
-    }
-
-    #[test]
-    fn normalize_saved_bridge_profile_backfills_timestamp() {
-        let profile = normalize_bridge_profile(BridgeProfileFile {
-            desktop_device_id: "linux-pet-01".to_string(),
-            mqtt_url: "mqtt://broker.openclaw.example:1883".to_string(),
-            ..BridgeProfileFile::default()
-        });
-
-        assert!(profile.updated_at > 0);
-    }
-
-    #[test]
-    fn build_usb_restore_speech_text_prefers_explicit_text_fields() {
-        let payload = serde_json::json!({
-            "state": "tool_running",
-            "displayText": "正在执行上一条任务",
-        });
-        let text = build_usb_restore_speech_text("codex", &payload).unwrap_or_default();
-        assert_eq!(text, "正在执行上一条任务");
-    }
-
-    #[test]
-    fn build_usb_restore_speech_text_falls_back_to_state_label() {
-        let payload = serde_json::json!({
-            "state": "working",
-        });
-        let text = build_usb_restore_speech_text("codex", &payload).unwrap_or_default();
-        assert_eq!(text, "工作中");
-    }
-
-    #[test]
-    fn restore_pet_status_ignores_identity_metadata_but_preserves_task_content() {
-        for source in ["deepseek-harness", "codex", "workbuddy", "future-agent"] {
-            let payload = serde_json::json!({"state":"working", "title":"ProviderIdentity",
-                "statusText":"ProviderIdentity", "status_text":"ProviderIdentity"});
-            assert_eq!(build_usb_restore_speech_text(source, &payload).as_deref(), Some("工作中"));
-            let content = serde_json::json!({"state":"working", "statusText":"metadata", "text":"DeepSeek Harness"});
-            assert_eq!(build_usb_restore_speech_text(source, &content).as_deref(), Some("DeepSeek Harness"));
-        }
-    }
-
-    #[test]
-    fn usb_active_speech_text_uses_current_follow_source() {
-        let payload = serde_json::json!({
-            "source": "codex",
-            "state": "working",
-        });
-        assert!(build_usb_active_speech_text("codex", &payload).is_none());
-    }
-
-    #[test]
-    fn usb_source_allowed_by_follow_prefers_selected_agent() {
-        let selected = Some("claude-code".to_string());
-        assert!(!usb_source_allowed_by_follow("codex", &None));
-
-        assert!(usb_source_allowed_by_follow(
-            "claude-code",
-            &selected
-        ));
-        assert!(!usb_source_allowed_by_follow("codex", &selected));
-    }
-
-    #[test]
-    fn antigravity_requires_explicit_follow_and_can_switch_back() {
-        let enabled = HashSet::from(["antigravity".to_string()]);
-        let fallback = normalize_bridge_profile(BridgeProfileFile {
-            enabled_agents: enabled.iter().cloned().collect(),
-            ..BridgeProfileFile::default()
-        });
-        assert!(fallback.selected_agent_id.is_empty());
-        assert!(!usb_source_allowed_by_follow("antigravity", &None));
-
-        let selected = Some("antigravity".to_string());
-        assert!(usb_source_allowed_by_follow("antigravity", &selected));
-        assert!(!usb_source_allowed_by_follow("codex", &selected));
-
-        let next = Some("codex".to_string());
-        assert!(usb_source_allowed_by_follow("codex", &next));
-        assert!(!usb_source_allowed_by_follow("antigravity", &next));
-        assert!(require_detected_follow_target("codex").is_ok());
-        assert!(agent_uses_visible_composer("antigravity"));
-        assert!(should_use_current_visible_session(false, false, "antigravity"));
-        assert!(!agent_streams_voice_draft("antigravity"));
-        assert!(!device_voice_bound_target_is_addressable(false, &P4SessionBinding {
-            agent_id: "antigravity".into(), session_id: "stale".into(), session_title: "stale".into(),
-            session_title_unique: true, ..P4SessionBinding::default()
-        }));
-        assert!(device_voice_platform_block_reason("antigravity", "macos").is_none());
-        assert!(device_voice_platform_block_reason("antigravity", "windows").is_some());
-    }
-
-    #[test]
-    fn usb_source_state_selection_sends_only_the_strongest_candidate() {
-        assert!(should_replace_usb_source_state(None, 10, 100));
-        assert!(should_replace_usb_source_state(Some((10, 100)), 15, 90));
-        assert!(should_replace_usb_source_state(Some((10, 100)), 10, 101));
-        assert!(!should_replace_usb_source_state(Some((15, 100)), 10, 200));
-        assert!(!should_replace_usb_source_state(Some((10, 100)), 10, 99));
-    }
-
-    #[test]
-    fn usb_desktop_identity_is_synced_before_auto_connect() {
-        let source = include_str!("lib.rs");
-
-        assert!(
-            source.contains("sync_usb_desktop_device_id(&usb_manager)"),
-            "USB manager should receive the persisted desktop id before auto-connect starts"
-        );
-        assert!(
-            source.contains("usb_manager.set_desktop_device_id(&id);"),
-            "USB ack should carry the persisted desktop id instead of an empty string"
-        );
-    }
-
-    #[test]
-    fn replacing_device_recording_is_silent_and_duplicate_begin_is_ignored() {
-        let source = include_str!("lib.rs");
-
-        assert!(source.contains("fn supersede_device_voice_context("));
-        assert!(source.contains(
-            "stop_device_voice_context(context, \"superseded by a new device recording\", false)"
-        ));
-        assert!(source
-            .contains("event.get(\"duplicate\").and_then(|value| value.as_bool()) != Some(true)"));
-    }
-
-    #[test]
-    fn verified_usb_binding_becomes_the_most_recent_device() {
-        let mut bindings = vec![
-            DeviceBinding {
-                board_device_id: "board-current".to_string(),
-                desktop_device_id: "desktop-a".to_string(),
-                wifi_ssid: "USB(/dev/old)".to_string(),
-                bound_at: 1,
-            },
-            DeviceBinding {
-                board_device_id: "board-other".to_string(),
-                desktop_device_id: "desktop-a".to_string(),
-                wifi_ssid: "USB(/dev/other)".to_string(),
-                bound_at: 2,
-            },
-        ];
-
-        upsert_device_binding(
-            &mut bindings,
-            DeviceBinding {
-                board_device_id: "board-current".to_string(),
-                desktop_device_id: "desktop-a".to_string(),
-                wifi_ssid: "USB(/dev/current)".to_string(),
-                bound_at: 3,
-            },
-        );
-
-        assert_eq!(bindings.len(), 2);
-        let latest = bindings.last().expect("latest binding");
-        assert_eq!(latest.board_device_id, "board-current");
-        assert_eq!(latest.wifi_ssid, "USB(/dev/current)");
-        assert_eq!(latest.bound_at, 3);
-    }
-
-    #[test]
-    fn usb_auto_connect_refreshes_binding_and_replays_bridge_state() {
-        let source = include_str!("lib.rs");
-        let auto_connect = &source[source
-            .find("fn start_usb_auto_connect(")
-            .expect("USB auto-connect")
-            ..source.find("pub fn run()").expect("Tauri run entry")];
-
-        assert!(auto_connect.contains("persist_connected_usb_binding("));
-        assert!(auto_connect.contains("forward_current_state_after_usb_connect("));
-    }
-
-    #[test]
-    fn usb_host_heartbeat_runs_independently_from_state_forwarding() {
-        let source = include_str!("lib.rs");
-        let state_forwarder = &source[source
-            .find("fn start_usb_state_forwarder(")
-            .expect("state forwarder")
-            ..source
-                .find("fn start_usb_auto_connect(")
-                .expect("USB auto-connect")];
-
-        assert!(source.contains("fn start_usb_host_heartbeat("));
-        assert!(source.contains("start_usb_host_heartbeat(usb_manager.clone())"));
-        assert!(!state_forwarder.contains("system/heartbeat"));
-    }
-
-    #[test]
-    fn build_usb_restore_speech_text_returns_none_without_state_or_text() {
-        let payload = serde_json::json!({
-            "reason": "heartbeat",
-        });
-        assert!(build_usb_restore_speech_text("codex", &payload).is_none());
-    }
-
-    #[test]
-    fn build_usb_restore_speech_text_skips_openclaw_fallback_text() {
-        let payload = serde_json::json!({
-            "state": "idle",
-        });
-        assert!(build_usb_restore_speech_text("openclaw", &payload).is_none());
-    }
-
-    #[test]
-    fn p4_agent_enter_event_becomes_safe_continue_injection() {
-        let payload = serde_json::json!({
-            "event": "button.sw2.short_press",
-            "action": "agent_enter",
-            "handledLocally": false,
-        });
-        let input = extract_usb_agent_input("input/event", &payload).unwrap();
-
-        assert_eq!(input.text, "继续当前任务。");
-        assert_eq!(input.button_event, "button.sw2.short_press");
-        assert_eq!(input.input_type, "hardware-control");
-    }
-
-    #[test]
-    fn p4_custom_prompt_event_preserves_bounded_value() {
-        let payload = serde_json::json!({
-            "event": "button.sw3.short_press",
-            "action": "agent_prompt",
-            "value": "总结当前进度并继续。",
-            "handledLocally": false,
-        });
-        let input = extract_usb_agent_input("input/event", &payload).unwrap();
-
-        assert_eq!(input.text, "总结当前进度并继续。");
-        assert_eq!(input.action_type, "agent_prompt");
-    }
-
-    #[test]
-    fn p4_local_page_events_are_not_forwarded_to_agent() {
-        let payload = serde_json::json!({
-            "event": "knob.rotate_cw",
-            "action": "page_app",
-            "handledLocally": true,
-        });
-
-        assert!(extract_usb_agent_input("input/event", &payload).is_none());
-    }
-
-    #[test]
-    fn p4_usb_audio_start_does_not_require_a_lan_address() {
-        assert_eq!(
-            resolve_audio_bridge_pc_ip("start", None, false).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn linux_audio_start_keeps_an_explicit_lan_address() {
-        assert_eq!(
-            resolve_audio_bridge_pc_ip("start", Some("192.168.1.25".to_string()), true).unwrap(),
-            Some("192.168.1.25".to_string())
-        );
-    }
-
-    #[test]
-    fn compact_usb_state_preserves_stats_inputs_for_p4() {
-        let payload = serde_json::json!({
-            "state": "working",
-            "sessionTitle": "pet dev",
-            "tokenUsage": {
-                "totalTokens": 18432,
-                "modelContextWindow": 128000,
-            },
-            "dailyTokenUsage": {
-                "totalTokens": 42000,
-                "inputTokens": 30000,
-                "outputTokens": 12000,
-            },
-            "metrics": {
-                "latency": {"turnMs": 1234, "firstTokenMs": 400},
-                "toolCalls": 3,
-                "contextUsagePct": 14.4,
-            },
-            "tsMs": 1780000000000u64,
-        });
-
-        let compact = compact_usb_state_payload("codex", &payload);
-        assert_eq!(compact["source"], "codex");
-        assert_eq!(compact["tokenUsage"]["totalTokens"], 42000);
-        assert_eq!(compact["tokenUsage"]["inputTokens"], 30000);
-        assert_eq!(compact["tokenUsagePeriod"], "today");
-        assert_eq!(compact["metrics"]["latency"]["turnMs"], 1234);
-        assert_eq!(compact["metrics"]["toolCalls"], 3);
-    }
-
-    #[test]
-    fn compact_usb_daily_stats_is_session_independent() {
-        let payload = serde_json::json!({
-            "sessionId": "session-device-is-not-showing",
-            "dailyTokenUsage": {
-                "totalTokens": 42000,
-                "inputTokens": 30000,
-                "outputTokens": 12000,
-            },
-            "tokenUsage": {"totalTokens": 99},
-            "tsMs": 1780000000000u64,
-        });
-
-        let compact = compact_usb_daily_stats_payload("codex", &payload).unwrap();
-        assert_eq!(compact["source"], "codex");
-        assert_eq!(compact["tokenUsage"]["totalTokens"], 42000);
-        assert_eq!(compact["tokenUsage"]["inputTokens"], 30000);
-        assert_eq!(compact["tokenUsage"]["outputTokens"], 12000);
-        assert_eq!(compact["tokenUsagePeriod"], "today");
-        assert!(compact.get("sessionId").is_none());
-    }
-
-    #[test]
-    fn canonical_input_config_ack_resolves_waiter() {
-        let request_id = "test-input-config-ack";
-        let receiver = register_button_config_ack_waiter(request_id).unwrap();
-        resolve_button_config_ack(
-            "input/config-ack",
-            &serde_json::json!({"requestId": request_id, "ok": true}),
-        );
-
-        assert_eq!(
-            receiver.recv_timeout(Duration::from_millis(50)).unwrap()["ok"],
-            true
-        );
-    }
-
-    #[test]
-    fn button_config_allows_joystick_session_and_miniapp_proxy_actions() {
-        assert!(is_allowed_button_config_event("joystick.up"));
-        assert!(is_allowed_button_config_event("joystick.down"));
-        assert!(is_allowed_button_config_action("session_next"));
-        assert!(is_allowed_button_config_action("session_previous"));
-        assert!(is_allowed_button_config_action("session_clear"));
-        assert!(is_allowed_button_config_action("dsh_interrupt"));
-        assert!(is_allowed_button_config_action("miniapp_screen_tap"));
-        assert!(is_allowed_button_config_action("miniapp_screen_long_press"));
-        assert!(is_allowed_button_config_action("component_center"));
-        assert!(is_allowed_button_config_action("system_settings"));
-        assert!(is_allowed_button_config_action("page_toggle"));
-        assert!(is_allowed_button_config_action("page_enter"));
-        assert!(is_allowed_button_config_action("page_back"));
-        assert!(is_allowed_button_config_action("page_app"));
-        assert!(!is_allowed_button_config_action("page_stats"));
-    }
-
-    #[test]
-    fn usb_state_payload_freshness_rejects_stale_payload_timestamps() {
-        let payload = serde_json::json!({
-            "source": "codex",
-            "state": "done",
-            "tsMs": 10_000,
-        });
-
-        assert!(!usb_state_payload_is_fresh(
-            Path::new("/tmp/codex.json"),
-            &payload,
-            USB_STATE_MAX_AGE_MS + 10_001
-        ));
-    }
-
-    #[test]
-    fn bridge_state_scan_is_bounded_and_ignores_non_json_files() {
-        let directory = tempfile::tempdir().unwrap();
-        for index in 0..(USB_BRIDGE_SCAN_MAX_FILES + 8) {
-            fs::write(
-                directory.path().join(format!("codex-{index:03}.json")),
-                b"{}",
-            )
-            .unwrap();
-        }
-        fs::write(directory.path().join("ignored.tmp"), b"{}").unwrap();
-
-        let paths = recent_bridge_json_paths(directory.path(), current_timestamp_ms());
-
-        assert_eq!(paths.len(), USB_BRIDGE_SCAN_MAX_FILES);
-        assert!(paths.iter().all(|path| {
-            path.extension().and_then(|extension| extension.to_str()) == Some("json")
-        }));
-    }
-
-    #[test]
-    fn stale_bridge_state_payload_is_removed_after_rejection() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("codex--session-stale.json");
-        fs::write(&path, b"{}").unwrap();
-        let payload = serde_json::json!({
-            "source": "codex",
-            "state": "done",
-            "tsMs": 10_000,
-        });
-
-        assert!(!retain_fresh_usb_state_payload(
-            &path,
-            &payload,
-            USB_STATE_MAX_AGE_MS + 10_001
-        ));
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn disabled_usb_sources_include_known_non_enabled_on_startup() {
-        let previous = std::collections::HashSet::new();
-        let next = std::collections::HashSet::from(["claude-code".to_string()]);
-        let mut disabled: Vec<String> = disabled_usb_sources_for_filter(&previous, &next)
-            .into_iter()
-            .collect();
-        disabled.sort();
-
-        assert_eq!(
-            disabled,
-            vec![
-                "codex".to_string(),
-                "cursor-agent".to_string(),
-                "deepseek-harness".to_string(),
-                "devin".to_string(),
-                "doubao-work".to_string(),
-                "hermes".to_string(),
-                "kiro".to_string(),
-                "mico".to_string(),
-                "mimocode".to_string(),
-                "openclaw".to_string(),
-                "opencode".to_string(),
-                "qianwen-work".to_string(),
-                "qoder".to_string(),
-                "trae".to_string(),
-                "workbuddy".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn qoder_routing_labels_and_composer_capabilities_are_consistent() {
-        assert!(agent_uses_visible_composer("qoder"));
-        assert!(!agent_streams_voice_draft("qoder"));
-        assert_eq!(device_voice_platform_block_reason("qoder", "macos"), None);
-        assert_eq!(device_voice_platform_block_reason("qoder", "windows"), None);
-        assert_eq!(visible_composer_agent_label("qoder"), "Qoder");
-        assert!(should_use_current_visible_session(false, false, "qoder"));
-        assert_eq!(normalize_agent_id("qoder-cn").as_deref(), Some("qoder"));
-        assert_eq!(normalize_agent_id("Qoder CN").as_deref(), Some("qoder"));
-        assert_eq!(usb_source_display_name("qoder"), "Qoder");
-        assert_eq!(selected_agent_to_channel_id("qoder"), "qoder");
-        assert_eq!(normalize_pet_channel_id("qoder-cn".to_string()), "qoder");
-    }
-
-    #[test]
-    fn p4_runtime_routes_to_p4_appearance_sync() {
-        let p4_status = usb_serial::UsbConnectionStatus {
-            connected: true,
-            connection_id: String::new(),boot_id:String::new(),
-            port_name: "COM42".to_string(),
-            baud_rate: 4_000_000,
-            board_device_id: "board-p4".to_string(),
-            transport: "usb".to_string(),
-            runtime: "esp-p4".to_string(),
-            device_model: "ESP32-P4 + ESP32-C6".to_string(),
-            firmware: "0.1.0-p4".to_string(),
-            build_id: "0.1.0-p4+test".to_string(),
-            git_sha: "test".to_string(),
-            build_dirty: false,
-            protocol_schema: 4,
-            wire_protocol: "pet-usb-jsonl-v2".to_string(),
-            capabilities: serde_json::json!({ "assetFormats": ["p4-mjpeg-v1"] }),
-            board_wedged: false,
-        };
-        let p4_asset_format_status = usb_serial::UsbConnectionStatus {
-            runtime: String::new(),
-            capabilities: serde_json::json!({ "assetFormats": ["p4-mjpeg-v1"] }),
-            ..p4_status.clone()
-        };
-        let linux_status = usb_serial::UsbConnectionStatus {
-            runtime: "linux".to_string(),
-            capabilities: serde_json::Value::Null,
-            ..p4_status.clone()
-        };
-
-        assert_eq!(
-            usb_appearance_sync_runtime(&p4_status).unwrap(),
-            UsbAppearanceSyncRuntime::EspP4
-        );
-        assert_eq!(
-            usb_appearance_sync_runtime(&p4_asset_format_status).unwrap(),
-            UsbAppearanceSyncRuntime::EspP4
-        );
-        assert_eq!(
-            usb_appearance_sync_runtime(&linux_status).unwrap(),
-            UsbAppearanceSyncRuntime::Linux
-        );
-    }
-
-    #[test]
-    fn appearance_sync_target_is_exact_for_serial_and_required_for_native_only() {
-        assert_eq!(
-            resolve_appearance_sync_board_device_id(true, "board-a", "").unwrap(),
-            "board-a"
-        );
-        assert_eq!(
-            resolve_appearance_sync_board_device_id(true, "board-a", "board-a").unwrap(),
-            "board-a"
-        );
-        assert!(
-            resolve_appearance_sync_board_device_id(true, "board-a", "board-b")
-                .unwrap_err()
-                .contains("目标设备已变化")
-        );
-        assert!(resolve_appearance_sync_board_device_id(false, "", "")
-            .unwrap_err()
-            .contains("需要明确的 boardDeviceId"));
-        assert_eq!(
-            resolve_appearance_sync_board_device_id(false, "", "board-native").unwrap(),
-            "board-native"
-        );
-    }
-
-    #[test]
-    fn copy_dir_recursive_counts_files_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
-        let dst = tmp.path().join("dst");
-        std::fs::create_dir_all(src.join("subdir")).unwrap();
-        std::fs::write(src.join("a.txt"), "alpha").unwrap();
-        std::fs::write(src.join("subdir/b.txt"), "beta").unwrap();
-        std::fs::write(src.join("subdir/c.txt"), "gamma").unwrap();
-        let count = copy_dir_recursive(&src, &dst).unwrap();
-        assert_eq!(count, 3);
-        assert!(dst.join("a.txt").exists());
-        assert!(dst.join("subdir/b.txt").exists());
-        assert!(dst.join("subdir/c.txt").exists());
-    }
-
-    #[test]
-    fn component_sync_snapshot_survives_source_removal_and_cleans_its_own_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let source = tmp.path().join("source-widget");
-        let cache_root = tmp.path().join("component-sync-cache");
-        write_test_clawpkg_dir(&source);
-
-        let snapshot = copy_clawpkg_sync_snapshot(&source, &cache_root).unwrap();
-        fs::remove_dir_all(&source).unwrap();
-
-        assert!(snapshot.join("component.json").is_file());
-        assert!(
-            crate::clawpkg::validate_clawpkg_at_path(&snapshot)
-                .unwrap()
-                .ok
-        );
-        assert!(release_clawpkg_sync_snapshot_at_path(&snapshot, &cache_root).unwrap());
-        assert!(!snapshot.exists());
-    }
-
-    #[test]
-    fn component_sync_snapshot_rejects_missing_sources_and_outside_cleanup() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache_root = tmp.path().join("component-sync-cache");
-        let missing = tmp.path().join("missing-widget");
-        let error = copy_clawpkg_sync_snapshot(&missing, &cache_root).unwrap_err();
-        assert!(error.contains("组件安装源已不存在"));
-
-        fs::create_dir_all(&cache_root).unwrap();
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        let error = release_clawpkg_sync_snapshot_at_path(&outside, &cache_root).unwrap_err();
-        assert!(error.contains("拒绝清理组件同步缓存目录之外"));
-        assert!(outside.exists());
-    }
-
-    #[test]
-    fn install_skill_into_agent_creates_skills_subdir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("source");
-        std::fs::create_dir_all(src.join("references")).unwrap();
-        std::fs::write(src.join("SKILL.md"), "---\nname: test\n---\nbody").unwrap();
-        std::fs::write(src.join("references/notes.md"), "pc").unwrap();
-
-        let agent_home = tmp.path().join(".fake-agent");
-        std::fs::create_dir_all(&agent_home).unwrap();
-
-        let entry = install_skill_into_agent(&src, &agent_home, "Fake Agent").unwrap();
-        assert_eq!(entry.agent, "Fake Agent");
-        assert_eq!(entry.file_count, 2);
-        assert!(!entry.overwrote);
-        assert!(agent_home.join("skills/petui/SKILL.md").exists());
-        assert!(agent_home.join("skills/petui/references/notes.md").exists());
-    }
-
-    #[test]
-    fn install_skill_into_agent_overwrites_existing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("source");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("SKILL.md"), "new content").unwrap();
-
-        let agent_home = tmp.path().join(".fake-agent");
-        let existing_skill = agent_home.join("skills/petui");
-        std::fs::create_dir_all(&existing_skill).unwrap();
-        std::fs::write(existing_skill.join("stale.md"), "stale").unwrap();
-        let legacy_skill = agent_home.join("skills/petAgent-ui-generator");
-        std::fs::create_dir_all(&legacy_skill).unwrap();
-        std::fs::write(legacy_skill.join("obsolete.md"), "obsolete").unwrap();
-
-        let entry = install_skill_into_agent(&src, &agent_home, "Fake Agent").unwrap();
-        assert!(entry.overwrote);
-        assert!(
-            !existing_skill.join("stale.md").exists(),
-            "stale file removed"
-        );
-        assert!(existing_skill.join("SKILL.md").exists(), "new file present");
-        assert!(!legacy_skill.exists(), "legacy skill directory removed");
-        let hidden_install_artifacts = std::fs::read_dir(agent_home.join("skills"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| {
-                name.starts_with(".petui.install-") || name.starts_with(".petui.backup-")
-            })
-            .collect::<Vec<_>>();
-        assert!(hidden_install_artifacts.is_empty());
-    }
-
-    #[test]
-    fn partial_bridge_profile_update_preserves_saved_mqtt_credentials() {
-        let existing = BridgeProfileFile {
-            mqtt_url: "mqtt://broker.example:1883".to_string(),
-            mqtt_namespace: "desk".to_string(),
-            mqtt_username: "device".to_string(),
-            mqtt_password: "saved-secret".to_string(),
-            desktop_device_id: "desktop-old".to_string(),
-            pet_channel_id: "codex".to_string(),
-            enabled_agents: vec!["codex".to_string()],
-            selected_agent_id: "codex".to_string(),
-            ..BridgeProfileFile::default()
-        };
-        let merged = merge_bridge_profile_input(
-            existing,
-            BridgeProfileInput {
-                desktop_device_id: "desktop-new".to_string(),
-                mqtt_url: "mqtt://broker.example:1883".to_string(),
-                mqtt_namespace: None,
-                mqtt_username: None,
-                mqtt_password: None,
-                pet_channel_id: None,
-                enabled_agents: Some(vec!["codex".to_string(), "claude-code".to_string()]),
-                selected_agent_id: Some("claude-code".to_string()),
-            },
-        );
-
-        assert_eq!(merged.mqtt_username, "device");
-        assert_eq!(merged.mqtt_password, "saved-secret");
-        assert_eq!(merged.mqtt_namespace, "desk");
-        assert_eq!(merged.pet_channel_id, "claude");
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn powershell_runner_is_written_with_utf8_bom() {
-        let tmp = tempfile::tempdir().unwrap();
-        let runner = tmp.path().join("run.ps1");
-
-        write_powershell_script_utf8_bom(
-            &runner,
-            "Set-Location -LiteralPath 'C:\\Users\\TestUser\\.claw-pet'\n",
-        )
-        .unwrap();
-
-        let bytes = std::fs::read(&runner).unwrap();
-        assert_eq!(&bytes[0..3], &[0xEF, 0xBB, 0xBF]);
-        assert!(String::from_utf8(bytes[3..].to_vec())
-            .unwrap()
-            .contains("TestUser"));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_child_process_paths_remove_verbatim_prefixes_without_losing_unicode() {
-        assert_eq!(
-            child_process_path(Path::new(
-                r"\\?\C:\Users\测试用户\AppData\Local\Pet Manager\bridge\runtime\node.exe"
-            )),
-            PathBuf::from(r"C:\Users\测试用户\AppData\Local\Pet Manager\bridge\runtime\node.exe")
-        );
-        assert_eq!(
-            child_process_path(Path::new(r"\\?\UNC\server\share\Pet Manager\node.exe")),
-            PathBuf::from(r"\\server\share\Pet Manager\node.exe")
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_bridge_launcher_quotes_paths_with_spaces_without_model_override() {
-        let runtime_paths = BridgeRuntimePaths {
-            config_dir: PathBuf::from(r"C:\Users\TestUser\.claw-pet"),
-            log_path: PathBuf::from(r"C:\Users\TestUser\.claw-pet\logs\status-bridge.log"),
-            pid_path: PathBuf::from(r"C:\Users\TestUser\.claw-pet\status-bridge.pid"),
-            launch_script_path: PathBuf::from(r"C:\Users\TestUser\.claw-pet\run-status-bridge.ps1"),
-            launch_agent_path: None,
-        };
-        let profile = BridgeProfileFile {
-            mqtt_url: "mqtt://example.invalid:1883".to_string(),
-            mqtt_namespace: "desk".to_string(),
-            mqtt_username: "device".to_string(),
-            mqtt_password: "secret".to_string(),
-            desktop_device_id: "desktop-test".to_string(),
-            enabled_agents: vec!["codex".to_string()],
-            selected_agent_id: "codex".to_string(),
-            ..BridgeProfileFile::default()
-        };
-        let bridge_assets = ResolvedBridgeAssets {
-            resource_root: PathBuf::from(r"\\?\C:\Users\TestUser\AppData\Local\Pet Manager\bridge"),
-            workspace_root: PathBuf::from(
-                r"\\?\C:\Users\TestUser\AppData\Local\Pet Manager\bridge\packages\clawd-backend-service",
-            ),
-            entry_path: PathBuf::from(
-                r"\\?\C:\Users\TestUser\AppData\Local\Pet Manager\bridge\packages\clawd-backend-service\src\headless-mqtt.js",
-            ),
-        };
-        let script = build_windows_bridge_launcher_script(
-            &runtime_paths,
-            &profile,
-            &bridge_assets,
-            Path::new(r"\\?\C:\Users\TestUser\AppData\Local\Pet Manager\bridge\runtime\node.exe"),
-            bridge_runtime::Ports::DEFAULT,
-        );
-
-        assert!(script.contains(r#"$entryArg = '"' + $entryPath + '"'"#));
-        assert!(script.contains(
-            "$process = Start-Process -PassThru -WindowStyle Hidden -FilePath $nodePath -ArgumentList $entryArg"
-        ));
-        assert!(script.contains(
-            "Set-Content -LiteralPath 'C:\\Users\\TestUser\\.claw-pet\\status-bridge.pid' -Value $process.Id -Encoding ascii"
-        ));
-        assert!(script.contains(r"C:\Users\TestUser\AppData\Local\Pet Manager\bridge"));
-        assert!(script.contains("$env:CLAWD_BRIDGE_PORT = '23333'"));
-        assert!(script.contains("$env:CLAWD_BRIDGE_STRICT_PORT = '1'"));
-        assert!(!script.contains(r"\\?\C:\Users"));
-        assert!(!script.contains("CLAWD_CODEX_MODEL"));
-        assert!(!script.contains("--model"));
-    }
-
-    #[test]
-    fn bridge_launch_script_exports_node_dir_on_path_for_cli_shims() {
-        let tmp = tempfile::tempdir().unwrap();
-        let script_path = tmp.path().join("run-status-bridge.sh");
-        let log_path = tmp.path().join("logs").join("status-bridge.log");
-        let bridge_root = tmp.path().join("bridge");
-        let workspace_root = bridge_root.join(BRIDGE_WORKSPACE_RELATIVE_PATH);
-        let entry_path = bridge_root.join(BRIDGE_ENTRY_RELATIVE_PATH);
-        std::fs::create_dir_all(entry_path.parent().unwrap()).unwrap();
-        std::fs::write(&entry_path, "console.log('bridge');").unwrap();
-
-        let profile = BridgeProfileFile {
-            mqtt_url: "mqtt://example.invalid:1883".to_string(),
-            mqtt_namespace: "desk".to_string(),
-            mqtt_username: "device".to_string(),
-            mqtt_password: "secret".to_string(),
-            desktop_device_id: "desktop-test".to_string(),
-            enabled_agents: vec!["codex".to_string()],
-            selected_agent_id: "codex".to_string(),
-            ..BridgeProfileFile::default()
-        };
-        let bridge_assets = ResolvedBridgeAssets {
-            resource_root: bridge_root,
-            workspace_root,
-            entry_path,
-        };
-
-        write_launch_script(
-            &script_path,
-            &log_path,
-            &profile,
-            &bridge_assets,
-            Path::new("/opt/pet-manager/runtime/node"),
-        )
-        .unwrap();
-
-        let script = std::fs::read_to_string(script_path).unwrap();
-        assert!(script.contains("/opt/pet-manager/runtime"));
-        assert!(script.contains(
-            "export NODE_PATH=\"$BRIDGE_ROOT/packages/clawd-backend-service/node_modules"
-        ));
-        assert!(!script.contains("${PATH:+:$PATH}"));
-        assert!(script.contains("export CLAWD_BRIDGE_PORT='23333'"));
-        assert!(script.contains("export CLAWD_BRIDGE_STRICT_PORT=1"));
-    }
-
-    #[test]
-    fn usb_auto_probe_failures_back_off_and_cap() {
-        assert_eq!(usb_auto_retry_delay(1), Duration::from_secs(5));
-        assert_eq!(usb_auto_retry_delay(2), Duration::from_secs(10));
-        assert_eq!(usb_auto_retry_delay(4), Duration::from_secs(40));
-        assert_eq!(usb_auto_retry_delay(5), Duration::from_secs(60));
-        assert_eq!(usb_auto_retry_delay(20), Duration::from_secs(60));
-    }
-
-    #[test]
-    fn usb_auto_probe_key_uses_adapter_identity_not_only_com_number() {
-        let first = usb_serial::UsbDeviceInfo {
-            port_name: "COM5".to_string(),
-            vid: 0x1a86,
-            pid: 0x55d3,
-            serial_number: "board-a".to_string(),
-            manufacturer: String::new(),
-            product: String::new(),
-        };
-        let mut second = first.clone();
-        second.serial_number = "board-b".to_string();
-
-        assert_ne!(usb_auto_probe_key(&first), usb_auto_probe_key(&second));
-        assert!(usb_auto_probe_key(&first).starts_with("com5|1a86|55d3|"));
-    }
-
-    #[test]
-    fn usb_auto_prioritizes_last_verified_port_and_preserves_fallback_order() {
-        let make = |port: &str| usb_serial::UsbDeviceInfo {
-            port_name: port.into(), vid: 0, pid: 0, serial_number: String::new(),
-            manufacturer: String::new(), product: String::new(),
-        };
-        let mut ports = [make("COM2"), make("COM3"), make("COM5")];
-        prioritize_usb_port(&mut ports, Some("com5"), &HashMap::new());
-        assert_eq!(ports.each_ref().map(|p| p.port_name.as_str()), ["COM5", "COM2", "COM3"]);
-        prioritize_usb_port(&mut ports, Some("unplugged"), &HashMap::new());
-        assert_eq!(ports.each_ref().map(|p| p.port_name.as_str()), ["COM5", "COM2", "COM3"]);
-        let failed = HashMap::from([(usb_auto_probe_key(&ports[0]), (1, Instant::now()))]);
-        prioritize_usb_port(&mut ports, Some("COM5"), &failed);
-        assert_eq!(ports.each_ref().map(|p| p.port_name.as_str()), ["COM2", "COM3", "COM5"]);
-    }
-
-    #[test]
-    fn private_directory_hardening_is_limited_to_claw_pet_trees() {
-        assert!(is_managed_claw_pet_directory(Path::new(".claw-pet/logs")));
-        assert!(is_managed_claw_pet_directory(Path::new(
-            "/home/user/.claw-pet/logs"
-        )));
-        assert!(!is_managed_claw_pet_directory(Path::new("/tmp")));
-        assert!(!is_managed_claw_pet_directory(Path::new(
-            "/tmp/shared-config"
-        )));
-    }
-
-    #[test]
-    fn stale_managed_pid_files_are_discarded_before_runtime_reuse() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pid_path = tmp.path().join("managed.pid");
-        std::fs::write(&pid_path, u32::MAX.to_string()).unwrap();
-
-        assert_eq!(read_live_managed_pid(&pid_path), None);
-        assert!(!pid_path.exists());
-    }
-
-    #[test]
-    fn build_windows_wlan_profile_xml_escapes_xml_and_encodes_hex_ssid() {
-        let xml = build_windows_wlan_profile_xml("Cafe & <WiFi>", "p@ss<1>&\"2\"'3'").unwrap();
-        assert!(xml.contains("<name>Cafe &amp; &lt;WiFi&gt;</name>"));
-        assert!(xml.contains("<hex>436166652026203C576946693E</hex>"));
-        assert!(xml.contains("<keyMaterial>p@ss&lt;1&gt;&amp;&quot;2&quot;&apos;3&apos;</keyMaterial>"));
-        assert!(build_windows_wlan_profile_xml("", "secret").is_err());
-        assert!(build_windows_wlan_profile_xml(&"a".repeat(33), "secret").is_err());
-        assert!(build_windows_wlan_profile_xml("bad\nssid", "secret").is_err());
-        assert!(build_windows_wlan_profile_xml("Cafe", "bad\0pass").is_err());
-    }
-}
+#[path = "desktop_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 mod component_delete_policy_tests {

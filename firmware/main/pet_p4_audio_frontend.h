@@ -19,6 +19,9 @@ typedef struct {
   uint32_t p95_us, p99_us, window_samples, over_20ms_frames;
 } pet_p4_afe_metrics_t;
 pet_p4_afe_metrics_t pet_p4_afe_metrics(void);
+#if PET_P4_CONVERSATION_VIDEO
+void pet_p4_afe_video_load(uint32_t *busy, uint32_t *late);
+#endif
 void pet_p4_afe_reset_stream(void);
 bool pet_p4_afe_feed(const int16_t *mic);
 bool pet_p4_afe_take(int16_t *pcm, bool *speech);

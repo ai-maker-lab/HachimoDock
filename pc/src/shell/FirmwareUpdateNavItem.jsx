@@ -1,11 +1,20 @@
-
+/**
+ * [Input] Verified USB and Wi-Fi device snapshots, bundled-firmware metadata/update Tauri
+ *         commands, firmware progress events, and toast feedback.
+ * [Output] Sidebar-only firmware module: older devices show an inline Update
+ *          button, equal/newer devices show non-interactive Up to date copy,
+ *          both transports upgrade directly from the sidebar with operation-scoped progress and read-only USB probe retries.
+ * [Pos] app-shell sidebar node in pc/src/shell.
+ * [Sync] If this file changes, update `pc/src/shell/.folder.md` and `pc/src/.folder.md`.
+ */
 
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { isFirmwareUpdating, runFirmwareUpdate, useFirmwareProgress } from "../lib/firmware-progress.js";
+import { isFirmwareUpdating, useFirmwareProgress } from "../lib/firmware-progress.js";
+import { directWriteTarget, updateDeviceFirmware, wifiWriteTarget } from "../lib/device-write.js";
 import { Download, LoaderCircle } from "lucide-react";
-import { parseFirmwareRevision, currentFirmwareCompletion, firmwareUpdateDisposition } from "../lib/firmware-version.js";
+import { currentFirmwareCompletion } from "../lib/firmware-version.js";
 import { useToast } from "./ToastStack.jsx";
 import { useExitProtection } from "../lib/exit-protection.js";
 import { firmwareAlreadyLatest, firmwareRollback, firmwareUpdateFailureMessage } from "../lib/firmware-update-error.js";
@@ -59,7 +68,10 @@ function FirmwareBoardDialog({ onCancel, onConfirm }) {
   );
 }
 
-export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
+export default function FirmwareUpdateNavItem({ usb = {}, wifi: pairedWifi }) {
+  // The sleeping USB board still owns the sidebar until the notice expires.
+  const asleep = !usb.connected && usb.scanState === "sleeping" && usb.sleepWake?.wakeUtcMs > Date.now();
+  const wifi = asleep ? null : pairedWifi;
   const { push } = useToast();
   const [probe, setProbe] = useState(null);
   const [probeRefresh, setProbeRefresh] = useState(0);
@@ -112,18 +124,18 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
 
   const currentVersion = currentCompletion?.version || String(bundledFirmware?.currentVersion || firmware || "");
   const disposition = connectedP4
-    ? firmwareUpdateDisposition(currentVersion, bundledFirmware?.version || currentCompletion?.version)
+    ? currentCompletion ? "latest" : bundledFirmware?.firmwareDisposition || "unknown"
     : "unknown";
   const currentWifiCompletion = wifi && wifiCompleted?.boardDeviceId === wifi.boardDeviceId
     && (wifiCompleted.previousBootId === wifi.bootId || wifiCompleted.bootId === wifi.bootId)
     ? wifiCompleted : null;
   const wifiVersion = currentWifiCompletion?.version || wifi?.firmware;
   const wifiDisposition = !usb.connected && wifi
-    ? firmwareUpdateDisposition(wifiVersion, wifi.bundledFirmwareVersion)
+    ? currentWifiCompletion ? "latest" : wifi.firmwareDisposition || "unknown"
     : "unknown";
-  const wifiRollback = !usb.connected && wifiDisposition === "update" &&
-    (wifi?.bundledFirmwareRollbackBlocked || rollbackBoardId === wifi?.boardDeviceId);
-  const showRollback = (usbRollback && disposition !== "latest") || wifiRollback;
+  const wifiRollback = !usb.connected && wifiDisposition !== "latest" &&
+    (wifiDisposition === "blocked" || wifi?.bundledFirmwareRollbackBlocked || rollbackBoardId === wifi?.boardDeviceId);
+  const showRollback = disposition === "blocked" || (usbRollback && disposition !== "latest") || wifiRollback;
 
   // Also reconcile when a client reconnects after an interrupted update.
   const directFontLink = connectedP4 || bleFontReady;
@@ -131,7 +143,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
   const fontBoard = directFontLink ? boardDeviceId : wifiFontReady ? wifi.boardDeviceId : "";
   const fontConnection = directFontLink ? connectionId : null;
   const fontBoot = directFontLink ? null : wifi?.bootId;
-  const needsFontCheck = parseFirmwareRevision(directFontLink ? firmware : wifi?.firmware) >= 302;
+  const needsFontCheck = (directFontLink ? usb.needsFontCheck : wifi?.needsFontCheck) === true;
   const fontKey = JSON.stringify([fontBoard, fontConnection, fontBoot]);
   const [fontCheck, setFontCheck] = useState(null);
   const [fontAttempt, setFontAttempt] = useState(0);
@@ -166,8 +178,9 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
     return () => { active = false; clearTimeout(timer); };
   }, [pending, waitForManualRetry, needsFontCheck, fontBoard, fontConnection, fontBoot, fontKey, fontAttempt]);
 
-  const wifiUsbBusy = !usb.connected && (wifi?.usbActive || fontState === "usbBusy");
-  const wifiUpdate = !usb.connected && wifi?.wirelessOta && wifiDisposition === "update" && !wifiRollback;
+  const wifiUsbBusy = !usb.connected && (wifi?.usbActive || wifiDisposition === "usbBusy" || fontState === "usbBusy");
+  const wifiUpdate = !usb.connected && wifi?.wirelessOta && !wifiRollback &&
+    ["update", "needsTrust", "usbBusy"].includes(wifiDisposition);
   const wifiFontHint = wifiDisposition === "latest" && needsFontCheck && !wifiUsbBusy && !fontBoard
     ? (wifi.controlTrusted ? "设备未开放无线字库核对，请连接 USB 核对。" : "授权无线控制后可核对字库。")
     : undefined;
@@ -175,7 +188,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
   const startUpdate = async (confirmedBoardModel) => {
     if (isFirmwareUpdating() || showRollback || wifiUsbBusy) return;
     if (wifiUpdate) {
-      if (!wifi.controlTrusted) {
+      if (wifiDisposition === "needsTrust" || !wifi.controlTrusted) {
         push({
           tone: "warning",
           title: "尚未授权无线更新",
@@ -183,7 +196,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
         });
         return;
       }
-      if (!wifi.boardDeviceId || !wifi.bootId) {
+      if (wifiDisposition !== "update" || !wifi.boardDeviceId || !wifi.bootId) {
         push({ tone: "warning", title: "暂未确认设备状态", message: "请等待设备重新上线后再更新。" });
         return;
       }
@@ -194,18 +207,8 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
     setChoosingBoard(null);
     const wifiScope = wifiUpdate ? { boardDeviceId: wifi.boardDeviceId, previousBootId: wifi.bootId } : null;
     try {
-      const result = await runFirmwareUpdate(wifiUpdate, updateId => wifiUpdate
-        ? invoke("lan_update_bundled_firmware", {
-            expectedBoardDeviceId: wifiScope.boardDeviceId,
-            expectedBootId: wifiScope.previousBootId,
-            updateId,
-          })
-        : invoke("usb_update_bundled_firmware", {
-            expectedBoardDeviceId: boardDeviceId,
-            expectedConnectionId: connectionId,
-            updateId,
-            ...(confirmedBoardModel ? { confirmedBoardModel } : {}),
-          }));
+      const target = wifiUpdate ? wifiWriteTarget(wifi) : directWriteTarget(usb);
+      const result = await updateDeviceFirmware(target, { source: "bundled" }, confirmedBoardModel);
       const version = String(result?.version || bundledFirmware?.version || "");
       if (wifiUpdate) {
         setWifiCompleted({ ...wifiScope, bootId: result.bootId, version });
@@ -261,7 +264,7 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
     >
       {pending ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}
       <span className="sidebar-nav-label">固件升级</span>
-      {!pending && !usb.connected && !wifi && <span className="sidebar-firmware-update__latest">未连接</span>}
+      {!pending && !usb.connected && !wifi && <span className="sidebar-firmware-update__latest">{asleep ? "已休眠" : "未连接"}</span>}
       {!pending && !showRollback && !usb.connected && wifi && !wifiUpdate && !wifiUsbBusy && wifiDisposition !== "latest" && (
         <span className="sidebar-firmware-update__latest" role="status" title="请连接 USB 核对设备和内置固件版本">
           {wifiDisposition === "unknown" ? "版本待核对" : "需 USB 升级"}
@@ -269,6 +272,9 @@ export default function FirmwareUpdateNavItem({ usb = {}, wifi }) {
       )}
       {isBle && !pending && fontState !== "checking" && fontState !== "failed" && (
         <span className="sidebar-firmware-update__latest" title="蓝牙模式不支持固件升级，请连接 USB 后升级">需 USB 升级</span>
+      )}
+      {connectedP4 && !pending && !showRollback && boardLabel && disposition === "unknown" && (
+        <span className="sidebar-firmware-update__latest" role="status">版本待核对</span>
       )}
       {connectedP4 && !pending && !showRollback && !boardLabel && !requiresBoardChoice && disposition !== "latest" && (
         currentProbe?.label

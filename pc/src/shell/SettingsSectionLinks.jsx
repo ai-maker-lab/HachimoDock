@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 
-// Keep section headings clear of the sticky navigation and its surrounding shadow.
+// Keep section headings clear of the sticky navigation with a little breathing room.
 const navigationOffset = nav => nav.getBoundingClientRect().height + 12;
 
 export default function SettingsSectionLinks({ links, label, active }) {

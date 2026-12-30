@@ -3,6 +3,7 @@
 use serde_json::Value;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -13,24 +14,41 @@ pub(crate) struct Capability {
     pub epoch: String,
 }
 
-#[cfg(windows)]
 pub(crate) mod managed {
     use super::Capability;
     use rand::{rngs::OsRng, RngCore};
     use serde::Serialize;
     use std::sync::{Mutex, OnceLock};
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Clone)]
     struct Tokens {
         read: String,
         control: String,
         hook: String,
     }
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Clone)]
     pub(crate) struct Bootstrap {
         epoch: String,
         tokens: Tokens,
+    }
+
+    impl Bootstrap {
+        pub(crate) fn epoch(&self) -> &str {
+            &self.epoch
+        }
+
+        pub(crate) fn permits(&self, role: &str, header: &[u8]) -> bool {
+            use subtle::ConstantTimeEq;
+            let expected = match role {
+                "hook" => &self.tokens.hook,
+                "read" => &self.tokens.read,
+                "control" => &self.tokens.control,
+                _ => return false,
+            };
+            header.strip_prefix(b"Bearer ")
+                .is_some_and(|token| bool::from(token.ct_eq(expected.as_bytes())))
+        }
     }
 
     fn active() -> &'static Mutex<Option<(u32, Bootstrap)>> {
@@ -61,7 +79,7 @@ pub(crate) mod managed {
         }
     }
 
-    pub(super) fn load(role: &str, instance: crate::bridge_runtime::Instance) -> Option<Capability> {
+    pub(crate) fn load(role: &str, instance: crate::bridge_runtime::Instance) -> Option<Capability> {
         let current = active().lock().ok()?;
         let (pid, bootstrap) = current.as_ref()?;
         if instance.pid != *pid { return None; }
@@ -81,6 +99,14 @@ pub(crate) mod managed {
 }
 
 pub(crate) fn load(role: &str) -> Result<Capability, String> {
+    #[cfg(not(windows))]
+    if let Some(child) = crate::bridge_runtime::current() {
+        if crate::bridge_http::is_native(child) {
+            let ready = crate::bridge_runtime::ready().filter(|c| *c == child)
+                .ok_or("bridge not ready")?;
+            return managed::load(role, ready).ok_or_else(|| "bridge not ready".to_string());
+        }
+    }
     #[cfg(windows)]
     let endpoint = {
         // Never route a request to the previous installation while our new
@@ -207,17 +233,127 @@ fn operation(route: &str, body: &Option<Value>) -> Result<(&'static str, reqwest
     }
 }
 
+// One bridge process owns one read endpoint. Keep only the current pool and
+// never put an authorization header, capability descriptor or token in it.
+struct ReadPool {
+    epoch: String,
+    origin: String,
+    client: Arc<reqwest::Client>,
+}
+
+static READ_POOL: Mutex<Option<ReadPool>> = Mutex::new(None);
+
+fn client_for(
+    pool: &Mutex<Option<ReadPool>>,
+    role: &str,
+    cap: &Capability,
+) -> Result<Arc<reqwest::Client>, String> {
+    let build = |max_idle| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(max_idle)
+            .pool_idle_timeout(Duration::from_secs(4))
+            .build()
+            .map(Arc::new)
+            .map_err(|_| "bridge unavailable".to_owned())
+    };
+    match role {
+        "control" => return build(0),
+        "read" => {}
+        _ => return Err("invalid bridge role".into()),
+    }
+    let mut active = pool.lock().map_err(|_| "bridge unavailable")?;
+    if let Some(entry) = active.as_ref() {
+        if entry.epoch == cap.epoch && entry.origin == cap.base_url {
+            return Ok(Arc::clone(&entry.client));
+        }
+    }
+    let client = build(4)?;
+    *active = Some(ReadPool {
+        epoch: cap.epoch.clone(),
+        origin: cap.base_url.clone(),
+        client: Arc::clone(&client),
+    });
+    Ok(client)
+}
+
+fn prepare_request(
+    pool: &Mutex<Option<ReadPool>>,
+    role: &str,
+    path: reqwest::Url,
+    body: Option<Value>,
+    load_capability: impl FnOnce(&str) -> Result<Capability, String>,
+) -> Result<reqwest::RequestBuilder, String> {
+    // Even a cache hit must check ownership/ACLs and receive the latest token.
+    let cap = load_capability(role)?;
+    let mut url = reqwest::Url::parse(&cap.base_url).map_err(|_| "invalid bridge endpoint")?;
+    let port = url.port_or_known_default().ok_or("invalid bridge endpoint")?;
+    if port == 0 || cap.base_url != format!("http://127.0.0.1:{port}") {
+        return Err("invalid bridge endpoint".into());
+    }
+    url.set_path(path.path());
+    url.set_query(path.query());
+    let client = client_for(pool, role, &cap)?;
+    let request = match (role, body) {
+        ("read", None) => client.get(url).timeout(Duration::from_secs(3)),
+        ("control", Some(body)) => client.post(url).json(&body).timeout(Duration::from_secs(150)),
+        _ => return Err("invalid bridge operation".into()),
+    };
+    Ok(request.bearer_auth(&cap.token))
+}
+
 pub(crate) async fn request(route: String, body: Option<Value>) -> Result<Value, String> {
     let (role, path) = operation(&route, &body)?;
-    // ACL validation may invoke the bundled Windows helper; keep it off the UI executor.
-    let cap = tokio::task::spawn_blocking(move || load(role)).await.map_err(|_| "bridge unavailable")??;
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(if role == "control" { 150 } else { 3 }))
-        .build().map_err(|_| "bridge unavailable")?;
-    let mut url = reqwest::Url::parse(&cap.base_url).map_err(|_| "invalid bridge endpoint")?;
-    url.set_path(path.path()); url.set_query(path.query());
-    let req = if let Some(body) = body { client.post(url).json(&body) } else { client.get(url) };
-    let mut response = req.bearer_auth(&cap.token).send().await.map_err(|_| "bridge request failed; not resent")?;
+    if let Some(reply) = crate::bridge_http::request(role, &path, body.as_ref()).await {
+        return reply;
+    }
+    // ACL validation may invoke the bundled Windows helper. Neither it nor
+    // constructing the pool blocks the UI executor. No lock spans network I/O.
+    let req = tokio::task::spawn_blocking(move || {
+        prepare_request(&READ_POOL, role, path, body, load)
+    }).await.map_err(|_| "bridge unavailable")??;
+    send(req).await
+}
+
+// Desktop-only control, deliberately absent from both the renderer operation
+// list and the native TCP proxy. Never discover a standalone bridge by port.
+pub(super) async fn set_follow_membership(
+    instance: crate::bridge_runtime::Instance,
+    body: &Value,
+) -> Result<Value, String> {
+    use crate::{bridge_http, bridge_runtime};
+    let path = reqwest::Url::parse("http://127.0.0.1/follow-membership")
+        .map_err(|_| "invalid bridge route")?;
+    if let Some(reply) = bridge_http::request_for(instance, "control", &path, Some(body)).await {
+        return reply;
+    }
+    // The script fallback owns its loopback listeners. Recheck the descriptor
+    // against the retained, published child on both sides of any ACL checks.
+    let body = body.clone();
+    let req = tokio::task::spawn_blocking(move || {
+        prepare_request(&READ_POOL, "control", path, Some(body), |role| {
+            if bridge_runtime::ready() != Some(instance) || bridge_http::is_native(instance) {
+                return Err("bridge changed".into());
+            }
+            let cap = load(role)?;
+            if cap.base_url != format!("http://127.0.0.1:{}", instance.ports.hook)
+                || !instance.owns_listeners()
+            {
+                return Err("bridge descriptor is stale".into());
+            }
+            Ok(cap)
+        })
+    }).await.map_err(|_| "bridge unavailable")??;
+    if bridge_http::exiting() || bridge_runtime::ready() != Some(instance) || bridge_http::is_native(instance) {
+        return Err("bridge changed".into());
+    }
+    send(req.timeout(Duration::from_secs(3))).await
+}
+
+async fn send(req: reqwest::RequestBuilder) -> Result<Value, String> {
+    let mut response = req.send().await.map_err(|_| "bridge request failed; not resent")?;
     if !response.status().is_success() { return Err(format!("bridge rejected request (HTTP {})", response.status().as_u16())); }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "bridge response unavailable")? {
@@ -226,6 +362,9 @@ pub(crate) async fn request(route: String, body: Option<Value>) -> Result<Value,
     }
     serde_json::from_slice(&bytes).map_err(|_| "invalid bridge response".into())
 }
+
+#[cfg(test)]
+mod pool_tests;
 
 #[cfg(test)]
 mod tests {
@@ -240,6 +379,7 @@ mod tests {
         assert!(operation("/agent/session-events?waitMs=2001", &None).is_err());
         assert!(operation("/agent/status?waitMs=100", &None).is_err());
         assert!(operation("/mock-button-inject", &Some(serde_json::json!({"text":"test"}))).is_ok());
+        assert!(operation("/follow-membership", &Some(serde_json::json!({"enabledAgents":["codex"],"selectedAgentId":"codex"}))).is_err());
         assert!(operation("/agent/status", &Some(serde_json::json!({}))).is_err());
         assert!(operation("/mock-button-inject", &Some(Value::String("x".repeat(65537)))).is_err());
     }
@@ -247,5 +387,6 @@ mod tests {
 
 pub(crate) fn blocking_client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(timeout).build().map_err(|_| "bridge unavailable".into())
 }

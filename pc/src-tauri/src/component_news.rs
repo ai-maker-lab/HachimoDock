@@ -557,6 +557,22 @@ pub(crate) fn disable(id:&str){if let Some(s)=sessions().lock().unwrap().get_mut
 pub(crate) fn background_enabled(id:&str)->bool{cache_path(id).and_then(|p|p.parent().map(std::path::Path::to_path_buf)).is_some_and(|p|crate::component_service_settings::enabled(&p).unwrap_or(false))}
 pub fn disconnected(){if let Ok(mut map)=sessions().lock(){for s in map.values_mut(){s.playing=false;s.epoch=None;}}}
 fn reusable(s:&Session,now:i64)->bool{s.items.len()==9&&s.started<=now&&now-s.started<=FALLBACK_SECONDS&&s.items.iter().all(|i|recent(i.published_at,s.started))}
+fn generation_due(s: &Session, now: i64, manual: bool) -> bool {
+    s.job.is_none()
+        && !(reusable(s, now) && edition_day(s.started) == edition_day(now))
+        && !s.pending.as_ref().is_some_and(|p| edition_day(p.generated_at) == edition_day(now))
+        && (if manual { s.attempts.manual_due(now) } else { s.attempts.due(now) })
+}
+fn background_work_due(s: &Session, now: i64) -> bool {
+    !s.cache_loaded || (!s.playing && s.pending.is_some())
+        || (s.playing && !reusable(s, now)) || generation_due(s, now, false)
+}
+/// Skip idle package reads only. request_internal still checks the live
+/// session under the lock before starting any job or spending an attempt.
+pub(crate) fn prefetch_due(id: &str) -> bool {
+    let Ok(map) = sessions().lock() else { return false; };
+    map.get(id).is_none_or(|s| background_work_due(s, chrono::Utc::now().timestamp()))
+}
 /// Startup/daily scheduler: no editor dispatch, microphone or device playback.
 pub(crate) fn prefetch(id:&str,d:&crate::app_services::Declaration)->Result<(),String>{
     request_internal(id,d,"prefetch",None,false,&Value::Null,true).map(|_|())
@@ -617,10 +633,7 @@ fn request_internal(id:&str,d:&crate::app_services::Declaration,op:&str,epoch:Op
     if entered{s.epoch=epoch;s.selected=0;s.page=0;s.manual_page=false;s.playing=reusable(s,now);s.waiting_first=!s.playing;s.revision=s.revision.wrapping_add(1);}
     // Entry is a cache read, never a generation trigger. The independent daily
     // worker and explicit refresh share a persisted, bounded attempt budget.
-    if (op=="refresh"||background)&&s.job.is_none()
-        &&!(reusable(s,now)&&edition_day(s.started)==edition_day(now))
-        &&!s.pending.as_ref().is_some_and(|p|edition_day(p.generated_at)==edition_day(now))
-        &&(if op=="refresh"{s.attempts.manual_due(now)}else{s.attempts.due(now)}){
+    if (op=="refresh"||background)&&generation_due(s,now,op=="refresh"){
             // Configuration failures do not spend the daily paid-attempt budget.
             if let Err(error)=crate::voice_chat_settings::news_search_config(){
                 s.error=error;
@@ -716,6 +729,30 @@ pub(crate) fn seed_verified_acceptance_report(id:&str,path:&std::path::Path,cont
     fn ready_session()->Session{
         let now=chrono::Utc::now().timestamp();
         Session{started:now-120,items:(0..9).map(|i|Item{title:format!("标题{i}"),text:"公开资讯".repeat(20),category:["ai","business","entertainment"][i/3].into(),source:"出版方".into(),url:format!("https://example.org/{i}"),published_at:now-600}).collect(),..Default::default()}
+    }
+    #[test]
+    fn background_news_prefetch_due_keeps_day_rollover_retry_and_pending_work() {
+        let mut s = ready_session();
+        let now = s.started;
+        assert!(background_work_due(&s, now), "first poll must load cached attempts");
+        s.cache_loaded = true;
+        assert!(!background_work_due(&s, now));
+        assert!(background_work_due(&s, now + 86400));
+        s.playing = true;
+        s.pending = Some(CachedBatch { schema: 2, content: vec![], generated_at: now, items: s.items.clone() });
+        assert!(!background_work_due(&s, now));
+        s.playing = false;
+        assert!(background_work_due(&s, now), "install pending edition after playback");
+        let now = timestamp("2026-10-24T12:00:00+08:00").unwrap();
+        let mut retry = Session { cache_loaded: true, ..Default::default() };
+        retry.attempts.begin(now);
+        assert!(generation_due(&retry, now + 60, true));
+        assert!(!background_work_due(&retry, now + 899));
+        assert!(background_work_due(&retry, now + 900));
+        retry.attempts.begin(now + 900);
+        retry.attempts.begin(now + 2700);
+        assert!(!background_work_due(&retry, now + 6000));
+        assert!(background_work_due(&retry, now + 86400));
     }
     #[test]fn playback_failure_retains_text_and_manual_stop_survives_background_poll(){
         let id="test-news-playback-status";let d=declaration();sessions().lock().unwrap().insert(id.into(),ready_session());

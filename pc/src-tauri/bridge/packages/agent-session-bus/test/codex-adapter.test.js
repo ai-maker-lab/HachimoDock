@@ -1,6 +1,11 @@
 "use strict";
 
-
+/*
+ * [Input] Fake Codex homes, JSONL session trees, and shimmed Codex CLI processes.
+ * [Output] Regression coverage for Codex adapter session selection, resume handling, and metadata-less rollout skipping.
+ * [Pos] Node tests for the agent-session-bus Codex adapter.
+ * [Sync] If Codex session filtering or resume behavior changes, update `pc/.folder.md`.
+ */
 
 const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -265,7 +270,7 @@ test("listSessions skips Codex bootstrap context when building summaries", async
   await withFakeHome({
     sessions: {
       "2026/06/03": {
-        "rollout-2026-06-03T19-32-42-019e8d41-d656-7cf2-86ea-e7140b73a63e.jsonl": {
+        "rollout-2026-06-03T19-32-42-00000000-0000-7000-8000-000000000003.jsonl": {
           mtimeAgo: 1_000,
           meta: { id: "voice-session", cwd: "/repo" },
           lines: [
@@ -777,11 +782,11 @@ test("resolveActive returns newest started session, not oldest recently-written 
   await withFakeHome({
     sessions: {
       "2026/06/03": {
-        "rollout-2026-06-03T17-05-14-019e8cba-d1d3-7bf2-98e3-2b45d891cea0.jsonl": {
+        "rollout-2026-06-03T17-05-14-00000000-0000-7000-8000-000000000004.jsonl": {
           mtimeAgo: 100,
           meta: { id: "old-long-running", cwd: "/repo" },
         },
-        "rollout-2026-06-03T19-32-42-019e8d41-d656-7cf2-86ea-e7140b73a63e.jsonl": {
+        "rollout-2026-06-03T19-32-42-00000000-0000-7000-8000-000000000003.jsonl": {
           mtimeAgo: 60_000,
           meta: { id: "newer-started", cwd: "/repo" },
         },
@@ -799,7 +804,7 @@ test("resolveActive ignores rollout files without Codex session metadata", async
   await withFakeHome({
     sessions: {
       "2026/06/30": {
-        "rollout-2026-06-30T10-58-56-019f1677-2c90-7bd3-933c-35304cc66962.jsonl": {
+        "rollout-2026-06-30T10-58-56-00000000-0000-7000-8000-000000000005.jsonl": {
           mtimeAgo: 100,
         },
         "rollout-2026-06-30T10-40-00-019f1600-0000-7000-8000-000000000001.jsonl": {

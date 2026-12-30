@@ -9,6 +9,8 @@ from p4_control_integrity_test import _c_function as function
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / 'managed_components/espressif__cjson/cJSON'
+if not (VENDOR / "cJSON.c").is_file():
+    VENDOR = ROOT / "tests/vendor/cjson"
 
 
 def native(tmp_path, code, flags=(), cjson=False):
@@ -65,6 +67,9 @@ int main(void){
 
 def test_actual_query_releases_diagnostics_before_sending_or_detaching(tmp_path):
     diagnostics = (ROOT / 'main/pet_p4_diagnostics.c').read_text()
+    protocol = (ROOT / 'main/pet_p4_protocol.c').read_text()
+    gates = '\n'.join(function(protocol, name) for name in (
+        'pet_setting_asset_gate', 'pet_setting_audio_gate', 'usb_setting_gate', 'pet_p4_sleep_schedule_probe'))
     # The actual complete query branch, not the touch/reboot/input actions.
     branch = function(diagnostics, 'pet_p4_diagnostics_handle_topic_with_reply')
     branch = branch.split('  } else if (strcmp(topic, "diagnostics/touch-test")')[0]
@@ -77,8 +82,26 @@ def test_actual_query_releases_diagnostics_before_sending_or_detaching(tmp_path)
 #define pdTRUE 1
 #define portMAX_DELAY 0xffffffffu
 typedef void(*pet_p4_send_line_fn)(const char*,void*);
-typedef struct{unsigned value;const char *board_device_id,*current_session_agent;}pet_p4_runtime_state_t;
+typedef struct{unsigned value;const char *board_device_id,*current_session_agent,*screen_page;bool asset_transfer_active;}pet_p4_runtime_state_t;
+#include "pet_p4_sleep_schedule_wire.inc"
+pet_sleep_schedule_t pet_sleep_schedule_get(void){abort();}
+bool pet_sleep_schedule_save(pet_sleep_schedule_t plan,uint64_t ms,int32_t offset){(void)plan;(void)ms;(void)offset;abort();}
+static pet_setting_gate_t busy;
+static void storage_query_capture(const char *line,void *ctx){(void)line;(void)ctx;abort();}
+static bool pet_p4_lan_trust_wired(pet_p4_send_line_fn send_line,void *ctx){
+ return send_line && ctx==(void*)17 && busy!=PET_SETTING_TRANSPORT;
+}
+static bool pet_restart_frozen(void){return busy==PET_SETTING_CHECKPOINT;}
+static bool pet_p4_appearance_active(void){return busy==PET_SETTING_APPEARANCE;}
+static bool pet_p4_appearance_mutation_blocked(void){return busy==PET_SETTING_APPEARANCE_LOCKED;}
+static bool pet_p4_ota_active(void){return busy==PET_SETTING_OTA;}
+static bool pet_p4_diagnostics_reboot_pending(void){return busy==PET_SETTING_REBOOT;}
+static bool pet_p4_audio_active(void){return busy==PET_SETTING_RECORDING;}
+static bool pet_p4_audio_conversation_active(void){return busy==PET_SETTING_CONVERSATION;}
+static bool pet_p4_audio_music_active(void){return busy==PET_SETTING_MUSIC;}
 static const char *pet_p4_boot_identity(void){return "0011223344556677";}
+static bool pet_p4_audio_playback_active(void){return busy==PET_SETTING_PLAYBACK;}
+static void pet_p4_media_add_resources(cJSON *runtime){assert(cJSON_AddObjectToObject(runtime,"audioResources"));}
 static unsigned held,sends,prepared;static int g_diagnostics_mutex=1;static bool fail_prepare;
 static int xSemaphoreTake(int m,unsigned wait){assert(m==1&&wait==portMAX_DELAY&&!held);held=1;return pdTRUE;}
 static void xSemaphoreGive(int m){assert(m==1&&held);held=0;}
@@ -90,18 +113,31 @@ static char *prepare_status(const cJSON *request,const pet_p4_runtime_state_t *s
 }
 static void send(const char *line,void *ctx){
  assert(!held&&ctx==(void*)17&&strstr(line,"42"));
+ if(sends<5) assert(!strstr(line,"sleepSchedule"));
+ else {
+   assert(strstr(line,"board-42")&&strstr(line,"0011223344556677")&&strstr(line,"nonce"));
+   assert(strstr(line,"audioResources")&&strstr(line,"audioPlaybackActive"));
+   assert(strstr(line,"\"ok\":true")&&strlen(line)<512);
+   if(busy==PET_SETTING_READY){
+     assert(strstr(line,"\"sleepScheduleReady\":true")&&!strstr(line,"sleepScheduleBusyReason"));
+   }else{
+     assert(strstr(line,"\"sleepScheduleReady\":false")&&strstr(line,"sleepScheduleBusyReason"));
+     assert(strstr(line,schedule_busy[busy].reason));
+   }
+ }
  if(strstr(line,"currentSessionAgent")){
    assert(strstr(line,"board-42")&&strstr(line,"codex")&&strstr(line,"0011223344556677"));
+   assert(strstr(line,"screenPage")&&strstr(line,"components"));
    assert(strstr(line,"nonce")&&strstr(line,"diagnostics/status"));
  }
  sends++;
 }
-''' + function(diagnostics, 'add_request_id') + function(diagnostics, 'prepare_topic') + branch + r'''
+''' + gates + function(diagnostics, 'add_request_id') + function(diagnostics, 'prepare_topic') + branch + r'''
   }
   handled=false;xSemaphoreGive(g_diagnostics_mutex);return handled;
 }
 int main(void){
- pet_p4_runtime_state_t state={42,"board-42","codex"};cJSON *p=cJSON_CreateObject();assert(p);
+ pet_p4_runtime_state_t state={42,"board-42","codex","components",false};cJSON *p=cJSON_CreateObject();assert(p);
  pet_p4_query_reply_t reply={0};
  assert(pet_p4_diagnostics_handle_topic_with_reply("diagnostics/query",p,&state,send,(void*)17,&reply));
  assert(!held&&prepared==1&&reply.diagnostic_query);
@@ -133,6 +169,37 @@ int main(void){
  send(reply.line,(void*)17);cJSON_free(reply.line);
 #endif
  assert(prepared==3&&sends==3&&!held);
+ cJSON_DeleteItemFromObject(p,"followOnly");
+ cJSON_AddBoolToObject(p,"pageOnly",true);
+ assert(pet_p4_diagnostics_handle_topic_with_reply("diagnostics/query",p,&state,send,(void*)17,NULL));
+ assert(prepared==3&&sends==4&&!held);
+ cJSON_DeleteItemFromObject(p,"pageOnly");
+ cJSON_AddBoolToObject(p,"audioOnly",true);
+ reply.line=NULL;
+ assert(pet_p4_diagnostics_handle_topic_with_reply("diagnostics/query",p,&state,send,(void*)17,&reply));
+#if PET_P4_QUERY_REPLY_DEFERRED
+ assert(reply.line&&strstr(reply.line,"audioResources")&&strstr(reply.line,"audioPlaybackActive"));
+ assert(!strstr(reply.line,"currentSessionAgent")&&strstr(reply.line,"nonce"));
+ send(reply.line,(void*)17);cJSON_free(reply.line);
+#endif
+ assert(prepared==3&&sends==5&&!held);
+ cJSON_AddBoolToObject(p,"sleepScheduleOnly",true);
+ const pet_setting_gate_t cases[]={PET_SETTING_TRANSPORT,PET_SETTING_CHECKPOINT,PET_SETTING_REBOOT,
+   PET_SETTING_OTA,PET_SETTING_ASSET_TRANSFER,PET_SETTING_APPEARANCE,PET_SETTING_APPEARANCE_LOCKED,
+   PET_SETTING_RECORDING,PET_SETTING_CONVERSATION,PET_SETTING_PLAYBACK,PET_SETTING_MUSIC,PET_SETTING_READY};
+ for(unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++){
+   busy=cases[i];state.asset_transfer_active=busy==PET_SETTING_ASSET_TRANSFER;
+   reply.line=NULL;
+   assert(pet_p4_diagnostics_handle_topic_with_reply("diagnostics/query",p,&state,send,(void*)17,&reply));
+#if PET_P4_QUERY_REPLY_DEFERRED
+   assert(reply.line);send(reply.line,(void*)17);cJSON_free(reply.line);
+#endif
+   assert(prepared==3&&sends==6+i&&!held);
+ }
+ cJSON *runtime=cJSON_CreateObject();
+ pet_p4_sleep_schedule_probe(runtime,&state,storage_query_capture,&reply);
+ assert(!strcmp(cJSON_GetObjectItemCaseSensitive(runtime,"sleepScheduleBusyReason")->valuestring,"storage"));
+ cJSON_Delete(runtime);
  cJSON_Delete(p);return 0;
 }
 '''

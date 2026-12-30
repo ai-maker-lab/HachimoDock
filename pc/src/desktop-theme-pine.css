@@ -1,0 +1,163 @@
+/* Christmas artwork belongs to the desktop shell. Only the shared palette
+   crosses into controls, content panels and the embedded community. */
+:root[data-desktop-theme="pine"] {
+  & :is(.page-shell__title, .detail-page-header h1, .ca-wizard h1, .usb-setup-card h2,
+        .modal-header h3, .modal-card .modal-title, .community-dialog > header h2,
+        .component-center-drawer__head h2, .component-replace-modal h2,
+        .home-detail > header h2, .ota-modal h2, .devin-config-dialog h2,
+        .pet-publish-head h2, .component-action-confirm > h2) {
+    color: var(--pine-heading);
+  }
+
+  /* The service panel has local button defaults that otherwise override the
+     note editor, authorization form and nested confirmation dialog. */
+  & :is(.component-app__notes :is(button, textarea), .component-app > button,
+        .component-app .component-workflow-confirm .button--secondary) {
+    background: var(--surface);
+    border-color: var(--line);
+    color: var(--text);
+    &:is(button):hover:not(:disabled) {
+      background: var(--accent-soft);
+      color: var(--accent-strong);
+    }
+  }
+  & .component-app .component-workflow-confirm .button--primary:not(:disabled) {
+    color: var(--text-on-accent);
+    background: var(--accent-action);
+    border-color: var(--accent-action);
+    &:hover { background: var(--accent-strong); border-color: var(--accent-strong); }
+  }
+
+  @media (min-width: 1081px) {
+    & .sidebar-brand { position: relative; }
+    & .sidebar-brand::after {
+      content: "";
+      position: absolute;
+      top: -10px;
+      left: -4px;
+      width: 33px;
+      height: 27px;
+      background: url("./assets/theme/pine-cap.svg") center/contain no-repeat;
+      pointer-events: none;
+    }
+    /* The snow sits behind the buttons so an active row covers it. */
+    & .app-sidebar {
+      --pine-flake: url("./assets/theme/pine-crystal.svg");
+    }
+    & .sidebar-nav {
+      background:
+        var(--pine-flake) right 8px top 56px / 14px 14px no-repeat,
+        var(--pine-flake) right 28px top 70px / 16px 16px no-repeat,
+        var(--pine-flake) right 6px bottom 79px / 27px 27px no-repeat;
+    }
+    /* Fit the lights inside the existing gap without adding a flex item. */
+    & .sidebar-nav > button[title="键盘配置"] {
+      position: relative;
+      &::before {
+        content: "";
+        position: absolute;
+        bottom: 100%;
+        inset-inline: 4px;
+        height: 29px;
+        background: url("./assets/theme/pine-garland.svg") center/contain no-repeat;
+        pointer-events: none;
+      }
+    }
+    & .sidebar-theme {
+      position: relative;
+      &::before {
+        content: "";
+        position: absolute;
+        inset: -17px 0 auto;
+        height: 25px;
+        background:
+          var(--pine-flake) left 31px top / 14px 14px no-repeat,
+          var(--pine-flake) right 9px bottom / 16px 16px no-repeat;
+        pointer-events: none;
+      }
+    }
+    & .sidebar-bind + .sidebar-theme::before { top: -5px; height: 21px; }
+    & .app-sidebar .sidebar-nav button[aria-current="page"]::after {
+      width: 7px;
+      height: 7px;
+      background: var(--hd-primary);
+    }
+    & .app-sidebar .sidebar-bind {
+      color: var(--hd-nav-selected);
+      background: var(--hd-nav-active);
+      &:hover:not(:disabled) { color: var(--hd-nav-ink); background: var(--hd-nav-hover); }
+    }
+    & .app-sidebar::after {
+      flex-basis: 193px;
+      background-image: url("./assets/theme/pine-village.svg");
+      -webkit-mask-image: none;
+      mask-image: none;
+    }
+  }
+
+  /* Use only spare space between connection status and device actions. */
+  @media (min-width: 960px) {
+    & .dashboard-status-bar:not([role="status"])::before {
+      content: "";
+      flex: 1 1 0;
+      height: 32px;
+      background: url("./assets/theme/pine-snowflake.svg") center/92px auto no-repeat;
+      opacity: .76;
+      pointer-events: none;
+    }
+  }
+
+  & .companion-hero {
+    container: pine-hero / inline-size;
+    background: linear-gradient(108deg, var(--surface) 62%, #fdf5e2);
+    border-color: #d7decf;
+    box-shadow: 0 3px 10px rgb(var(--hd-shadow-rgb) / 2%);
+    & h2 { color: var(--pine-heading); }
+    & .companion-follow__option { border-color: #d7decf; }
+    & .companion-follow__option[aria-pressed="true"] {
+      border-color: color-mix(in srgb, var(--hd-green) 28%, transparent);
+    }
+    & .action { box-shadow: 0 2px 4px rgb(61 41 22 / 9%); }
+    & .film {
+      isolation: isolate;
+      background:
+        url("./assets/theme/pine-lights.svg") center/cover no-repeat,
+        radial-gradient(ellipse, #060b08 26%, #14352b 71%, #284938);
+    }
+    & .companion-media { background: transparent; }
+    /* Only sources authored on black opt in to blending. Keep full-colour
+       previews opaque, their original aspect ratio and the normal controls. */
+    & .film[data-preview-backdrop="black"] .companion-media { mix-blend-mode: screen; }
+    & figcaption, & .film button { background: rgb(8 32 26 / 80%); }
+  }
+
+  /* The decoration and its reserved space share one dimension. The picture
+     stays anchored to the top if long copy increases the height of the card. */
+  @container pine-hero (min-width: 780px) {
+    & .companion-hero > div {
+      --ornament-width: clamp(150px, 100cqi - 710px, 288px);
+      position: relative;
+      align-self: stretch;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding-inline-end: calc(var(--ornament-width) - 14px);
+    }
+    & .companion-hero > div::after {
+      content: "";
+      position: absolute;
+      inset: -13px -13px auto auto;
+      width: var(--ornament-width);
+      aspect-ratio: 288 / 292;
+      border-top-right-radius: 21px;
+      background: url("./assets/theme/pine-ornaments.svg") center/contain no-repeat;
+      pointer-events: none;
+    }
+  }
+
+  & .app-shell .channel-matrix__rows .channel-row.is-current-target .channel-row__icon {
+    color: var(--hd-selected-ink);
+    background: var(--hd-selected-fill);
+    border-color: color-mix(in srgb, var(--hd-selected-ink) 28%, transparent);
+  }
+}

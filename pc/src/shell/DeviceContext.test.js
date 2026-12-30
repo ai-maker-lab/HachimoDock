@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Read DeviceContext.jsx source + runtime-import deriveCurrentDisplay.
+ * [Output] Static + runtime Node coverage that the USB-only provider defaults only an unconfigured first run to Codex, exposes the documented context shape, deduplicates Agent rescans and refreshes them when a focused client is stale, force-refreshes appearance records on manual refresh, hydrates the active channel from the bridge profile, polls USB status single-flight without unchanged Context churn or owning serial auto-connect/network availability state, offers a manual USB serial rescan action, and the pure derivation reflects the active desktop assignment.
+ * [Pos] test node in pc/src/shell
+ * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -13,8 +18,11 @@ import {
   normalizeUsbStatusPayload,
   pairedWifiTarget,
   pairedWifiTargetsEqual,
-  preferredCompanionLinks,
+  createDeviceSnapshotSink,
+  routedWifi,
   reconcileAppearanceFromDeviceObservation,
+  appearanceObservation,
+  readAppearanceWhenReady,
   resolveUsbRuntime,
   usbStatusSnapshotsEqual,
 } from "./DeviceContext.pure.js";
@@ -78,7 +86,7 @@ test("first scan persists a detected choice only when there is no saved selectio
 });
 
 test("provider centralizes the documented polling and bridge invocations", () => {
-  // No new Tauri commands — strictly re-uses existing ones from the dashboards.
+  // Snapshot reads and action-scoped validation have distinct endpoints.
   for (const command of [
     "usb_get_status",
     "usb_scan_devices",
@@ -103,35 +111,58 @@ test("provider hydrates the active channel from bridge profile instead of stale 
 test("provider polls USB status but does not auto-connect inside the polling effect", () => {
   const pollEffect = source.match(/\/\/ --- USB status poll[\s\S]*?\n  \}, \[[^\]]*\]\);/);
   assert.ok(pollEffect, "expected USB status poll effect");
-  assert.match(pollEffect[0], /usb_get_status/);
+  assert.match(pollEffect[0], /device_connection_snapshot.*refreshWifi: false/);
   assert.doesNotMatch(pollEffect[0], /["']usb_scan_devices["']/);
   assert.doesNotMatch(pollEffect[0], /["']usb_connect["']/);
   assert.doesNotMatch(source, /usb auto-connect failed/);
 });
 
 test("provider obtains Wi-Fi reachability from the authenticated paired status", () => {
-  assert.match(source, /invoke\("lan_connection_snapshot"\)/);
+  assert.match(source, /device_connection_snapshot.*refreshWifi: true/);
   assert.match(source, /watchWifi = !wired \|\| wifiSettingsOpen/);
-  assert.match(source, /preferredCompanionLinks\(direct, pairedStatus\)/);
+  assert.match(source, /routedWifi\(deviceRoute, pairedStatus\)/);
   assert.match(source, /status && pairedWifiTarget\(status\)/);
   assert.match(source, /activeBoardDeviceId = onlineBoardDeviceId \|\| binding\?\.boardDeviceId/);
   assert.match(source, /deriveDeviceReachability\(\{ usb, wifi \}\)/);
 });
 
-test("companion routing uses USB, then online paired Wi-Fi, then BLE", () => {
-  const usb = { connected: true, transport: "usb", boardDeviceId: "p4-000000000001" };
-  const ble = { connected: true, transport: "ble", boardDeviceId: "p4-000000000002" };
+test("device projection accepts the native route and discards old generations across callbacks", () => {
+  let usb, route;
+  const accept = createDeviceSnapshotSink(fn => { usb = fn(usb); }, fn => { route = fn(route); });
   const wifi = pairedWifiTarget({
     boardDeviceId: "p4-000000000003", bootId: "0123456789abcdef", wifiConnected: true,
   });
-  const offline = pairedWifiTarget({ ...wifi, wifiConnected: false });
+  const ble = { connected: true, transport: "ble", boardDeviceId: "p4-000000000002",
+    bootId: "0123456789abcdef", connectionId: "9223372036854775809" };
+  const frame = { generation: "9007199254740993", direct: ble,
+    route: { transport: "wifi", boardDeviceId: wifi.boardDeviceId, bootId: wifi.bootId, connectionId: "" } };
+  assert.equal(accept(frame), true);
+  assert.equal(usb.connected, false);
+  assert.equal(routedWifi(route, wifi), wifi);
+  assert.equal(routedWifi(route, { ...wifi, bootId: "0123456789abcdee" }), null);
+  assert.equal(routedWifi(route, { ...wifi, boardDeviceId: "p4-000000000004" }), null);
+  const firstUsb = usb, firstRoute = route;
+  assert.equal(accept({ ...frame, generation: "9007199254740994" }), true);
+  assert.equal(usb, firstUsb);
+  assert.equal(route, firstRoute);
+  for (const bad of ["9007199254740993", "9007199254740994", "18446744073709551616", "0", 5, "oops"]) {
+    assert.equal(accept({ ...frame, generation: bad, route: ble }), false);
+  }
+  assert.equal(accept({ ...frame, generation: "9007199254740995", route: { ...ble, connectionId: "1" } }), false);
+  assert.equal(route, firstRoute);
+  assert.equal(accept({ ...frame, generation: "9007199254740996", route: ble }), true);
+  assert.equal(usb.connectionId, ble.connectionId);
+  assert.equal(routedWifi(route, wifi), null);
+});
 
-  assert.deepEqual(preferredCompanionLinks(usb, wifi), { usb, wifi: null });
-  const wifiPreferred = preferredCompanionLinks(ble, wifi);
-  assert.equal(wifiPreferred.usb.connected, false);
-  assert.equal(wifiPreferred.wifi, wifi);
-  assert.equal(deriveDeviceReachability(wifiPreferred).onlineBoardDeviceId, wifi.boardDeviceId);
-  assert.deepEqual(preferredCompanionLinks(ble, offline), { usb: ble, wifi: null });
+test("a local-only wake read cannot synthesize a Wi-Fi disconnection", () => {
+  let route = { transport: "wifi", boardDeviceId: "a", bootId: "1" };
+  const accept = createDeviceSnapshotSink(() => {}, fn => { route = fn(route); });
+  const frame = { generation: "1", direct: { connected: false }, route: { transport: "offline" } };
+  assert.equal(accept(frame), true);
+  assert.equal(route.transport, "wifi");
+  assert.equal(accept({ ...frame, generation: "2", lan: { status: null } }), true);
+  assert.equal(route.transport, "offline");
 });
 
 test("USB status normalization keeps P4 capability metadata", () => {
@@ -192,7 +223,7 @@ test("provider keeps USB status polling single-flight and reuses unchanged state
   assert.match(pollEffect[0], /if \(cancelled \|\| inFlight\) return/);
   assert.match(pollEffect[0], /inFlight = true/);
   assert.match(pollEffect[0], /finally\s*\{[\s\S]*inFlight = false/);
-  assert.match(pollEffect[0], /usbStatusSnapshotsEqual\(currentUsb, nextUsb\) \? currentUsb : nextUsb/);
+  assert.match(pollEffect[0], /acceptSnapshot\(snapshot\)/);
 });
 
 test("USB runtime comes from handshake metadata and never from a COM number", () => {
@@ -233,7 +264,7 @@ test("P4 reachability prefers USB and uses authenticated Wi-Fi when USB disconne
   assert.equal(pairedWifiTarget({ ...status, centerThumb: 1, componentBundle: true }).centerThumb, false);
   const wifiCapabilities = { globalAudioCues: true, trustedVolume: true, controlTrusted: true, wirelessOta: true, componentDelivery: true, appearanceCapacity: 8388608, panelControl: true };
   assert.deepEqual(wifi, { boardDeviceId: status.boardDeviceId, bootId: status.bootId,
-    address: "", firmware: "", bundledFirmwareVersion: "", bundledFirmwareRollbackBlocked: false, wifiConnected: true, usbActive: false,
+    address: "", firmware: "", bundledFirmwareVersion: "", bundledFirmwareRollbackBlocked: false, firmwareDisposition: "unknown", needsFontCheck: false, wifiConnected: true, usbActive: false,
     sessionSelection: false, selectionDirection: 0, selectionSequence: 0, selectionAgent: "", selectionSession: "",
     clockSynchronized: false, widgetCredentialStorageReady: false, rebootSupported: false, wirelessRealtime: false, wirelessVoiceInput: false,
     globalAudioCues: false, trustedVolume: false, controlTrusted: false, wirelessOta: false, componentDelivery: false, componentBundle: false, componentTarget: null, componentTargetError: null, centerThumb: false,
@@ -293,38 +324,123 @@ test("provider hydrates followed channels locally without network availability r
 test("provider exposes manual USB serial rescan and connect action", () => {
   assert.match(source, /const\s+rescanUsbDevices\s*=\s*useCallback\(\s*async\s*\(\)\s*=>/);
   assert.match(source, /invoke\(["']usb_scan_devices["']\)/);
-  assert.match(source, /invoke\(["']usb_connect["'],\s*\{\s*portName(?:\s*:|\s*\})/);
+  assert.match(source, /invoke\(["']usb_connect["'],\s*\{\s*portName,\s*rescanOnly:\s*true\s*\}/);
   assert.match(source, /for\s*\(const device of list\)/);
   assert.match(source, /candidateStatus\.connected/);
   assert.match(source, /rescanUsbDevices/);
 });
 
 test("provider exposes a focused force-refresh for immediate picker use", () => {
-  assert.match(source, /const\s+loadAppearancesData\s*=\s*useCallback\(\s*async\s*\(\{\s*force\s*=\s*false\s*\}\s*=\s*\{\}\)\s*=>/);
+  assert.match(source, /const\s+loadAppearancesData\s*=\s*useCallback\(\s*async\s*\(\{\s*force\s*=\s*false,\s*throwOnError\s*=\s*false\s*\}\s*=\s*\{\}\)\s*=>/);
   assert.match(source, /listAppearances\(\{\s*force\s*\}\)/);
-  assert.match(source, /const\s+refreshAppearances\s*=\s*useCallback\([\s\S]*loadAppearancesData\(\{\s*force:\s*true\s*\}\)/);
+  assert.match(source, /const\s+refreshAppearances\s*=\s*useCallback\([\s\S]*loadAppearancesData\(\{\s*force:\s*true,\s*throwOnError:\s*options\?\.throwOnError\s*\}\)/);
   assert.match(source, /refreshAppearances,\s*\n\s*refresh,/);
 });
 
-test("USB rescan yields to OTA even when enumeration started first and resumes after release", async () => {
+const activeUsb = {
+  connected: true, transport: "usb", boardDeviceId: "p4-123456789abc",
+  portName: "port-2", connectionId: "9007199254740993", bootId: "1111111111111111",
+};
+function rescanHarness({ status = () => ({ connected: false }),
+  devices = () => [{ portName: "port-1" }, { portName: "port-2" }],
+  connect = () => activeUsb } = {}) {
   const body = source.match(/const rescanUsbDevices = useCallback\((async \(\) => \{[\s\S]*?\n  \}), \[\]\);/)[1];
-  const calls = [];
-  const invoke = async command => {
+  const calls = [], probes = [], published = [];
+  const invoke = async (command, args) => {
     calls.push(command);
-    if (command === "usb_scan_devices") return [{ portName: "mock-port" }];
-    return { connected: false };
+    if (command === "usb_get_status") return status();
+    if (command === "usb_scan_devices") return devices();
+    assert.equal(command, "usb_connect");
+    assert.equal(args.rescanOnly, true);
+    probes.push(args.portName);
+    return connect(args.portName);
   };
-  const scan = new Function("invoke", "isFirmwareUpdating", "normalizeUsbStatusPayload", "setUsb", `return ${body}`)(
-    invoke, isFirmwareUpdating, normalizeUsbStatusPayload, () => calls.push("setUsb"),
+  const scan = new Function("invoke", "isFirmwareUpdating", "normalizeUsbStatusPayload", "setUsb", "return " + body)(
+    invoke, isFirmwareUpdating, normalizeUsbStatusPayload, value => published.push(value),
   );
-  const pending = scan();
+  return { scan, calls, probes, published };
+}
+
+test("manual rescan only refreshes a healthy identified USB connection", async () => {
+  const f = rescanHarness({ status: () => activeUsb });
+  const result = await f.scan();
+  assert.deepEqual(f.calls, ["usb_get_status"]);
+  assert.equal(result.status.portName, "port-2");
+  assert.equal(result.status.connectionId, activeUsb.connectionId);
+  assert.deepEqual(f.published, [result.status]);
+});
+
+test("rescan yields to auto-connect during enumeration, failed probe or native lock contention", async () => {
+  for (const stage of ["enumeration", "probe", "busy"]) {
+    let active = false;
+    const f = rescanHarness({
+      status: () => active ? activeUsb : { connected: false },
+      devices() {
+        active = stage === "enumeration";
+        return [{ portName: "port-1" }, { portName: "port-2" }, { portName: "port-3" }];
+      },
+      connect() {
+        active = true;
+        throw new Error(stage === "busy" ? "usb_busy" : "port unavailable");
+      },
+    });
+    const result = await f.scan();
+    assert.deepEqual(f.probes, stage === "enumeration" ? [] : ["port-1"]);
+    assert.equal(result.status.connectionId, activeUsb.connectionId);
+    assert.equal(result.devices.length, 3);
+    assert.deepEqual(f.published, [result.status]);
+  }
+});
+
+test("offline, BLE, wedged and unidentified links still allow probing across USB ports", async () => {
+  for (const current of [{ connected: false }, { ...activeUsb, transport: "ble" },
+    { ...activeUsb, boardWedged: true }, { ...activeUsb, boardDeviceId: "" },
+    { ...activeUsb, connectionId: "0" }, { ...activeUsb, portName: "" }]) {
+    const f = rescanHarness({
+      status: () => current,
+      connect(port) {
+        if (port === "port-1") throw new Error("Resource busy");
+        return activeUsb;
+      },
+    });
+    const result = await f.scan();
+    assert.deepEqual(f.probes, ["port-1", "port-2"]);
+    assert.equal(result.status.transport, "usb");
+    assert.equal(result.status.boardWedged, false);
+    assert.equal(result.status.boardDeviceId, activeUsb.boardDeviceId);
+    assert.deepEqual(f.published, [result.status]);
+  }
+});
+
+test("rescan does not probe on unconfirmed status or iterate ports while the native owner is busy", async () => {
+  const failed = rescanHarness({ status: () => { throw new Error("status unavailable"); } });
+  await assert.rejects(failed.scan(), /status unavailable/);
+  assert.deepEqual(failed.calls, ["usb_get_status"]);
+  for (const code of ["usb_busy", "usb_auto_connection_already_active", "固件升级进行中，请等待设备完成验证"]) {
+    const f = rescanHarness({ connect: () => { throw new Error(code); } });
+    await assert.rejects(f.scan(), new RegExp(code));
+    assert.deepEqual(f.probes, ["port-1"]);
+    assert.equal(f.calls.at(-1), "usb_get_status");
+  }
+});
+
+test("USB rescan yields to OTA even when enumeration started first and resumes after release", async () => {
+  let resolveScan, started;
+  const enumerationStarted = new Promise(resolve => { started = resolve; });
+  const wait = new Promise(resolve => { resolveScan = resolve; });
+  const f = rescanHarness({ devices() { started(); return wait; } });
+  const pending = f.scan();
+  await enumerationStarted;
   await runFirmwareUpdate(false, async () => {
+    resolveScan([{ portName: "mock-port" }]);
     assert.equal(await pending, null);
-    assert.equal(await scan(), null);
-    assert.deepEqual(calls, ["usb_scan_devices"]);
+    assert.equal(await f.scan(), null);
+    assert.deepEqual(f.calls, ["usb_get_status", "usb_scan_devices"]);
+    assert.deepEqual(f.published, []);
   }, async () => {});
-  await scan();
-  assert.deepEqual(calls.slice(1), ["usb_scan_devices", "usb_connect", "usb_get_status", "setUsb"]);
+  await f.scan();
+  assert.deepEqual(f.calls.slice(2), ["usb_get_status", "usb_scan_devices", "usb_get_status", "usb_connect"]);
+  assert.deepEqual(f.probes, ["mock-port"]);
 });
 
 test("provider exposes a deduplicated Agent refresh with low-frequency focus-based stale scanning", () => {
@@ -364,7 +480,7 @@ test("removing a queued Agent keeps the last one and moves focus when needed", (
   assert.match(change, /invoke\("save_agent_selection"/);
   const remove = source.slice(source.indexOf("const removeQueuedAgent"), source.indexOf("const cancelAppearanceSync"));
   assert.match(remove, /changeSources\("remove", id\)/);
-  assert.match(remove, /已关闭/);
+  assert.match(remove, /已取消跟随/);
 });
 
 test("provider exposes the documented context shape fields", () => {
@@ -462,7 +578,7 @@ test("supported Wi-Fi appearance changes verify the native pack before confirmin
   const flow = source.slice(source.indexOf("const applyWifiDesktopPet"), source.indexOf("const applyDesktopPet"));
   assert.match(flow, /invoke\("lan_sync_appearance",/);
   assert.match(flow, /\["alreadyActive", "activated", "uploaded"\]\.includes\(outcome\)/);
-  assert.match(flow, /setWifiAppearance\(\{ boardDeviceId: wifi\.boardDeviceId, bootId: wifi\.bootId, appearanceId: appearance\.id \}\)/);
+  assert.match(flow, /setObservedAppearance\(null\);[\s\S]*confirmAppearance\(appearance\.id\);[\s\S]*scheduleAppearanceReconcile\(\);/);
   assert.match(flow, /confirmAppearance\(appearance\.id\)/);
   assert.doesNotMatch(flow, /lan_follow_agent/);
 });
@@ -525,11 +641,59 @@ test("reconcileAppearanceFromDeviceObservation follows the device pack and fails
   assert.equal(reconcileAppearanceFromDeviceObservation(null, "ap-a"), null);
 });
 
+
+test("only exact pack evidence on the current USB session authorizes deletion", () => {
+  const connectionId = "18446744073709551615";
+  const scope = JSON.stringify(["usb", "p4-test", "0123456789abcdef", connectionId]);
+  const ack = { boardDeviceId: "p4-test", bootId: "0123456789abcdef", connectionId,
+    activeSlot: 1, activePackId: "test-pack", appearanceMatch: "pack", appearanceId: "local" };
+  const result = appearanceObservation(scope, ack);
+  assert.equal(result.status, "verified");
+  assert.equal(result.connectionId, connectionId);
+  assert.ok(result.proof);
+  for (const patch of [{ boardDeviceId: "p4-other" }, { bootId: "changed" },
+    { connectionId: "18446744073709551614" }, { connectionId: Number(connectionId) },
+    { activePackId: "" }, { activePackId: "a\n" }, { activeSlot: 2 },
+    { appearanceMatch: "sourceVideos" }, { appearanceId: null }]) {
+    assert.ok(!appearanceObservation(scope, { ...ack, ...patch }).proof);
+  }
+  const other = appearanceObservation(scope, { ...ack, activePackId: "different-pack" });
+  assert.notEqual(other.proof, result.proof);
+  const wifi = JSON.stringify(["wifi", ack.boardDeviceId, ack.bootId, null]);
+  const lanAck = { activeSlot: 0, activePackId: "builtin", appearanceMatch: "pack", appearanceId: "builtin-terrier" };
+  assert.ok(appearanceObservation(wifi, lanAck).proof);
+  assert.ok(!appearanceObservation(scope, lanAck).proof);
+});
+
+test("busy read retries are bounded, cancel on switch and never replay an unknown reply", async () => {
+  let reads = 0;
+  const waits = [];
+  const read = async () => {
+    reads++;
+    if (reads === 1) throw "appearance_recovery_busy";
+    if (reads === 2) throw new Error("appearance_recovery_waiting_quiescence");
+    return "ok";
+  };
+  assert.equal(await readAppearanceWhenReady(read, () => true, ms => waits.push(ms)), "ok");
+  assert.equal(reads, 3);
+  assert.equal(waits.length, 2);
+  reads = 0;
+  let current = true;
+  assert.equal(await readAppearanceWhenReady(read, () => current, () => { current = false; }), undefined);
+  assert.equal(reads, 1);
+  for (const [error, expected] of [["usb_busy", 4], ["appearance_recovery_query_unknown_no_replay", 1],
+    ["appearance_recovery_not_quiescent_or_unproven", 1]]) {
+    reads = 0;
+    await assert.rejects(readAppearanceWhenReady(async () => { reads++; throw new Error(error); }, () => true, () => {}), new RegExp(error));
+    assert.equal(reads, expected);
+  }
+});
+
 test("display reconciliation is read-only, device-authoritative and never preempts a live click", () => {
   assert.match(source, /usb_query_active_appearance/);
   assert.match(source, /lan_query_active_appearance/);
   assert.match(source, /scope !== observationScopeRef.current/);
-  assert.match(source, /generation !== appearanceSyncTokenRef.current/);
+  assert.match(source, /generation === appearanceSyncTokenRef.current/);
   assert.match(source, /target.appearanceId !== readActiveAppearanceId\(\)/);
   assert.match(source, /listen\("usb-sync-progress"/);
   assert.match(source, /scheduleAppearanceReconcile\(\);/);
@@ -586,7 +750,7 @@ test("hidden window keeps component_speech_set_pet_voice 5s heartbeat alive", ()
 
 test("Wi-Fi polling refreshes on a slower background cadence when hidden and avoids synthetic disconnect wipe on stale focus", async () => {
   const match = source.match(
-    /useEffect\(\(\) => \{\s*\n\s*if \(!watchWifi\) \{([\s\S]*?)\n  \}, \[watchWifi, wifiRoute\]\);/,
+    /useEffect\(\(\) => \{\s*\n\s*if \(!watchWifi\) \{([\s\S]*?)\n  \}, \[watchWifi, wifiRoute, acceptSnapshot\]\);/,
   );
   assert.ok(match, "expected watchWifi effect");
   const body = `if (!watchWifi) {${match[1]}`;
@@ -595,7 +759,7 @@ test("Wi-Fi polling refreshes on a slower background cadence when hidden and avo
     "pairedWifiTarget", "pairedWifiTargetsEqual", "setWifiStatus", "setWifiReadError",
     "setObservedRoute", "setWifiPairing", "wifiRefresh", "LAN_AGENT_PAIRING_UPDATED",
     "WIFI_STATUS_POLL_MS", "WIFI_STATUS_HIDDEN_POLL_TICKS", "WIFI_STATUS_HIDDEN_POLL_MS", "WIFI_STATUS_STALE_MS",
-    "setInterval", "clearInterval", "window", "document", "Date",
+    "setInterval", "clearInterval", "window", "document", "Date", "acceptSnapshot",
     body,
   );
   const flush = async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); };
@@ -633,11 +797,19 @@ test("Wi-Fi polling refreshes on a slower background cadence when hidden and avo
     status: { ...onlineBoot1.status, bootId: "fedcba9876543210" },
   };
 
+  const wifiRefresh = { current: null };
+  const acceptSnapshot = createDeviceSnapshotSink(() => {}, () => {});
   const dispose = runEffect(
     true, "lan", createStatusReconciler, (promise) => promise,
-    (cmd) => {
-      assert.equal(cmd, "lan_connection_snapshot");
-      return new Promise((resolve, reject) => snapshots.push({ resolve, reject }));
+    (cmd, args) => {
+      assert.equal(cmd, "device_connection_snapshot");
+      assert.equal(args.refreshWifi, true);
+      const generation = String(snapshots.length + 1);
+      return new Promise((resolve, reject) => snapshots.push({
+        resolve: lan => resolve({ generation, direct: { connected: false }, lan,
+          route: lan.status ? { ...lan.status, transport: "wifi" } : { transport: "offline" } }),
+        reject,
+      }));
     },
     () => Promise.resolve(() => {}),
     pairedWifiTarget, pairedWifiTargetsEqual,
@@ -651,12 +823,12 @@ test("Wi-Fi polling refreshes on a slower background cadence when hidden and avo
     },
     () => {},
     () => {},
-    { current: null },
+    wifiRefresh,
     "lan-agent-pairing-updated",
     5_000, 3, 15_000, 15_000,
     (fn) => { intervalFn = fn; return 7; },
     () => {},
-    fakeWindow, fakeDoc, FakeDate,
+    fakeWindow, fakeDoc, FakeDate, acceptSnapshot,
   );
 
   // Initial snapshot resolves online.
@@ -718,6 +890,13 @@ test("Wi-Fi polling refreshes on a slower background cadence when hidden and avo
   await flush();
   assert.equal(wifiStatus, null);
 
+  // A manual read must also reject an old native generation if a newer
+  // direct snapshot was already accepted while the reply was in transit.
+  const manual = wifiRefresh.current(true);
+  assert.equal(acceptSnapshot({ generation: "7", direct: { connected: false }, route: { transport: "offline" } }), true);
+  snapshots[5].resolve(onlineBoot1);
+  assert.equal(await manual, null);
+  assert.equal(wifiStatus, null);
   dispose();
 });
 

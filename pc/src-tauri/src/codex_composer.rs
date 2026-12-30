@@ -1,4 +1,9 @@
-
+/*
+ * [Input] A bound or current-visible ChatGPT（Codex）/Claude session, a current-visible desktop Agent composer (including Windows MiMo Desktop), or a captured macOS MiMoCode terminal caret, plus staged voice text and an explicit confirm action.
+ * [Output] Read-only frontmost-Agent detection, exact desktop-session navigation, bounded composer lookup, per-recording appended draft updates, and explicit-confirm submission without automatic send on ASR finalization.
+ * [Pos] Cross-platform foreground input bridge with session, draft, clipboard, stale-focus recovery, Windows tray restoration, and runtime-compatible UIA pattern lookup.
+ * [Sync] If this file changes, update pc/.folder.md.
+ */
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use serde_json::json;
@@ -28,6 +33,8 @@ pub fn diagnose_current_composer(agent_id: &str) -> Result<Value, String> {
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
             "qianwen-work" => macos::MacosAgent::QianwenWork,
+            "minimax" => macos::MacosAgent::MiniMax,
+            "orca" => macos::MacosAgent::Orca,
             "trae" => macos::MacosAgent::Trae,
             "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
@@ -65,7 +72,7 @@ pub fn submit_at_focused_text_target(target: &FocusedTextTarget) -> Result<(), S
 }
 
 #[cfg(windows)]
-const CODEX_COMPOSER_STARTUP_TIMEOUT_SECS: u64 = 10;
+pub(crate) const CODEX_COMPOSER_STARTUP_TIMEOUT_SECS: u64 = 10;
 
 #[cfg(windows)]
 const WINDOWS_COMPOSER_PROCESS_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
@@ -73,9 +80,12 @@ const WINDOWS_COMPOSER_PROCESS_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 #[cfg(any(windows, test))]
 fn composer_startup_timeout_message(agent: &str, stage: &str) -> String {
     let label = match agent {
+        "orca" => "Orca",
+        "mico" => "MiCo",
         "workbuddy" => "WorkBuddy",
         "doubao-work" => "豆包工作",
         "qianwen-work" => "千问办公",
+        "minimax" => "MiniMax Code",
         "trae" => "TRAE",
         "qoder" => "Qoder",
         "devin" => "Devin",
@@ -85,6 +95,22 @@ fn composer_startup_timeout_message(agent: &str, stage: &str) -> String {
         _ => "Agent",
     };
     format!("{label} 输入框准备超时（阶段：{stage}）；尚未写入或发送文字")
+}
+
+// An old success or a different command's acknowledgement must not enable
+// confirmation of this draft. The write may already have happened.
+#[cfg(any(windows, test))]
+fn validate_windows_voice_reply(command: &Value, reply: Value) -> Result<Value, String> {
+    let revision = command.get("revision").and_then(Value::as_u64);
+    let current = revision.is_some() && reply.get("revision").and_then(Value::as_u64) == revision;
+    match command.get("kind").and_then(Value::as_str) {
+        Some("update") if !current || reply["phase"] != "updated"
+            || reply["inputEvidence"] != "native-append-owned-readback" =>
+            Err("COMPOSER_WRITE_ACK_UNKNOWN: Windows draft receipt mismatch; no replay".into()),
+        Some("confirm") if !current || reply["phase"] != "submitted" =>
+            Err("COMPOSER_SUBMIT_UNCONFIRMED: Windows submission receipt mismatch; no replay".into()),
+        _ => Ok(reply),
+    }
 }
 
 // Progress contains fixed stage identifiers only, never editor text or paths.
@@ -117,6 +143,14 @@ fn read_windows_composer_response(
                 Some("probe") => "检查输入区域",
                 Some("validate") => "校验输入框归属和内容",
                 Some("focus") => "聚焦目标输入框",
+                Some("prewrite_validate_begin") => "prewrite_validate_begin",
+                Some("prewrite_validate_end") => "prewrite_validate_end",
+                Some("focus_begin") => "focus_begin",
+                Some("focus_end") => "focus_end",
+                Some("sendinput_begin") => "sendinput_begin",
+                Some("sendinput_end") => "sendinput_end",
+                Some("readback_first_match") => "readback_first_match",
+                Some("readback_stable") => "readback_stable",
                 _ => return Err("Unknown visible Agent composer progress stage".into()),
             };
             on_progress(stage);
@@ -482,6 +516,25 @@ fn codex_session_deep_link(session_id: &str) -> Option<String> {
     Some(format!("codex://threads/{session_id}"))
 }
 
+/// A posted paste is not proof of delivery. In particular, no later physical
+/// confirmation may submit a draft whose pre-recording snapshot was unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftReceipt {
+    Written,
+    Posted,
+    ManualReview,
+}
+
+impl DraftReceipt {
+    fn from_reply(reply: &Value) -> Self {
+        match reply.get("pasteReceipt").and_then(Value::as_str) {
+            Some("posted") => Self::Posted,
+            Some(_) => Self::ManualReview,
+            None => Self::Written,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CodexComposerEvent {
     pub phase: String,
@@ -602,6 +655,7 @@ impl CodexComposerBridge {
             Agent::DeepseekHarness => macos::MacosAgent::DeepSeekHarness,
             Agent::DoubaoWork => macos::MacosAgent::DoubaoWork,
             Agent::QianwenWork => macos::MacosAgent::QianwenWork,
+            Agent::Minimax => macos::MacosAgent::MiniMax,
             Agent::Antigravity => macos::MacosAgent::Antigravity,
             Agent::Trae => macos::MacosAgent::Trae,
             Agent::Qoder => macos::MacosAgent::Qoder,
@@ -654,7 +708,7 @@ impl CodexComposerBridge {
 
     /// Success means the editor acknowledged this exact final revision, not just
     /// that it entered the worker queue. No automatic submission or retry.
-    pub fn update_confirmed(&self, revision: u64, text: &str) -> Result<(), String> {
+    pub fn update_confirmed(&self, revision: u64, text: &str) -> Result<DraftReceipt, String> {
         use std::sync::atomic::Ordering;
         if self.failed.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
             return Err("Visible Agent composer is unavailable".to_string());
@@ -665,9 +719,9 @@ impl CodexComposerBridge {
             started: None,
             response: Some(tx),
         }).map_err(|_| "Visible Agent composer bridge is closed".to_string())?;
-        rx.recv_timeout(std::time::Duration::from_secs(8))
+        let reply = rx.recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|_| "语音草稿写入结果未确认，请检查输入框；不会自动重试或发送".to_string())??;
-        Ok(())
+        Ok(DraftReceipt::from_reply(&reply))
     }
 
     /// Drain this recording's queued writes before a new recording reads its base.
@@ -781,13 +835,17 @@ impl CodexComposerBridge {
         let expected_names: &[&str] = match agent_id.trim() {
             "codex" => &["chatgpt.exe", "codex.exe"],
             "claude-code" => &["claude.exe"],
-            "workbuddy" => &["workbuddy.exe"],
+            "workbuddy" => crate::workbuddy_paths::WINDOWS_IMAGES,
             "doubao-work" => &["doubaowork.exe"],
             "qianwen-work" => &["qwenworkcn.exe", "qwenwork.exe"],
+            "minimax" => &["minimax code.exe", "minimax agent.exe"],
             "trae" => &["trae.exe", "trae cn.exe"],
             "qoder" => &["qoder cn.exe", "qoder.exe", "qoder cn app.exe", "qoder app.exe"],
             "devin" => &[DEVIN_DESKTOP_EXE_NAME],
             "deepseek-harness" => &["deepseek harness.exe"],
+            "mimocode" => &["xiaomi mimo.exe"],
+            "mico" => &["mico.exe"],
+            "orca" => &["orca.exe"],
             _ => return false,
         };
         unsafe {
@@ -835,12 +893,14 @@ impl CodexComposerBridge {
             "qoder" => "qoder",
             "doubao-work" => "doubao-work",
             "qianwen-work" => "qianwen-work",
+            "minimax" => "minimax",
             "devin" => "devin",
             "deepseek-harness" => "deepseek-harness",
+            "mimocode" => "mimocode",
+            "mico" => "mico",
+            "orca" => "orca",
             _ => {
-                return Err(
-                    "Current visible composer requires ChatGPT（Codex）, Claude, WorkBuddy, Devin or DeepSeek Harness".to_string(),
-                )
+                return Err("Unsupported current visible composer".to_string())
             }
         };
         Self::start_with_purpose(agent, "", "", "", "", "current_voice", callback)
@@ -851,7 +911,10 @@ impl CodexComposerBridge {
         callback: impl Fn(CodexComposerEvent) + Send + Sync + 'static,
     ) -> Result<RetainedComposerStartup, ComposerNoWriterError> {
         let agent=match agent_id.trim() {
-            "codex"=>"codex", "claude-code"=>"claude", "workbuddy"=>"workbuddy", "trae"=>"trae", "qoder"=>"qoder", "doubao-work"=>"doubao-work", "qianwen-work"=>"qianwen-work", "devin"=>"devin", "deepseek-harness"=>"deepseek-harness",
+            "codex"=>"codex", "claude-code"=>"claude", "workbuddy"=>"workbuddy", "trae"=>"trae", "qoder"=>"qoder", "doubao-work"=>"doubao-work", "qianwen-work"=>"qianwen-work", "minimax"=>"minimax", "devin"=>"devin", "deepseek-harness"=>"deepseek-harness",
+            "mimocode"=>"mimocode",
+            "mico"=>"mico",
+            "orca"=>"orca",
             _=>return Err("Unsupported current visible composer".to_string().into()),
         };
         Self::start_with_purpose_retained(agent,"","","","","current_voice",callback)
@@ -1007,15 +1070,22 @@ impl CodexComposerBridge {
         let session_id = session_id.trim();
         let deep_link = deep_link.trim();
         let session_title = session_title.trim();
-        if !matches!(agent, "codex" | "claude" | "workbuddy" | "devin" | "deepseek-harness" | "doubao-work" | "qianwen-work" | "trae" | "qoder" | "antigravity" | "mimocode") {
+        if !matches!(agent, "codex" | "claude" | "workbuddy" | "devin" | "deepseek-harness" | "doubao-work" | "qianwen-work" | "minimax" | "trae" | "qoder" | "antigravity" | "mimocode" | "mico" | "orca") {
             return Err("visible composer agent is invalid".to_string().into());
         }
+        if agent == "mico" && purpose != "current_voice" {
+            return Err("MiCo 仅向当前可见对话追加语音草稿".to_string().into());
+        }
+        if agent == "orca" && purpose != "current_voice" {
+            return Err("Orca 仅向当前可见对话追加语音草稿".to_string().into());
+        }
         let current_visible = matches!(purpose, "current_voice" | "current_task");
-        if matches!(agent, "workbuddy" | "devin" | "deepseek-harness" | "doubao-work" | "qianwen-work" | "trae" | "qoder" | "antigravity" | "mimocode") && !current_visible {
+        if matches!(agent, "workbuddy" | "devin" | "deepseek-harness" | "doubao-work" | "qianwen-work" | "minimax" | "trae" | "qoder" | "antigravity" | "mimocode") && !current_visible {
             let label = match agent {
                 "workbuddy" => "WorkBuddy",
         "doubao-work" => "豆包工作",
         "qianwen-work" => "千问办公",
+        "minimax" => "MiniMax Code",
         "trae" => "TRAE",
         "qoder" => "Qoder",
                 "devin" => "Devin",
@@ -1045,13 +1115,36 @@ $ErrorActionPreference = 'Stop'
 # Native parent assigns the process to its containment job before opening this gate.
 if ([Console]::In.ReadLine() -cne 'HACHIMODOCK_CONTAINED_HELPER_V1') { exit 1 }
 function Write-ComposerProgress([string]$stage) {
-  [Console]::Out.WriteLine((@{ phase = 'progress'; stage = $stage } | ConvertTo-Json -Compress))
+  if ($stage -cnotmatch '^[a-z_]+$') { throw 'Invalid voice progress stage' }
+  [Console]::Out.WriteLine('{"phase":"progress","stage":"' + $stage + '"}')
   [Console]::Out.Flush()
 }
 Write-ComposerProgress 'load_ui'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Write-ComposerProgress 'compile_native'
+function Import-VoiceUia {
+  $stream = $sha = $null
+  try {
+    $bin = $env:HACHIMODOCK_VOICE_BIN
+    $expected = $env:HACHIMODOCK_VOICE_SHA256
+    if (!$bin -or ![IO.Path]::IsPathRooted($bin) -or $expected -cnotmatch '^[0-9a-f]{64}$') { return $false }
+    $path = [IO.Path]::Combine($bin, 'Hachimodock.VoiceUIA.dll')
+    if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    # Keep the installation file locked against replacement until Add-Type returns.
+    $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant()
+    if ($actual -cne $expected) { return $false }
+    Add-Type -LiteralPath $path -ErrorAction Stop
+    return $true
+  } catch { return $false }
+  finally {
+    if ($sha) { $sha.Dispose() }
+    if ($stream) { $stream.Dispose() }
+  }
+}
+if (!(Import-VoiceUia)) {
 Add-Type @"
 using System;
 using System.Collections.Generic;
@@ -1235,7 +1328,7 @@ public static class CodexVoiceNative {
   [StructLayout(LayoutKind.Sequential)]
   private struct RECT { public int Left, Top, Right, Bottom; }
 
-  [DllImport("user32.dll")]
+  [DllImport("user32.dll", SetLastError = true)]
   private static extern bool EnumWindows(EnumChildProc lpEnumFunc, IntPtr lParam);
 
   [DllImport("user32.dll")]
@@ -1246,6 +1339,77 @@ public static class CodexVoiceNative {
 
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   private static extern int GetWindowText(IntPtr window, StringBuilder text, int maxCount);
+
+  // A tray window has no Process.MainWindowHandle. Count only unowned Chromium
+  // main windows, including minimized ones with a collapsed rectangle.
+  [DllImport("user32.dll")]
+  private static extern IntPtr GetWindow(IntPtr window, uint command);
+  [DllImport("user32.dll", EntryPoint = "GetWindowLongW", ExactSpelling = true)]
+  private static extern int GetWindowLong(IntPtr window, int index);
+  [DllImport("user32.dll")]
+  private static extern bool IsWindowEnabled(IntPtr window);
+
+  [DllImport("kernel32.dll")]
+  private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")]
+  private static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+  private static extern int GetPackageFamilyName(IntPtr process, ref uint length, StringBuilder name);
+
+  // Store packages can live on a secondary volume. A folder name alone
+  // outside Program Files cannot establish the owner of a hidden window.
+  public static bool IsCodexPackage(int pid) {
+    IntPtr proc = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if (proc == IntPtr.Zero) return false;
+    try {
+      uint size = 128;
+      var family = new StringBuilder((int)size);
+      return GetPackageFamilyName(proc, ref size, family) == 0 &&
+        String.Equals(family.ToString(), "OpenAI.Codex_2p2nqsd0c76g0", StringComparison.OrdinalIgnoreCase);
+    } finally { CloseHandle(proc); }
+  }
+
+  public static IntPtr[] VoiceMainWindows(int[] processIds) {
+    var ids = new HashSet<int>(processIds);
+    var result = new List<IntPtr>();
+    if (!EnumWindows(delegate(IntPtr h, IntPtr unused) {
+      if (!ids.Contains(GetWindowProcessId(h)) || GetWindow(h, 4) != IntPtr.Zero ||
+          (GetWindowLong(h, -20) & 0x08000080) != 0) return true; // owner, noactivate, tool
+      var cls = new StringBuilder(128);
+      GetClassName(h, cls, cls.Capacity);
+      if (cls.ToString() != "Chrome_WidgetWin_1") return true;
+      RECT r;
+      if (!IsIconic(h) && (!GetWindowRect(h, out r) ||
+          r.Right-r.Left < 420 || r.Bottom-r.Top < 300)) return true;
+      result.Add(h);
+      return true;
+    }, IntPtr.Zero)) throw new Win32Exception();
+    return result.ToArray();
+  }
+
+  // 0 visible with a renderer, 1 minimized, 2 hidden, 3 shell with no live page.
+  public static int VoiceWindowStatus(IntPtr h, int expectedPid) {
+    if (GetWindowProcessId(h) != expectedPid || !IsWindow(h)) return -1;
+    if (!IsWindowVisible(h)) return 2;
+    if (IsIconic(h)) return 1;
+    foreach (IntPtr child in FindChildWindowsByClass(h, "Chrome_RenderWidgetHostHWND")) {
+      if (IsWindowVisible(child) && GetWindowProcessId(child) == expectedPid) return 0;
+    }
+    return 3;
+  }
+
+  public static bool CanWakeVoiceWindow(IntPtr h, string agent) {
+    var title = new StringBuilder(1024);
+    GetWindowText(h, title, title.Capacity);
+    string name = title.ToString();
+    if (!IsWindowEnabled(h) || name.Length == 0) return false;
+    if (agent == "codex") return !name.StartsWith("DevTools", StringComparison.OrdinalIgnoreCase);
+    if (agent == "workbuddy") return name == "WorkBuddy";
+    if (agent == "mimocode") return name == "Xiaomi MiMo";
+    if (agent == "minimax") return MiniMaxWindowTitle(name);
+    if (agent == "deepseek-harness") return name.EndsWith("DeepSeek Harness", StringComparison.OrdinalIgnoreCase);
+    return true;
+  }
 
   public static IntPtr FindBestAgentWindow(int[] expectedPids) {
     var pidSet = new HashSet<uint>();
@@ -1287,6 +1451,34 @@ public static class CodexVoiceNative {
     uint pid;
     GetWindowThreadProcessId(window, out pid);
     return (int)pid;
+  }
+
+  // MainWindowHandle alone silently chooses one of several Electron windows
+  // belonging to the same process. Reject a second visible task or popup.
+  public static bool IsOnlyMiMoWindow(IntPtr window, int expectedPid) {
+    return IsOnlyTaskWindow(window, expectedPid, false);
+  }
+  public static bool MiniMaxWindowTitle(string title) {
+    return !String.IsNullOrEmpty(title) &&
+      System.Text.RegularExpressions.Regex.IsMatch(title.Trim(), @"^(?:.+ [—-] )?MiniMax (Code|Agent)\z");
+  }
+  public static bool IsOnlyTaskWindow(IntPtr window, int expectedPid, bool miniMax) {
+    if (window == IntPtr.Zero || !IsWindowVisible(window) || GetWindowProcessId(window) != expectedPid)
+      return false;
+    var title = new StringBuilder(256);
+    GetWindowText(window, title, title.Capacity);
+    if (miniMax) {
+      if (!MiniMaxWindowTitle(title.ToString())) return false;
+    } else if (title.ToString() != "Xiaomi MiMo") return false;
+    return EnumWindows(delegate(IntPtr other, IntPtr unused) {
+      if (other == window || !IsWindowVisible(other) || GetWindowProcessId(other) != expectedPid)
+        return true;
+      var otherTitle = new StringBuilder(256);
+      GetWindowText(other, otherTitle, otherTitle.Capacity);
+      RECT rc;
+      return otherTitle.Length == 0 && GetWindowRect(other, out rc) &&
+        (rc.Right - rc.Left < 300 || rc.Bottom - rc.Top < 200);
+    }, IntPtr.Zero);
   }
 
   private static INPUT Key(ushort virtualKey, bool keyUp) {
@@ -1448,6 +1640,11 @@ public static class CodexVoiceNative {
       inputs.Add(Key(0x23, true));
       inputs.Add(Key(VK_CONTROL, true));
       foreach (char value in text) { inputs.Add(Unicode(value, false)); inputs.Add(Unicode(value, true)); }
+      // Building a large UTF-16 event array takes time. Recheck the original
+      // process and foreground immediately before committing the only batch.
+      GetWindowThreadProcessId(window, out actualProcessId);
+      if (actualProcessId != (uint)expectedProcessId || !IsForeground(window))
+        throw new InvalidOperationException("DESKTOP_TASK_TARGET_CHANGED");
       Send(inputs); // existing balanced-input/partial-release/Unknown contract
       if (!IsForeground(window)) {
         InputUnconfirmed = true;
@@ -1837,6 +2034,25 @@ public sealed class WorkBuddyUiaElement {
 }
 
 public static class WorkBuddyUia {
+  // A bounded native query over this window only. A partial set never
+  // authorizes a button choice or a conversation witness.
+  public static WorkBuddyUiaElement[] VoiceMatches(IntPtr h, int prop, object value, int limit, int ms) {
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    var root = Automation.ElementFromHandle(h);
+    if (root == null) throw new InvalidOperationException("Window unavailable");
+    var found = root.FindAll(4, Automation.CreatePropertyCondition(prop, value));
+    int n = found == null ? 0 : found.GetLength();
+    if (n < 0 || n > limit) throw new InvalidOperationException("Voice match count exceeded");
+    var result = new WorkBuddyUiaElement[n];
+    for (int i=0; i<n; i++) {
+      var node = found.GetElement(i);
+      if (node == null) throw new InvalidOperationException("Voice element unavailable");
+      result[i] = new WorkBuddyUiaElement(node);
+    }
+    if (clock.ElapsedMilliseconds > ms) throw new TimeoutException("Voice lookup expired");
+    return result;
+  }
+
   private static IWorkBuddyUia automation;
   public static int Visited, Discovered, TimeTruncated, NodeTruncated, DepthTruncated;
   public static int ProviderQueries, ProviderMatches, ProviderTruncated, ProviderFailures;
@@ -1892,6 +2108,11 @@ public static class WorkBuddyUia {
   }
 
   public static WorkBuddyUiaElement[] FindByAutomationId(IntPtr window,string automationId,int budgetMs,int maxMatches) {
+    return QueryAutomationId(window, automationId, budgetMs, maxMatches, false);
+  }
+
+  private static WorkBuddyUiaElement[] QueryAutomationId(IntPtr window, string automationId,
+      int budgetMs, int maxMatches, bool unique) {
     ProviderQueries++;
     var clock=System.Diagnostics.Stopwatch.StartNew();
     var result=new List<WorkBuddyUiaElement>();
@@ -1902,6 +2123,7 @@ public static class WorkBuddyUia {
       IWorkBuddyUiaElementArray found=root.FindAll(4,cond);
       int count=found==null?0:found.GetLength();
       ProviderMatches+=Math.Max(0,count);
+      if(unique && count!=1) return result.ToArray();
       int limit=Math.Min(Math.Max(0,count),maxMatches);
       for(int i=0;i<limit;i++) {
         if(clock.ElapsedMilliseconds>=budgetMs){ProviderTruncated++;break;}
@@ -1912,6 +2134,121 @@ public static class WorkBuddyUia {
     return result.ToArray();
   }
 
+  // Check the complete provider count before extracting any UIA node.
+  public static WorkBuddyUiaElement FindUniqueByAutomationId(IntPtr window, string id, int budgetMs) {
+    var matches = QueryAutomationId(window, id, budgetMs, 1, true);
+    return matches.Length == 1 ? matches[0] : null;
+  }
+
+  public static bool MiMoTaskPage(string url, int documents) {
+    // When the Windows provider omits the URL, only one document in the
+    // entire owned window may participate. Never guess between split panes.
+    if (string.IsNullOrWhiteSpace(url)) return documents == 1;
+    return url.Trim().Split('?', '#')[0] == "app://-/renderer/static/index.html";
+  }
+
+  // Compare the literal renderer first: "." is the Electron authority.
+  // A URL-less document is usable only when there is no split pane.
+  public static bool MiniMaxTaskPage(string url, int documents, string verifiedImage) {
+    if (string.IsNullOrEmpty(url)) return documents == 1;
+    string renderer = url.Split('?', '#')[0];
+    if (renderer == "app://./archon" || renderer == "app://./archon/") {
+      string route = url.Substring(renderer.Length);
+      return route == "" || route == "?view=chat" || route == "\u0023/project";
+    }
+    // For packaged file renderers bind to the installed image, not just a
+    // suffix. Uri.AbsolutePath would normalize traversal before validation.
+    const string prefix = "file:///";
+    if (string.IsNullOrEmpty(verifiedImage) || !url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+    string raw = url.Substring(prefix.Length);
+    if (raw.Contains("\\") || raw.IndexOf('?') >= 0 || raw.IndexOf('#') >= 0 ||
+        System.Text.RegularExpressions.Regex.IsMatch(raw, "(?i)%(00|2f|5c|2e|25)")) return false;
+    string path = Uri.UnescapeDataString(raw);
+    string exe = verifiedImage.Replace('\\','/');
+    if (!System.Text.RegularExpressions.Regex.IsMatch(exe, @"^[a-zA-Z]:/") ||
+        exe.Contains("/../") || exe.Contains("/./") || exe.Contains("//") ||
+        !(exe.EndsWith("/MiniMax Code/MiniMax Code.exe", StringComparison.OrdinalIgnoreCase) ||
+          exe.EndsWith("/MiniMax Agent/MiniMax Agent.exe", StringComparison.OrdinalIgnoreCase))) return false;
+    string package = exe.Substring(0, exe.LastIndexOf('/')) + "/resources/app.asar/out";
+    return path.Equals(package + "/index.html", StringComparison.OrdinalIgnoreCase) ||
+           path.Equals(package + "/archon/index.html", StringComparison.OrdinalIgnoreCase);
+  }
+
+  // Orca's main window loads out/renderer/index.html. Its webview, Space
+  // and popout windows must never be treated as the native chat document.
+  public static bool OrcaTaskPage(string url, string verifiedImage) {
+    const string prefix = "file:///";
+    if (string.IsNullOrEmpty(verifiedImage) || string.IsNullOrEmpty(url) ||
+        !url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+    string exe = verifiedImage.Replace('\\','/');
+    if (!exe.EndsWith("/Orca/Orca.exe", StringComparison.OrdinalIgnoreCase) ||
+        !System.Text.RegularExpressions.Regex.IsMatch(exe, @"^[a-zA-Z]:/") ||
+        exe.Contains("/../") || exe.Contains("/./") || exe.Contains("//")) return false;
+    string renderer = exe.Substring(0, exe.LastIndexOf('/')) + "/resources/app.asar/out/renderer/index.html";
+    string raw = url.Substring(prefix.Length);
+    if (System.Text.RegularExpressions.Regex.IsMatch(raw, "(?i)%(00|2f|5c|2e|25)")) return false;
+    return Uri.UnescapeDataString(raw).Equals(renderer, StringComparison.OrdinalIgnoreCase);
+  }
+
+  // A browser panel can share MiMo's HWND. Do not trust a matching HTML id
+  // in a nested document, dialog, or web page. UIA does not always expose
+  // the document URL, so also pin the nearest document's runtime identity.
+  public static string MiMoDocument(IntPtr window, WorkBuddyUiaElement control) {
+    return TaskDocument(window, control, Renderer.MiMo);
+  }
+  public static string MiniMaxDocument(IntPtr window, WorkBuddyUiaElement control) {
+    return TaskDocument(window, control, Renderer.MiniMax);
+  }
+  public static string OrcaDocument(IntPtr window, WorkBuddyUiaElement control) {
+    return TaskDocument(window, control, Renderer.Orca);
+  }
+  private enum Renderer { MiMo, MiniMax, Orca }
+  private static string TaskDocument(IntPtr window, WorkBuddyUiaElement control, Renderer renderer) {
+    bool miniMax = renderer == Renderer.MiniMax;
+    bool orca = renderer == Renderer.Orca;
+    if (control == null || window == IntPtr.Zero) return null;
+    try {
+      IWorkBuddyUiaTreeWalker walker = Automation.GetRawViewWalker();
+      IWorkBuddyUiaElement node = control.Native;
+      string doc = null;
+      for (int depth = 0; node != null && depth < 64; depth++) {
+        WorkBuddyUiaElement item = Wrap(node);
+        if (new IntPtr(HandleOf(node)) == window) return doc;
+        int type = item.Int(30003);
+        string role = item.Text(30101);
+        if (type == 50032 || role == "dialog" || ((miniMax || orca) && role == "alertdialog")) return null;
+        if (type == 50030) {
+          if (doc != null) return null;
+          string url = item.Text(30045);
+          if (!miniMax && !orca) url = url.Trim();
+          if (orca && url.Length == 0) return null;
+          int documents = 0;
+          if (url.Length == 0) {
+            IWorkBuddyUiaElement root = Automation.ElementFromHandle(window);
+            var pages = root.FindAll(4, Automation.CreatePropertyCondition(30003,50030));
+            documents = pages == null ? 0 : pages.GetLength();
+          }
+          string image = null;
+          if ((miniMax || orca) && url.StartsWith("file:///", StringComparison.OrdinalIgnoreCase)) {
+            // The client-specific window guard already admitted this HWND, PID and path.
+            int owner = Wrap(Automation.ElementFromHandle(window)).Current.ProcessId;
+            using (var process = System.Diagnostics.Process.GetProcessById(owner)) {
+              image = process.MainModule.FileName;
+            }
+          }
+          if (orca ? !OrcaTaskPage(url, image) :
+              miniMax ? !MiniMaxTaskPage(url, documents, image) : !MiMoTaskPage(url, documents)) return null;
+          int[] id = item.GetRuntimeId();
+          if (id.Length == 0) return null;
+          string kind = url.Length == 0 ? "single" : image != null ? "file" : miniMax ? url : "app";
+          doc = kind + ":" + string.Join(",", id);
+        }
+        node = walker.GetParentElement(node);
+      }
+    } catch {}
+    return null;
+  }
+
   public static WorkBuddyUiaElement[] FocusedAncestors(IntPtr window) {
     var result=new List<WorkBuddyUiaElement>();
     try {
@@ -1919,7 +2256,7 @@ public static class WorkBuddyUia {
       IWorkBuddyUiaTreeWalker walker=Automation.GetRawViewWalker();
       for(int depth=0;depth<12&&current!=null;depth++) {
         var wrapped=new WorkBuddyUiaElement(current);
-        if(!IsOwnedBy(window,wrapped)) break;
+        if(depth==0 && !IsOwnedBy(window,wrapped)) break;
         result.Add(wrapped);
         if((long)HandleOf(current)==window.ToInt64())break;
         current=walker.GetParentElement(current);
@@ -1990,12 +2327,35 @@ public static class WorkBuddyUia {
     return false;
   }
 
+  // A same-window diff can expose a writable, focused, anonymous textbox.
+  // Only structural markers disqualify it. Chat can itself be in an IDE pane.
+  public static bool IsAuxiliaryEditorClass(string classes) {
+    if (String.IsNullOrEmpty(classes)) return false;
+    foreach (string token in classes.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)) {
+      switch (token) {
+        case "[--diffs-min-number-column-width:initial]":
+        case "pt-(--right-panel-composer-overlay-top-reserve)":
+        case "pb-(--right-panel-composer-overlay-reserve)":
+        case "monaco-diff-editor":
+        case "xterm-helper-textarea":
+        case "ghostty-helper-textarea":
+          return true;
+      }
+    }
+    return false;
+  }
+
   public static bool IsOwnedBy(IntPtr window, WorkBuddyUiaElement element) {
+    return IsOwnedBy(window, element, false);
+  }
+
+  public static bool IsOwnedBy(IntPtr window, WorkBuddyUiaElement element, bool forEditor) {
     if (window == IntPtr.Zero || element == null) { return false; }
     try {
       IWorkBuddyUiaTreeWalker walker = Automation.GetRawViewWalker();
       IWorkBuddyUiaElement current = element.Native;
       for (int depth = 0; depth < 64 && current != null; depth += 1) {
+        if (forEditor && IsAuxiliaryEditorClass(current.GetCurrentPropertyValue(30012) as string)) return false;
         IntPtr handle = new IntPtr(HandleOf(current));
         if (handle != IntPtr.Zero && (handle == window || IsChild(window, handle))) { return true; }
         current = walker.GetParentElement(current);
@@ -2108,6 +2468,7 @@ public static class WorkBuddyUia {
   }
 }
 "@
+}
 Write-ComposerProgress 'ready_runtime'
 
 function Write-ComposerReply([hashtable]$reply) {
@@ -3087,7 +3448,7 @@ function Get-ComposerValuePropertySnapshot($element) {
   }
 }
 
-function Assert-ComposerFallbackText($element, [string]$text) {
+function Assert-ComposerFallbackText($element, [string]$text, [bool]$editableRange = $false) {
   if ([string]::IsNullOrEmpty($text)) { return }
   # UIA HelpText is Chromium's placeholder channel. Name can also be derived
   # from a placeholder/title. Neither is an editable value. A fallback that
@@ -3101,6 +3462,15 @@ function Assert-ComposerFallbackText($element, [string]$text) {
     $hint = $element.GetCurrentPropertyValue([System.Windows.Automation.AutomationProperty]::LookupById($id))
     if ($hint -is [string] -and -not [string]::IsNullOrEmpty($hint) -and
         (Normalize-ComposerText $hint).TrimEnd([char[]]"`n") -ceq $comparison) {
+      # MiniMax's focused ProseMirror Group derives its accessible Name
+      # from the typed paragraph. Only accept the observed editable range
+      # (including its own trailing line break), never a label as a value.
+      # Voice readback still requires two identical samples and the ASR suffix.
+      if ($id -eq 30005 -and $editableRange -and $script:NativeVoiceAppendOnly -and
+          $script:CurrentComposerAgent -eq 'minimax' -and (Test-MiniMaxEditor $element) -and
+          $element.Current.HasKeyboardFocus -and (Get-ComposerProperty $element 30101) -ceq 'group' -and
+          (Get-ComposerProperty $element 30013) -ceq '' -and
+          (Normalize-ComposerText $text) -ceq ((Normalize-ComposerText $hint) + "`n")) { continue }
       throw 'COMPOSER_DRAFT_SEMANTICS_UNKNOWN: displayed prompt metadata is not an editable draft; no input was sent'
     }
   }
@@ -3130,7 +3500,7 @@ function Read-ComposerTextPattern($element, $pattern) {
   }
   Assert-ComposerEditableRange $range
   if ($range.GetText(65537) -cne $text) { throw 'Visible composer changed while its draft was read' }
-  Assert-ComposerFallbackText $element $text
+  Assert-ComposerFallbackText $element $text $true
   return Normalize-ComposerText $text
 }
 
@@ -3235,12 +3605,33 @@ function Get-NativeComposerInputPattern($element) {
   throw 'Visible composer has no confirmed writable native input surface'
 }
 
+function Test-MiniMaxSelectedSession($element) {
+  # MiniMax exposes sidebar sessions as Buttons, not SelectionItems. The
+  # selected class is a token in its own right, not the hover: utility.
+  $class = [string]$element.Current.ClassName
+  return $class -cmatch '(?:^|\s)mavis-sidebar-item(?:\s|$)' -and
+    $class -cmatch '(?:^|\s)bg-bg_interaction_tertiary_hover(?:\s|$)'
+}
+
 function Get-NativeVoiceConversationAnchor($root, [string]$agent) {
+  if ($agent -eq 'minimax' -and $root -is [WorkBuddyUiaElement]) {
+    $buttons = [WorkBuddyUia]::VoiceMatches([IntPtr]$root.Current.NativeWindowHandle,30003,50000,2048,500)
+    $active = @($buttons | Where-Object { Test-MiniMaxSelectedSession $_ })
+    if ($active.Count -ne 1) { return $null }
+    $item = $active[0]
+    $id = Get-ElementRuntimeId $item
+    $name = Normalize-Label ([string]$item.Current.Name)
+    if ($id -and $name -and $item.Current.IsEnabled -and -not $item.Current.IsOffscreen -and
+        (Test-ComposerElementOwner $root $item)) {
+      return @{ Element=$item; RuntimeId=$id; Name=$name }
+    }
+    return $null
+  }
   # Optional witness only: a real selected navigation item paired with the
   # current content title. Incidental header/status texts are never identity.
-  $titles = @((Get-TaskWindowIdentity $root $agent).Split([char]31) | ForEach-Object { Normalize-Label $_ })
+  $titles = $null
   $elements = if ($root -is [WorkBuddyUiaElement]) {
-    @([WorkBuddyUia]::FindBounded([IntPtr]$root.Current.NativeWindowHandle, $true, 400, 3500))
+    @([WorkBuddyUia]::VoiceMatches([IntPtr]$root.Current.NativeWindowHandle,30079,$true,64,400))
   } else { @(Find-BoundedComposerElements $root $true 400) }
   $selected = @{}; $rect = $root.Current.BoundingRectangle
   foreach ($element in $elements) {
@@ -3258,7 +3649,10 @@ function Get-NativeVoiceConversationAnchor($root, [string]$agent) {
       $isSelected = (Get-ComposerProperty $element 30079)
       if ($available -isnot [bool] -or -not $available -or $isSelected -isnot [bool] -or -not $isSelected) { continue }
       $name = Normalize-Label ([string]$element.Current.Name)
-      if ($name.Length -lt 2 -or @('chatgpt','codex','workbuddy','deepseek harness','claude') -contains $name.ToLowerInvariant()) { continue }
+      if ($name.Length -lt 2 -or @('chatgpt','codex','workbuddy','workbuddy-app','deepseek harness','claude') -contains $name.ToLowerInvariant()) { continue }
+      if ($null -eq $titles) {
+        $titles = @((Get-TaskWindowIdentity $root $agent).Split([char]31) | ForEach-Object { Normalize-Label $_ })
+      }
       if (-not @($titles | Where-Object { $_ -ceq $name }).Count) { continue }
       $id = Get-ElementRuntimeId $element
       if ($id) { $selected[$id] = @{ Element=$element; RuntimeId=$id; Name=$name } }
@@ -3272,8 +3666,23 @@ function Assert-NativeVoiceConversation($state, $root) {
   if (-not $state.CurrentVisible) { return } # Get-BoundComposerRoot already checks the bound session.
   $anchor = $state.NativeVoiceAnchor
   if ($null -eq $anchor) { throw 'Visible conversation identity is unavailable; no submit or editor replacement was attempted; draft preserved' }
+  if ($state.Agent -eq 'orca') {
+    $current = Get-OrcaVoiceEditor $root
+    if (!$current -or $current.Document -cne $anchor.Document -or $root.Current.Name -cne $anchor.Title -or
+        (Get-ElementRuntimeId $current.Element) -cne $state.ComposerRuntimeId) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+    return
+  }
+  if ($state.Agent -eq 'mico') {
+    $current = Get-MiCoVoiceAnchor $root
+    if ($current.Key -cne $anchor.Key -or $current.Title -cne $anchor.Title -or
+        (Get-ElementRuntimeId (Get-MiCoVoiceEditor $root)) -cne $state.ComposerRuntimeId) {
+      throw 'MiCo 对话或输入框已切换，已停止本次操作'
+    }
+    return
+  }
   $element = $anchor.Element
-  $selected = (Get-ComposerProperty $element 30079)
+  $selected = if ($state.Agent -eq 'minimax') { Test-MiniMaxSelectedSession $element }
+    else { Get-ComposerProperty $element 30079 }
   if ($selected -isnot [bool] -or -not $selected -or $element.Current.IsOffscreen -or
       -not $element.Current.IsEnabled -or -not (Test-ComposerElementOwner $root $element) -or
       (Get-ElementRuntimeId $element) -cne $anchor.RuntimeId -or
@@ -3285,7 +3694,7 @@ function Test-NativeVoiceEditorIdentity($state) {
     $element = $state.Composer
     $id = Get-ElementRuntimeId $element
     return -not [string]::IsNullOrEmpty($id) -and $id -ceq $state.ComposerRuntimeId -and
-      (Test-ComposerElementOwner $state.Root $element) -and (Test-ComposerEditor $element)
+      (Test-ComposerElementOwner $state.Root $element $true) -and (Test-ComposerEditor $element)
   } catch { return $false }
 }
 
@@ -3294,6 +3703,7 @@ function Assert-NativeVoiceComposer($state) {
   if (-not (Test-NativeVoiceEditorIdentity $state)) { throw 'Native voice editor needs reacquisition' }
   if ($null -ne $state.NativeVoiceAnchor) { Assert-NativeVoiceConversation $state $root }
   $state.Pattern = Get-NativeComposerInputPattern $state.Composer
+  if ($state.Agent -eq 'mimocode') { Assert-MiMoVoiceEditor $state $root }
 }
 
 function Get-NativeVoiceValueHash([string]$value) {
@@ -3302,34 +3712,81 @@ function Get-NativeVoiceValueHash([string]$value) {
   finally { $hasher.Dispose() }
 }
 
+function Assert-WorkBuddyVoiceBinding($state, [int]$budgetMs) {
+  # One live validation per sample, rather than rewalking the same owner
+  # chain and re-opening the same root twice. Never share a writer across turns.
+  $root = Get-BoundComposerRoot $state $false $true
+  if (-not (Test-NativeVoiceEditorIdentity $state)) {
+    Reacquire-BoundComposer $state $null $budgetMs
+    $root = Get-BoundComposerRoot $state
+    if (-not (Test-NativeVoiceEditorIdentity $state)) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+  }
+  if ($null -ne $state.NativeVoiceAnchor) { Assert-NativeVoiceConversation $state $root }
+  $state.Pattern = Get-NativeComposerInputPattern $state.Composer
+  if (-not $state.Composer.Current.HasKeyboardFocus) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+}
+
 function Read-NativeVoiceOwnedDraft($state, [int]$budgetMs = 1400) {
   $deadline = (Get-MonotonicMilliseconds) + $budgetMs
   $previous = $null; $previousEditor = ''
+  $firstMatch = $true
+  $workBuddy = $state.Agent -eq 'workbuddy' -and $state.NativeUia
   do {
     try {
-      [void](Get-BoundComposerRoot $state)
-      if (-not (Test-NativeVoiceEditorIdentity $state)) { Reacquire-BoundComposer $state $null 150 }
-      Assert-NativeVoiceComposer $state
-      if (-not $state.Composer.Current.HasKeyboardFocus) { return $false }
-      $value = [string](Get-ComposerText $state.Composer)[1]
-      # Corroborate this segment in the actual provider readback only. Strip
-      # provider-added trailing zero-width chars / paragraph newlines / spaces
-      # for suffix comparison only; keep the exact raw `$value` for hashing.
-      $comparable = $value -replace '[\u200B\u200C\u200D\uFEFF\r\n \t]+$', ''
-      $expectedComparable = $state.NativeVoiceText -replace '[\u200B\u200C\u200D\uFEFF\r\n \t]+$', ''
-      $matches = $value.EndsWith($state.NativeVoiceText, [StringComparison]::Ordinal) -or
-        $value.EndsWith(($state.NativeVoiceText + "`n"), [StringComparison]::Ordinal) -or
-        ($expectedComparable.Length -gt 0 -and $comparable.EndsWith($expectedComparable, [StringComparison]::Ordinal))
+      if ($workBuddy) {
+        Assert-WorkBuddyVoiceBinding $state 150
+      } elseif ($state.Agent -in @('minimax','orca') -and $state.NativeUia) {
+        # These editors cannot be reacquired. This already checks the
+        # original root, document and editor, once per readback sample.
+        Assert-NativeVoiceComposer $state
+        if (-not $state.Composer.Current.HasKeyboardFocus) { return $false }
+      } else {
+        [void](Get-BoundComposerRoot $state)
+        if (-not (Test-NativeVoiceEditorIdentity $state)) { Reacquire-BoundComposer $state $null 150 }
+        Assert-NativeVoiceComposer $state
+        if (-not $state.Composer.Current.HasKeyboardFocus) { return $false }
+      }
+      if ($state.Agent -eq 'mico') {
+        # An old draft may already end with this utterance. Wait for the full
+        # append inside the polling budget instead of accepting a stale suffix.
+        $value = [string](Get-MiCoVoiceDraft $state.Composer)[1]
+        $matches = Test-MiCoVoiceAppend $state $value
+      } elseif ($state.Agent -eq 'orca') {
+        $value = [string](Get-ComposerText $state.Composer)[1]
+        $expected = [string]$state.BaseValue + $state.NativeVoiceText
+        $matches = $value -ceq $expected -or $value -ceq ($expected + [char]10)
+      } else {
+        # Corroborate this segment in the actual provider readback only. Strip
+        # provider-added trailing zero-width chars / paragraph newlines / spaces
+        # for suffix comparison only; keep the exact raw `$value` for hashing.
+        $value = [string](Get-ComposerText $state.Composer)[1]
+        $comparable = $value -replace '[\u200B\u200C\u200D\uFEFF\r\n \t]+$', ''
+        $expectedComparable = $state.NativeVoiceText -replace '[\u200B\u200C\u200D\uFEFF\r\n \t]+$', ''
+        $matches = $value.EndsWith($state.NativeVoiceText, [StringComparison]::Ordinal) -or
+          $value.EndsWith(($state.NativeVoiceText + "`n"), [StringComparison]::Ordinal) -or
+          ($expectedComparable.Length -gt 0 -and $comparable.EndsWith($expectedComparable, [StringComparison]::Ordinal))
+      }
       $editor = Get-ElementRuntimeId $state.Composer
-      if ($matches -and $null -ne $previous -and $value -ceq $previous -and $editor -ceq $previousEditor) {
+      if (-not $editor -or $editor -cne $state.ComposerRuntimeId) { return $false }
+      if ($workBuddy -and $matches -and $firstMatch) {
+        Write-ComposerProgress 'readback_first_match'
+        $firstMatch = $false
+      }
+      if ($matches -and $null -ne $previous -and [string]::Equals($value, $previous, [StringComparison]::Ordinal) -and $editor -ceq $previousEditor) {
         [void](Get-BoundComposerRoot $state)
         $state.NativeVoiceOwnedValue = $value
         $state.NativeVoiceOwnedHash = Get-NativeVoiceValueHash $value
         $state.NativeVoiceOwnedRuntimeId = $editor
+        if ($workBuddy) {
+          Write-ComposerProgress 'readback_stable'
+        }
         return $true
       }
       $previous = if ($matches) { $value } else { $null }; $previousEditor = $editor
-    } catch { $previous = $null }
+    } catch {
+      if ($_.Exception.Message -eq 'DESKTOP_TASK_TARGET_CHANGED') { return $false }
+      $previous = $null
+    }
     Start-Sleep -Milliseconds 40
   } while ((Get-MonotonicMilliseconds) -lt $deadline)
   return $false
@@ -3351,7 +3808,8 @@ function Assert-NativeVoiceOwnedDraft($state, [bool]$allowReacquire = $false) {
     else { [System.Windows.Automation.AutomationElement]::FocusedElement }
   if ($null -eq $focused -or -not (Test-ComposerSameOrDescendant $state.Composer $focused) -or
       -not (Test-ComposerElementOwner $state.Root $focused)) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
-  $actual = [string](Get-ComposerText $state.Composer)[1]
+  $actual = if ($state.Agent -eq 'mico') { [string](Get-MiCoVoiceDraft $state.Composer)[1] }
+    else { [string](Get-ComposerText $state.Composer)[1] }
   if ([string]::IsNullOrEmpty($state.NativeVoiceOwnedHash) -or
       $actual -cne $state.NativeVoiceOwnedValue -or
       (Get-NativeVoiceValueHash $actual) -cne $state.NativeVoiceOwnedHash) {
@@ -3362,6 +3820,7 @@ function Assert-NativeVoiceOwnedDraft($state, [bool]$allowReacquire = $false) {
 }
 
 function Append-ComposerVoiceText($state, [string]$text) {
+  if ($state.Agent -eq 'orca' -and $text -match '[\p{Cc}\u2028\u2029]') { throw 'Orca 语音草稿不支持控制字符或换行' }
   $text = Normalize-ComposerText $text
   if ([string]::IsNullOrEmpty($text)) { throw 'No final voice text to append' }
   if ($state.NativeVoiceWritten) {
@@ -3371,16 +3830,50 @@ function Append-ComposerVoiceText($state, [string]$text) {
   if ($state.NativeVoiceAttempted) { throw 'COMPOSER_WRITE_ACK_UNKNOWN: This segment was already attempted; no replay' }
   # Retain the exact admitted editor while it remains valid. No dynamic header
   # comparison or unconditional whole-tree rebind can reject a first utterance.
-  if (-not (Test-NativeVoiceEditorIdentity $state)) { Reacquire-BoundComposer $state $null 400 }
-  Assert-NativeVoiceComposer $state
-  if ($state.CurrentVisible -and $null -eq $state.NativeVoiceAnchor -and -not $state.Composer.Current.HasKeyboardFocus) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
-  Focus-Composer $state
-  Assert-NativeVoiceComposer $state
-  $root = Get-BoundComposerRoot $state
-  if ($state.CurrentVisible -and $null -eq $state.NativeVoiceAnchor) {
-    # Some apps expose the selected conversation only after the editor gains focus.
-    $state.NativeVoiceAnchor = try { Get-NativeVoiceConversationAnchor $root $state.Agent } catch { $null }
+  $workBuddy = $state.Agent -eq 'workbuddy' -and $state.NativeUia
+  if ($workBuddy) {
+    Write-ComposerProgress 'prewrite_validate_begin'
+    Assert-WorkBuddyVoiceBinding $state 400
+    Write-ComposerProgress 'prewrite_validate_end'
+    # Begin already focused this exact editor. Do not reactivate a window
+    # or redirect input if the user has moved to a browser in the meantime.
+    Write-ComposerProgress 'focus_begin'
+    $focused = [WorkBuddyUia]::FocusedElement()
+    if ($null -eq $focused -or -not (Test-ComposerSameOrDescendant $state.Composer $focused) -or
+        -not (Test-ComposerElementOwner $state.Root $focused)) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+    Write-ComposerProgress 'focus_end'
+  } elseif ($state.Agent -eq 'orca') {
     Assert-NativeVoiceComposer $state
+    if ([string](Get-ComposerText $state.Composer)[1] -cne $state.BaseValue -or
+        !$state.Composer.Current.HasKeyboardFocus -or
+        !(Test-ComposerSameOrDescendant $state.Composer ([WorkBuddyUia]::FocusedElement()))) {
+      throw 'Orca 草稿或焦点已变化，本次未写入文字'
+    }
+  } elseif ($state.Agent -eq 'mico') {
+    Assert-NativeVoiceComposer $state
+    if (!$state.Composer.Current.HasKeyboardFocus -or
+        !(Test-ComposerSameOrDescendant $state.Composer ([System.Windows.Automation.AutomationElement]::FocusedElement)) -or
+        ![string]::Equals([string](Get-MiCoVoiceDraft $state.Composer)[1], $state.BaseValue, [StringComparison]::Ordinal)) {
+      throw 'MiCo 草稿或焦点已变化，本次未写入文字'
+    }
+  } elseif ($state.Agent -in @('codex','deepseek-harness','minimax') -and $state.CurrentVisible -and $state.NativeUia) {
+    # Never refocus or activate a different target after ready.
+    Assert-RetainedVoiceBinding $state
+  } else {
+    if (-not (Test-NativeVoiceEditorIdentity $state)) { Reacquire-BoundComposer $state $null 400 }
+    Assert-NativeVoiceComposer $state
+    if ($state.CurrentVisible -and $null -eq $state.NativeVoiceAnchor -and -not $state.Composer.Current.HasKeyboardFocus) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+    Focus-Composer $state
+    Assert-NativeVoiceComposer $state
+    $root = Get-BoundComposerRoot $state
+    if ($state.CurrentVisible -and $null -eq $state.NativeVoiceAnchor) {
+      # Some apps expose the selected conversation only after the editor gains focus.
+      $state.NativeVoiceAnchor = try { Get-NativeVoiceConversationAnchor $root $state.Agent } catch { $null }
+      Assert-NativeVoiceComposer $state
+    }
+  }
+  if ($workBuddy) {
+    Write-ComposerProgress 'sendinput_begin'
   }
   $state.NativeVoiceText = $text
   $state.NativeVoiceAttempted = $true
@@ -3391,7 +3884,11 @@ function Append-ComposerVoiceText($state, [string]$text) {
     if ([CodexVoiceNative]::LastInputRejectedBeforeSend) { $state.WriteAttempted = $false; throw }
     throw 'COMPOSER_WRITE_ACK_UNKNOWN: Native append may be partial; no replay. Existing draft was not replaced.'
   }
+  if ($workBuddy) {
+    Write-ComposerProgress 'sendinput_end'
+  }
   if (-not (Read-NativeVoiceOwnedDraft $state)) {
+    if ($state.Agent -eq 'mico') { throw 'COMPOSER_WRITE_ACK_UNKNOWN: MiCo 草稿内容未核对成功，未重复写入' }
     throw 'COMPOSER_WRITE_ACK_UNKNOWN: Native append was accepted but its owned readback could not be proven; no replay'
   }
   $state.NativeVoiceWritten = $true
@@ -3548,10 +4045,10 @@ function Test-WorkBuddyWritablePattern($pattern) {
   return $false
 }
 
-function Test-WorkBuddyElementOwner($root, $element) {
+function Test-WorkBuddyElementOwner($root, $element, [bool]$forEditor = $false) {
   # Native raw-view parents only; a managed TreeWalker would hide Chromium's
   # provider for the rest of this helper process (see WorkBuddyUia).
-  return [WorkBuddyUia]::IsOwnedBy([IntPtr]$root.Current.NativeWindowHandle, $element)
+  return [WorkBuddyUia]::IsOwnedBy([IntPtr]$root.Current.NativeWindowHandle, $element, $forEditor)
 }
 
 function Test-ComposerSameOrDescendant($ancestor, $node) {
@@ -3567,14 +4064,15 @@ function Test-ComposerSameOrDescendant($ancestor, $node) {
   return Test-ComposerElementOwner $ancestor $node
 }
 
-function Test-ComposerElementOwner($root, $element) {
-  if ($element -is [WorkBuddyUiaElement]) { return Test-WorkBuddyElementOwner $root $element }
+function Test-ComposerElementOwner($root, $element, [bool]$forEditor = $false) {
+  if ($element -is [WorkBuddyUiaElement]) { return Test-WorkBuddyElementOwner $root $element $forEditor }
   $rootId = Get-ElementRuntimeId $root
   if (-not $rootId) { return $false }
   $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
   try {
     for ($depth = 0; $depth -lt 64 -and $null -ne $element; $depth += 1) {
       if ((Get-ElementRuntimeId $element) -ceq $rootId) { return $true }
+      if ($forEditor -and [WorkBuddyUia]::IsAuxiliaryEditorClass([string]$element.Current.ClassName)) { return $false }
       $element = $walker.GetParent($element)
     }
   } catch {}
@@ -3583,6 +4081,16 @@ function Test-ComposerElementOwner($root, $element) {
 
 function Record-ComposerReject([string]$stage) { $script:ComposerRejects[$stage] += 1 }
 
+function Test-MiniMaxEditor($element) {
+  # MiniMax Code's Windows UIA surface is a focusable Group with TextPattern,
+  # not a ValuePattern Edit. Match class tokens even once the hint disappears.
+  $current = $element.Current
+  $classes = ([string]$current.ClassName) -split '\s+'
+  return $current.ControlType.Id -eq [System.Windows.Automation.ControlType]::Group.Id -and
+    $classes -ccontains 'tiptap' -and $classes -ccontains 'ProseMirror' -and
+    $classes -ccontains 'rich-text-editor'
+}
+
 function Get-ComposerCandidates($root, $elements, [string[]]$allowedValues, [bool]$workbuddy = $false) {
   $rootRect = $root.Current.BoundingRectangle
   if (-not (Test-FiniteWindowRectangle $rootRect)) {
@@ -3590,6 +4098,7 @@ function Get-ComposerCandidates($root, $elements, [string[]]$allowedValues, [boo
   }
   $candidates = @()
   $unexpectedCandidates = @()
+  $mimoVoice = $script:CurrentComposerAgent -eq 'mimocode' -and $script:NativeVoiceAppendOnly
   $readableCount = 0
   $writableCount = 0
   foreach ($element in @($elements)) {
@@ -3597,7 +4106,17 @@ function Get-ComposerCandidates($root, $elements, [string[]]$allowedValues, [boo
     if (-not $current.IsEnabled) { Record-ComposerReject 'disabled';continue }
     if ($current.IsOffscreen) { Record-ComposerReject 'offscreen';continue }
     if (-not $current.IsKeyboardFocusable) { Record-ComposerReject 'focusable';continue }
-    if (-not (Test-ComposerElementOwner $root $element)) { Record-ComposerReject 'owner';continue }
+    if (-not (Test-ComposerElementOwner $root $element $true)) { Record-ComposerReject 'owner';continue }
+    if ($script:CurrentComposerAgent -eq 'minimax' -and
+        (-not (Test-MiniMaxEditor $element) -or
+        -not [WorkBuddyUia]::MiniMaxDocument([IntPtr]$root.Current.NativeWindowHandle, $element))) {
+      Record-ComposerReject 'semantic'; continue
+    }
+    if ($mimoVoice -and ($current.ControlType.Id -ne [System.Windows.Automation.ControlType]::Edit.Id -or
+        ([string](Get-ComposerProperty $element 30011)) -cne 'composer-input' -or
+        -not [WorkBuddyUia]::MiMoDocument([IntPtr]$root.Current.NativeWindowHandle, $element))) {
+      Record-ComposerReject 'semantic'; continue
+    }
     $rect = $current.BoundingRectangle
     if (-not (Test-FiniteWindowRectangle $rect) -or $rect.Width -lt 240 -or $rect.Height -lt 22 -or
         $rect.Bottom -lt ($rootRect.Top + ($rootRect.Height * 0.40))) { Record-ComposerReject 'geometry';continue }
@@ -3607,8 +4126,8 @@ function Get-ComposerCandidates($root, $elements, [string[]]$allowedValues, [boo
     $typeId = $current.ControlType.Id
     $classHint = $className -match '(?i)(^|\s)(ProseMirror|tiptap)(\s|$)'
     $nameHint = $name -match '(?i)prompt|message|ask|write|输入|消息|提问'
-    if (($script:CurrentComposerAgent -eq 'antigravity' -and $name -notmatch '^(Message input|消息输入|聊天输入框)$') -or
-        ($script:CurrentComposerAgent -eq 'mimocode' -and $className -notmatch '(?i)(^|\s)composer-input(\s|$)' -and -not $classHint -and -not $nameHint) -or
+    if (($script:CurrentComposerAgent -eq 'antigravity' -and $name -notmatch '^(Message input|消息输入|消息输入框|聊天输入框)$') -or
+        ($script:CurrentComposerAgent -eq 'mimocode' -and -not $mimoVoice -and $className -notmatch '(?i)(^|\s)composer-input(\s|$)' -and -not $classHint -and -not $nameHint) -or
         ($script:CurrentComposerAgent -eq 'trae' -and $className -notmatch 'chat-input-v[0-9]+-input-box-editable' -and $name -notmatch '^(Chat input|聊天输入框|对话输入框)$') -or
         ($script:CurrentComposerAgent -eq 'qoder' -and $className -notmatch '(?i)(^|\s)loop-rich-editor(\s|$)' -and -not $classHint -and -not $nameHint) -or
         ($script:CurrentComposerAgent -eq 'doubao-work' -and -not $classHint -and $name -notmatch '(?i)输入消息|发消息或创建任务|message input') -or
@@ -3623,7 +4142,9 @@ function Get-ComposerCandidates($root, $elements, [string[]]$allowedValues, [boo
       ($classHint -or $ariaRole -ceq 'textbox' -or $legacyText)
     if ($typeId -eq [System.Windows.Automation.ControlType]::Document.Id -and -not $documentHint) { Record-ComposerReject 'semantic';continue }
     if ($workbuddy) {
-      if ($name -match '(?i)search|搜索') { Record-ComposerReject 'search';continue }
+      # MiniMax uses the draft as Name. Search roles were rejected above
+      # and this branch already requires the exact packaged rich editor.
+      if ($script:CurrentComposerAgent -ne 'minimax' -and $name -match '(?i)search|搜索') { Record-ComposerReject 'search';continue }
       # Rich contenteditables may appear as Document rather than Edit. Require
       # explicit textbox/editor semantics, not merely a readable chat document.
     }
@@ -3634,7 +4155,7 @@ function Get-ComposerCandidates($root, $elements, [string[]]$allowedValues, [boo
 
     $valueInfo = $null
     try {
-      $valueInfo = if ($script:NativeVoiceAppendOnly) { @((Get-NativeComposerInputPattern $element), '') }
+      $valueInfo = if ($script:NativeVoiceAppendOnly -and -not $mimoVoice) { @((Get-NativeComposerInputPattern $element), '') }
         else { Get-ComposerText $element }
     } catch { Record-ComposerReject 'capability';continue }
     $readableCount += 1
@@ -3779,6 +4300,376 @@ function Get-ClaudeTarget(
   throw "Claude session matched, but its composer was unavailable: $($composerErrors -join '; ')"
 }
 
+# Resolve only the launcher belonging to the running image. Do not search PATH,
+# accept a command line from an Agent, or infer launchers from a process name.
+function Resolve-VoiceLauncher([string]$agent, [string]$image, [string]$localDir,
+                               [string]$programFiles, [string]$workBuddyDir) {
+  if ($image -notmatch '^[A-Za-z]:\\' -or $image -match '\\\.\.?\\') { return }
+  $roots = @("$localDir\Programs", $programFiles) | Where-Object { $_ -match '^[A-Za-z]:\\' }
+  switch ($agent) {
+    'workbuddy' {
+      # Match workbuddy_paths::windows_apps, including the versioned process
+      # whose single-instance entry point lives above the versions directory.
+      $dirs = @($roots | ForEach-Object { "$_\WorkBuddy" })
+      if ($workBuddyDir -match '^[A-Za-z]:[\\/]') { $dirs += $workBuddyDir.Replace('/','\').TrimEnd('\') }
+      foreach ($dir in $dirs) {
+        if ($image -eq "$dir\WorkBuddy.exe" -or $image -eq "$dir\WorkBuddy-app.exe" -or
+            $image -match ('^' + [regex]::Escape($dir) + '\\versions\\[^\\]+\\WorkBuddy-app\.exe$')) {
+          return "$dir\WorkBuddy.exe"
+        }
+      }
+    }
+    'doubao-work' {
+      $dir = "$localDir\DoubaoWork\Application"
+      if ($image -match ('^' + [regex]::Escape($dir) + '\\(?:[^\\]+\\)?DoubaoWork\.exe$')) {
+        return "$dir\DoubaoWork.exe"
+      }
+    }
+    'codex' {
+      if ($programFiles -and $image -match ('^' + [regex]::Escape($programFiles) +
+          '\\WindowsApps\\OpenAI\.Codex_[^\\]+__2p2nqsd0c76g0\\app\\(?:ChatGPT|Codex)\.exe$')) {
+        return 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App'
+      }
+    }
+    'claude' {
+      if ($image -eq "$localDir\AnthropicClaude\claude.exe") { return $image }
+      if ($programFiles -and $image -match ('^' + [regex]::Escape($programFiles) +
+          '\\WindowsApps\\Claude_[^\\]+__pzs8sxrjxfjjc\\(?:[^\\]+\\)?claude\.exe$')) {
+        return 'shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude'
+      }
+    }
+  }
+  foreach ($root in $roots) {
+    switch ($agent) {
+      'deepseek-harness' { if ($image -eq "$root\DeepSeek Harness\DeepSeek Harness.exe") { return $image } }
+      'orca' { if ($image -eq "$root\Orca\Orca.exe") { return $image } }
+      'mimocode' {
+        if ($image -eq "$root\Xiaomi MiMo\Xiaomi MiMo.exe" -or
+            $image -eq "$root\xiaomi-mimo-desktop\Xiaomi MiMo.exe") { return $image }
+      }
+      'minimax' {
+        if ($image -eq "$root\MiniMax Code\MiniMax Code.exe" -or
+            $image -eq "$root\MiniMax Agent\MiniMax Agent.exe") { return $image }
+      }
+      'qianwen-work' {
+        if ($image -match ('^' + [regex]::Escape($root) + '\\QwenWorkCN\\[^\\]+\\QwenWorkCN\.exe$')) {
+          return "$root\QwenWorkCN\Launcher.exe"
+        }
+      }
+      'trae' { if ($image -eq "$root\Trae\Trae.exe") { return $image } }
+      'antigravity' { if ($image -eq "$root\Antigravity\Antigravity.exe") { return $image } }
+    }
+  }
+}
+
+function Request-TrayPage([string]$agent, $owner) {
+  $entry = Resolve-VoiceLauncher $agent $owner.Path ([Environment]::GetFolderPath('LocalApplicationData')) `
+    ([Environment]::GetFolderPath('ProgramFiles')) $env:WORKBUDDY_INSTALL_DIR
+  if (!$entry -or $owner.HasExited) { return $false }
+  if ($entry.StartsWith('shell:AppsFolder\', [StringComparison]::Ordinal)) {
+    Start-Process -FilePath "$env:WINDIR\explorer.exe" -ArgumentList $entry -ErrorAction Stop
+  } else {
+    if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { return $false }
+    Start-Process -FilePath $entry -WorkingDirectory ([IO.Path]::GetDirectoryName($entry)) -ErrorAction Stop
+  }
+  return $true
+}
+
+function Get-VoiceProcesses([string[]]$names, [int]$sid) {
+  Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sid }
+}
+
+# Process.MainWindowHandle can omit hidden windows and select one of several
+# windows in a single PID. Recheck both kinds before each asynchronous wake.
+function Get-UniqueVoiceOwner([string[]]$names, $binding) {
+  $peers = @(Get-VoiceProcesses $names $binding.SessionId)
+  $owner = $peers | Where-Object { $_.Id -eq $binding.Id }
+  if (!$owner -or $owner.HasExited -or $owner.StartTime -ne $binding.StartTime) {
+    throw '目标进程已变化，请重新按住说话'
+  }
+  $mains = [CodexVoiceNative]::VoiceMainWindows([int[]]$peers.Id)
+  if ($mains.Length -gt 1) { throw '恢复期间发现多个目标主窗口，未写入文字' }
+  if ($mains.Length -ne 1 -or $mains[0] -ne $binding.MainWindowHandle -or
+      [CodexVoiceNative]::GetWindowProcessId($mains[0]) -ne $binding.Id) {
+    throw '恢复期间原主窗口已无法确认，未写入文字'
+  }
+  return $owner
+}
+
+# Window identity and Chromium page availability are independent.
+function Assert-VoiceWindowIdentity($binding, $process, [IntPtr]$handle) {
+  if (!$process -or $process.HasExited -or $process.SessionId -ne $binding.SessionId -or
+      $process.Id -ne $binding.Id -or $process.StartTime -ne $binding.StartTime -or
+      $handle -ne $binding.MainWindowHandle -or
+      [CodexVoiceNative]::GetWindowProcessId($handle) -ne $binding.Id) {
+    throw '原应用进程或窗口已变更，请重新按住说话'
+  }
+  $page = [CodexVoiceNative]::VoiceWindowStatus($handle,$binding.Id)
+  if ($page -eq 0) { return }
+  if ($page -ne 3) { throw '原窗口已隐藏、最小化或失效，请重新按住说话' }
+  # Only during initial admission, before binding an editor. Never switch HWND.
+  $limit = (Get-MonotonicMilliseconds) + 800
+  if (![CodexVoiceNative]::IsForeground($handle)) {
+    [void][CodexVoiceNative]::ActivateWindow($handle)
+  }
+  do {
+    Start-Sleep -Milliseconds 40
+    $process.Refresh()
+    $page = [CodexVoiceNative]::VoiceWindowStatus($handle,$binding.Id)
+    if ($process.HasExited -or $page -notin @(0,3) -or
+        $process.StartTime -ne $binding.StartTime -or $process.SessionId -ne $binding.SessionId) {
+      throw '等待输入页面时原窗口已失效，请重新按住说话'
+    }
+    if ($page -eq 0 -and [CodexVoiceNative]::IsForeground($handle)) {
+      $null = Get-UniqueVoiceOwner $binding.Names $binding
+      if ([CodexVoiceNative]::VoiceWindowStatus($handle,$binding.Id) -eq 0) { return }
+    }
+  } while ((Get-MonotonicMilliseconds) -lt $limit)
+  throw '原窗口仍在，但输入页面尚未恢复，请稍后重试'
+}
+
+# The only writable editor for this turn is the one admitted at begin.
+function Assert-RetainedVoiceBinding($state) {
+  $handle = [IntPtr]$state.WindowHandle
+  $deadline = (Get-MonotonicMilliseconds) + 280
+  do {
+    if (![CodexVoiceNative]::IsForeground($handle)) {
+      throw '目标应用已离开前台，操作已停止'
+    }
+    try { $root = Get-BoundComposerRoot $state }
+    catch { throw '无法确认原应用窗口，操作已停止' }
+    if ($null -ne $state.NativeVoiceAnchor) {
+      try { Assert-NativeVoiceConversation $state $root }
+      catch { throw '无法确认原对话，操作已停止' }
+    }
+    if (!(Test-NativeVoiceEditorIdentity $state)) {
+      throw '原输入框已变化，操作已停止'
+    }
+    $focused = [WorkBuddyUia]::FocusedElement()
+    if ($null -ne $focused) {
+      if (!(Test-ComposerSameOrDescendant $state.Composer $focused) -or
+          !(Test-ComposerElementOwner $root $focused)) {
+        throw '焦点已移出原输入框，操作已停止'
+      }
+      if ($state.Composer.Current.HasKeyboardFocus) {
+        $state.Pattern = Get-NativeComposerInputPattern $state.Composer
+        if (![CodexVoiceNative]::IsForeground($handle)) { throw '目标应用已离开前台，操作已停止' }
+        return
+      }
+    }
+    Start-Sleep -Milliseconds 35
+  } while ((Get-MonotonicMilliseconds) -lt $deadline)
+  throw '原输入框未能保持焦点，操作已停止'
+}
+
+# Called exclusively from the existing user-confirmed current_voice path.
+function Assert-DeepSeekDraft($state) {
+  if ($state.NativeVoiceSubmitAttempted -or !$state.NativeVoiceWritten -or
+      !$state.NativeVoiceOwnedRuntimeId -or $state.NativeVoiceOwnedRuntimeId -cne $state.ComposerRuntimeId) {
+    throw 'DeepSeek 原草稿或编辑器已变化，未重复发送'
+  }
+  Assert-RetainedVoiceBinding $state
+  $actual = [string](Get-ComposerText $state.Composer)[1]
+  if (!$state.NativeVoiceOwnedHash -or !$actual -or $actual -cne $state.NativeVoiceOwnedValue -or
+      (Get-NativeVoiceValueHash $actual) -cne $state.NativeVoiceOwnedHash) {
+    throw 'DeepSeek 草稿内容已改变，已保留当前文字，未发送'
+  }
+  if (![CodexVoiceNative]::IsForeground([IntPtr]$state.WindowHandle)) {
+    throw 'DeepSeek 已离开前台，未发送'
+  }
+}
+
+function Test-DeepSeekCommand($state,$element,[string]$name) {
+  if ($name -notin @('发送消息','发送','Send message','Send','排队发送','Queue message','插话发送','Steer message')) { return $false }
+  $current = $element.Current
+  if ($current.ControlType.Id -ne 50000 -or !$current.IsEnabled -or $current.IsOffscreen -or
+      (Normalize-Label ([string]$current.Name)) -cne $name) { return $false }
+  # Missing UIA properties must not be treated as a visible, enabled action.
+  $enabled = Get-ComposerProperty $element 30010
+  $offscreen = Get-ComposerProperty $element 30022
+  if ($enabled -isnot [bool] -or !$enabled -or $offscreen -isnot [bool] -or $offscreen) { return $false }
+  $r = $current.BoundingRectangle
+  $box = $state.Composer.Current.BoundingRectangle
+  return (Test-FiniteWindowRectangle $box) -and (Test-FiniteWindowRectangle $r) -and
+    $r.Bottom -ge ($box.Top-12) -and $r.Top -le ($box.Bottom+80) -and
+    $r.Right -ge ($box.Left-12) -and $r.Left -le ($box.Right+120) -and
+    (Test-ComposerElementOwner $state.Root $element)
+}
+
+function Invoke-DeepSeekVoiceSubmit($state) {
+  # Only a pre-action UIA refresh may be retried. Never replay an action.
+  for ($pass=0; $pass -lt 2; $pass++) {
+    if ($pass) { Start-Sleep -Milliseconds 80; Assert-DeepSeekDraft $state }
+    $targets = @()
+    try {
+      $items = [WorkBuddyUia]::VoiceMatches([IntPtr]$state.WindowHandle,30003,50000,2048,1250)
+      foreach ($item in $items) {
+        $name = Normalize-Label ([string]$item.Current.Name)
+        if (Test-DeepSeekCommand $state $item $name) {
+          $targets += [pscustomobject]@{ Element=$item; Label=$name; Id=(Get-ElementRuntimeId $item) }
+        }
+      }
+    } catch {
+      if (!$pass) { continue }
+      throw 'DeepSeek 发送控件尚未就绪，未发送'
+    }
+    if ($targets.Count -gt 1) { throw 'DeepSeek 有多个可用发送操作，请在原窗口选择，未自动发送' }
+    if (!$targets.Count) { continue }
+    $target = $targets[0]
+    $button = $target.Element
+    Assert-DeepSeekDraft $state
+    $invoke = $null
+    if (!$target.Id -or (Get-ElementRuntimeId $button) -cne $target.Id -or
+        !(Test-DeepSeekCommand $state $button $target.Label) -or
+        !$button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke) -or
+        $null -eq $invoke) { continue }
+    if ($state.NativeVoiceSubmitAttempted -or ![CodexVoiceNative]::IsForeground([IntPtr]$state.WindowHandle) -or
+        [CodexVoiceNative]::GetWindowProcessId([IntPtr]$state.WindowHandle) -ne $state.ProcessId) {
+      throw 'DeepSeek 目标窗口已变化，未发送'
+    }
+    $state.NativeVoiceSubmitAttempted = $true
+    $invoke.Invoke()
+    return 'send'
+  }
+  throw 'DeepSeek 暂无可用的发送按钮，请查看原草稿。未点击继续生成或发送'
+}
+
+
+# Arm just before the last owned-draft check, never at ASR or window discovery.
+function Start-WorkBuddyVoiceReceipt($state) {
+  if ($state.Agent -ne 'workbuddy' -or !$state.NativeVoiceAppendOnly -or !$state.NativeUia -or
+      !$state.CurrentVisible -or $state.CurrentTask -or !$state.NativeVoiceWritten -or
+      $state.NativeVoiceSubmitAttempted -or $state.VoiceReceipt) { return }
+  $f = $null
+  try {
+    $text = ([string]$state.NativeVoiceOwnedValue).Trim()
+    if (!$text -or !$state.NativeVoiceOwnedRuntimeId) { return }
+    $dir = Join-Path $env:LOCALAPPDATA 'com.petmanager.desktop'
+    if (([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+    $path = Join-Path $dir 'workbuddy-voice-v1.pending'
+    $nonce = [Guid]::NewGuid().ToString('N')
+    $session = [string]$state.SessionId
+    $bound = [int]($session.Length -gt 0)
+    $digest = Get-NativeVoiceValueHash ($nonce+'|'+$session+'|'+(Get-NativeVoiceValueHash $text))
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $f = [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,$share,1,[IO.FileOptions]::DeleteOnClose)
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $bytes = [Text.Encoding]::ASCII.GetBytes("$now|$nonce|$bound|$digest"+'0')
+    if ($bytes.Length -ne 114) { throw 'invalid challenge' }
+    $f.Write($bytes,0,114)
+    $f.Flush()
+    $state.VoiceReceipt = $f
+  } catch { if ($f) { $f.Dispose() } }
+}
+
+function Close-WorkBuddyVoiceReceipt($state) {
+  if ($state.VoiceReceipt) {
+    try { $state.VoiceReceipt.Dispose() } catch {}
+    $state.VoiceReceipt = $null
+  }
+}
+
+function Read-WorkBuddyVoiceReceipt($state) {
+  $f = $state.VoiceReceipt
+  if (!$f) { return -1 }
+  # One atomic append per matching Hook. Two witnesses are ambiguous even
+  # when both processes saw the original pending byte simultaneously.
+  $length = $f.Length
+  if ($length -eq 114) { return 48 }
+  if ($length -ne 115) { return -1 }
+  $f.Position = 114
+  return $f.ReadByte()
+}
+
+function Test-WorkBuddyVoiceClear($state) {
+  if (!$state.NativeVoiceSubmitAttempted -or !$state.NativeVoiceWritten -or
+      !$state.NativeVoiceOwnedRuntimeId -or $state.NativeVoiceOwnedRuntimeId -cne $state.ComposerRuntimeId) { return $false }
+  Assert-NativeVoiceComposer $state
+  $value = (Get-ComposerText $state.Composer)[1]
+  if ($value -isnot [string] -or ($value -replace '[\u200B\u200C\u200D\uFEFF\r\n]+','') -cne '') { return $false }
+  [void](Get-BoundComposerRoot $state)
+  return (Get-ElementRuntimeId $state.Composer) -ceq $state.NativeVoiceOwnedRuntimeId
+}
+
+function Wait-WorkBuddyVoiceReceipt($state) {
+  # No witness means fall through to the original UIA proof, never submit again.
+  if (!$state.VoiceReceipt) { return $null }
+  try {
+    $end = (Get-MonotonicMilliseconds) + 800
+    do {
+      $ack = Read-WorkBuddyVoiceReceipt $state
+      if ($ack -eq 49) { break }
+      if ($ack -ne 48) { return $false }
+      Start-Sleep -Milliseconds 25
+    } while ((Get-MonotonicMilliseconds) -lt $end)
+    if ($ack -ne 49) { return $null }
+  } catch { return $null }
+  try {
+    if (!(Test-WorkBuddyVoiceClear $state)) { return $false }
+    Start-Sleep -Milliseconds 155
+    return (Test-WorkBuddyVoiceClear $state) -and (Read-WorkBuddyVoiceReceipt $state) -eq 49
+  } catch { return $false }
+}
+
+# Only begin(current_voice) may request a wake. No session, text or command
+# arguments are forwarded. A successful request alone never authorizes input.
+function Restore-VoicePage([string]$agent, [string[]]$names) {
+  $sid = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+  $peers = @(Get-VoiceProcesses $names $sid)
+  if (!$peers.Count) { throw "未找到正在运行的 $agent，请先打开目标对话" }
+  $mains = [CodexVoiceNative]::VoiceMainWindows([int[]]$peers.Id)
+  if (!$mains.Length) { return } # Existing visible-window lookup for other window classes.
+  if ($mains.Length -ne 1) { throw "检测到多个 $agent 主窗口，请只保留目标窗口" }
+  $h = $mains[0]
+  $ownerId = [CodexVoiceNative]::GetWindowProcessId($h)
+  $owner = $peers | Where-Object { $_.Id -eq $ownerId }
+  $changed = '目标主窗口已变化，请重新按住说话'
+  if (!$owner -or $owner.HasExited) { throw $changed }
+  if ($agent -eq 'minimax') { Assert-MiniMaxProcess $owner }
+  $binding = [pscustomobject]@{
+    Id = $ownerId; SessionId = $sid; StartTime = $owner.StartTime; MainWindowHandle = $h; Names = $names
+  }
+  $start = Get-MonotonicMilliseconds
+  $activated = $minimized = $requested = $restored = $tried = $false
+  do {
+    $owner.Refresh()
+    $status = [CodexVoiceNative]::VoiceWindowStatus($h, $ownerId)
+    if ($owner.HasExited -or $status -lt 0 -or $owner.StartTime -ne $binding.StartTime -or
+        $owner.SessionId -ne $sid) { throw $changed }
+    $elapsed = (Get-MonotonicMilliseconds) - $start
+    if ($elapsed -ge 3800) { break }
+    if ($status -eq 0 -and ($owner.MainWindowHandle -eq $h -or $agent -eq 'doubao-work')) {
+      $current = Get-UniqueVoiceOwner $names $binding
+      Assert-VoiceWindowIdentity $binding $current $h
+      return $binding
+    }
+    if ($status -eq 1 -and !$minimized) {
+      [void][CodexVoiceNative]::RestoreWindow($h)
+      $minimized = $true
+    } elseif ($status -eq 3 -and !$activated -and $owner.MainWindowHandle -eq $h) {
+      [void][CodexVoiceNative]::ActivateWindow($h)
+      $activated = $true
+    }
+    if (!$tried -and ($status -eq 2 -or ($status -ne 0 -and $elapsed -ge 550))) {
+      $tried = $true
+      $owner = Get-UniqueVoiceOwner $names $binding
+      if (![CodexVoiceNative]::CanWakeVoiceWindow($h, $agent)) { throw "请从托盘打开 $agent 后重试" }
+      try { $requested = Request-TrayPage $agent $owner }
+      catch { throw "无法从托盘唤起 $agent，请手动打开后重试" }
+    }
+    if ($status -eq 2) {
+      if (!$requested) { throw "请从托盘打开 $agent 后重试" }
+      if (!$restored -and $elapsed -ge 1200) {
+        $owner = Get-UniqueVoiceOwner $names $binding
+        [void][CodexVoiceNative]::RestoreWindow($h)
+        $restored = $true
+      }
+    }
+    Start-Sleep -Milliseconds 40
+  } while ((Get-MonotonicMilliseconds) - $start -lt 3800)
+  throw "$agent 输入页面尚未恢复，请从托盘打开后重试"
+}
+
 function Get-ElementRuntimeId($element) {
   try { return @($element.GetRuntimeId()) -join '.' } catch { return '' }
 }
@@ -3805,6 +4696,11 @@ function Find-WorkBuddyFocusedComposer($root, [string[]]$allowedValues) {
     $focused = [WorkBuddyUia]::FocusedElement()
     if ($null -eq $focused -or -not $focused.Current.HasKeyboardFocus) { return $null }
   } catch { return $null }
+  if ($script:NativeVoiceAppendOnly -and $script:CurrentComposerAgent -in @('workbuddy','codex','deepseek-harness') -and
+      $focused.Current.ControlType.Id -eq 50004 -and (Get-ComposerProperty $focused 30101) -ceq 'textbox') {
+    $direct = Get-ComposerCandidates $root @($focused) $allowedValues $true
+    if (@($direct.Candidates).Count -eq 1) { return Select-WorkBuddyComposer $direct }
+  }
   $set = Get-ComposerCandidates $root @([WorkBuddyUia]::FocusedAncestors([IntPtr]$root.Current.NativeWindowHandle)) $allowedValues $true
   return Select-WorkBuddyComposer $set
 }
@@ -3845,25 +4741,190 @@ function Initialize-WorkBuddyAccessibility([IntPtr]$handle, [int]$ownerProcessId
 }
 
 function Test-CurrentElectronAgent([string]$agent) {
-  return @('workbuddy','devin','deepseek-harness','doubao-work','qianwen-work','trae','qoder','antigravity','mimocode') -contains $agent -or ($agent -eq 'codex' -and $script:NativeVoiceAppendOnly)
+  return @('workbuddy','devin','deepseek-harness','doubao-work','qianwen-work','minimax','trae','qoder','antigravity','mimocode') -contains $agent -or ($agent -eq 'codex' -and $script:NativeVoiceAppendOnly)
 }
 
-function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbuddy') {
+function Assert-MiniMaxProcess($process) {
+  if ($process.HasExited -or $process.ProcessName -notin @('MiniMax Code','MiniMax Agent') -or
+      $process.SessionId -ne [System.Diagnostics.Process]::GetCurrentProcess().SessionId -or
+      -not (Resolve-VoiceLauncher 'minimax' $process.Path ([Environment]::GetFolderPath('LocalApplicationData')) ([Environment]::GetFolderPath('ProgramFiles')) '')) {
+    throw '未确认 MiniMax Code 桌面客户端，请先打开目标对话。'
+  }
+}
+
+function Assert-MiniMaxWindow($process, [IntPtr]$handle) {
+  # Chromium can briefly expose another top-level surface during a redraw.
+  # Re-sample only the original HWND. Never reactivate, change targets or
+  # replay a keystroke. A persistent popup or disabled owner still fails.
+  foreach ($delay in @(0,45,80,125)) {
+    if ($delay) { Start-Sleep -Milliseconds $delay; $process.Refresh() }
+    Assert-MiniMaxProcess $process
+    if ($handle -eq [IntPtr]::Zero -or [CodexVoiceNative]::GetWindowProcessId($handle) -ne [int]$process.Id) {
+      throw 'DESKTOP_TASK_TARGET_CHANGED'
+    }
+    if ([IntPtr]$process.MainWindowHandle -eq $handle -and
+        [CodexVoiceNative]::CanWakeVoiceWindow($handle,'minimax') -and
+        [CodexVoiceNative]::IsOnlyTaskWindow($handle, [int]$process.Id, $true)) { return }
+  }
+  throw '请保留唯一的 MiniMax Code 主窗口，关闭弹窗后重试。'
+}
+
+function Get-MiniMaxEditor($root, [string[]]$allowedValues) {
+  # Enumerate all candidates before looking at focus. FindEditable rejects
+  # truncated searches and includes focusable ProseMirror Groups.
+  $handle = [IntPtr]$root.Current.NativeWindowHandle
+  $elements = @([WorkBuddyUia]::FindEditable($handle, 1000, 256))
+  $set = Get-ComposerCandidates $root $elements $allowedValues $true
+  return Select-WorkBuddyComposer $set
+}
+
+function Assert-MiniMaxEditor($state, $root) {
+  $handle = [IntPtr]$state.WindowHandle
+  if (!$state.MiniMaxDocument -or -not (Test-MiniMaxEditor $state.Composer) -or
+      [WorkBuddyUia]::MiniMaxDocument($handle, $state.Composer) -cne $state.MiniMaxDocument -or
+      (Get-ElementRuntimeId $state.Composer) -cne $state.ComposerRuntimeId) {
+    throw 'DESKTOP_TASK_TARGET_CHANGED'
+  }
+}
+
+function Assert-MiMoVoiceWindow($process, [IntPtr]$handle) {
+  if ($process.ProcessName -ine 'Xiaomi MiMo' -or $process.HasExited -or
+      [IntPtr]$process.MainWindowHandle -ne $handle -or
+      $process.SessionId -ne [System.Diagnostics.Process]::GetCurrentProcess().SessionId -or
+      -not [CodexVoiceNative]::IsOnlyMiMoWindow($handle, [int]$process.Id)) {
+    throw '请保留唯一的 Xiaomi MiMo 桌面主窗口，关闭弹窗后再录音'
+  }
+}
+
+function Get-MiMoVoiceEditor($root, [string[]]$allowedValues) {
+  $handle = [IntPtr]$root.Current.NativeWindowHandle
+  $editor = [WorkBuddyUia]::FindUniqueByAutomationId($handle, 'composer-input', 800)
+  if ($null -eq $editor) { return $null }
+  $set = Get-ComposerCandidates $root @($editor) $allowedValues $true
+  $candidate = Select-WorkBuddyComposer $set
+  if ($null -eq $candidate) { return $null }
+  # A focused search, address or web editor must not be treated as permission
+  # to move the caret. A plain unfocused task page may focus its unique editor.
+  $focused = [WorkBuddyUia]::FocusedElement()
+  if ($null -ne $focused -and -not (Test-ComposerSameOrDescendant $editor $focused) -and
+      ($focused.Current.ControlType.Id -eq 50004 -or
+       [string](Get-ComposerProperty $focused 30101) -match '^(textbox|searchbox|combobox)$')) {
+    throw '请先退出搜索或网页输入框，再在 MiMo 对话中录音'
+  }
+  return $candidate
+}
+
+function Assert-MiMoVoiceEditor($state, $root) {
+  $handle = [IntPtr]$state.WindowHandle
+  if (-not $state.MiMoDocument -or
+      [WorkBuddyUia]::MiMoDocument($handle, $state.Composer) -cne $state.MiMoDocument -or
+      ([string](Get-ComposerProperty $state.Composer 30011)) -cne 'composer-input' -or
+      $state.Composer.Current.ControlType.Id -ne 50004) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+  # Readback can run several times. Check uniqueness and the actual initial
+  # draft before input, and check the same editor again on explicit confirm.
+  if ($state.NativeVoiceAttempted -and (-not $state.NativeVoiceWritten -or $state.NativeVoiceSubmitAttempted)) { return }
+  $editor = [WorkBuddyUia]::FindUniqueByAutomationId($handle, 'composer-input', 800)
+  if ($null -eq $editor -or (Get-ElementRuntimeId $editor) -cne $state.ComposerRuntimeId -or
+      -not $state.Composer.Current.HasKeyboardFocus -or
+      -not (Test-ComposerSameOrDescendant $state.Composer ([WorkBuddyUia]::FocusedElement())) -or
+      (Get-TaskWindowIdentity $root 'mimocode') -cne $state.TaskIdentity) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+  if (-not $state.NativeVoiceAttempted -and [string](Get-ComposerText $state.Composer)[1] -cne $state.BaseValue) {
+    throw 'MiMo 原草稿已变化，已停止本次语音写入'
+  }
+}
+
+function Assert-MiMoVoiceAppend($state) {
+  # A suffix match alone could be an identical previous recording. Confirm
+  # the unmodified original plus exactly one new segment, including spaces.
+  $expected = [string]$state.BaseValue + [string]$state.NativeVoiceText
+  $actual = [string]$state.NativeVoiceOwnedValue
+  if (-not $actual.StartsWith($expected, [StringComparison]::Ordinal) -or
+      $actual.Substring($expected.Length) -match '[^\u200B\u200C\u200D\uFEFF\r\n]') {
+    $state.NativeVoiceWritten = $false
+    throw 'COMPOSER_WRITE_ACK_UNKNOWN: MiMo original draft could not be confirmed; no replay'
+  }
+}
+
+# Codex CLI and the Store desktop can both be named Codex.exe. A zero
+# MainWindowHandle identifies neither. Only bind a real desktop HWND, never
+# launch a replacement, and never foreground a guess among several windows.
+function Get-CodexVoiceWindow([bool]$allowRestore, $bound = $null) {
+  $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId
+  $names = @('ChatGPT','Codex')
+  $peers = @(Get-VoiceProcesses $names $sid)
+  if (!$peers.Count) { throw '未检测到 Codex 桌面版，请先打开目标对话' }
+  $mains = [CodexVoiceNative]::VoiceMainWindows([int[]]$peers.Id)
+  if (!$mains.Length) {
+    throw '检测到 Codex 进程，但没有可用的桌面窗口。命令行不能接收语音草稿，请打开 Codex 桌面版并进入目标对话'
+  }
+  $foregroundOnly = $mains.Length -gt 1
+  if ($foregroundOnly) {
+    $mains = @($mains | Where-Object { [CodexVoiceNative]::IsForeground($_) })
+    if ($mains.Count -ne 1) { throw '检测到多个 Codex 窗口，请将目标对话置于前台再按住说话' }
+  }
+  $h = [IntPtr]$mains[0]
+  $ownerId = [CodexVoiceNative]::GetWindowProcessId($h)
+  $owner = $peers | Where-Object { $_.Id -eq $ownerId }
+  $changed = '原 Codex 窗口已变化，请重新按住说话'
+  if (!$owner -or $owner.HasExited -or !$owner.StartTime -or $owner.SessionId -ne $sid) { throw $changed }
+  $ticks = $owner.StartTime.ToUniversalTime().Ticks
+  if ($bound -and ($bound.ProcessId -ne $ownerId -or $bound.ProcessStartTicks -ne $ticks -or
+      [IntPtr]$bound.WindowHandle -ne $h)) { throw $changed }
+  if (![CodexVoiceNative]::CanWakeVoiceWindow($h,'codex')) {
+    throw '无法确认 Codex 桌面主窗口，请打开 Codex 桌面版并关闭弹窗后重试'
+  }
+  $target = [pscustomobject]@{ Process=$owner; ProcessId=$ownerId; ProcessStartTicks=$ticks; WindowHandle=$h; ForegroundOnly=$foregroundOnly }
+  $status = [CodexVoiceNative]::VoiceWindowStatus($h,$ownerId)
+  if ($status -eq 0) { return $target }
+  if (!$allowRestore -or $bound -or $foregroundOnly -or $status -notin @(1,2,3)) { throw $changed }
+  # Keep visible non-Store deployments eligible. Only a hidden window requires
+  # a verified Store owner before it can be shown without a user-selected HWND.
+  if ($status -eq 2 -and !(Resolve-VoiceLauncher 'codex' $owner.Path '' ([Environment]::GetFolderPath('ProgramFiles')) '') -and
+      ($owner.Path -notmatch '^[A-Za-z]:\\WindowsApps\\OpenAI\.Codex_[^\\]+__2p2nqsd0c76g0\\app\\(?:ChatGPT|Codex)\.exe$' -or
+       ![CodexVoiceNative]::IsCodexPackage($ownerId))) {
+    throw '无法确认托盘中的 Codex 桌面版身份，请手动打开目标对话后重试'
+  }
+  $null = Get-UniqueVoiceOwner $names ([pscustomobject]@{
+    Id=$ownerId; SessionId=$sid; StartTime=$owner.StartTime; MainWindowHandle=$h
+  })
+  if ($status -eq 3) { [void][CodexVoiceNative]::ActivateWindow($h) }
+  else { [void][CodexVoiceNative]::RestoreWindow($h) }
+  $limit = (Get-MonotonicMilliseconds) + 1800
+  do {
+    Start-Sleep -Milliseconds 40
+    $status = [CodexVoiceNative]::VoiceWindowStatus($h,$ownerId)
+    if ($status -lt 0 -or $owner.HasExited) { throw $changed }
+    if ($status -eq 0) { return Get-CodexVoiceWindow $false $target }
+  } while ((Get-MonotonicMilliseconds) -lt $limit)
+  throw 'Codex 对话窗口尚未恢复，请从托盘打开桌面版并进入目标对话后重试'
+}
+
+function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbuddy', [bool]$initialVoice = $false) {
   Write-ComposerProgress 'resolve_window'
+  $mimoVoice = $agent -eq 'mimocode' -and $script:NativeVoiceAppendOnly
+  $codex = $agent -eq 'codex'
   $processNames = switch ($agent) {
     'deepseek-harness' { 'DeepSeek Harness' }
     'mimocode' { 'Xiaomi MiMo' }
     'antigravity' { 'Antigravity' }
     'doubao-work' { 'DoubaoWork' }
     'qianwen-work' { 'QwenWorkCN'; 'QwenWork' }
+    'minimax' { 'MiniMax Code'; 'MiniMax Agent' }
     'trae' { 'Trae'; 'Trae CN' }
     'qoder' { 'Qoder CN'; 'Qoder'; 'Qoder CN App'; 'Qoder App' }
-    'workbuddy' { 'WorkBuddy' }
-    'codex' { 'ChatGPT'; 'Codex' }
+    'workbuddy' { 'WorkBuddy'; 'WorkBuddy-app' }
+    'codex' { $selected = Get-CodexVoiceWindow $initialVoice }
     'devin' { 'Devin' }
     default { throw 'Unsupported desktop task adapter' }
   }
-  if ($agent -eq 'doubao-work') {
+  $woken = $null
+  if (!$codex) {
+    $woken = if ($initialVoice) { Restore-VoicePage $agent $processNames }
+  }
+  if ($codex) {
+    $process = $selected.Process
+    $handle = $selected.WindowHandle
+  } elseif ($agent -eq 'doubao-work') {
     $allProcs = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue)
     $handle = if ($allProcs.Count -gt 0) {
       [CodexVoiceNative]::FindBestAgentWindow(@($allProcs | ForEach-Object { [int]$_.Id }))
@@ -3873,12 +4934,21 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
     $process = Get-Process -Id $ownerPid -ErrorAction Stop
   } else {
     $windows = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
-    if ($agent -eq 'codex' -and $windows.Count -gt 1) { $windows = @($windows | Where-Object { [CodexVoiceNative]::IsForeground([IntPtr]$_.MainWindowHandle) }) }
+    if ($agent -eq 'workbuddy' -or $mimoVoice -or $agent -eq 'minimax') {
+      $currentSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+      $windows = @($windows | Where-Object { $_.SessionId -eq $currentSession })
+    }
+    if ($mimoVoice -and $windows.Count -ne 1) { throw '请打开唯一的 Xiaomi MiMo 桌面主窗口，再重新录音' }
     if ($windows.Count -ne 1) { throw '请保留唯一目标 Agent 主窗口并打开目标对话，再重新开始语音输入' }
     $process = $windows[0]
     $handle = [IntPtr]$process.MainWindowHandle
+    if ($mimoVoice) { Assert-MiMoVoiceWindow $process $handle }
+    if ($agent -eq 'minimax') { Assert-MiniMaxWindow $process $handle }
   }
-  if (-not [CodexVoiceNative]::ActivateWindow($handle)) {
+  if ($woken) { Assert-VoiceWindowIdentity $woken $process $handle }
+  if ($codex -and ($selected.ForegroundOnly -or !$initialVoice)) {
+    if (![CodexVoiceNative]::IsForeground($handle)) { throw 'Codex 目标对话已离开前台，未写入文字' }
+  } elseif (-not [CodexVoiceNative]::ActivateWindow($handle)) {
     # Window restoration is asynchronous. Request activation only once, then
     # observe the original HWND and PID before admitting this utterance.
     $activationDeadline = (Get-MonotonicMilliseconds) + 1500
@@ -3886,7 +4956,7 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
       $process.Refresh()
       if ($process.HasExited -or -not [CodexVoiceNative]::IsWindow($handle) -or
           [CodexVoiceNative]::GetWindowProcessId($handle) -ne [int]$process.Id -or
-          ($agent -ne 'doubao-work' -and [IntPtr]$process.MainWindowHandle -ne $handle)) {
+          (!$codex -and ($agent -ne 'doubao-work' -and [IntPtr]$process.MainWindowHandle -ne $handle))) {
         throw '目标 Agent 主窗口已变化，已停止本段语音输入'
       }
       if ([CodexVoiceNative]::IsForeground($handle)) { break }
@@ -3896,7 +4966,8 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
   }
   # Same activation settling as Codex/Claude. Refresh roots on each attempt;
   # a valid main HWND does not mean Chromium has populated its editable tree.
-  Start-Sleep -Milliseconds 120
+  if ($initialVoice -and ($woken -or $codex)) { Start-Sleep -Milliseconds 25 }
+  else { Start-Sleep -Milliseconds 120 }
   $deadline = (Get-MonotonicMilliseconds) + 4500
   $lastCount = 0
   $readableCount = 0
@@ -3907,7 +4978,7 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
     $process.Refresh()
     if ($process.HasExited -or -not [CodexVoiceNative]::IsWindow($handle) -or
         [CodexVoiceNative]::GetWindowProcessId($handle) -ne [int]$process.Id -or
-        ($agent -ne 'doubao-work' -and [IntPtr]$process.MainWindowHandle -ne $handle)) {
+        (!$codex -and ($agent -ne 'doubao-work' -and [IntPtr]$process.MainWindowHandle -ne $handle))) {
       throw '目标 Agent 主窗口已变化，请重新开始录音'
     }
     # Native UIA only. Chromium serves this tree from the owned
@@ -3915,10 +4986,41 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
     # main window; managed AutomationElement would permanently hide it.
     $root = [WorkBuddyUia]::FromHandle($handle)
     if ($null -ne $root -and (Test-FiniteWindowRectangle $root.Current.BoundingRectangle)) {
+      if ($codex -and ($root.Current.ProcessId -ne $process.Id -or [IntPtr]$root.Current.NativeWindowHandle -ne $handle)) {
+        throw 'Codex 输入页面与原窗口不一致，未写入文字'
+      }
       $elements = [System.Collections.Generic.List[object]]::new()
       $seen = @{}
       Write-ComposerProgress 'focused'
-      $composer = Find-WorkBuddyFocusedComposer $root $allowedValues
+      if ($agent -eq 'minimax') {
+        Assert-MiniMaxWindow $process $handle
+        if ($root.Current.ProcessId -ne $process.Id -or [IntPtr]$root.Current.NativeWindowHandle -ne $handle) {
+          throw 'DESKTOP_TASK_TARGET_CHANGED'
+        }
+        $composer = Get-MiniMaxEditor $root $allowedValues
+        if ($null -eq $composer) {
+          if ($null -eq $accessibilityInfo) {
+            $accessibilityInfo = Initialize-WorkBuddyAccessibility $handle ([int]$process.Id) $deadline
+          }
+          Start-Sleep -Milliseconds 120
+          continue
+        }
+      } elseif ($mimoVoice) {
+        Assert-MiMoVoiceWindow $process $handle
+        if ($root.Current.ProcessId -ne $process.Id -or [IntPtr]$root.Current.NativeWindowHandle -ne $handle) {
+          throw 'DESKTOP_TASK_TARGET_CHANGED'
+        }
+        $composer = Get-MiMoVoiceEditor $root $allowedValues
+        if ($null -eq $composer) {
+          if ($null -eq $accessibilityInfo) {
+            $accessibilityInfo = Initialize-WorkBuddyAccessibility $handle ([int]$process.Id) $deadline
+          }
+          Start-Sleep -Milliseconds 120
+          continue
+        }
+      } else {
+        $composer = Find-WorkBuddyFocusedComposer $root $allowedValues
+      }
       if ($null -eq $composer) {
         Write-ComposerProgress 'native_query'
         foreach ($element in @([WorkBuddyUia]::FindEditable($handle, 1000, 256))) { Add-UniqueComposerElement $element $elements $seen }
@@ -3955,13 +5057,20 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
       }
       if ($null -ne $composer) {
         Write-ComposerProgress 'validate'
-        Start-Sleep -Milliseconds 120
-        $current = if ($script:NativeVoiceAppendOnly) { @((Get-NativeComposerInputPattern $composer.Element), '') }
+        if ($initialVoice -and ($woken -or $codex) -and $composer.Element.Current.HasKeyboardFocus) {
+          Start-Sleep -Milliseconds 25
+        } else { Start-Sleep -Milliseconds 120 }
+        $current = if ($script:NativeVoiceAppendOnly -and -not $mimoVoice) { @((Get-NativeComposerInputPattern $composer.Element), '') }
           else { Get-ComposerText $composer.Element }
+        if ($mimoVoice -and [string]$current[1] -cne $composer.Value) { throw 'MiMo 原草稿已变化，已停止本次语音写入' }
         if ([CodexVoiceNative]::IsForeground($handle) -and
             (Test-WorkBuddyElementOwner $root $composer.Element) -and
             $composer.Element.Current.IsEnabled -and -not $composer.Element.Current.IsOffscreen -and
             [string]$current[1] -ceq $composer.Value) {
+          if ($codex) {
+            $null = Get-CodexVoiceWindow $false $selected
+            if (![CodexVoiceNative]::IsForeground($handle)) { throw 'Codex 目标对话已离开前台，未写入文字' }
+          }
           return [pscustomobject]@{ Root = $root; RootHandle = [int64]$handle; WindowHandle = [int64]$handle; ProcessId = [int]$process.Id; Composer = $composer }
         }
       } else {
@@ -3973,6 +5082,7 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
     Start-Sleep -Milliseconds 80
   } while ((Get-MonotonicMilliseconds) -lt $deadline)
   # No window names, composer contents, local paths, or account data in errors.
+  if ($mimoVoice) { throw '未找到唯一可写的 MiMo 对话输入框，请打开 MiMo Desktop 新任务页或已有对话' }
   $activation = if ($null -ne $accessibilityInfo) {
     "，辅助功能请求=$($accessibilityInfo.Requested)，MSAA应答=$($accessibilityInfo.Msaa)，渲染窗口=$($accessibilityInfo.Renderers)，激活应答=$($accessibilityInfo.Detected)"
   } else { '' }
@@ -3981,9 +5091,254 @@ function Get-WorkBuddyTarget([string[]]$allowedValues, [string]$agent = 'workbud
   throw "Visible Agent 输入框未就绪（节点=$lastCount，可读=$readableCount，可写=$writableCount$activation；$native；$stages）；未取得唯一可写编辑器，尚未写入或发送文字"
 }
 
-function Get-CurrentVisibleTarget([string]$agent, [string[]]$allowedValues) {
+# Orca has an integrated browser, terminal, file editors and chat panes.
+# Restrict a recording to one packaged window and one native chat prompt.
+function Assert-OrcaWindow($process, [IntPtr]$handle) {
+  $sid = [Diagnostics.Process]::GetCurrentProcess().SessionId
+  if ($process.HasExited -or $process.ProcessName -ine 'Orca' -or $process.SessionId -ne $sid -or
+      ![CodexVoiceNative]::CanWakeVoiceWindow($handle,'orca') -or
+      [CodexVoiceNative]::GetWindowProcessId($handle) -ne $process.Id -or
+      !(Resolve-VoiceLauncher 'orca' $process.Path ([Environment]::GetFolderPath('LocalApplicationData')) ([Environment]::GetFolderPath('ProgramFiles')) '') -or
+      ![IO.File]::Exists([IO.Path]::Combine([IO.Path]::GetDirectoryName($process.Path),'resources','app.asar'))) {
+    throw '未确认 Orca 桌面主窗口，请先打开目标对话'
+  }
+  $peers = @(Get-VoiceProcesses @('Orca') $sid)
+  $windows = [CodexVoiceNative]::VoiceMainWindows([int[]]$peers.Id)
+  if ($windows.Length -ne 1 -or $windows[0] -ne $handle) { throw '请仅保留一个 Orca 主窗口' }
+}
+
+function Get-OrcaVoiceEditor($root) {
+  $handle = [IntPtr]$root.Current.NativeWindowHandle
+  $bounds = $root.Current.BoundingRectangle
+  if (!(Test-FiniteWindowRectangle $bounds)) { return }
+  $found = $null
+  foreach ($element in [WorkBuddyUia]::FindEditable($handle, 1000, 256)) {
+    $c = $element.Current
+    if ($c.IsOffscreen -or !$c.IsEnabled -or !$c.IsKeyboardFocusable -or $c.ControlType.Id -notin @(50004,50026)) { continue }
+    # NativeChatComposer supplies its prompt as aria-label even for a nonempty
+    # draft. Queued-message edits, goals and search have different labels.
+    if ($c.Name -cnotin @('Ask anything, @ to mention files, / for commands',
+        '随心输入，@ 引用文件，/ 使用命令','隨心輸入，@ 引用檔案，/ 使用命令')) { continue }
+    $classes = ([string]$c.ClassName) -split '\s+'
+    if ($classes -cnotcontains 'ProseMirror' -or $classes -cnotcontains 'tiptap' -or
+        ($classes -cnotcontains 'text-chat-foreground-strong' -and
+          ($classes -cnotcontains 'text-foreground' -or $classes -cnotcontains 'placeholder:text-muted-foreground')) -or
+        (Get-ComposerProperty $element 30101) -cne 'textbox') { continue }
+    $rect = $c.BoundingRectangle
+    if (!(Test-FiniteWindowRectangle $rect) -or $rect.Left -lt $bounds.Left -or $rect.Right -gt $bounds.Right -or
+        $rect.Top -lt $bounds.Top -or $rect.Bottom -gt $bounds.Bottom -or
+        !(Test-ComposerEditor $element) -or !(Test-ComposerElementOwner $root $element)) { continue }
+    $doc = [WorkBuddyUia]::OrcaDocument($handle,$element)
+    if (!$doc) { continue }
+    if ($found) { throw 'Orca 有多个可见聊天输入框，请仅保留目标对话' }
+    $found = @{Element=$element; Document=$doc}
+  }
+  return $found
+}
+
+function Get-OrcaVoiceTarget {
+  $peers = @(Get-VoiceProcesses @('Orca') ([Diagnostics.Process]::GetCurrentProcess().SessionId))
+  if (!$peers.Count) { throw '请先打开 Orca 目标对话' }
+  $windows = [CodexVoiceNative]::VoiceMainWindows([int[]]$peers.Id)
+  if ($windows.Length -ne 1) { throw '请仅保留一个 Orca 主窗口' }
+  $handle = $windows[0]
+  $process = Get-Process -Id ([CodexVoiceNative]::GetWindowProcessId($handle)) -ErrorAction Stop
+  Assert-OrcaWindow $process $handle
+  if ([CodexVoiceNative]::VoiceWindowStatus($handle,$process.Id) -in @(1,2)) {
+    [void][CodexVoiceNative]::RestoreWindow($handle)
+    Start-Sleep -Milliseconds 100
+    Assert-OrcaWindow $process $handle
+  }
+  if (![CodexVoiceNative]::ActivateWindow($handle)) { throw '请将 Orca 主对话切到前台后重试' }
+  $deadline = (Get-MonotonicMilliseconds) + 2700
+  [void](Initialize-WorkBuddyAccessibility $handle $process.Id $deadline)
+  do {
+    if (![CodexVoiceNative]::IsForeground($handle)) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+    $root = [WorkBuddyUia]::FromHandle($handle)
+    if ($root -and $root.Current.ProcessId -eq $process.Id -and $root.Current.Name) {
+      $focused = [WorkBuddyUia]::FocusedElement()
+      if ($focused -and $focused.Current.ClassName -match '(^|\s)(xterm-helper-textarea|ghostty-(helper-textarea|textarea|input))(\s|$)') {
+        throw 'Orca 仅支持原生聊天草稿，请先退出终端'
+      }
+      $editor = Get-OrcaVoiceEditor $root
+      if ($editor) {
+        if ($focused -and $focused.Current.ControlType.Id -eq 50004 -and
+            !(Test-ComposerSameOrDescendant $editor.Element $focused)) {
+          throw '请先退出 Orca 的搜索框、终端或网页输入框'
+        }
+        $draft = Get-ComposerText $editor.Element
+        return @{Root=$root; Anchor=@{Title=$root.Current.Name; Document=$editor.Document};
+          Composer=@{Element=$editor.Element; Pattern=$draft[0]; Value=$draft[1]}}
+      }
+    }
+    Start-Sleep -Milliseconds 80
+  } while ((Get-MonotonicMilliseconds) -lt $deadline)
+  throw '请打开 Orca 原生聊天输入框，终端和网页不支持语音草稿'
+}
+
+# MiCo uses a TipTap editor and a separate conversation link per chat.
+# Never bind the CLI, a search box, a card editor or a different conversation.
+function Assert-MiCoWindow($process, [IntPtr]$handle) {
+  $dir = [IO.Path]::GetDirectoryName($process.Path)
+  $base = [IO.Path]::GetDirectoryName($dir)
+  $local = [Environment]::GetFolderPath('LocalApplicationData')
+  if ($process.HasExited -or $process.ProcessName -ine 'MiCo' -or
+      $process.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or
+      [IO.Path]::GetFileName($dir) -notin @('@micodesktop','MiCo','MiCo Desktop') -or
+      $base -notin @("$local\Programs",$local,$env:ProgramFiles,${env:ProgramFiles(x86)}) -or
+      ![IO.File]::Exists("$dir\resources\bin\mico.exe") -or
+      [CodexVoiceNative]::GetWindowProcessId($handle) -ne $process.Id) {
+    throw '未识别到 MiCo 桌面主窗口，请先打开目标对话'
+  }
+  $peers = @(Get-VoiceProcesses @('MiCo') $process.SessionId)
+  $mains = [CodexVoiceNative]::VoiceMainWindows([int[]]$peers.Id)
+  if ($mains.Length -ne 1 -or $mains[0] -ne $handle) {throw '请保留唯一的 MiCo 主窗口后重新录音'}
+}
+
+function Get-MiCoVoiceAnchor($root) {
+  $ae = [System.Windows.Automation.AutomationElement]
+  $scope = [System.Windows.Automation.TreeScope]::Descendants
+  $title = [string]$root.Current.Name
+  if (!$title) {throw 'MiCo 当前对话标题不可用'}
+  $links = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Hyperlink)
+  $keys = @{}
+  foreach ($item in $root.FindAll($scope,$links)) {
+    if ($item.Current.ClassName -notmatch '\bmico-sidebar-task-row\b') {continue}
+    $caption = [string]$item.Current.Name
+    if ($caption -cne $title -and !$caption.StartsWith($title + ' · ',[StringComparison]::Ordinal)) {continue}
+    $url = $item.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    if ($url -notmatch '[?&]agent=([a-f0-9-]{36})&conversation=([a-f0-9-]{36})(?:&|$)') {continue}
+    $key = $Matches[1] + '/' + $Matches[2]
+    $keys[$key] = @{ Key=$key; Title=$title }
+  }
+  if ($keys.Count -ne 1 -or $root.Current.Name -cne $title) {throw '无法确认唯一的 MiCo 对话，请打开目标对话后重试'}
+  return @($keys.Values)[0]
+}
+
+function Get-MiCoViewport($editor) {
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $parent = $walker.GetParent($editor)
+  if (!$parent -or $parent.Current.ClassName -notmatch '\bmico-composer-editor\b') {return}
+  $view = $walker.GetParent($parent)
+  if ($view -and $view.Current.ClassName -match '\bmico-agent-conversation-viewport\b') {return $view}
+}
+
+function Get-MiCoVoiceEditor($root) {
+  $edits = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
+  $editors = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$edits) | Where-Object {
+    $_.Current.ClassName -cmatch '\bProseMirror\b' -and $_.Current.ClassName -match '\btiptap\b' -and
+    (Test-ComposerEditor $_) -and (Test-FiniteWindowRectangle $_.Current.BoundingRectangle) -and (Get-MiCoViewport $_)
+  })
+  if ($editors.Count -ne 1) {return}
+  return $editors[0]
+}
+
+function Test-MiCoEmptyEditor($editor, [string]$value) {
+  # Chromium may expose either the empty TipTap paragraph, or its flattened
+  # hint and trailing break. A matching string alone is never proof of empty.
+  $nodes = $editor.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Automation]::ControlViewCondition)
+  if ($nodes.Count -eq 1) {
+    return $nodes[0].Current.ClassName -match '(^|\s)is-editor-empty(\s|$)' -and
+      $nodes[0].Current.ClassName -match '(^|\s)is-empty(\s|$)'
+  }
+  if ($nodes.Count -ne 2) { return $false }
+  $hint = $nodes[0].Current
+  $break = $nodes[1].Current
+  if ($hint.ControlType.Id -ne 50020 -or $break.ControlType.Id -ne 50020 -or
+      $break.ClassName -cne 'ProseMirror-trailingBreak' -or
+      ![string]::Equals($hint.Name, '发送消息，/ 使用技能和快捷功能，@ 添加资料…', [StringComparison]::Ordinal) -or
+      ![string]::Equals($value, ($hint.Name + [char]10), [StringComparison]::Ordinal)) { return $false }
+  $action = Get-MiCoVoiceAction @{ Composer=$editor }
+  return $action -and (($action.Current.Name -in @('发送','Send') -and !$action.Current.IsEnabled) -or
+    $action.Current.Name -in @('停止','Stop','暂停','Pause'))
+}
+
+function Get-MiCoVoiceDraft($editor) {
+  $draft = Get-ComposerText $editor
+  if ($draft[1] -and (Test-MiCoEmptyEditor $editor $draft[1])) { return @($draft[0], '') }
+  return $draft
+}
+
+function Test-MiCoVoiceAppend($state, [string]$value) {
+  $expected = [string]$state.BaseValue + [string]$state.NativeVoiceText
+  return [string]::Equals($value, $expected, [StringComparison]::Ordinal) -or
+    [string]::Equals($value, ($expected + [char]10), [StringComparison]::Ordinal)
+}
+
+function Get-MiCoVoiceTarget {
+  Write-ComposerProgress 'resolve_window'
+  $peers = @(Get-VoiceProcesses @('MiCo') ([Diagnostics.Process]::GetCurrentProcess().SessionId))
+  if (!$peers.Count) {throw '请先打开 MiCo 目标对话'}
+  $mains = [CodexVoiceNative]::VoiceMainWindows([int[]]$peers.Id)
+  if ($mains.Length -ne 1) {throw '请保留唯一的 MiCo 桌面主窗口'}
+  $handle = $mains[0]
+  $process = Get-Process -Id ([CodexVoiceNative]::GetWindowProcessId($handle)) -ErrorAction Stop
+  Assert-MiCoWindow $process $handle
+  # MiCo can expose a live managed UIA editor with no visible Chromium
+  # renderer HWND. Validate that editor and the conversation link directly.
+  $status=[CodexVoiceNative]::VoiceWindowStatus($handle,$process.Id)
+  if ($status -in @(1,2)) {
+    [void][CodexVoiceNative]::RestoreWindow($handle)
+    Start-Sleep -Milliseconds 100
+  }
+  Assert-MiCoWindow $process $handle
+  if (![CodexVoiceNative]::ActivateWindow($handle)) {throw '请将 MiCo 主对话切到前台后重试'}
+  $deadline = (Get-MonotonicMilliseconds) + 2700
+  do {
+    if (![CodexVoiceNative]::IsForeground($handle)) {throw 'MiCo 已离开前台，未写入文字'}
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    if ($root -and $root.Current.ProcessId -eq $process.Id) {
+      $editor=Get-MiCoVoiceEditor $root
+      if ($editor) {
+        $anchor=Get-MiCoVoiceAnchor $root
+        $focused=[System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($focused -and $focused.Current.ControlType.Id -eq 50004 -and !(Test-ComposerSameOrDescendant $editor $focused)) {
+          throw '请先退出 MiCo 的搜索框或其他编辑器，再重新录音'
+        }
+        $draft=Get-MiCoVoiceDraft $editor
+        return @{ Root=$root; Anchor=$anchor; Composer=@{Element=$editor; Pattern=$draft[0]; Value=$draft[1]} }
+      }
+    }
+    Start-Sleep -Milliseconds 80
+  } while ((Get-MonotonicMilliseconds) -lt $deadline)
+  throw '未找到唯一的 MiCo 消息输入框，请打开目标对话'
+}
+
+function Get-MiCoVoiceAction($state) {
+  $view=Get-MiCoViewport $state.Composer
+  if (!$view) {return}
+  $button=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
+  $rect=$state.Composer.Current.BoundingRectangle
+  $actions=@($view.FindAll([System.Windows.Automation.TreeScope]::Children,$button) | Where-Object {
+    $c=$_.Current; $r=$c.BoundingRectangle
+    !$c.IsOffscreen -and $c.Name -in @('发送','Send','停止','Stop','暂停','Pause') -and
+      (Test-FiniteWindowRectangle $r) -and $r.Left -gt ($rect.Left+$rect.Width*0.5) -and
+      $r.Right -le ($rect.Right+120) -and $r.Top -ge ($rect.Top-12) -and $r.Top -le ($rect.Bottom+140)
+  })
+  if ($actions.Count -eq 1) {return $actions[0]}
+}
+
+function Invoke-MiCoVoiceSubmit($state) {
+  if (!$state.NativeVoiceWritten -or $state.NativeVoiceSubmitAttempted) {throw 'DESKTOP_TASK_SEND_UNAVAILABLE'}
+  Assert-NativeVoiceOwnedDraft $state
+  $action=Get-MiCoVoiceAction $state
+  if (!$action -or $action.Current.Name -notin @('发送','Send') -or !$action.Current.IsEnabled) {
+    throw 'MiCo 发送按钮不可用，草稿已保留'
+  }
+  $invoke=$action.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+  if (![CodexVoiceNative]::IsForeground([IntPtr]$state.WindowHandle) -or
+      $action.Current.Name -notin @('发送','Send') -or !$state.Composer.Current.HasKeyboardFocus) {
+    throw 'DESKTOP_TASK_TARGET_CHANGED'
+  }
+  $state.NativeVoiceSubmitAttempted=$true
+  try {$invoke.Invoke()} catch {throw 'COMPOSER_SUBMIT_UNCONFIRMED: MiCo 无法确认发送结果，未重试'}
+  return 'button'
+}
+
+function Get-CurrentVisibleTarget([string]$agent, [string[]]$allowedValues, [bool]$initialVoice = $false) {
+  if ($agent -eq 'mico' -and $initialVoice) {return Get-MiCoVoiceTarget}
   if (Test-CurrentElectronAgent $agent) {
-    return Get-WorkBuddyTarget $allowedValues $agent
+    return Get-WorkBuddyTarget $allowedValues $agent $initialVoice
   }
   if ($agent -eq 'codex') {
     $windows = @(Get-CodexWindows)
@@ -4011,9 +5366,15 @@ function Get-CurrentVisibleTarget([string]$agent, [string[]]$allowedValues) {
     throw "ChatGPT（Codex）窗口已找到，但前台输入框无法定位: $($errors -join '; ')"
   }
   if ($agent -eq 'claude') {
+    $woken = if ($initialVoice) { Restore-VoicePage $agent @('claude') }
     $windows = @(Get-ClaudeWindows)
     if ($windows.Count -eq 0) { throw 'Open the intended Claude window before current-visible voice input; no application was launched' }
     $window = $windows[0]
+    if ($woken) {
+      if ($windows.Count -ne 1) { throw 'Claude 主窗口已变化，请重试' }
+      $process = Get-Process -Id $window.ProcessId -ErrorAction Stop
+      Assert-VoiceWindowIdentity $woken $process ([IntPtr]$window.WindowHandle)
+    }
     $activated = [CodexVoiceNative]::ActivateWindow([IntPtr]$window.WindowHandle)
     if (-not $activated) {
       try {
@@ -4089,22 +5450,33 @@ function Test-SpecificComposerIdentity([string]$identity) {
   if ($parts.Count -gt 1) { return $true }
   if ($parts.Count -ne 1) { return $false }
   # A process/application title alone cannot authorize a different UIA editor.
-  return @('chatgpt','codex','workbuddy','deepseek harness','claude','antigravity','xiaomi mimo','trae','trae cn','qoder','qoder cn','qoder canary','qoder cn canary','doubaowork','豆包工作','qwenworkcn','qwenwork','千问办公') -notcontains $parts[0].Trim().ToLowerInvariant()
+  return @('chatgpt','codex','workbuddy','workbuddy-app','deepseek harness','claude','antigravity','xiaomi mimo','trae','trae cn','qoder','qoder cn','qoder canary','qoder cn canary','doubaowork','豆包工作','qwenworkcn','qwenwork','千问办公','minimax code','minimax agent') -notcontains $parts[0].Trim().ToLowerInvariant()
 }
 
-function Get-BoundComposerRoot($state, [bool]$forReacquire = $false) {
-  [void](Get-Process -Id $state.ProcessId -ErrorAction Stop)
+function Get-BoundComposerRoot($state, [bool]$forReacquire = $false, [bool]$reuseLiveRoot = $false) {
+  $process = Get-Process -Id $state.ProcessId -ErrorAction Stop
   $handle = [IntPtr]$state.WindowHandle
   if (-not [CodexVoiceNative]::IsWindow($handle) -or -not [CodexVoiceNative]::IsForeground($handle)) {
     throw 'DESKTOP_TASK_TARGET_CHANGED'
   }
-  $root = if ($state.NativeUia) { [WorkBuddyUia]::FromHandle([IntPtr]$state.RootHandle) }
+  # Reuse only a live COM reference from this recording. Current.* still
+  # queries the provider. Reacquisition always obtains a fresh root.
+  $root = if ($reuseLiveRoot -and -not $forReacquire -and $state.NativeUia) { $state.Root }
+    elseif ($state.NativeUia) { [WorkBuddyUia]::FromHandle([IntPtr]$state.RootHandle) }
     else { [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$state.RootHandle) }
   if ($null -eq $root -or $root.Current.NativeWindowHandle -ne $state.RootHandle -or
       $root.Current.ProcessId -ne $state.ProcessId) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+  if ($state.Agent -eq 'minimax') {
+    Assert-MiniMaxWindow $process $handle
+    if (-not [CodexVoiceNative]::IsForeground($handle)) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+    Assert-MiniMaxEditor $state $root
+  }
   if ($state.NativeVoiceAppendOnly) {
-    $process = Get-Process -Id $state.ProcessId -ErrorAction Stop
     if ($process.StartTime.ToUniversalTime().Ticks -ne $state.ProcessStartTicks) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+    if ($state.Agent -eq 'codex' -and $state.CurrentVisible) { $null = Get-CodexVoiceWindow $false $state }
+    if ($state.Agent -eq 'mimocode') { Assert-MiMoVoiceWindow $process $handle }
+    if ($state.Agent -eq 'mico') { Assert-MiCoWindow $process $handle }
+    if ($state.Agent -eq 'orca') { Assert-OrcaWindow $process $handle }
     if (-not $state.CurrentVisible) {
       $matches = if ($state.Agent -eq 'claude') {
         Test-ClaudeWindowSession $root $state.SessionId $state.DesktopSessionId $state.SessionTitle
@@ -4128,6 +5500,11 @@ function Get-BoundComposerRoot($state, [bool]$forReacquire = $false) {
 }
 
 function Reacquire-BoundComposer($state, [string]$expectedValue, [int]$budgetMs = 150) {
+  if ($state.Agent -eq 'orca') { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+  if ($state.Agent -eq 'mico') { throw 'MiCo 原输入框已变化，请重新按住说话' }
+  # A new task has no history ID. MiMo must never adopt another editor.
+  if ($state.NativeVoiceAppendOnly -and $state.Agent -eq 'mimocode') { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+  if ($state.Agent -eq 'minimax') { throw 'DESKTOP_TASK_TARGET_CHANGED' }
   # Read-only recovery: never enumerate/activate another application window,
   # navigate to a conversation, click, type, or choose a latest session.
   # Without a selected conversation witness, we may only refresh the same UIA element.
@@ -4199,6 +5576,7 @@ function Assert-TargetCurrent($state, [bool]$checkSession, [bool]$checkDraft = $
     throw 'Visible Agent window changed during voice input'
   }
   if ($state.CurrentVisible -and (Test-CurrentElectronAgent $state.Agent)) {
+    if ($state.Agent -eq 'minimax') { [void](Get-BoundComposerRoot $state) }
     Assert-WorkBuddyComposerCurrent $state
     if (($state.CurrentTask -or $state.Agent -eq 'deepseek-harness') -and (Get-TaskWindowIdentity $state.Root $state.Agent) -cne $state.TaskIdentity) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
   } elseif ($state.CurrentVisible) {
@@ -4251,6 +5629,23 @@ function Focus-Composer($state) {
   }
   if (-not $activated) {
     throw 'Agent window could not become foreground; unlock Windows and keep the client visible'
+  }
+  if ($state.Agent -in @('minimax','orca') -and $state.NativeVoiceAppendOnly -and $state.NativeUia) {
+    # A Chromium focus request is asynchronous. At 30 ms UIA can still
+    # report the previous control. Never reacquire or focus a second editor.
+    $deadline = (Get-MonotonicMilliseconds) + 600
+    if (!$state.Composer.Current.HasKeyboardFocus) { $state.Composer.SetFocus() }
+    do {
+      if (![CodexVoiceNative]::IsForeground([IntPtr]$state.WindowHandle)) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
+      if ($state.Composer.Current.HasKeyboardFocus) {
+        $focused = [WorkBuddyUia]::FocusedElement()
+        if ($null -ne $focused -and (Test-ComposerSameOrDescendant $state.Composer $focused) -and
+            (Test-ComposerElementOwner $state.Root $focused)) { return }
+      }
+      Start-Sleep -Milliseconds 25
+    } while ((Get-MonotonicMilliseconds) -lt $deadline)
+    if ($state.Agent -eq 'orca') { throw 'Orca 原生聊天输入框未能取得焦点，未写入或发送文字。' }
+    throw 'MiniMax 输入框未能取得焦点，请打开目标对话后重试。尚未写入或发送文字。'
   }
   for ($attempt = 0; $attempt -lt 2; $attempt += 1) {
     try {
@@ -4383,7 +5778,9 @@ function Assert-ComposerHasText($state) {
     if (-not $state.NativeVoiceWritten -or [string]::IsNullOrEmpty($state.NativeVoiceText)) { throw 'No acknowledged native voice append to submit' }
     # No title is required for an unchanged exact editor. Full post-append
     # owned value+hash corroborates the same draft before this explicit confirm.
-    Assert-NativeVoiceOwnedDraft $state $true
+    if ($state.CurrentVisible -and $state.NativeUia -and $state.Agent -eq 'deepseek-harness') {
+      Assert-DeepSeekDraft $state
+    } else { Assert-NativeVoiceOwnedDraft $state $true }
     return
   }
   Assert-TargetCurrent $state (-not [bool]$state.CurrentVisible)
@@ -4489,7 +5886,23 @@ function Invoke-CodexTaskSubmit($state, $candidate) {
   [CodexVoiceNative]::ClickSubmit([IntPtr]$state.WindowHandle, $x, $y)
 }
 
+function Test-MiMoVoiceSendButton($state, $button) {
+  if ($null -eq $button -or $button.Current.ControlType.Id -ne 50000 -or -not $state.MiMoDocument) { return $false }
+  # Reject unrelated buttons before a potentially expensive document walk.
+  $id = [string](Get-ComposerProperty $button 30011)
+  if ($id -and $id -cne 'send-btn') { return $false }
+  if (-not $id -and (([string]$button.Current.ClassName -split '\s+') -cnotcontains 'send-btn' -or
+      -not [WorkBuddyUia]::ShareComposer($state.Composer, $button, 'composer'))) { return $false }
+  $label = Normalize-Label ([string]$button.Current.Name)
+  if ($label -and $label -notmatch '^(send|send message|发送|发送消息)(\s*[(（]Enter[)）])?$') { return $false }
+  return [WorkBuddyUia]::MiMoDocument([IntPtr]$state.WindowHandle, $button) -ceq $state.MiMoDocument
+}
+
 function Wait-NativeVoiceSubmitClear($state, [int]$budgetMs = 1800) {
+  if ($state.Agent -eq 'workbuddy' -and $state.VoiceReceipt) {
+    $proof = Wait-WorkBuddyVoiceReceipt $state
+    if ($null -ne $proof) { return $proof }
+  }
   $deadline = (Get-MonotonicMilliseconds) + $budgetMs
   $stableSince = $null; $stableEditor = ''
   do {
@@ -4497,17 +5910,29 @@ function Wait-NativeVoiceSubmitClear($state, [int]$budgetMs = 1800) {
       $root = Get-BoundComposerRoot $state
       if (-not (Test-NativeVoiceEditorIdentity $state)) { Reacquire-BoundComposer $state $null 150 }
       Assert-NativeVoiceComposer $state
-      $value = Get-ComposerText $state.Composer
+      $value = if ($state.Agent -eq 'mico') { Get-MiCoVoiceDraft $state.Composer }
+        else { Get-ComposerText $state.Composer }
       if ([string]$value[1] -ceq $state.NativeVoiceOwnedValue) {
         $stableSince = $null
         Start-Sleep -Milliseconds 40
         continue # old draft still pending; do not mistake API ACK for delivery
       }
       if (([string]$value[1] -replace '[\u200B\u200C\u200D\uFEFF\r\n]+', '') -cne '') { return $false } # preserve a new draft; unknown, no write
+      if ($state.Agent -eq 'mico') {
+        $action=Get-MiCoVoiceAction $state
+        if ($action -and (!$action.Current.IsEnabled -or $action.Current.Name -in @('停止','Stop','暂停','Pause'))) {
+          if ($null -eq $stableSince) { $stableSince=Get-MonotonicMilliseconds }
+          elseif (((Get-MonotonicMilliseconds)-$stableSince) -ge 150) {return $true}
+        } else {$stableSince=$null}
+        Start-Sleep -Milliseconds 50
+        continue
+      }
       $r = $state.Composer.Current.BoundingRectangle
       $all = if ($state.NativeUia) {
         if ($state.Agent -eq 'doubao-work') {
           @([WorkBuddyUia]::FindByAutomationId([IntPtr]$state.RootHandle, 'flow-end-msg-send', 150, 8))
+        } elseif ($state.Agent -eq 'workbuddy') {
+          @([WorkBuddyUia]::VoiceMatches([IntPtr]$state.RootHandle,30003,50000,2048,500))
         } else {
           @([WorkBuddyUia]::FindBounded([IntPtr]$state.RootHandle, $false, 150, 3500))
         }
@@ -4515,7 +5940,9 @@ function Wait-NativeVoiceSubmitClear($state, [int]$budgetMs = 1800) {
       $buttons = @($all | Where-Object {
         $_.Current.ControlType.Id -eq [System.Windows.Automation.ControlType]::Button.Id -and
         -not $_.Current.IsOffscreen -and
-        ((Get-ComposerSubmitLabelScore ([string]$_.Current.Name)) -eq 0 -or
+        (($state.Agent -eq 'mimocode' -and (Test-MiMoVoiceSendButton $state $_)) -or
+          ($state.Agent -ne 'mimocode' -and (Get-ComposerSubmitLabelScore ([string]$_.Current.Name)) -eq 0) -or
+          ($state.Agent -eq 'workbuddy' -and (Normalize-Label ([string]$_.Current.Name)) -in @('发送消息','提交消息','發送訊息','Send message','Submit message')) -or
           ($state.Agent -eq 'doubao-work' -and ([string](Get-ComposerProperty $_ 30011)) -ceq 'flow-end-msg-send')) -and
         (Test-ComposerElementOwner $root $_) -and (Test-FiniteWindowRectangle $_.Current.BoundingRectangle) -and
         $_.Current.BoundingRectangle.Top -le ($r.Bottom + 80) -and $_.Current.BoundingRectangle.Bottom -ge ($r.Top - 12) -and
@@ -4559,6 +5986,18 @@ function Wait-NativeVoiceSubmitClear($state, [int]$budgetMs = 1800) {
 }
 
 function Invoke-SendButton($state, [bool]$allowQueue = $true, [bool]$strictButton = $false) {
+  if ($state.Agent -eq 'orca') { throw 'DESKTOP_TASK_SEND_UNAVAILABLE: Orca 仅追加语音草稿，未发送' }
+  if ($state.Agent -eq 'mico') {return Invoke-MiCoVoiceSubmit $state}
+  if ($state.Agent -eq 'minimax') { $strictButton = $true }
+  if ($state.NativeVoiceAppendOnly -and $state.CurrentVisible -and $state.NativeUia -and
+      $state.Agent -eq 'deepseek-harness' -and !$state.CurrentTask -and !$strictButton) {
+    return Invoke-DeepSeekVoiceSubmit $state
+  }
+  $mimoVoice = $state.NativeVoiceAppendOnly -and $state.Agent -eq 'mimocode'
+  if ($mimoVoice) {
+    $strictButton = $true # Do not fall back to a global Enter or the microphone button.
+    if (-not $state.NativeVoiceWritten -or $state.NativeVoiceSubmitAttempted) { throw 'DESKTOP_TASK_SEND_UNAVAILABLE' }
+  }
   $nativeTaskClick = $strictButton -and $state.CurrentTask -and $state.Agent -eq 'codex'
   $composerRect = $state.Composer.Current.BoundingRectangle
   if (-not (Test-FiniteWindowRectangle $composerRect)) {
@@ -4585,6 +6024,15 @@ function Invoke-SendButton($state, [bool]$allowQueue = $true, [bool]$strictButto
     if ($element.Current.ControlType.Id -ne [System.Windows.Automation.ControlType]::Button.Id -or
         -not $element.Current.IsEnabled -or $element.Current.IsOffscreen) { continue }
     $labelScore = Get-ComposerSubmitLabelScore ([string]$element.Current.Name) $state.Agent
+    if ($state.Agent -eq 'minimax' -and
+        (-not $state.MiniMaxDocument -or ([string]$element.Current.Name).Trim() -notin @('发送','发送消息','Send','Send message') -or
+        [WorkBuddyUia]::MiniMaxDocument([IntPtr]$state.WindowHandle, $element) -cne $state.MiniMaxDocument)) {
+      continue
+    }
+    if ($mimoVoice) {
+      if (-not (Test-MiMoVoiceSendButton $state $element)) { continue }
+      $labelScore = 0
+    }
     if ($labelScore -lt 0 -and $state.Agent -eq 'doubao-work') {
       $autoId = [string](Get-ComposerProperty $element 30011)
       if ($autoId -ceq 'flow-end-msg-send') { $labelScore = 0 }
@@ -4637,7 +6085,9 @@ function Invoke-SendButton($state, [bool]$allowQueue = $true, [bool]$strictButto
       if ($state.NativeVoiceAppendOnly) {
         # Enumeration can outlive a redraw. Do not adopt another editor while
         # holding a button from the old tree, or submit in a changed window.
+        if ($state.Agent -eq 'workbuddy') { Start-WorkBuddyVoiceReceipt $state }
         Assert-NativeVoiceOwnedDraft $state
+        if ($mimoVoice -and -not (Test-MiMoVoiceSendButton $state $buttons[0].Element)) { throw 'DESKTOP_TASK_TARGET_CHANGED' }
         if (-not (Test-ComposerElementOwner $state.Root $buttons[0].Element) -or
             -not $buttons[0].Element.Current.IsEnabled -or $buttons[0].Element.Current.IsOffscreen) {
           throw 'DESKTOP_TASK_TARGET_CHANGED'
@@ -4645,6 +6095,10 @@ function Invoke-SendButton($state, [bool]$allowQueue = $true, [bool]$strictButto
         $state.NativeVoiceSubmitAttempted = $true
       } elseif ($state.CurrentTask -or $state.Agent -eq 'deepseek-harness') {
         Assert-TargetCurrent $state $true
+      }
+      if ($state.Agent -eq 'minimax' -and [WorkBuddyUia]::MiniMaxDocument(
+          [IntPtr]$state.WindowHandle, $buttons[0].Element) -cne $state.MiniMaxDocument) {
+        throw 'DESKTOP_TASK_TARGET_CHANGED'
       }
       $buttons[0].Pattern.Invoke()
     }
@@ -4656,8 +6110,10 @@ function Invoke-SendButton($state, [bool]$allowQueue = $true, [bool]$strictButto
 
   if ($strictButton -or -not $allowQueue) { throw 'DESKTOP_TASK_SEND_UNAVAILABLE' }
 
-  Focus-Composer $state
+  # A user moving focus while we enumerate controls cancels a voice submission.
+  if (!$state.NativeVoiceAppendOnly) { Focus-Composer $state }
   if ($state.NativeVoiceAppendOnly) {
+    if ($state.Agent -eq 'workbuddy') { Start-WorkBuddyVoiceReceipt $state }
     Assert-NativeVoiceOwnedDraft $state
     $state.NativeVoiceSubmitAttempted = $true
   } elseif ($state.Agent -eq 'deepseek-harness') {
@@ -4691,6 +6147,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         $desktopSessionId = Normalize-Label ([string]$command.desktopSessionId)
         $title = Normalize-Label ([string]$command.sessionTitle)
         $purpose = Normalize-Label ([string]$command.purpose)
+        if ($agent -eq 'orca' -and $purpose -ne 'current_voice') { throw 'Orca 仅支持语音草稿' }
         $workspaceLabel = Normalize-Label ([string]$command.workspaceLabel)
         $currentVisible = $purpose -eq 'current_voice' -or $purpose -eq 'current_task'
         $script:NativeVoiceAppendOnly = $purpose -eq 'voice' -or $purpose -eq 'current_voice'
@@ -4710,10 +6167,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           Write-ComposerReply @{ ok = $true; phase = 'located'; mode = 'visible' }
           break
         }
-        $target = if ($purpose -eq 'current_task') {
+        $target = if ($agent -eq 'orca') {
+          Get-OrcaVoiceTarget
+        } elseif ($purpose -eq 'current_task') {
           Get-CurrentTaskTarget $null $agent
         } elseif ($currentVisible) {
-          Get-CurrentVisibleTarget $agent $null
+          Get-CurrentVisibleTarget $agent $null ($purpose -eq 'current_voice')
         } elseif ($agent -eq 'claude') {
           Get-ClaudeTarget $sessionId $desktopSessionId $title $null
         } elseif ($null -ne $locatedCodexRoot) {
@@ -4741,12 +6200,20 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           SessionTitle = $title
           CurrentVisible = $currentVisible
           CurrentTask = $purpose -eq 'current_task'
-          TaskIdentity = if ($currentVisible -and -not $script:NativeVoiceAppendOnly) { Get-TaskWindowIdentity $root $agent } else { '' }
+          TaskIdentity = if ($currentVisible -and (-not $script:NativeVoiceAppendOnly -or $agent -eq 'mimocode')) { Get-TaskWindowIdentity $root $agent } else { '' }
+          MiMoDocument = if ($script:NativeVoiceAppendOnly -and $agent -eq 'mimocode') {
+            [WorkBuddyUia]::MiMoDocument([IntPtr]$root.Current.NativeWindowHandle, $composer.Element)
+          } else { $null }
+          MiniMaxDocument = if ($agent -eq 'minimax') {
+            [WorkBuddyUia]::MiniMaxDocument([IntPtr]$root.Current.NativeWindowHandle, $composer.Element)
+          } else { $null }
           NativeUia = $composer.Element -is [WorkBuddyUiaElement]
           ComposerSemanticKey = [string]$composer.SemanticKey
           WriteAttempted = $false
           NativeVoiceAppendOnly = [bool]$script:NativeVoiceAppendOnly
-          NativeVoiceAnchor = if ($script:NativeVoiceAppendOnly -and $currentVisible) {
+          NativeVoiceAnchor = if ($agent -in @('mico','orca')) { $target.Anchor }
+            elseif ($script:NativeVoiceAppendOnly -and $currentVisible -and $agent -ne 'workbuddy' -and
+              !($agent -in @('codex','deepseek-harness','minimax') -and $composer.Element -is [WorkBuddyUiaElement])) {
             try { Get-NativeVoiceConversationAnchor $root $agent } catch { $null }
           } else { $null }
           ProcessStartTicks = if ($script:NativeVoiceAppendOnly) { (Get-Process -Id $(if ($agent -eq 'claude') { [int]$target.ProcessId } else { [int]$root.Current.ProcessId }) -ErrorAction Stop).StartTime.ToUniversalTime().Ticks } else { 0 }
@@ -4765,22 +6232,46 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           LastSessionCheck = Get-MonotonicMilliseconds
         }
         Focus-Composer $state
+        # WorkBuddy may only expose the selected conversation after focus.
+        # Resolve it once in this utterance's preparation worker, not again
+        # after ASR. Without a witness only the exact same editor may be used.
+        if ($agent -in @('mico','orca')) {
+          Assert-NativeVoiceComposer $state
+        } elseif ($state.NativeVoiceAppendOnly -and $currentVisible -and $agent -eq 'workbuddy') {
+          $state.NativeVoiceAnchor = try { Get-NativeVoiceConversationAnchor $state.Root $agent } catch { $null }
+          Assert-WorkBuddyVoiceBinding $state 150
+        } elseif ($state.NativeVoiceAppendOnly -and $currentVisible -and $agent -in @('codex','deepseek-harness','minimax') -and $state.NativeUia) {
+          $state.NativeVoiceAnchor = try { Get-NativeVoiceConversationAnchor $state.Root $agent } catch { $null }
+          Assert-RetainedVoiceBinding $state
+        }
         Write-ComposerReply @{ ok = $true; phase = 'ready'; mode = 'visible' }
       }
       'update' {
         if ($null -eq $state) { throw 'Visible composer is not ready' }
-        if ($state.NativeVoiceAppendOnly) { Append-ComposerVoiceText $state ([string]$command.text) }
+        if ($state.NativeVoiceAppendOnly) {
+          Append-ComposerVoiceText $state ([string]$command.text)
+          if ($state.Agent -eq 'mimocode') { Assert-MiMoVoiceAppend $state }
+          $state.NativeVoiceRevision = $command.revision
+        }
         else { Set-ComposerText $state ([string]$command.text) $false }
         Write-ComposerReply @{ ok = $true; phase = 'updated'; revision = $command.revision; mode = 'visible'; inputEvidence = if ($state.NativeVoiceAppendOnly) { 'native-append-owned-readback' } else { 'editor-readback' } }
       }
       'confirm' {
         if ($null -eq $state) { throw 'Visible composer is not ready' }
+        if ($state.Agent -eq 'orca') { throw 'DESKTOP_TASK_SEND_UNAVAILABLE: Orca 仅追加语音草稿，未发送' }
         if ($state.NativeVoiceAppendOnly -and $state.NativeVoiceSubmitAttempted) { throw 'COMPOSER_SUBMIT_UNCONFIRMED: Submit was already attempted; no replay' }
-        Assert-ComposerHasText $state
-        $null = Invoke-SendButton $state
-        if ($state.NativeVoiceAppendOnly -and $state.Agent -ne 'deepseek-harness' -and -not (Wait-NativeVoiceSubmitClear $state)) {
-          throw 'COMPOSER_SUBMIT_UNCONFIRMED: Native submit was attempted but application readback was not confirmed; no replay; draft preserved'
+        if ($state.NativeVoiceAppendOnly -and ($null -eq $state.NativeVoiceRevision -or
+            $command.revision -ne $state.NativeVoiceRevision -or
+            ![string]::Equals((Normalize-ComposerText ([string]$command.text)), $state.NativeVoiceText, [StringComparison]::Ordinal))) {
+          throw '本次确认与已写入的语音草稿不一致，未发送'
         }
+        Assert-ComposerHasText $state
+        try {
+          $null = Invoke-SendButton $state
+          if ($state.NativeVoiceAppendOnly -and $state.Agent -ne 'deepseek-harness' -and -not (Wait-NativeVoiceSubmitClear $state)) {
+            throw 'COMPOSER_SUBMIT_UNCONFIRMED: Native submit was attempted but application readback was not confirmed; no replay; check the original conversation before sending again'
+          }
+        } finally { Close-WorkBuddyVoiceReceipt $state }
         Write-ComposerReply @{ ok = $true; phase = 'submitted'; revision = $command.revision; mode = 'visible' }
         break
       }
@@ -4838,7 +6329,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     # and preserve_draft caches Err, retaining the parent's old-writer barrier.
     if ($null -ne $state -and $state.NativeVoiceAppendOnly -and $state.NativeVoiceSubmitAttempted -and [string]$command.kind -eq 'confirm' -and
         -not [CodexVoiceNative]::LastInputRejectedBeforeSend) {
-      $errorMessage = 'COMPOSER_SUBMIT_UNCONFIRMED: Native submit result is unknown; no replay and the current draft is preserved.'
+      $errorMessage = 'COMPOSER_SUBMIT_UNCONFIRMED: Native submit result is unknown; no replay. Check the original conversation before sending again.'
     } elseif ([CodexVoiceNative]::InputOutcomeUnknown) {
       $errorMessage = 'COMPOSER_WRITE_ACK_UNKNOWN: Native input may be partial; no injection replay or confirmed writer release.'
     }
@@ -4871,7 +6362,15 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             }
         };
 
+        let helper_started = std::time::Instant::now();
+        // Always overwrite inherited values, including on current_exe failure.
+        let voice_bin = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_default();
         let mut child = match hidden_powershell()
+            .env("HACHIMODOCK_VOICE_BIN", voice_bin)
+            .env("HACHIMODOCK_VOICE_SHA256", env!("HACHIMODOCK_VOICE_SHA256"))
             .arg("-Mta")
             .arg("-File")
             .arg(&script_path)
@@ -4913,6 +6412,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let startup_stage = Arc::new(Mutex::new("启动 Windows 输入桥"));
         let worker_startup_stage = startup_stage.clone();
         let voice_append_only = matches!(purpose, "voice" | "current_voice");
+        let measure_workbuddy = voice_append_only && agent == "workbuddy";
         let worker = match thread::Builder::new()
             .name("pet-codex-visible-composer".to_string())
             .spawn(move || {
@@ -4945,6 +6445,19 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                             continue;
                         }
                     };
+                    let command_started = std::time::Instant::now();
+                    let preparing = composer_command_kind(&command) == "begin";
+                    let log_step = |stage: &str| {
+                        if !measure_workbuddy { return; }
+                        let (event, start) = if preparing {
+                            ("workbuddy_voice_startup", helper_started)
+                        } else {
+                            ("workbuddy_voice_write", command_started)
+                        };
+                        crate::realtime_chat_log::record("", event, serde_json::json!({
+                            "stage":stage, "elapsedMs":start.elapsed().as_millis() as u64
+                        }));
+                    };
                     let result = (|| -> Result<Value, String> {
                         stdin
                             .write_all(serialized.as_bytes())
@@ -4953,12 +6466,27 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                             .map_err(|error| {
                                 format!("failed to write visible Agent composer command: {error}")
                             })?;
-                        read_windows_composer_response(&mut stdout, |stage| {
+                        let reply = read_windows_composer_response(&mut stdout, |stage| {
+                            match stage {
+                                "加载 Windows 辅助功能组件" => log_step("load_ui"),
+                                "初始化 Windows 输入桥" => log_step("compile_native"),
+                                "等待输入框定位命令" => log_step("ready_runtime"),
+                                "定位目标应用窗口" => log_step("resolve_window"),
+                                "聚焦目标输入框" => log_step("focus"),
+                                s if !preparing => log_step(s),
+                                _ => {}
+                            }
                             if let Ok(mut current) = worker_startup_stage.lock() {
                                 *current = stage;
                             }
-                        })
+                        })?;
+                        if voice_append_only {
+                            validate_windows_voice_reply(&command.payload, reply)
+                        } else {
+                            Ok(reply)
+                        }
                     })();
+                    if preparing && result.is_ok() { log_step("ready"); }
 
                     let phase = command
                         .payload
@@ -5148,6 +6676,8 @@ impl CodexComposerBridge {
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
             "qianwen-work" => macos::MacosAgent::QianwenWork,
+            "minimax" => macos::MacosAgent::MiniMax,
+            "orca" => macos::MacosAgent::Orca,
             "trae" => macos::MacosAgent::Trae,
             "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
@@ -5166,6 +6696,8 @@ impl CodexComposerBridge {
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
             "qianwen-work" => macos::MacosAgent::QianwenWork,
+            "minimax" => macos::MacosAgent::MiniMax,
+            "orca" => macos::MacosAgent::Orca,
             "trae" => macos::MacosAgent::Trae,
             "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
@@ -5185,6 +6717,8 @@ impl CodexComposerBridge {
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
             "qianwen-work" => macos::MacosAgent::QianwenWork,
+            "minimax" => macos::MacosAgent::MiniMax,
+            "orca" => macos::MacosAgent::Orca,
             "trae" => macos::MacosAgent::Trae,
             "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
@@ -5212,6 +6746,8 @@ impl CodexComposerBridge {
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
             "qianwen-work" => macos::MacosAgent::QianwenWork,
+            "minimax" => macos::MacosAgent::MiniMax,
+            "orca" => macos::MacosAgent::Orca,
             "trae" => macos::MacosAgent::Trae,
             "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
@@ -5228,6 +6764,7 @@ impl CodexComposerBridge {
     pub fn start_current_retained(
         agent_id: &str,
         callback: impl Fn(CodexComposerEvent) + Send + Sync + 'static,
+        workbuddy_current: impl Fn() -> bool + Send + 'static,
     ) -> Result<RetainedComposerStartup, ComposerNoWriterError> {
         let agent = match agent_id.trim() {
             "codex" => macos::MacosAgent::Codex,
@@ -5235,13 +6772,15 @@ impl CodexComposerBridge {
             "workbuddy" => macos::MacosAgent::WorkBuddy,
             "doubao-work" => macos::MacosAgent::DoubaoWork,
             "qianwen-work" => macos::MacosAgent::QianwenWork,
+            "minimax" => macos::MacosAgent::MiniMax,
+            "orca" => macos::MacosAgent::Orca,
             "trae" => macos::MacosAgent::Trae,
             "qoder" => macos::MacosAgent::Qoder,
             "deepseek-harness" => macos::MacosAgent::DeepSeekHarness,
             "antigravity" => macos::MacosAgent::Antigravity,
             _ => return Err("Unsupported current visible composer".into()),
         };
-        Self::start_with_purpose_retained(agent, "", "", "", "", "current_voice", callback)
+        Self::start_with_purpose_retained(agent, "", "", "", "", "current_voice", callback, workbuddy_current)
     }
 
     #[cfg(debug_assertions)]
@@ -5262,7 +6801,7 @@ impl CodexComposerBridge {
             _ => return Err("此 Agent 无法定位设备选中的会话".into()),
         };
         Self::start_with_purpose_retained(
-            agent, &deep_link, session_id, session_title, session_cwd, "selected_voice", callback,
+            agent, &deep_link, session_id, session_title, session_cwd, "selected_voice", callback, || true,
         )
     }
 
@@ -5379,7 +6918,7 @@ impl CodexComposerBridge {
         callback: impl Fn(CodexComposerEvent) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let startup = Self::start_with_purpose_retained(
-            agent, deep_link, session_id, session_title, session_cwd, purpose, callback).map_err(ComposerNoWriterError::into_message)?;
+            agent, deep_link, session_id, session_title, session_cwd, purpose, callback, || true).map_err(ComposerNoWriterError::into_message)?;
         startup.readiness?;
         Ok(startup.bridge)
     }
@@ -5392,6 +6931,7 @@ impl CodexComposerBridge {
         session_cwd: &str,
         purpose: &str,
         callback: impl Fn(CodexComposerEvent) + Send + Sync + 'static,
+        workbuddy_current: impl Fn() -> bool + Send + 'static,
     ) -> Result<RetainedComposerStartup, ComposerNoWriterError> {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{mpsc, Arc};
@@ -5459,7 +6999,7 @@ impl CodexComposerBridge {
                                 state = Some(new_state);
                                 json!({ "ok": true, "phase": "ready", "mode": "visible" })
                             }),
-                        "begin" if purpose == "current_voice" => macos::begin_current_voice(agent)
+                        "begin" if purpose == "current_voice" => macos::begin_current_voice(agent, &workbuddy_current)
                             .map(|new_state| {
                                 state = Some(new_state);
                                 json!({ "ok": true, "phase": "ready", "mode": "visible" })
@@ -5479,15 +7019,16 @@ impl CodexComposerBridge {
                         "update" => state
                             .as_mut()
                             .ok_or_else(|| "Visible composer is not ready".to_string())
-                            .and_then(|state| macos::update_voice(state, &text))
-                            .map(|composer_value| {
-                                json!({
-                                    "ok": true,
-                                    "phase": "updated",
-                                    "revision": revision,
-                                    "mode": "visible",
-                                    "composerValue": composer_value,
-                                })
+                            .and_then(|state| {
+                                let value = macos::update_voice(state, &text, &workbuddy_current)?;
+                                let mut reply = json!({
+                                    "ok": true, "phase": "updated", "revision": revision,
+                                    "mode": "visible", "composerValue": value,
+                                });
+                                if let Some(receipt) = state.paste_receipt() {
+                                    reply["pasteReceipt"] = json!(receipt);
+                                }
+                                Ok(reply)
                             }),
                         "inspect_task_draft" => state
                             .as_mut()
@@ -5705,7 +7246,7 @@ impl CodexComposerBridge {
 
     pub fn preserve_draft(&self) -> Result<(), String> { Ok(()) }
 
-    pub fn update_confirmed(&self, _revision: u64, _text: &str) -> Result<(), String> {
+    pub fn update_confirmed(&self, _revision: u64, _text: &str) -> Result<DraftReceipt, String> {
         Err("当前系统不支持前台语音输入".into())
     }
 
@@ -5811,6 +7352,26 @@ mod tests {
         assert!(composer_startup_timeout_message("claude", "test").starts_with("Claude "));
         assert!(composer_startup_timeout_message("codex", "test").starts_with("ChatGPT（Codex）"));
         assert!(composer_startup_timeout_message("unknown", "test").starts_with("Agent "));
+    }
+
+    #[test]
+    fn windows_voice_acknowledgements_are_bound_to_the_command() {
+        let written = json!({"phase":"updated","revision":7,"inputEvidence":"native-append-owned-readback"});
+        let update = json!({"kind":"update","revision":7});
+        let confirm = json!({"kind":"confirm","revision":7});
+        let submitted = json!({"phase":"submitted","revision":7});
+        assert!(validate_windows_voice_reply(&update, written.clone()).is_ok());
+        assert!(validate_windows_voice_reply(&confirm, submitted.clone()).is_ok());
+        for invalid in [json!({"phase":"updated","revision":7}),
+                        json!({"phase":"updated","revision":6,"inputEvidence":"native-append-owned-readback"}),
+                        submitted] {
+            assert!(validate_windows_voice_reply(&update, invalid)
+                .unwrap_err().starts_with("COMPOSER_WRITE_ACK_UNKNOWN:"));
+        }
+        for invalid in [written, json!({"phase":"submitted","revision":6}), json!({"phase":"submitted"})] {
+            assert!(validate_windows_voice_reply(&confirm, invalid)
+                .unwrap_err().starts_with("COMPOSER_SUBMIT_UNCONFIRMED:"));
+        }
     }
 
     #[test]
@@ -6128,10 +7689,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_codex_deep_link_targets_the_exact_thread_id() {
-        let session_id = "019fbd0f-7a5a-73a3-9f53-af7c03d0ac9e";
+        let session_id = "00000000-0000-7000-8000-000000000009";
         assert_eq!(
             codex_session_deep_link(session_id).as_deref(),
-            Some("codex://threads/019fbd0f-7a5a-73a3-9f53-af7c03d0ac9e")
+            Some("codex://threads/00000000-0000-7000-8000-000000000009")
         );
         assert!(codex_session_deep_link("not-a-session").is_none());
 
@@ -6308,7 +7869,9 @@ mod tests {
             .find("function Get-ComposerSubmitLabelScore")
             .unwrap();
         let labels_end = source[labels_start..]
-            .find("function Invoke-SendButton")
+            // Receipt checks may observe Stop after submission. They do not
+            // decide which controls are eligible to submit a message.
+            .find("function Wait-NativeVoiceSubmitClear")
             .map(|offset| labels_start + offset)
             .unwrap();
         let labels = &source[labels_start..labels_end];
@@ -6319,6 +7882,27 @@ mod tests {
         assert!(!labels.contains("'停止'"));
         assert!(!labels.contains("clear queue"));
         assert!(!labels.contains("清空队列"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mico_confirms_only_send_and_observes_stop_after_clear() {
+        let source = include_str!("codex_composer.rs");
+        let submit = source.split_once("function Invoke-MiCoVoiceSubmit(").unwrap().1
+            .split_once("function Get-CurrentVisibleTarget(").unwrap().0;
+        let invoke = submit.find("$invoke.Invoke()").unwrap();
+        let guards = &submit[..invoke];
+        assert!(guards.contains("Assert-NativeVoiceOwnedDraft $state"));
+        assert_eq!(guards.matches("$action.Current.Name -notin @('发送','Send')").count(), 2);
+        assert!(guards.contains("!$action.Current.IsEnabled"));
+        assert!(guards.contains("$state.NativeVoiceSubmitAttempted=$true"));
+        assert_eq!(submit.matches("$invoke.Invoke()").count(), 1);
+        assert!(!submit.contains("Enter") && !submit.contains("停止") && !submit.contains("Pause"));
+        let receipt = source.split_once("function Wait-NativeVoiceSubmitClear(").unwrap().1
+            .split_once("function Invoke-SendButton(").unwrap().0;
+        let stop = receipt.find("@('停止','Stop','暂停','Pause')").unwrap();
+        assert!(receipt.find("preserve a new draft").unwrap() < stop);
+        assert!(!receipt.contains(".Invoke()"));
     }
 
     #[cfg(windows)]
@@ -6566,6 +8150,13 @@ mod tests {
     }
 
     #[test]
+    fn minimax_composer_timeout_uses_its_own_display_label() {
+        let message = composer_startup_timeout_message("minimax", "resolve_window");
+        assert!(message.contains("MiniMax Code"));
+        assert!(message.contains("尚未写入或发送文字"));
+    }
+
+    #[test]
     fn qianwen_work_composer_timeout_uses_display_label() {
         let message = composer_startup_timeout_message("qianwen-work", "resolve_window");
         assert!(message.contains("千问办公"));
@@ -6579,4 +8170,12 @@ mod tests {
             "Qoder 输入框准备超时（阶段：resolve_window）；尚未写入或发送文字"
         );
     }
+}
+
+
+#[test]
+fn native_draft_receipt_separates_post_from_permission_to_confirm() {
+    assert_eq!(DraftReceipt::from_reply(&serde_json::json!({})), DraftReceipt::Written);
+    assert_eq!(DraftReceipt::from_reply(&serde_json::json!({"pasteReceipt":"posted"})), DraftReceipt::Posted);
+    assert_eq!(DraftReceipt::from_reply(&serde_json::json!({"pasteReceipt":"manual"})), DraftReceipt::ManualReview);
 }

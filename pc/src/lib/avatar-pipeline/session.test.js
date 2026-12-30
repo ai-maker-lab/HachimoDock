@@ -15,10 +15,11 @@ test('durable summary separates review, partial, stopped and actual failure stat
 });
 
 test('paid reference results, unknown videos and partial results stay recoverable; new jobs archive independently',()=>{
-  for(const session of [null,{}, {imageIntent:true,actions:{}}, {dismissed:true,actions:{a:{intent:true}}}, {finished:true}])
+  for(const session of [null,{}, {dismissed:true,actions:{a:{intent:true}}}, {finished:true}])
     assert.equal(generationSessionNeedsProtection(session),false);
   for(const action of [{intent:true},{taskId:'id'},{videoBytes:new Uint8Array([1])},{videoUrl:'https://example.test/v'}])
     assert.equal(generationSessionNeedsProtection({actions:{a:action}}),true);
+  assert.equal(generationSessionNeedsProtection({imageIntent:true,actions:{}}),true);
   assert.equal(generationSessionNeedsProtection({appearanceId:'saved'}),true);
   assert.equal(generationSessionNeedsProtection({reference:{bytes:new Uint8Array([1])},manifest:{}}),true);
 });

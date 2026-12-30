@@ -635,6 +635,47 @@ static int read_id_register(dsi_host_dev_t *host, uint8_t reg, unsigned bytes)
     return -1;
 }
 
+#ifdef ESP_PLATFORM
+// Read only in the command-mode startup window. A read forces the preceding
+// DCS writes through the host before we switch to continuous video. Keep the
+// existing bounded FIFO waits even for an adapter without a return channel.
+void st7102_boot_sample(void)
+{
+    dsi_host_dev_t *host = MIPI_DSI_LL_GET_HOST(0);
+    const int ctrl = read_id_register(host, 0x54, 1);
+    const int dbv = read_id_register(host, 0x52, 1);
+    // The BOE module can report DBV=0 before scanout even when lit.
+    ESP_LOGD(TAG, "ST7102 command mode ctrl=%d dbv=%d", ctrl, dbv);
+}
+
+void st7102_boot_begin(st7102_boot_bus_t *bus)
+{
+    dsi_host_dev_t *host = MIPI_DSI_LL_GET_HOST(0);
+    bus->cmd = host->cmd_mode_cfg.val;
+    bus->packet = host->pckhdl_cfg.val;
+    bus->channel = host->gen_vcid.val;
+    mipi_dsi_host_ll_set_dcs_short_rd_speed_mode(host, 0, MIPI_DSI_LL_TRANS_SPEED_LP);
+    mipi_dsi_host_ll_set_mrps_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_LP);
+    mipi_dsi_host_ll_enable_bta(host, true);
+    mipi_dsi_host_ll_gen_set_rx_vcid(host, 0);
+    const int a = read_id_register(host, 0x0a, 1);
+    const int b = read_id_register(host, 0x0a, 1);
+    if (a < 0 || a != b || (a & 0x14) != 0x14) {
+        ESP_LOGW(TAG, "ST7102 wake not confirmed: %d/%d", a, b);
+    } else {
+        st7102_boot_sample();
+    }
+}
+
+void st7102_boot_end(const st7102_boot_bus_t *bus)
+{
+    dsi_host_dev_t *host = MIPI_DSI_LL_GET_HOST(0);
+    host->gen_vcid.val = bus->channel;
+    host->pckhdl_cfg.val = bus->packet;
+    host->cmd_mode_cfg.val = bus->cmd;
+}
+#endif
+
 static void format_id_byte(char text[3], int value)
 {
     if (value < 0) {
@@ -810,7 +851,8 @@ esp_err_t bsp_display_new_with_handles(const bsp_display_config_t *config, bsp_l
         dpi_config.video_timing.vsync_back_porch = 9;
         dpi_config.video_timing.vsync_pulse_width = 2;
         dpi_config.video_timing.vsync_front_porch = 180;
-        ESP_GOTO_ON_ERROR(bsp_new_st7102_panel(mipi_dsi_bus, io, &dpi_config, &panel_handle),
+        ESP_GOTO_ON_ERROR(bsp_new_st7102_panel(mipi_dsi_bus, io, &dpi_config,
+                                                   config->st7102_brightness, &panel_handle),
                           err, TAG, "Create ST7102 DPI panel");
         ESP_GOTO_ON_ERROR(esp_lcd_panel_reset(panel_handle), err, TAG, "Reset ST7102");
         ESP_GOTO_ON_ERROR(esp_lcd_panel_init(panel_handle), err, TAG, "Initialize ST7102");

@@ -50,8 +50,18 @@ def test_main_compact_roi_handoff_uses_real_renderer_functions(tmp_path):
         'static bool bubble_translucent_alpha(uint8_t *a){(void)a;return false;}'
         'static void draw_translucent_card_panel(int x,int y,int w,int h,int r,int t,uint8_t cr,uint8_t cg,uint8_t cb,uint16_t o,uint8_t a)'
         '{(void)t;(void)cr;(void)cg;(void)cb;(void)a;fill_round_rect(x,y,w,h,r,o);}'
+        'static void draw_realtime_opaque_card(int x,int y,uint16_t c){(void)x;(void)y;(void)c;assert(false);}'
         'static void draw_bubble_accent_bar(int x,int y,int w,int h,uint16_t c){fill_round_rect(x,y,w,h,2,c);}',
     )
+    prelude += r'''
+#include "pet_p4_caption_cache.h"
+#define EXT_RAM_BSS_ATTR
+static pet_caption_cache_t g_caption, *g_caption_recording;
+static bool g_component_font_active;
+static void blend_px(int x,int y,uint8_t r,uint8_t g,uint8_t b,uint8_t a){
+ (void)x;(void)y;(void)r;(void)g;(void)b;(void)a;assert(false);
+}
+'''
     compile_run(tmp_path, prelude + "\n" + "\n\n".join(function(source, n) for n in names) + "\n" + CASES)
     main = source.split("esp_err_t pet_p4_renderer_render(", 1)[1]
     assert main.index("main_compact_underlay_prepare(drew_asset, compact_requested)") < main.index("if(g_main_appearance_ready)") < main.index("draw_session_queue(state, now_ms)")

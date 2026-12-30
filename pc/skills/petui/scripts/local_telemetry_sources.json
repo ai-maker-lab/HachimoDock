@@ -1,4 +1,9 @@
 {
+  "desktop.activity": {
+    "actions": [
+      "refresh"
+    ]
+  },
   "agent.usage": {
     "actions": [
       "refresh"

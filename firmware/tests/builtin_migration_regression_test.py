@@ -11,7 +11,13 @@ def test_pagination_is_single_equal_circle_and_retirement_can_preserve_saves():
     assert 'fill_round_rect' not in pagination
     code=(ROOT/'main/pet_p4_miniapp.c').read_text()
     assert 'if (!preserve_save&&!pet_app_store_forget_with_lease(widget_id,g_storage_resource_lease))' in code
-    assert 'return remove_component(widget_id, error, error_size, true);' in code
+    from p4_render_trace_test import function
+    for name, preserve in [('pet_p4_miniapp_remove_preserving_save', 'true'),
+                           ('pet_p4_miniapp_remove', 'false')]:
+        remove = function(code, name)
+        assert f'return remove_component(widget_id, error, error_size, {preserve});' in remove
+    retire = function((ROOT/'main/pet_p4_catalog_retire.inc').read_text(), 'retire_services')
+    assert retire.index("if(replacement)return true;") < retire.index("return pet_boot_target_removed(id);")
     protocol=(ROOT/'main/pet_p4_protocol.c').read_text()
     assert '"widgetDeletePreserveSave", true' in protocol
     assert 'cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload,"preserveSave"))' in protocol

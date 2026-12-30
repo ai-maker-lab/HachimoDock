@@ -1,6 +1,10 @@
 "use strict";
 
-
+/*
+ * [Input] Normalized Agent events with session, display, path, and cumulative/per-turn token metadata.
+ * [Output] Per-session live metrics, retained token usage, and identical validated WorkBuddy turn bindings for snapshots and lifecycle events.
+ * [Pos] In-memory session enrichment store for the managed bridge.
+ */
 
 const crypto = require("crypto");
 
@@ -76,6 +80,9 @@ function isNewTurnStartSignal(payload) {
 function shouldPreserveTerminalState(payload, incomingState, previousState) {
   if (!TERMINAL_TURN_STATES.has(previousState)) return false;
   if (TERMINAL_TURN_STATES.has(incomingState)) return false;
+  // The Rust reader emits the current Pi snapshot even when a fast new turn skipped the user event.
+  if (payload.source === "pi" && payload.channel === "pi-local") return false;
+  if (payload.source === "orca" && payload.channel === "orca-local" && incomingState === "idle") return false;
   // MiCO has already lingered a finished card before explicitly retiring it.
   if (payload.source === "mico" && payload.event === "mico_idle" && incomingState === "idle") return false;
   // Devin reports authoritative cloud snapshots, including resumed sessions.
@@ -111,6 +118,7 @@ function isToolStartSignal(payload, state, previousState) {
 }
 
 function isToolErrorSignal(payload, state) {
+  if (payload.source === "workbuddy" && payload.event === "PostToolUseFailure" && state === "working") return true;
   if (state !== "error") return false;
   if (TOOL_ERROR_EVENTS.has(payload.event)) return true;
   const event = normalizeLower(payload.event);
@@ -159,16 +167,29 @@ class SessionMetricsTracker {
     }
     const workbuddySession = source === "workbuddy" && scope.startsWith("session:");
     const workbuddyClosing = workbuddySession && ["SessionEnd", "DesktopExited"].includes(payload.event);
-    if (workbuddySession && record.sessionClosed && !workbuddyClosing && payload.event !== "SessionStart") {
-      return { ...payload, ignoredClosedSession: true };
-    }
     if (workbuddySession) {
+      // A resumed window can submit immediately without a new SessionStart.
+      // Only an explicit start or submission may reopen it, never a late tool,
+      // permission or completion callback from before the desktop closed.
+      if (record.sessionClosed && !workbuddyClosing
+        && payload.event !== "SessionStart" && payload.event !== "UserPromptSubmit") {
+        return { ...payload, ignoredLifecycleEvent: true };
+      }
+      // Hook processes can finish out of order (e.g. Windows ACL checks).
+      // SessionStart carries no turn data and must not cancel a live turn.
+      if (payload.event === "SessionStart" && ACTIVE_TURN_STATES.has(record.lastState)) {
+        return { ...payload, ignoredLifecycleEvent: true };
+      }
       record.sessionClosed = workbuddyClosing;
       if (workbuddyClosing) {
         record.turn = null;
         record.displayContent = "";
         record.workbuddyPrompt = null;
         delete record.taskCorrelation;
+        // Reopening the same session must not resurrect an old generation.
+        for (const [key, turn] of this.workbuddyTurns) {
+          if (turn.scope === scope) this.workbuddyTurns.delete(key);
+        }
       }
     }
     const previousState = record.lastState;
@@ -180,7 +201,7 @@ class SessionMetricsTracker {
     const state = preserveTerminalState ? previousState : incomingState;
     if (source === "workbuddy" && scope.startsWith("session:") && payload.display && !preserveTerminalState) {
       const turnId = payload.taskCorrelation?.turnId || "";
-      const progress = ["PreToolUse", "PostToolUse", "PreCompact"].includes(payload.event);
+      const progress = ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PreCompact"].includes(payload.event);
       if (payload.sessionTitleExplicit && payload.display.title !== "WorkBuddy") {
         record.workbuddyTitle = payload.display.title;
       }
@@ -223,7 +244,7 @@ class SessionMetricsTracker {
         }
         const turnKey=JSON.stringify([scope,c.turnId]);
         if (payload.event === "UserPromptSubmit" && c.turnId && c.userHash) {
-          this.workbuddyTurns.set(turnKey,{hash:c.userHash,at:nowMs});
+          this.workbuddyTurns.set(turnKey, { scope, hash: c.userHash, at: nowMs });
         } else if (payload.event !== "UserPromptSubmit" && !proven) {
           const bound=c.turnId && this.workbuddyTurns.get(turnKey);
           // A completion without the exact generation cannot borrow the latest
@@ -236,6 +257,13 @@ class SessionMetricsTracker {
     }
     if (!preserveTerminalState) {
       record.lastSeenAt = nowMs;
+      // Only the Desktop monitor's own final text is authoritative. An
+      // inherited progress line or a CLI hook must still be normalized.
+      if (source === "mimocode" && scope.startsWith("session:")) {
+        if (record.mimoDesktopReply && !displayContent) record.displayContent = "";
+        record.mimoDesktopReply = state === "done" && payload.channel === "mimo-desktop"
+          && payload.event === "mimo-desktop.done" && Boolean(displayContent);
+      }
       if (displayTitle) record.displayTitle = displayTitle;
       if (displayContent && !workbuddyClosing) record.displayContent = displayContent;
     }
@@ -325,8 +353,27 @@ class SessionMetricsTracker {
     } else if (hasMetrics) {
       result = { ...effectivePayload, metrics };
     }
+    // Hook progress carries only a generation ID. Publish the same validated
+    // per-session binding as the event bus, never the raw hook or its fields.
+    if (source === "workbuddy" && payload.taskCorrelation) {
+      result = { ...result };
+      if (workbuddySession && record.taskCorrelation) result.taskCorrelation = { ...record.taskCorrelation };
+      else delete result.taskCorrelation;
+    }
     this._recordSessionEvent(source, scope, record, result, nowMs);
     return result;
+  }
+
+  // The local artifact monitor has no hook that closes old sessions. A later
+  // follow must bootstrap from the current runtime rather than this event log.
+  forgetSource(source) {
+    const prefix = source + "|";
+    for (const key of this.sessions.keys()) if (key.startsWith(prefix)) this.sessions.delete(key);
+    for (const key of this.sessionEventSignatures.keys()) {
+      if (key.startsWith(prefix)) this.sessionEventSignatures.delete(key);
+    }
+    this.sessionEventLog = this.sessionEventLog.filter(event => event.source !== source);
+    for (const [wake, watched] of this.sessionEventWaiters) if (watched === source) wake();
   }
 
   sessionStatuses(source, nowMs = Date.now()) {
@@ -336,11 +383,12 @@ class SessionMetricsTracker {
     const statuses = [];
     for (const [key, record] of this.sessions.entries()) {
       if (!key.startsWith(prefix)) continue;
-      if (normalizedSource === "mico" && record.lastState === "idle") continue;
+      if ((normalizedSource === "mico" || normalizedSource === "pi" || normalizedSource === "orca") && record.lastState === "idle") continue;
       statuses.push({
         id: key.slice(prefix.length),
         ...(record.dshLifecycle || {}),
         ...(normalizedSource === "workbuddy" ? { sessionClosed: Boolean(record.sessionClosed) } : {}),
+        ...(normalizedSource === "mimocode" && record.mimoDesktopReply ? { mimoDesktopReply: true } : {}),
         state: record.lastState || "idle",
         updatedAt: record.lastSeenAt || 0,
         ...(record.displayTitle ? { displayTitle: record.displayTitle } : {}),

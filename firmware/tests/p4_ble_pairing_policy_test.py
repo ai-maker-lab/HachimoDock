@@ -12,6 +12,7 @@ def _compile_and_run(tmp_path, name, code):
     src.write_text(code)
     exe = tmp_path / name
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-I', str(MAIN), '-I', str(ROOT / 'tests/vendor/cjson'),
                     str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
 
@@ -91,12 +92,14 @@ def test_debug_identity_is_rejected_over_ble(tmp_path):
 #include <assert.h>
 #include <stdbool.h>
 #include <string.h>
+#include "pet_p4_boot_target_wire.h"
+#include "pet_p4_sleep_schedule_wire.h"
 static const char *code;
 static void send_protocol_ack(void *send, void *ctx, const char *topic, void *payload, bool ok,
                               const char *error, const char *message) {
   (void)send; (void)ctx; (void)topic; (void)payload; (void)message; assert(!ok); code = error;
 }
-static void cJSON_Delete(void *root) { (void)root; }
+void cJSON_Delete(cJSON *root) { (void)root; }
 static bool accepted(bool ble_request, const char *topic) {
   void *send_line = 0, *ctx = 0, *payload = 0, *root = 0;
   code = 0;

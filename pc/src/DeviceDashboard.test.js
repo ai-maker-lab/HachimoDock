@@ -1,4 +1,16 @@
-
+/**
+ * [Input] DeviceDashboard.jsx orchestrator, pure P4 Session service, and dashboard subcomponent sources.
+ * [Output] Static Node coverage for dashboard layout/configuration, Agent-isolated
+ * strict active-only P4 conversation sizing with 60-second terminal retention,
+ * two-page joystick routing, cursor lifecycle delivery, serialized USB follow switching, Codex-visible and
+ * MiMoCode current-caret voice delivery, client-authoritative ACK-gated board
+ * configuration, ID-deeplink-confirmed macOS Session recovery, and stale bridge/USB
+ * guards, accurate client-or-CLI discovery copy, SW1-confirm/SW3-back and joystick-up/down defaults and migration,
+ * default-enabled first-run voice input with explicit opt-out persistence,
+ * immediate saved-ASR voice rearming, and exact-board appearance recovery.
+ * [Pos] test node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -85,7 +97,8 @@ test("current-Agent P4 session visibility is always on and follows adjacent snap
   assert.match(sessionService, /reconcileDeviceSessionQueue\(/);
   assert.doesNotMatch(source, /p4SessionDisplayLimit/);
   assert.doesNotMatch(source, /selectedAgentId === "codex"\s*\?\s*\(sessionDisplayEnabled/);
-  assert.match(sessionSync, /displayEnabled \? visibleSessions : \[\]/);
+  assert.match(sessionSync, /if \(!displayEnabled\) return \[\]/);
+  assert.match(sessionSync, /pinnedId: sessionId/);
   assert.match(sessionSync, /const switchCandidates = selectableSessions/);
   assert.doesNotMatch(sessionSync, /routingSessions\.forEach\(append\)/);
   assert.match(sessionSync, /const selectedDeviceSessionTitle = selectedVisibleSession/);
@@ -132,9 +145,11 @@ test("P4 sessions consume ordered lifecycle events without accelerating metadata
   const source = readSessionFeedSource();
   const sessionSync = readSource("dashboard/useP4SessionSync.js");
 
-  assert.match(source, /fetchAgentSessionEvents\(/);
-  assert.match(source, /P4_SESSION_EVENT_POLL_MS = 750/);
-  assert.match(source, /P4_SESSION_SNAPSHOT_POLL_MS = 5000/);
+  const native = readRepoFile("src-tauri", "src", "agent_session_feed.rs");
+  assert.match(source, /attachAgentFeed\(agentId/);
+  assert.doesNotMatch(source, /fetchAgentSessionEvents\(|fetchAgentSessions\(/);
+  assert.match(native, /waitMs=2000/);
+  assert.match(native, /SNAPSHOT_INTERVAL: Duration = Duration::from_secs\(5\)/);
   assert.match(source, /type: "apply_event"/);
   assert.match(source, /pendingEvents\.shift\(\)/);
   assert.match(source, /P4_SESSION_EVENT_DISPATCH_GAP_MS/);
@@ -174,7 +189,7 @@ test("follow changes clear the prior Agent sessions before loading the new snaps
 
 // ---- PORTED: voice button configuration now in BoardButtonPanel ----
 
-test("voice input starts enabled for new installs while preserving an explicit opt-out", () => {
+test("voice defaults are confined to the draft and preserve historical opt-outs", () => {
   const source = readSource("DeviceDashboard.jsx");
 
   assert.match(source, /DEFAULT_VOICE_CONFIG = \{ enabled: true,/);
@@ -182,7 +197,8 @@ test("voice input starts enabled for new installs while preserving an explicit o
     source,
     /enabled: typeof value\.enabled === "boolean"[\s\S]*\? value\.enabled[\s\S]*: DEFAULT_VOICE_CONFIG\.enabled/,
   );
-  assert.match(source, /if \(raw\) return normalizeVoiceConfig\(JSON\.parse\(raw\)\)/);
+  assert.match(source, /const draft = normalizeVoiceConfig\(JSON\.parse\(raw\)\)/);
+  assert.match(source, /if \(!draft\.enabled\)[\s\S]*?draft\.buttonActions\[row\.id\] = "disabled"/);
   assert.match(source, /return normalizeVoiceConfig\(\{\}\)/);
 });
 
@@ -230,7 +246,7 @@ test("dashboard compares the button maps on reconnect and writes only on explici
   assert.doesNotMatch(queryFailure, /await syncClientConfig/);
   assert.doesNotMatch(dashboard, /saveVoiceConfigToStorage\(persistedNext\)/);
   assert.doesNotMatch(dashboard, /已从板端读取按钮配置并更新客户端缓存/);
-  assert.match(dashboard, /buttonConfigHydratedFor !== p4TargetBoardDeviceId/);
+  assert.match(dashboard, /startingScope === voiceTargetKeyRef\.current/);
   assert.match(dashboard, /startingRevision === buttonConfigRevisionRef\.current/);
   assert.match(dashboard, /component_center/);
   assert.match(rust, /async fn usb_get_button_config/);
@@ -423,19 +439,21 @@ test("button configuration shows a board button map with current assignments", (
   assert.doesNotMatch(css, /board-button-map__screen-bubble/);
 });
 
-// ---- PORTED: audio bridge toggle still in orchestrator; panel slice in VoiceAssistantPanel ----
-
-test("board audio enable starts local runtimes and targets the active board", () => {
+test("voice restores use native P4 controls and the legacy USB relay on verified targets", () => {
   const source = readSource("DeviceDashboard.jsx");
   const rust = readRepoFile("src-tauri", "src", "lib.rs");
 
-  assert.match(source.slice(source.indexOf("const toggleAudioBridge =")), /const targetBoardDeviceId = wifiTarget\?\.boardDeviceId \|\| usb\.boardDeviceId;/);
-  assert.match(source, /if \(action === "start"\) \{[\s\S]*ensureBridgeRuntime\(\)/);
-  assert.match(source, /ensure_device_voice_runtime/);
-  assert.match(source, /p4VoiceRuntime \? "ensure_device_voice_runtime" : "ensure_voice_runtime"/);
-  assert.match(source, /boardDeviceId: targetBoardDeviceId/);
-  assert.match(source, /wifiTarget\?\.boardDeviceId \|\| usb\.boardDeviceId/);
-  assert.match(source, /wifiDeviceControl\(invoke, wifiTarget, input\.action === "start" \? "enableMicrophone" : "disableMicrophone"\)/);
+  assert.match(source, /const boardDeviceId = voiceOnWifi \? wifiVoiceTarget\?\.boardDeviceId : usb\.boardDeviceId;/);
+  assert.match(source, /voiceTarget\.kind !== "legacy"[\s\S]*legacyBinding\?\.scope !== scope/);
+  assert.match(source, /requestVoiceControl\(invoke/);
+  assert.match(readSource("dashboard/voice-restore.js"), /invoke\("ensure_device_voice_runtime"/);
+  assert.match(readSource("dashboard/voice-runtime-target.js"), /invoke\('ensure_voice_runtime', \{input:\{statusOnly:true\}\}\)/);
+  assert.match(source, /expectedConnectionId: usb\.connectionId/);
+  assert.doesNotMatch(source, /"enableMicrophone"|"disableMicrophone"/);
+  const engine = readRepoFile("src-tauri", "src", "voice_engine.rs");
+  assert.match(engine, /LanPanelOperation::EnableMicrophone/);
+  assert.match(engine, /LanPanelOperation::DisableMicrophone/);
+  assert.match(engine, /audio_bridge_signal_blocking/);
   assert.match(rust, /fn ensure_device_voice_runtime\s*\(/);
   assert.match(rust, /pc_audio::built_in_stt_status\(\)/);
   assert.match(rust, /pc_microphone_enabled = action == "start" && !p4_usb_connected/);
@@ -443,25 +461,23 @@ test("board audio enable starts local runtimes and targets the active board", ()
   assert.match(rust, /relay\.configure\(action == "start", pcm_relay_port, true\)/);
 
   const panelSource = readSource("dashboard/VoiceAssistantPanel.jsx");
-  assert.match(panelSource, /audioBlockingReason/);
-  assert.match(panelSource, /使用设备麦克风录音并通过 \$\{voiceTransport\} 转发/);
-  assert.match(panelSource, /disabled=\{[\s\S]*?audioBridgePending[\s\S]*?audioBlockingReason[\s\S]*?voiceConfig\.enabled/);
-  assert.doesNotMatch(panelSource, /disabled=\{state\.audioBridgePending \|\| !!blockingReason\}/);
+  assert.match(panelSource, /voiceAvailability\(state/);
+  assert.match(panelSource, /state\.audioBridgePending \|\| !state\.audioBridgeEnabled/);
+  assert.doesNotMatch(panelSource, /启动语音监听|停止语音监听|onVoiceEnabledChange/);
 });
 
-test("voice enablement binds a real hardware PTT action and applies it immediately", () => {
+test("voice assignment is edited only in keyboard configuration and changed by explicit sync", () => {
   const source = readSource("DeviceDashboard.jsx");
   const panelSource = readSource("dashboard/VoiceAssistantPanel.jsx");
 
-  assert.match(source, /export function applyVoiceEnabledForRuntime/);
-  assert.match(source, /next\.buttonActions\[selectedRow\.id\]|\? "voice_ptt"/);
+  assert.match(source, /enabled: Boolean\(nextVoiceRow\)/);
+  assert.doesNotMatch(source, /applyVoiceEnabledForRuntime|toggleAudioBridge|updateVoiceEnabled/);
   assert.match(source, /P4_DEFAULT_VOICE_TRIGGER = "sw1\.hold"/);
   assert.match(source, /resolveButtonConfigForRuntime\(buttonConfigForDevice\(requestedConfig,[\s\S]*?usb\.capabilities\?\.nativeUsbHid === "p4-hid-keyboard-v1",\s*usb\.capabilities\?\.bluetoothShortcutKeys === "hid-usage-v1"\s*\|\|\s*usb\.capabilities\?\.nativeUsbHidChords === "hid-usage-v1"\), usb\.runtime\)/);
   assert.match(source, /const requestedRuntimeVoiceEnabled = requested\.voiceEnabled/);
-  assert.match(source, /const updateVoiceEnabled = useCallback/);
-  assert.match(source, /await applyVoiceConfigOverUsb\(next\)/);
-  assert.match(source, /onVoiceEnabledChange=\{updateVoiceEnabled\}/);
-  assert.match(panelSource, /onVoiceEnabledChange\(enabled\)/);
+  assert.match(source, /onApplyVoiceConfig=\{wifiControlReady \? applyButtonConfigOverWifi : applyVoiceConfigOverUsb\}/);
+  assert.match(source, /selectedTrigger=\{confirmedTrigger\}/);
+  assert.doesNotMatch(panelSource, /onVoiceEnabledChange|onVoiceTriggerChange/);
 });
 
 test("board voice action injection status is surfaced in the voice panel", () => {
@@ -525,10 +541,10 @@ test("voice session events start before adapter discovery finishes", () => {
   const sessionFeed = readSessionFeedSource();
 
   assert.doesNotMatch(source, /selectedBusAgentReady/);
-  assert.match(sessionFeed, /fetchAgentSessionEvents\(/);
-  assert.match(sessionFeed, /fetchAgentSessions\(agentId, ctl\.signal\)/);
-  assert.match(sessionFeed, /scheduleEventPoll/);
-  assert.match(sessionFeed, /scheduleSnapshotRefresh/);
+  assert.match(sessionFeed, /subscribe_agent_session_feed/);
+  assert.match(sessionFeed, /unsubscribe_agent_session_feed/);
+  assert.match(sessionFeed, /kind === "snapshot"/);
+  assert.match(sessionFeed, /kind === "events"/);
   assert.match(sessionFeed, /\[agentId, clearedAt, displayEnabled, health\]/);
   assert.match(readSource("DeviceDashboard.jsx"), /sessionHealth: sessionFeed\.health/);
 });
@@ -536,17 +552,22 @@ test("voice session events start before adapter discovery finishes", () => {
 test("P4 reconnect automatically rearms device microphone relay without PC capture", () => {
   const source = readSource("DeviceDashboard.jsx");
 
-  assert.match(source, /const rearmDeviceVoice = async \(\) =>/);
-  assert.match(source, /await waitForVoiceBridge\(ensureBridgeRuntime, current, controller\.signal\);\s*if \(!current\(\)\) return;/);
-  assert.match(source, /invoke\("ensure_device_voice_runtime"\)/);
-  assert.match(source, /input: \{ interactive: false \},\s*\}\);\s*if \(!current\(\)\) return;/);
-  assert.match(source, /input: \{ interactive: false \}/);
-  assert.match(source, /if \(voiceRuntime\?\.deferred\)/);
+  assert.match(source, /const rearmDeviceVoice = useCallback\(async \(retry = false\) =>/);
+  assert.doesNotMatch(source, /waitForVoiceBridge/);
+  assert.match(source, /unmapped: result\.unmapped, deferred: result\.deferred, button: result\.voiceButton/);
   assert.match(source, /subscribeAsrCredentialUpdates\(window, resumeDeviceVoiceAfterCredentialAccess\)/);
-  assert.match(source, /message: "设备麦克风已自动恢复"/);
-  assert.match(source, /voiceButton: activeVoiceTriggerId/);
-  assert.match(source, /buttonConfigHydratedFor !== p4TargetBoardDeviceId/);
-  assert.match(source, /if \(\s*!runtimeVoiceEnabled/);
+  const rearm = source.slice(source.indexOf("const rearmDeviceVoice ="), source.indexOf("// This controller stays mounted"));
+  assert.match(rearm, /voiceTargetKeyRef\.current === voiceTarget\.key/);
+  assert.match(rearm, /connectionId: voiceOnWifi \? "" : usb\.connectionId/);
+  assert.match(rearm, /\[rearmDeviceVoice, voiceMapRevision\]/);
+  assert.doesNotMatch(rearm, /runtimeVoiceEnabled|activeVoiceTriggerId|voiceConfig|audio_bridge_signal/);
+  const engine = readRepoFile("src-tauri", "src", "voice_engine.rs");
+  assert.match(engine, /session_lease::bound_agent/);
+  assert.match(engine, /session_lease::paired_agent/);
+  assert.match(engine, /settings_status_for_automatic_restore/);
+  assert.match(engine, /query_button_config/);
+  assert.match(engine, /LanPanelOperation::ReadInput/);
+  assert.doesNotMatch(engine, /get_webview_window|pc_audio_capture/);
 });
 
 test("Button-selected conversations are temporary and bound to status and input routing", () => {
@@ -570,7 +591,7 @@ test("Button-selected conversations are temporary and bound to status and input 
   assert.match(sessionSync, /action === "session_next"/);
   assert.match(sessionSync, /action === "session_previous"/);
   assert.match(sessionSync, /set_p4_session_binding/);
-  assert.match(source, /boardDeviceId: p4TargetBoardDeviceId/);
+  assert.match(source, /boardDeviceId: usb\.connected \? p4TargetBoardDeviceId : wifi\?\.boardDeviceId/);
   assert.match(sessionSync, /const confirmedEmptyQueue = sessionsLoaded/);
   assert.match(
     sessionSync,
@@ -597,7 +618,7 @@ test("Button-selected conversations are temporary and bound to status and input 
   assert.match(sessionSync, /onDismissSessions\?\.\(Date\.now\(\)\)/);
   assert.match(sessionSync, /sessions: buildP4DeviceSessionTransportPayload\(deviceSessions\)/);
   assert.match(sessionService, /isInternalCodexSession\(session\)/);
-  assert.match(sessionFeed, /eventsInFlight/);
+  assert.match(sessionFeed, /!health.acceptStream\(result\)/);
   assert.doesNotMatch(sessionFeed, /catch[\s\S]*sessions:\s*\[\]/);
   assert.match(sessionSync, /deviceSessionsSignature,[\s\S]*usbConnected/);
   assert.doesNotMatch(panelSource, /P4 目标会话/);
@@ -685,7 +706,7 @@ test("Codex conversation switching locates the desktop task without background v
   assert.match(composerLookup[0], /\$visited -lt 3500/);
   assert.doesNotMatch(composerLookup[0], /TreeScope\]::Descendants/);
   const submitLabels = composer.match(
-    /function Get-ComposerSubmitLabelScore\([\s\S]*?function Invoke-SendButton/,
+    /function Get-ComposerSubmitLabelScore\([\s\S]*?function Wait-NativeVoiceSubmitClear/,
   );
   assert.ok(submitLabels, "expected Windows running-task submit labels");
   assert.match(submitLabels[0], /'queue', 'steer'/);
@@ -695,6 +716,18 @@ test("Codex conversation switching locates the desktop task without background v
   );
   assert.ok(explicitFailure, "expected explicit visible-composer failure branch");
   assert.doesNotMatch(explicitFailure[1], /submit_device_voice_via_agent_bus/);
+});
+
+test("MiCo only invokes Send and checks Stop as a receipt after the draft clears", () => {
+  const composer = readRepoFile("src-tauri", "src", "codex_composer.rs");
+  const submit = composer.split("function Invoke-MiCoVoiceSubmit(")[1].split("function Get-CurrentVisibleTarget(")[0];
+  assert.match(submit, /Assert-NativeVoiceOwnedDraft \$state/);
+  assert.match(submit, /\$action\.Current\.Name -notin @\('发送','Send'\) -or !\$action\.Current\.IsEnabled/);
+  assert.doesNotMatch(submit, /'stop'|'停止'|'pause'|'暂停'|PressEnter/i);
+  assert.equal((submit.match(/\$invoke\.Invoke\(\)/g) || []).length, 1);
+  const receipt = composer.split("function Wait-NativeVoiceSubmitClear(")[1].split("function Invoke-SendButton(")[0];
+  assert.match(receipt, /\$value\[1\][^\n]*-cne ''\) \{ return \$false \}[\s\S]*?'停止','Stop'/);
+  assert.doesNotMatch(receipt, /\.Invoke\(\)|PressEnter/);
 });
 
 test("Claude Desktop Code switching uses exact sessions and foreground voice delivery", () => {
@@ -870,21 +903,14 @@ test("board button config sends twelve visible gestures as sixteen internal bind
   assert.match(source, /export async function dispatchBoardButtonConfig/);
   assert.match(source, /invoke\("button_config_signal"/);
   assert.match(source, /const bindings = buildBoardButtonConfigBindings\(buttonActions, buttonValues, runtime, voiceEnabled\)/);
-  assert.match(source, /const ack = await dispatchBoardButtonConfig\(/);
+  assert.match(source, /await dispatchBoardButtonConfig\(/);
   assert.match(source, /voiceEnabled: requestedRuntimeVoiceEnabled/);
-  assert.match(source, /按钮配置已写入，正在准备设备麦克风识别通道/);
-  assert.match(source, /invoke\("ensure_device_voice_runtime"\)/);
+  assert.match(source, /已同步并核对设备按钮配置/);
+  assert.match(source, /requestVoiceControl\(invoke/);
   assert.match(source, /invoke\("audio_bridge_signal"/);
-  assert.match(source, /语音通道未就绪/);
-  const buttonDispatchIndex = source.indexOf("const ack = await dispatchBoardButtonConfig(");
-  const voiceRuntimeIndex = source.indexOf(
-    "const bridgeRuntime = await ensureBridgeRuntime()",
-    buttonDispatchIndex,
-  );
-  assert.ok(buttonDispatchIndex >= 0 && buttonDispatchIndex < voiceRuntimeIndex);
+  const sync = source.slice(source.indexOf("const applyVoiceConfigOverUsb ="));
+  assert.match(sync, /await dispatchBoardButtonConfig\([\s\S]*?await invoke\("usb_get_button_config"[\s\S]*?boardButtonConfigMatchesClient[\s\S]*?refreshVoiceMapping\(\)/);
   assert.match(source, /requestId/);
-  assert.match(source, /ack\?\.ack\?\.bindingCount/);
-  assert.match(source, /按钮配置已写入板端/);
   assert.doesNotMatch(source, /waitForButtonConfigAck/);
   assert.doesNotMatch(source, /ackWaiter/);
   assert.doesNotMatch(source, /await ackWaiter\.ready/);
@@ -933,7 +959,7 @@ test("voice bus polling self-heals the managed bridge after a local port failure
   assert.match(source, /if \(!runtime\?\.running\)/);
   assert.match(
     source,
-    /body = await fetchAgentBusStatus\(ctl\.signal\);[\s\S]*body = await fetchAgentBusStatus\(ctl\.signal\);/,
+    /body = await fetchAgentBusStatus\(ctl\.signal, selectedAgentId\);[\s\S]*body = await fetchAgentBusStatus\(ctl\.signal, selectedAgentId\);/,
   );
   assert.match(rust, /bridge_runtime::current\(\)[\s\S]*?wait_for_bridge_ready\(existing, 6, 250\)/);
   assert.match(rust, /stop_managed_bridge\(&runtime_paths.pid_path\)\?[\s\S]*?launch_bridge_runtime\(/);
@@ -964,13 +990,13 @@ test("managed Node runtimes clear inspector options and bind the expected lifecy
   assert.match(rust, /VOICE_SERVICE_AGENT_ID_FILE_NAME/);
 });
 
-test("background Bridge recovery uses a fresh feed while session routing keeps polling", () => {
+test("background Bridge recovery uses a fresh native feed independently of WebView scheduling", () => {
   const source = readSource("DeviceDashboard.jsx");
   const sessionFeed = readSessionFeedSource();
   assert.ok(source.includes("(!active || document.hidden) && agentSessionFeedFresh(selectedAgentId, P4_FEED_HEALTH_WINDOW_MS)"));
   assert.match(source, /const id = setInterval\(check, 5000\)/);
-  assert.match(sessionFeed, /document.visibilityState === "hidden" && !activeSessionRef.current/);
-  assert.match(sessionFeed, /document.addEventListener\("visibilitychange", resume\)/);
+  assert.match(sessionFeed, /new Channel\(callback\)/);
+  assert.doesNotMatch(sessionFeed, /document.visibilityState|scheduleEventPoll/);
   assert.match(source, /fingerprint === state\.busStatusFingerprint/);
   assert.match(sessionFeed, /fingerprint === state\.fingerprint/);
 });
@@ -1109,16 +1135,9 @@ test("dashboard keeps buttons always visible and opens the collapsible voice ass
 
 test("saved ASR changes rearm an eligible connected P4 listener without a restart", () => {
   const source = readSource("DeviceDashboard.jsx");
-  const callback = source.match(
-    /const resumeDeviceVoiceAfterCredentialAccess = useCallback\(\(\) => \{[\s\S]*?\n  \}\, \[[\s\S]*?\n  \]\);/,
-  );
-  assert.ok(callback, "expected ASR credential-ready callback");
-  assert.match(callback[0], /!isP4Runtime/);
-  assert.match(callback[0], /!runtimeVoiceEnabled/);
-  assert.match(callback[0], /!usb\.connected/);
-  assert.match(callback[0], /!p4TargetBoardDeviceId/);
-  assert.match(callback[0], /toggleAudioBridge\("start"\)/);
-  assert.doesNotMatch(callback[0], /audioBridgeDeferred/);
+  assert.match(source, /const resumeDeviceVoiceAfterCredentialAccess = useCallback\(\(\) => rearmDeviceVoice\(true\)/);
+  assert.match(source, /subscribeAsrCredentialUpdates\(window, resumeDeviceVoiceAfterCredentialAccess\)/);
+  assert.match(readSource("dashboard/voice-restore.js"), /action: retry \? "retry" : "restore"/);
 });
 
 test("DeviceDashboard does not expose the unsupported P4 WiFi flow", () => {
@@ -1156,16 +1175,15 @@ test("actual dashboard lexical bindings have no eager render-time TDZ references
   assert.equal(checked,true,"actual DeviceDashboard component must be inspected");
 });
 
-test("Wi-Fi voice disable stops the armed microphone bridge and Wi-Fi P4 keeps session lease resets", () => {
+test("Wi-Fi sync refreshes the physical mapping and keeps session lease resets", () => {
   const dashboard = readSource("DeviceDashboard.jsx");
   const wifiApply = dashboard.slice(
     dashboard.indexOf("const applyButtonConfigOverWifi = useCallback"),
     dashboard.indexOf("const applyVoiceConfigOverUsb = useCallback"),
   );
 
-  assert.match(wifiApply, /if \(!requested\.voiceEnabled && voiceState\.audioBridgeEnabled\) \{[\s\S]*sendAudioBridgeSignal\(\{\s*wifiTarget: wifi,[\s\S]*action: "stop"/);
-  assert.match(wifiApply, /voiceDispatch\(\{ type: "set_audio_bridge_state", enabled: false, ok: true, message: "设备麦克风监听已停止" \}\)/);
-  assert.match(wifiApply, /\}, \[sendAudioBridgeSignal, voiceState\.audioBridgeEnabled, wifi, wifiInputScope\]\);/);
+  assert.match(wifiApply, /requireButtonReadback\(readback, wifi\.boardDeviceId\)[\s\S]*boardButtonConfigMatchesClient[\s\S]*refreshVoiceMapping\(\)/);
+  assert.doesNotMatch(wifiApply, /sendAudioBridgeSignal|action: "disabled"/);
   assert.match(dashboard, /useP4SessionSync\(\{[\s\S]*?enabled: isP4Runtime \|\| Boolean\(!usb\.connected && wifi\?\.boardDeviceId\),/);
 });
 
@@ -1173,14 +1191,12 @@ test("pure Wi-Fi dashboard computes buttonPanelRuntime before usageHelp and hasK
   const dashboard = readSource("DeviceDashboard.jsx");
   const panelRuntimeIndex = dashboard.indexOf("const buttonPanelRuntime = !usb.connected && wifi ? P4_RUNTIME_ID : usb.runtime;");
   const hasKnownIndex = dashboard.indexOf("const hasKnownRuntime = buttonControlRowsForRuntime(buttonPanelRuntime).length > 0;");
-  const usageHelpIndex = dashboard.indexOf("const usageHelp = useMemo(() => buildUsageHelp(buttonControlRowsForRuntime(buttonPanelRuntime)");
+  const usageHelpIndex = dashboard.indexOf("const usageHelp = useMemo(");
   assert.ok(panelRuntimeIndex >= 0, "expected buttonPanelRuntime declaration");
   assert.ok(hasKnownIndex > panelRuntimeIndex, "hasKnownRuntime must follow buttonPanelRuntime");
   assert.ok(usageHelpIndex > panelRuntimeIndex, "usageHelp must follow buttonPanelRuntime");
-  assert.match(
-    dashboard,
-    /const usageHelp = useMemo\(\(\) => buildUsageHelp\(buttonControlRowsForRuntime\(buttonPanelRuntime\), voiceConfig\.buttonActions, voiceConfig\.enabled, voiceConfigDirty\), \[buttonPanelRuntime, voiceConfig, voiceConfigDirty\]\);/,
-  );
+  assert.match(dashboard, /const rows = buttonControlRowsForRuntime\(buttonPanelRuntime\);[\s\S]*buildUsageHelp\(rows, voiceConfig\.buttonActions, voiceConfig\.enabled, voiceConfigDirty\)/);
+  assert.match(dashboard, /if \(confirmedTrigger\)/);
   assert.match(dashboard, /<PageShell\s+title="桌宠伙伴"\s+help=\{hasKnownRuntime \? \(\) => setGuideOpen\(true\) : undefined\}/);
   // USB-only button hydration must remain gated on usb.connected.
   assert.match(dashboard, /const refreshButtonConfigFromBoard = useCallback\(async \(\) => \{\s*if \(!usb\.connected \|\| !hasKnownRuntime \|\| !buttonConfigTargetBoardDeviceId\) return null;/);
@@ -1194,9 +1210,9 @@ test("rearmDeviceVoice depends on memoized minimal wifiVoiceTarget instead of un
     dashboard,
     /const wifiVoiceTarget = useMemo\(\(\) => \(\s*voiceOnWifi && wifi\?\.wifiConnected && wifi\.controlTrusted && wifi\.panelControl && wifi\.boardDeviceId && wifi\.bootId[\s\S]*?\[voiceOnWifi, wifi\?\.boardDeviceId, wifi\?\.bootId, wifi\?\.wifiConnected, wifi\?\.controlTrusted, wifi\?\.panelControl\]\);/,
   );
-  const rearmMatch = dashboard.match(/useEffect\(\(\) => \{[\s\S]*?const rearmDeviceVoice = async \(\) => \{[\s\S]*?\n  \}, \[([\s\S]*?)\]\);/);
-  assert.ok(rearmMatch, "expected rearmDeviceVoice effect");
-  assert.match(rearmMatch[0], /const wifiTarget = voiceOnWifi \? wifiVoiceTarget : null;/);
+  const rearmMatch = dashboard.match(/const rearmDeviceVoice = useCallback\([\s\S]*?\n  \}, \[([\s\S]*?)\]\);/);
+  assert.ok(rearmMatch, "expected rearmDeviceVoice callback");
+  assert.match(rearmMatch[0], /voiceOnWifi \? wifiVoiceTarget\?\.boardDeviceId/);
   const deps = rearmMatch[1].split(",").map((item) => item.trim()).filter(Boolean);
   assert.ok(deps.includes("wifiVoiceTarget"), "rearmDeviceVoice should depend on wifiVoiceTarget");
   assert.equal(deps.includes("wifi"), false, "rearmDeviceVoice must not depend on whole unstable wifi object");

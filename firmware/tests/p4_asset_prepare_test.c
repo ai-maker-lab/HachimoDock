@@ -10,6 +10,7 @@
 #include "pet_p4_resources_device.h"
 #include "pet_p4_render_trace.h"
 #include "pet_p4_fs_activity.h"
+#include "pet_p4_task_policy.h"
 
 #define PET_P4_ASSET_CACHE_SLOTS 2U
 #define PET_P4_ASSET_CACHE_MAX_FILE_BYTES (2U * 1024U * 1024U)
@@ -115,6 +116,18 @@ static FILE *captured_fopen(const char *path, const char *mode) {
 static int captured_fclose(FILE *file) { assert(!critical_depth && file == source_file); file_closes++; return 0; }
 #define fopen captured_fopen
 #define fclose captured_fclose
+#define PET_P4_H264_PANIC_TRACE 1
+static unsigned crc_calls;
+static uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *src, uint32_t n) {
+  assert(!critical_depth);
+  ++crc_calls;
+  crc = ~crc;
+  while (n--) {
+    crc ^= *src++;
+    for (int i=0; i<8; ++i) crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0u);
+  }
+  return ~crc;
+}
 /* PRODUCTION_DECLARATIONS */
 /* PRODUCTION_FUNCTIONS */
 #undef fopen
@@ -150,9 +163,13 @@ int main(void) {
   run_job(); assert(reads == 3 && yields >= 5);
   pet_p4_asset_cache_entry_t *a = request("a", true);
   assert(a && a->single_slice_valid && !memcmp(a->bytes, source_bytes, sizeof(source_bytes)));
+  assert(crc_calls == 3);
+  uint32_t reference = esp_rom_crc32_le(0, source_bytes, sizeof(source_bytes));
+  assert(a->stream_crc32 == reference);
   unsigned before_reads = reads, before_yields = yields;
   pet_p4_renderer_cancel_asset_preparation(); /* Ready data survives hide/reset. */
   assert(request("a", true) == a && reads == before_reads && yields == before_yields);
+  assert(crc_calls == 4 && a->stream_crc32 == reference);
   assert(!request("b", true)); run_job(); assert(request("b", true));
   assert(request("a", true) == a); /* Two ready entries, no repeated validation. */
   assert(usage().leases[PET_RESOURCE_ASSET_BUFFER] == 2 && usage().units[PET_RESOURCE_ASSET_BUFFER] == 80000);

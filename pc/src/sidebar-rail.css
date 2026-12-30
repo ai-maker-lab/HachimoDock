@@ -1,0 +1,134 @@
+/* The existing horizontal and compact navigation still own narrow windows. */
+.sidebar-rail-toggle { display: none; }
+@media (min-width: 1081px) {
+  .app-sidebar .sidebar-theme {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 36px;
+    column-gap: 6px;
+  }
+  .sidebar-theme > div { grid-column: 1 / -1; }
+  .app-sidebar .sidebar-theme__toggle {
+    gap: 5px;
+    padding-inline: 7px;
+    white-space: nowrap;
+  }
+  .app-sidebar .sidebar-theme__toggle svg:last-child { margin-left: 0; }
+  .sidebar-rail-toggle {
+    display: grid;
+    grid-column: 2;
+    grid-row: 1;
+    place-items: center;
+    border-radius: 9px;
+    color: inherit;
+    border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+    min-height: 40px;
+    padding: 0;
+  }
+  .sidebar-rail-toggle:hover { background: var(--hd-nav-hover, var(--surface)); }
+  .app-shell .app-sidebar .sidebar-rail-toggle:focus-visible { outline-color: currentColor; }
+
+  .app-layout[data-icon-rail="true"] {
+    --sidebar-width: 64px;
+    & .app-sidebar {
+      padding-inline: 9px;
+      scrollbar-width: none;
+      z-index: 2;
+    }
+    & .app-sidebar::-webkit-scrollbar { display: none; width: 0; }
+    & .sidebar-brand { justify-content: center; }
+    & .sidebar-brand::before {
+      content: "";
+      width: 35px;
+      height: 35px;
+      background: url("./assets/theme/companion.svg") center / contain no-repeat;
+    }
+    & .app-sidebar::after { margin-inline: -9px; flex-basis: 57px; }
+    & .sidebar-nav { background-image: none; }
+    & .app-sidebar .sidebar-nav .sidebar-nav__item {
+      gap: 4px 0;
+      justify-content: center;
+      padding-inline: 0;
+      position: relative;
+    }
+    & .app-sidebar .sidebar-nav button[aria-current="page"]::after { display: none; }
+    & .app-sidebar .sidebar-nav > button[title="键盘配置"] { margin-top: 10px; }
+    & .sidebar-nav > button[title="键盘配置"]::before,
+    & .sidebar-theme::before { display: none; }
+    & .sidebar-nav__item > svg { width: 19px; height: 19px; }
+    & .desktop-update-hint {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent-action);
+      box-shadow: 0 0 0 1px currentColor;
+      font-size: 0;
+    }
+    /* Keep the actual labels in the accessibility tree. Fixed positioning
+       lets a short, scrolling rail display the label over the main page. */
+    & :is(.sidebar-brand__copy, .sidebar-nav-label, .sidebar-firmware-update__latest,
+            .sidebar-bind span, .sidebar-theme__toggle span) {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    & :is(.sidebar-nav > button, .sidebar-bind):is(:hover, :focus-visible) > span:not(.desktop-update-hint),
+    & .sidebar-firmware-update:is(:hover, :focus-within) > .sidebar-firmware-update__latest,
+    & .sidebar-theme__toggle:is(:hover, :focus-visible) > span {
+      position: fixed;
+      left: 72px;
+      width: max-content;
+      height: auto;
+      max-width: 220px;
+      padding: 6px 10px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      color: var(--text);
+      background: var(--surface);
+      box-shadow: 0 3px 12px #0001;
+      clip-path: none;
+      pointer-events: none;
+      font-size: 13px;
+      line-height: 1.5;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    & .sidebar-firmware-update__latest::before { content: "固件升级 · "; }
+    /* Keep update/retry a deliberate, labelled action. Pressing the icon
+       must never trigger a hardware operation. */
+    & .sidebar-firmware-update__action {
+      min-width: 0;
+      height: auto;
+      min-height: 28px;
+      padding: 4px 2px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.25;
+      border-radius: 8px;
+    }
+    & .sidebar-bind { gap: 0; min-height: 40px; }
+    & .app-sidebar .sidebar-theme {
+      grid-template-columns: minmax(0, 1fr);
+      row-gap: 6px;
+      padding-top: 0;
+    }
+    & .sidebar-rail-toggle { grid-column: 1; grid-row: auto; }
+    & .app-sidebar .sidebar-theme__toggle {
+      font-size: 0;
+      gap: 0;
+      justify-content: center;
+    }
+    & .sidebar-theme__toggle > svg:last-child { display: none; }
+    & .sidebar-theme .desktop-theme-picker__choices {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+    & .sidebar-theme .desktop-theme-choice__body { font-size: 0; gap: 0; }
+    & .sidebar-theme .desktop-theme-choice__tick { right: -4px; }
+    & .sidebar-theme .desktop-theme-picker p { font-size: 11px; }
+  }
+}

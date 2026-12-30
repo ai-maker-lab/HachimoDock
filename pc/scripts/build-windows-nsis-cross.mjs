@@ -1,4 +1,9 @@
-
+/**
+ * [Input] A cargo-xwin-built Hachimodock x64 executable and prepared firmware, Node, audited LGPL FFmpeg, notice/source, bridge, and WebView resource sources.
+ * [Output] A current-user NSIS installer (explicit DEVELOPMENT filename when requested) with the exact desktop component catalog, validated Windows P4 firmware, install-relative Node and LGPL FFmpeg resources, complete corresponding source/notices, and embedded WebView2 bootstrapper.
+ * [Pos] Reproducible macOS-to-Windows installer bundler used after `build:win:portable`.
+ * [Sync] If this file changes, update `scripts/.folder.md` and `docs/runtime-dependencies.md`.
+ */
 
 import {
   constants,
@@ -19,6 +24,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { validateBundledP4Firmware } from "./desktop-firmware-batch.mjs";
+import { checkDesktopComponents, desktopComponentIds } from "./desktop-component-catalog.mjs";
 import { verifyVoiceRuntime, verifyVoiceBundle } from "./voice-runtime-resources.mjs";
 import { copyDependencyLicenses, copyNodeRuntimeLicense, dependencyLicenseResources } from "./dependency-license-resources.mjs";
 import {desktopBuildPaths,windowsExeIdentity,verifyBuildReceipt,readBuildReceipt,receiptArgument} from './desktop-build-artifact.mjs';
@@ -210,6 +216,7 @@ copyTree(
   join(refRoot, "builtin-clawpkgs"),
   join(stageRoot, "builtin-clawpkgs"),
 );
+checkDesktopComponents(join(stageRoot, "builtin-clawpkgs"), desktopComponentIds(repositoryRoot));
 copyTree(
   join(tauriRoot, "bridge", "package.json"),
   join(stageRoot, "bridge", "package.json"),
@@ -258,6 +265,16 @@ const dshBridgeResources = stageDshBridgeResources(
   join(tauriRoot, "tauri.conf.json"), tauriRoot, stageRoot,
 );
 mkdirSync(join(stageRoot, "bridge", "runtime"), { recursive: true });
+const voiceLibrary = "Hachimodock.VoiceUIA.dll";
+const voiceSource = join(tauriRoot, "generated-runtime", voiceLibrary);
+const voiceDigest = createHash("sha256").update(readFileSync(voiceSource)).digest("hex");
+const voiceReceipt = readFileSync(join(tauriRoot, "generated-runtime", "Hachimodock.VoiceUIA.sha256"), "utf8").trim();
+if (voiceReceipt.split(" ")[1] !== voiceDigest || !readFileSync(appExeSource).includes(voiceDigest)) {
+  throw new Error("Windows 语音辅助库与已编译主程序不匹配");
+}
+copyFileSync(voiceSource, join(stageRoot, voiceLibrary));
+assertExactFileCopy(voiceSource, join(stageRoot, voiceLibrary), "Windows 语音辅助库");
+
 const windowsAcl = join(tauriRoot, "generated-runtime", "windows-acl.exe");
 assertPeExecutable(windowsAcl, "Windows native ACL verifier");
 const stagedAcl = join(stageRoot, "dsh-bridge", "windows-acl.exe");
@@ -320,13 +337,6 @@ const requiredResources = [
   ), "utf8")).dependencies || {}).map((name) => join(
     stageRoot, "bridge", "packages", "clawd-backend-service", "node_modules", name, "package.json",
   )),
-  join(stageRoot, "builtin-clawpkgs", "tomato-clock"),
-  join(stageRoot, "builtin-clawpkgs", "drink-reminder"),
-  join(stageRoot, "builtin-clawpkgs", "token-usage"),
-  join(stageRoot, "builtin-clawpkgs", "stock-watchlist", "component.json"),
-  join(stageRoot, "builtin-clawpkgs", "stock-watchlist", "runtime", "widget.json"),
-  join(stageRoot, "builtin-clawpkgs", "computer-status", "runtime", "widget.json"),
-  join(stageRoot, "builtin-clawpkgs", "hachimi-notes", "runtime", "widget.json"),
   join(stageRoot, "skills", "petui", "SKILL.md"),
 ];
 for (const path of requiredResources) {
@@ -379,8 +389,12 @@ LangString HachiFilesFailed 2052 "文件未能完整安装。请检查磁盘空�
 LangString HachiFilesFailed 1033 "Could not install all files. Check disk space, write permissions and package integrity, then run setup again."
 LangString HachiRegistrationFailed 2052 "无法保存安装记录。请检查当前用户的注册表写入权限，关闭其他安装程序后重试。"
 LangString HachiRegistrationFailed 1033 "Could not register the installation. Check registry permissions and close any other setup windows before retrying."
-LangString HachiSeparate 2052 "新版已完整安装到独立目录。旧版文件已保留。如果旧版仍在运行，请先退出旧版，再从开始菜单打开新版。"
-LangString HachiSeparate 1033 "The new version is installed separately. Previous files were kept. Quit any running copy before opening the new version from Start."
+LangString HachiSeparate 2052 "HachimiDock ${version} 已安装到独立目录。旧版文件已保留。请勾选下方的启动选项，或从开始菜单打开新版。旧的任务栏固定图标可能仍指向旧版。"
+LangString HachiSeparate 1033 "HachimiDock ${version} was installed separately. Previous files were kept. Select Launch below or open the new version from Start. Old taskbar pins may still open the previous version."
+LangString HachiLaunchText 2052 "启动 HachimiDock ${version}"
+LangString HachiLaunchText 1033 "Launch HachimiDock ${version}"
+LangString HachiLaunchFailed 2052 "安装已完成，但未能启动此版本。请从开始菜单打开 HachimiDock，并核对窗口中显示的版本号。"
+LangString HachiLaunchFailed 1033 "Setup finished but could not launch this version. Open HachimiDock from Start and check the displayed version."
 LangString HachiLoginWarning 2052 "新版已安装。开机启动项暂时无法切换，请在退出旧版后检查开机启动设置。"
 LangString HachiLoginWarning 1033 "Installed. Could not switch the login item. Check login settings after quitting the old version."
 LangString HachiWebView 2052 "尚未检测到 WebView2 运行时。请联网后重试，或先安装 WebView2 运行时。"
@@ -433,7 +447,8 @@ VIAddVersionKey /LANG=1033 "FileDescription" "Hachimodock Setup"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\\${appExeName}"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch Hachimodock"
+!define MUI_FINISHPAGE_RUN_TEXT "$(HachiLaunchText)"
+!define MUI_FINISHPAGE_RUN_FUNCTION HachiLaunch
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -449,6 +464,34 @@ Function HachiFinish
     SendMessage $mui.FinishPage.Run ${"${BM_SETCHECK}"} ${"${BST_UNCHECKED}"} 0
     ${"${NSD_SetText}"} $mui.FinishPage.Text "$(HachiSeparate)"
   ${"${EndIf}"}
+FunctionEnd
+
+; The user may reopen a pinned old copy while the finish page is visible.
+; Cancelling here only skips launch. The file transaction already succeeded.
+Function HachiLaunch
+  StrCpy $4 "$PreviousDir"
+  ${"${If}"} $4 == ""
+    StrCpy $4 "$INSTDIR"
+  ${"${EndIf}"}
+  hachi_launch_retry:
+  nsExec::Exec /TIMEOUT=30000 '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\\pet-manager-stop-owned-runtimes.ps1" -InstallDir "$4" -Installing -DesktopOnly'
+  Pop $1
+  ${"${If}"} $1 == "10"
+    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$(HachiAppOpen)" /SD IDCANCEL IDRETRY hachi_launch_retry
+    Return
+  ${"${EndIf}"}
+  SetRegView 64
+  ReadRegStr $2 HKCU "${"${UNINSTALLKEY}"}" "InstallLocation"
+  ReadRegStr $3 HKCU "${"${UNINSTALLKEY}"}" "DisplayVersion"
+  ${"${If}"} $1 == "0"
+  ${"${AndIf}"} $2 == $INSTDIR
+  ${"${AndIf}"} $3 == "${version}"
+    ClearErrors
+    Exec '"$INSTDIR\\${appExeName}"'
+    IfErrors 0 hachi_launch_done
+  ${"${EndIf}"}
+  MessageBox MB_ICONEXCLAMATION|MB_OK "$(HachiLaunchFailed)" /SD IDOK
+  hachi_launch_done:
 FunctionEnd
 
 Function CheckWebView

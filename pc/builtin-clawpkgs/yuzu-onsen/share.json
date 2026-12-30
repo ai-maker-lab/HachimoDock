@@ -1,0 +1,18 @@
+{
+  "title": "柚子汤屋",
+  "summary": "听雪、听泉，和三只小动物一起泡汤。",
+  "category": "休闲",
+  "description": "默认冬夜月色，保留冬日晚霞、春日、夏夜和秋日。摇杆向左或上切上一景，向右或下切下一景。点季节牌也能换景。按键 1、爪印牌和灯笼切换画风。按键 2 轮流摸动物，也可以直接点喜欢的动物。点音符牌开关流水虫鸣。环境静音时仍能听见动物叫声、水滴和风铃。",
+  "releaseNotes": "溪水偶尔停一会儿，两种虫鸣在水声中和间歇时交替响起。点音符木牌可关闭环境声，动物叫声、水滴和风铃仍会响应。",
+  "credits": [
+    {
+      "title": "溪水",
+      "orig": "Welling rivulet in the woods",
+      "artist": "stephan",
+      "url": "https://commons.wikimedia.org/wiki/File:Welling_rivulet_in_the_woods.ogg",
+      "license": "Public domain",
+      "edit": "截取溪水录音，降至原速的 36%，保持轻柔水声，加入自然停顿。虫鸣为单独合成的短音效。"
+    }
+  ],
+  "audioNotes": "流水为公有领域录音。虫鸣、动物叫声、水滴和风铃为原创合成。"
+}

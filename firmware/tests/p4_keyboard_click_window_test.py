@@ -19,7 +19,7 @@ def test_device_and_bluetooth_click_windows(tmp_path):
 #define PET_P4_INPUT_CONTROL_SW3 2
 #define PET_VOICE_IDLE 0
 #define PET_VOICE_DRAFT 1
-typedef struct {unsigned control; unsigned long long ts_ms;} pet_p4_input_event_t;
+typedef struct {unsigned control, rtc_home; unsigned long long ts_ms;} pet_p4_input_event_t;
 typedef struct {bool approval_active,session_voice_active,conversation;char screen_page[24];
                 struct {int phase;} voice_feedback;} pet_p4_runtime_state_t;
 typedef struct {const char *action;} pet_p4_input_binding_t;
@@ -57,6 +57,21 @@ int main(void){
   e.ts_ms=2000;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
   e.ts_ms=2200;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
   finish_pending_clicks(&s,NULL,NULL,2500);assert(shorts==1 && doubles==1);
+  // A tap that started outside home cannot combine with a new home tap.
+  binding.action="realtime_chat";
+  e.ts_ms=2600;e.rtc_home=0;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
+  e.ts_ms=2700;e.rtc_home=1;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
+  assert(doubles==1);
+  e.ts_ms=2800;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
+  e.ts_ms=2900;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
+  assert(doubles==2);
+  binding.action="voice_key_forward";
+  e.ts_ms=2910;e.rtc_home=1;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
+  e.ts_ms=2920;e.rtc_home=2;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
+  assert(doubles==2);
+  e.ts_ms=2930;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
+  e.ts_ms=2940;assert(defer_device_click(&s,NULL,NULL,&e,short_event));
+  assert(doubles==3);
   strcpy(s.screen_page,"components");assert(!defer_device_click(&s,NULL,NULL,&e,short_event));
   strcpy(s.screen_page,"app");app_double=true;global_back=true;
   assert(!defer_device_click(&s,NULL,NULL,&e,short_event));

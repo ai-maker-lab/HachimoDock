@@ -1,0 +1,219 @@
+/*
+ * [Input] The desktop appearance preference on the document root.
+ * [Output] Apricot, New Year and Christmas palettes. Classic inherits the neutral base colors.
+ * [Pos] Desktop controls and workspaces, outside the device and media renderers.
+ * [Sync] pc/src/.folder.md
+ */
+
+:root[data-desktop-theme="apricot"] {
+  --hd-ink: #432f25;
+  --hd-soft: #765c49;
+  --hd-low: #856e5a;
+  --hd-neutral: #fffdf7;
+  --hd-border: #e6d6bd;
+  --hd-line: #ebdfca;
+  --hd-primary: #b1442b;
+  --hd-green: #386653;
+  --hd-em: #b0472a;
+  --hd-pale: #e6efdf;
+  --hd-canvas: #fcf6ea;
+  --hd-bg: linear-gradient(123deg, #ffefd7, var(--hd-canvas) 43%, #f5f2df);
+  --hd-sidebar: linear-gradient(165deg, #fff4dc, #f6e5c8);
+  --hd-shadow-rgb: 67 47 37;
+
+  --text-muted: #7c614b;
+  --bg-soft: #f9f2e4;
+  --surface-muted: #f8f0e1;
+  --surface-sunken: #f3e7d3;
+  --line-strong: #c8ae8c;
+  --accent-strong: #92331f;
+  --accent-soft: #fbe6ca;
+  --accent-ring: rgb(177 68 43 / 22%);
+}
+
+:root[data-desktop-theme="pine"] {
+  /* Keep ordinary text neutral, including dialogs rendered outside the shell. */
+  --pine-heading: #153f33;
+  --hd-ink: #332f2c;
+  --hd-soft: #514c48;
+  --hd-low: #756e67;
+  --hd-neutral: #fffef9;
+  --hd-border: #ddd8ce;
+  --hd-line: #e8e3da;
+  --hd-primary: #be392f;
+  --hd-green: #156447;
+  --hd-em: #b6342b;
+  --hd-pale: #dfefdf;
+  --hd-canvas: #faf8ef;
+  --hd-bg: linear-gradient(130deg, #f9f6eb, #fbfaf1 60%, #f4f6e9);
+  --hd-sidebar: linear-gradient(145deg, #17523d, #0e4435 57%, #103f33);
+  --hd-shadow-rgb: 23 46 32;
+
+  --text-muted: #716b65;
+  --bg-soft: #f6f3e9;
+  --surface-muted: #f6f3eb;
+  --surface-sunken: #eeeade;
+  --line-strong: #bdb6a8;
+  --accent-strong: #9f2f26;
+  --accent-soft: #fce8e0;
+  --accent-ring: rgb(190 57 47 / 22%);
+}
+
+/* Keep success and connectivity green even when the selected Agent is red. */
+:root[data-desktop-theme="strawberry"] {
+  --hd-ink: #332825;
+  --hd-soft: #5f504d;
+  --hd-low: #826864;
+  --hd-neutral: #fffefe;
+  --hd-border: #f1d6c7;
+  --hd-line: color-mix(in srgb, var(--hd-border) 64%, white);
+  --hd-primary: #e42119;
+  --hd-green: #097059;
+  --hd-em: #ce2318;
+  --hd-pale: #e0f6ee;
+  --hd-canvas: #fffdf8;
+  --hd-bg: linear-gradient(125deg, white, var(--hd-canvas) 64%);
+  --hd-sidebar: radial-gradient(ellipse at 0 8%, #ffddd09c, transparent 55%),
+    linear-gradient(160deg, #fff3ec, #fffaf0 57%, #ffe8cb);
+  --hd-shadow-rgb: 89 44 46;
+
+  --text-muted: #76615d;
+  --bg-soft: #fff8f0;
+  --surface-muted: #fff5e9;
+  --surface-sunken: #fbece0;
+  --line-strong: #d2aea0;
+  --accent-strong: var(--hd-em);
+  --accent-soft: #fff0e6;
+  --accent-ring: rgb(228 33 25 / 22%);
+}
+
+/* Keep --bg a solid color for sticky toolbars, shadow fills and color-mix().
+   Small labels use darker ink than disabled controls on the tinted surfaces. */
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) {
+  --bg: var(--hd-canvas);
+  --surface: var(--hd-neutral);
+  --surface-elevated: var(--surface);
+  --surface-soft: var(--surface-muted);
+  --line: var(--hd-border);
+  --line-soft: var(--hd-line);
+  --text: var(--hd-ink);
+  --text-primary: var(--text);
+  --text-soft: var(--hd-soft);
+  --text-secondary: var(--text-soft);
+  --text-faint: var(--hd-low);
+  --dim: var(--text-muted);
+  --panel2: var(--surface-muted);
+  --accent: var(--hd-primary);
+  --accent-ink: var(--hd-ink);
+  --neutral: var(--text-muted);
+  --neutral-soft: var(--surface-sunken);
+  --success: var(--hd-green);
+  --success-soft: var(--hd-pale);
+  --warning: #895013;
+  --warning-soft: #fff0d5;
+  --danger: #ad302c;
+  --danger-soft: #ffede9;
+  --info: #355e73;
+  --info-soft: #e6f0f2;
+  --backdrop: rgb(var(--hd-shadow-rgb) / 40%);
+  --dialog-shadow: 0 18px 58px rgb(var(--hd-shadow-rgb) / 19%),
+    0 3px 10px rgb(var(--hd-shadow-rgb) / 8%);
+}
+
+/* The shell defines --region-fill locally. Shared cards, API providers and
+   component libraries inherit it without adding a second frame to each card. */
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) .app-shell {
+  --region-fill: var(--surface);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) .app-shell
+  :is(.community-tabs, .home-tabs, .settings-surface .keyboard-configuration-tabs,
+      .api-settings-page.settings-surface .settings-section-links) {
+  background-color: var(--surface-sunken);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.api-settings__provider-head, .api-settings__provider-foot, .component-save-policy) {
+  border-color: var(--line-soft);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) .switch input:checked + .switch__track {
+  background-color: var(--success);
+  border-color: var(--success);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) .shared-location .shared-location__save:disabled {
+  background: var(--surface-muted);
+  border-color: var(--line);
+  color: var(--text-faint);
+  opacity: 1;
+}
+
+/* Preserve keyboard focus on controls that otherwise use a fixed orange ring. */
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.ui-control-shell:focus-within, .ui-control:focus-visible, .field-input:focus-visible,
+      .field__input:focus-visible, .component-store-search textarea:focus-visible,
+      .component-prompt-builder textarea:focus-visible, .setup-agent-channel-card:focus-visible,
+      .setup-agent-appearance-select select:focus-visible) {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+/* Legacy panels still declare literal colors instead of the surface tokens. */
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.smart-home input:not([type="checkbox"]), .smart-home select, .smart-home textarea,
+      .home-device, .home-plan, .wasm-config-panel, .wasm-config-panel__input,
+      .wasm-config-panel__select, .wasm-config-panel__chip:not(.is-active)) {
+  color: var(--text);
+  background-color: var(--surface);
+  border-color: var(--line);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) .smart-home input[type="checkbox"] {
+  accent-color: var(--success);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) .smart-home :focus-visible {
+  outline-color: var(--accent);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.home-online, .wasm-config-panel__badge.is-live) {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.home-chat p strong, .wasm-config-panel__head h4, .wasm-config-panel__field > label,
+      .wasm-config-panel__toggle) {
+  color: var(--text);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.wasm-config-panel__head p, .wasm-config-panel__field > label small) {
+  color: var(--text-muted);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.home-chat p:not(.is-user), .wasm-config-panel__badge:not(.is-live)) {
+  color: var(--text-soft);
+  background: var(--surface-muted);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.home-mark, .home-chat .is-user, .wasm-config-panel__chip.is-active,
+      .setup-agent-channel-card.is-selected, .ca-inline-progress:not(.is-complete)) {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  border-color: var(--accent-ring);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  .ca-inline-progress:not(.is-complete) .ca-inline-progress__bar {
+  background: var(--accent-ring);
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  .ca-inline-progress:not(.is-complete) .ca-inline-progress__bar span {
+  background: var(--accent);
+}

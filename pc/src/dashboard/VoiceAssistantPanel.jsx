@@ -1,4 +1,9 @@
-
+/**
+ * [Input] state, confirmed physical trigger, dispatch, mock input and API-settings navigation.
+ * [Output] Region 4: draft-only long-press recognition, explicit Confirm-key delivery, Windows MiMo Desktop and MiCO guidance without CLI injection, and permission/foreground recovery tips.
+ * [Pos] component node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import { formatModelIssue } from "../lib/model-issue.js";
 import { retryDshConnection } from "./useDshFollowConnection.js";
@@ -19,19 +24,76 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { API_CONFIGURATION_UPDATED_EVENT } from "../lib/api-configuration.js";
-import Switch from "../shell/Switch";
 import VoiceComposerCheck from "./VoiceComposerCheck.jsx";
 import { composerFailureEvidence, withoutComposerEvidence } from "./composer-failure-evidence.js";
 import UsageHelp from "../UsageHelp.jsx";
 import { useUsageHelp } from "../shell/DeviceContext.jsx";
 import { friendlyControlLabel } from "../lib/usage-help.js";
-import { deviceVoicePlatformWarning, deviceVoiceTransportReady, voiceAgentLabel } from "../lib/agent-voice-capabilities.js";
+import { deviceVoicePlatformWarning, deviceVoiceTransportReady, usesWindowsDraftOnly, voiceAgentLabel } from "../lib/agent-voice-capabilities.js";
 import { voiceFlowMessage, voiceFlowTone } from "./useDeviceVoiceRouter.js";
 
-export function buildVoiceSummary(voiceConfig, selectedTrigger) {
-  if (!voiceConfig?.enabled) return "未开启";
-  const trigger = friendlyControlLabel(selectedTrigger?.label || "未绑定快捷键");
-  return `已开启 · ${trigger}`;
+function voiceRoute(state) {
+  const agents = Array.isArray(state.busStatus?.agents) ? state.busStatus.agents : [];
+  const selectedAgent = agents.find(agent => agent.agentId === state.selectedAgentId);
+  const desktopPlatform = detectDesktopPlatform();
+  // A native draft target can be usable without its independent CLI or session plugin.
+  // This only affects the microphone status, never the diagnostic send button.
+  const nativeDraft = desktopPlatform === "windows"
+    && ["codex", "claude-code", "deepseek-harness"].includes(state.selectedAgentId)
+    && state.agentOptions?.some(agent => agent.id === state.selectedAgentId && agent.detected);
+  return {
+    selectedAgent, desktopPlatform, nativeDraft,
+    windowsDraftOnly: usesWindowsDraftOnly(state.selectedAgentId, desktopPlatform),
+    ready: deviceVoiceTransportReady(state.selectedAgentId, desktopPlatform, selectedAgent?.ready),
+    platformWarning: deviceVoicePlatformWarning(state.selectedAgentId, desktopPlatform),
+  };
+}
+
+function voiceAvailability(state, route = voiceRoute(state)) {
+  const unavailable = hint => ({ label: "不可用", hint });
+  const preparing = hint => ({ label: "准备中", hint, pending: true });
+  if (state.deviceOnline === false) return unavailable("请通过 USB 或已配对的 Wi-Fi 连接设备。");
+  if (state.firmwareUpdating) return preparing("固件升级完成后将自动恢复。");
+  if (state.voiceWaitHint) return preparing(state.voiceWaitHint);
+  if (state.usbIsBle && !state.voiceOnWifi) return unavailable("蓝牙不传输语音，请连接 USB 或已配对的 Wi-Fi。");
+  if (state.boardWedged && !state.voiceOnWifi) return unavailable("设备无响应，请重新连接 USB。");
+  if (!state.voiceRuntimeTargetReady) {
+    if (state.wifiConnected) return unavailable("Wi-Fi 语音通道不可用，请检查配对和固件版本，或使用 USB。");
+    return preparing("正在等待设备握手确认");
+  }
+  if (!state.selectedAgentId) return unavailable("请先在上方列表中跟随并选择一个 Agent。");
+  if (route.platformWarning) return unavailable(route.platformWarning);
+  const runtime = state.voiceRuntime;
+  if (!runtime || runtime.targetKey !== state.voiceRuntimeTargetKey || runtime.mode === "waiting_device"
+    || (runtime.agentId && runtime.agentId !== state.selectedAgentId)) return preparing("正在检查语音通道…");
+  if (state.audioBridgeUnmapped) {
+    return unavailable("尚未绑定语音按键，请到「键盘配置 → 按钮配置」将长按设为「语音输入」并同步到设备。");
+  }
+  if (state.audioBridgeError) return unavailable(formatVoiceUserMessage(state.audioBridgeError));
+  if (!runtime.running || state.audioBridgeDeferred) {
+    return unavailable(formatVoiceUserMessage(runtime.message) || "请前往模型配置检查语音识别凭据。");
+  }
+  if (!state.busStatus && state.selectedAgentId !== "orca" && !route.windowsDraftOnly && !route.nativeDraft) return preparing("正在检查 Agent 连接…");
+  if (!route.ready && !route.nativeDraft) return unavailable(route.selectedAgent?.reason || "请打开所选 Agent，检查会话连接。");
+  if (state.audioBridgePending || !state.audioBridgeEnabled || !state.audioBridgeButton) {
+    return preparing("正在核对设备语音按键…");
+  }
+  if (route.nativeDraft && !route.ready) {
+    return { label: "已就绪", active: true,
+      hint: "仅在设备宠物主页按住语音键说话。请保持目标桌面应用的对话输入框可用，松开后只写入草稿。" };
+  }
+  const delivery = state.selectedAgentId === "orca"
+    ? "松开后一次追加到 Orca Chat 当前草稿，不会发送。"
+    : route.windowsDraftOnly
+    ? "松开后一次追加到 " + voiceAgentLabel(state.selectedAgentId, route.desktopPlatform) + " 当前草稿，确认后才发送。"
+    : "松开后写入草稿。";
+  return { label: "已就绪", active: true,
+    hint: `通过 ${state.voiceOnWifi ? "Wi-Fi" : "USB"} 接收语音。仅在设备宠物主页按住语音键说话，${delivery}` };
+}
+
+export function buildVoiceSummary(state, selectedTrigger) {
+  const { label } = voiceAvailability(state);
+  return selectedTrigger ? `${label} · ${friendlyControlLabel(selectedTrigger.label)}` : label;
 }
 
 export function formatVoiceUserMessage(value) {
@@ -64,7 +126,7 @@ export function detectDesktopPlatform(navigatorLike) {
     target?.platform,
     target?.userAgent,
   ].filter(Boolean).join(" ").toLowerCase();
-  if (descriptor.includes("win")) return "windows";
+  if (/\bwin(?:dows|32|64)?\b/.test(descriptor)) return "windows";
   if (descriptor.includes("mac")) return "macos";
   if (descriptor.includes("linux")) return "linux";
   return "other";
@@ -72,28 +134,33 @@ export function detectDesktopPlatform(navigatorLike) {
 
 export function needsVisibleComposerGuidance(state) {
   const flow = state?.deviceVoiceFlow || {};
+  if (["recording", "transport", "recognition", "setup"].includes(flow.failureStage)) return false;
   const hasDeliveryError = state?.audioBridgeLastResult === "error"
     || flow.phase === "error"
     || flow.ok === false;
   if (!hasDeliveryError) return false;
 
   const details = [
-    state?.audioBridgeMessage,
+    !flow.utteranceId && state?.audioBridgeMessage,
     flow.message,
     flow.composerError,
   ].filter((value) => typeof value === "string").join("\n");
-  const isVisibleDesktopAgent = ["codex", "claude-code", "workbuddy", "deepseek-harness", "qianwen-work", "qoder"].includes(state?.selectedAgentId)
-    || ["codex", "claude-code", "workbuddy", "deepseek-harness", "qianwen-work", "qoder"].includes(flow.agentId)
-    || /ChatGPT|Codex|Claude|WorkBuddy|DeepSeek|千问办公|Qoder/i.test(details);
+  const isVisibleDesktopAgent = ["codex", "claude-code", "workbuddy", "deepseek-harness", "qianwen-work", "minimax", "orca", "qoder"].includes(state?.selectedAgentId)
+    || ["codex", "claude-code", "workbuddy", "deepseek-harness", "qianwen-work", "minimax", "orca", "qoder"].includes(flow.agentId)
+    || /ChatGPT|Codex|Claude|WorkBuddy|DeepSeek|千问办公|MiniMax(?: Code| Agent)?|Qoder/i.test(details);
   const isMimocode = state?.selectedAgentId === "mimocode"
     || flow.agentId === "mimocode"
-    || /\bMiMoCode\b/i.test(details);
+    || /\bMiMo(?: Desktop|Code)\b/i.test(details);
+  if ((state?.selectedAgentId === "mico" || flow.agentId === "mico") && detectDesktopPlatform() === "windows") {
+    return ["draft", "submit"].includes(flow.failureStage) || /MiCO|辅助功能|输入框|输入焦点/i.test(details);
+  }
   return (isVisibleDesktopAgent || isMimocode) && (
     /(macOS|Windows).*辅助功能/i.test(details)
     || /(macOS|Windows).*输入焦点无法确认/i.test(details)
     || /(macOS|Windows).*输入框已有用户草稿/i.test(details)
-    || /(ChatGPT（Codex）|Codex|Claude|WorkBuddy|DeepSeek(?: Harness)?|千问办公|Qoder) 前台会话未定位/i.test(details)
-    || /(ChatGPT（Codex）|Codex|Claude|WorkBuddy|DeepSeek(?: Harness)?|千问办公|Qoder) 前台提交失败/i.test(details)
+    || /(ChatGPT（Codex）|Codex|Claude|WorkBuddy|DeepSeek(?: Harness)?|千问办公|MiniMax(?: Code| Agent)?|Qoder|Orca|MiMo Desktop) 前台会话未定位/i.test(details)
+    || /(ChatGPT（Codex）|Codex|Claude|WorkBuddy|DeepSeek(?: Harness)?|千问办公|MiniMax(?: Code| Agent)?|Qoder|Orca|MiMo Desktop) 前台提交失败/i.test(details)
+    || (isMimocode && flow.failureStage === "draft" && /MiMo Desktop|Xiaomi MiMo/i.test(details))
   );
 }
 
@@ -154,20 +221,34 @@ function basenameFromPath(value) {
   return parts[parts.length - 1] || "";
 }
 
-function voicePhaseLabel(phase) {
+function voicePhaseLabel(phase, failureStage) {
+  if (phase === "error") {
+    return ({
+      transport: "录音传输中断",
+      recording: "录音失败",
+      recognition: "语音识别失败",
+      setup: "语音准备失败",
+      draft: "草稿未就绪",
+      submission: "发送失败",
+    })[failureStage] || "语音处理失败";
+  }
   return ({
     listening: "正在聆听",
     partial: "实时识别中",
     recognizing: "确认文本中",
     finalizing: "确认文本中",
     draft_ready: "草稿待确认",
+    draft_posted: "请查看输入框",
+    draft_inserted: "已写入草稿",
+    draft_unknown: "草稿写入未确认",
+    draft_expired: "确认超时",
+    previous_draft: "原目标草稿",
     submitting: "发送中",
     injecting: "发送中",
     waiting_reply: "等待回复",
     submitted: "已提交",
     done: "已发送",
     cancelled: "已取消",
-    error: "发送失败",
     submit_unknown: "发送结果未确认",
   })[phase] || "处理中";
 }
@@ -176,14 +257,8 @@ export default function VoiceAssistantPanel({
   panelOpen = true,
   state,
   dispatch,
-  toggleAudioBridge,
   sendMockButtonInject,
-  voiceConfig,
   selectedTrigger,
-  voiceTriggerOptions,
-  onVoiceConfigChange,
-  onVoiceTriggerChange,
-  onVoiceEnabledChange,
   onOpenApiSettings,
 }) {
   const usageHelp = useUsageHelp();
@@ -243,67 +318,28 @@ export default function VoiceAssistantPanel({
     };
   }, [panelOpen]);
 
-  const agents = Array.isArray(state.busStatus?.agents) ? state.busStatus.agents : [];
-  const selectedAgent = agents.find((agent) => agent.agentId === state.selectedAgentId) || null;
-  const desktopPlatform = detectDesktopPlatform();
-  const platformWarning = deviceVoicePlatformWarning(state.selectedAgentId, desktopPlatform);
-  const ready = deviceVoiceTransportReady(state.selectedAgentId, desktopPlatform, selectedAgent?.ready);
-  const runtimeCurrent = state.voiceRuntimeTargetReady === true
-    && state.voiceRuntime?.targetKey === state.voiceRuntimeTargetKey;
-  const listening = runtimeCurrent && state.audioBridgeEnabled;
-  const voiceRunning = runtimeCurrent && state.voiceRuntime?.running === true;
-  const voiceTransport = state.voiceOnWifi ? "Wi-Fi" : "USB";
-  const runtimeWaitHint = state.voiceWaitHint || (state.wifiConnected && !state.voiceOnWifi
-    ? "当前固件未开放 Wi-Fi 按键语音输入，可通过 USB 使用。"
-    : "正在等待设备握手确认");
-  let audioBlockingReason = null;
-  if (!runtimeCurrent || state.voiceRuntime?.mode === "waiting_device") {
-    audioBlockingReason = runtimeWaitHint;
-  } else if (!state.selectedAgentId) {
-    audioBlockingReason = "请先在上方 Agent 列表中跟随并选择一个 Agent";
-  } else if (platformWarning) {
-    audioBlockingReason = platformWarning;
-  } else if (state.voiceRuntime == null) {
-    audioBlockingReason = "正在检查语音通道...";
-  } else if (!voiceRunning) {
-    audioBlockingReason = state.voiceRuntime?.message || "语音通道暂未启动（voice-service 未就绪）";
-  } else if (state.busStatus == null) {
-    audioBlockingReason = "正在检查语音通道...";
-  } else if (state.busStatus != null && !ready) {
-    audioBlockingReason = selectedAgent?.reason || "语音 agent 未就绪";
-  }
-
-  const boardOffline = state.deviceOnline === false;
-  const triggerLabel = friendlyControlLabel(selectedTrigger?.label || "未绑定快捷键");
+  const route = voiceRoute(state);
+  const { desktopPlatform, ready, selectedAgent, windowsDraftOnly } = route;
+  const availability = voiceAvailability(state, route);
   const reportedPhase = state.deviceVoiceFlow?.phase || "idle";
-  const voicePhase = state.voiceWaitHint && ["listening", "partial"].includes(reportedPhase)
-    ? "idle" : reportedPhase;
-  const composerEvidence = voicePhase === "error" ? composerFailureEvidence(
-    state.deviceVoiceFlow?.composerError, state.deviceVoiceFlow?.message, state.audioBridgeMessage) : null;
-  const showAccessibilityGuidance = needsVisibleComposerGuidance(state);
-  const isMimocodeVoice = state.selectedAgentId === "mimocode"
-    || state.deviceVoiceFlow?.agentId === "mimocode";
-  const visibleVoiceAgentId = state.deviceVoiceFlow?.agentId || state.selectedAgentId;
-  const visibleVoiceAgentLabel = voiceAgentLabel(visibleVoiceAgentId);
+  const recordedAgentId = state.deviceVoiceFlow?.agentId;
+  const targetChanged = recordedAgentId && recordedAgentId !== state.selectedAgentId;
+  const visibleVoiceAgentId = recordedAgentId || state.selectedAgentId;
+  const visibleVoiceAgentLabel = voiceAgentLabel(visibleVoiceAgentId, desktopPlatform);
+  const voicePhase = targetChanged && reportedPhase === "draft_ready" ? "previous_draft"
+    : !availability.active && ["listening", "partial"].includes(reportedPhase) ? "idle" : reportedPhase;
+  const hideConfirmation = targetChanged
+    || ["error", "cancelled", "submit_unknown", "draft_unknown", "draft_inserted", "draft_posted", "draft_expired", "previous_draft"].includes(voicePhase);
+  const composerEvidence = voicePhase === "error"
+    && !["recording", "transport", "recognition", "setup"].includes(state.deviceVoiceFlow?.failureStage)
+    ? composerFailureEvidence(state.deviceVoiceFlow?.composerError, state.deviceVoiceFlow?.message) : null;
+  const showAccessibilityGuidance = !targetChanged && (voicePhase === "error" || !hideConfirmation)
+    && needsVisibleComposerGuidance(state);
+  const isMimocodeVoice = visibleVoiceAgentId === "mimocode";
   const hasLiveActivity = voicePhase !== "idle"
     || Boolean(state.deviceVoiceFlow?.text)
     || Boolean(state.deviceVoiceFlow?.reply)
     || showAccessibilityGuidance;
-  const formattedAudioBridgeMessage = runtimeCurrent ? formatVoiceUserMessage(state.audioBridgeMessage) : "";
-  const listenHint = !runtimeCurrent || state.voiceRuntime?.mode === "waiting_device"
-    ? runtimeWaitHint
-    : listening
-    ? "设备麦克风监听中，等待已配置按键触发"
-    : state.audioBridgePending
-      ? "正在把监听状态同步到设备"
-      : !voiceConfig.enabled
-        ? "启用按键语音后，才可以启动设备监听"
-        : audioBlockingReason
-          ? "语音通道暂未就绪，请检查 Agent 与识别服务"
-          : boardOffline
-            ? "设备当前离线，重新连接后可启动监听"
-            : `通过 ${voiceTransport} 接收设备麦克风音频`;
-
   useEffect(() => {
     if (!panelOpen || !showAccessibilityGuidance || desktopPlatform !== "macos") {
       return undefined;
@@ -405,88 +441,30 @@ export default function VoiceAssistantPanel({
 
   return (
     <div className="voice-panel voice-panel--compact">
-      <UsageHelp mode="voice" onOpenApiSettings={onOpenApiSettings} />
+      <UsageHelp mode="voice" help={hideConfirmation ? { ...usageHelp, confirm: "" } : usageHelp}
+        onOpenApiSettings={onOpenApiSettings} />
       <section
-        className={`voice-panel__command${voiceConfig.enabled ? " is-on" : ""}`}
-        aria-label="按键语音控制"
+        className={`voice-panel__command${availability.active ? " is-on" : ""}`}
+        role="status"
+        aria-live="polite"
+        aria-label="按键语音状态"
       >
         <span className="voice-panel__command-icon" aria-hidden="true">
-          {voiceConfig.enabled ? <Mic size={19} /> : <MicOff size={19} />}
+          {availability.active ? <Mic size={19} /> : availability.pending
+            ? <Loader size={19} className="spin" /> : <MicOff size={19} />}
         </span>
         <div className="voice-panel__command-copy">
           <div className="voice-panel__command-title">
-            <strong>{voiceConfig.enabled ? "按键语音已启用" : "按键语音未启用"}</strong>
-            <span className={`voice-panel__status-chip${asrState.configured ? " is-success" : ""}`}>
-              {asrState.configured ? "语音识别已配置" : "语音识别待配置"}
-            </span>
-            <span className="voice-panel__status-chip">
-              {triggerLabel}
-            </span>
+            <strong>按键语音{availability.label}</strong>
+            {selectedTrigger && (
+              <span className="voice-panel__status-chip">{friendlyControlLabel(selectedTrigger.label)}</span>
+            )}
             {state.selectedAgentId && (
-              <span className="voice-panel__status-chip">
-                目标：{voiceAgentLabel(state.selectedAgentId)}
-              </span>
+              <span className="voice-panel__status-chip">目标：{voiceAgentLabel(state.selectedAgentId, desktopPlatform)}</span>
             )}
           </div>
-          <span>{listenHint}</span>
+          <span>{availability.hint}</span>
         </div>
-        <Switch
-          className="voice-panel__command-switch"
-          checked={voiceConfig.enabled}
-          disabled={Boolean(state.voiceWaitHint)}
-          onCheckedChange={(enabled) => (
-            onVoiceEnabledChange
-              ? onVoiceEnabledChange(enabled)
-              : onVoiceConfigChange({ enabled })
-          )}
-          label="启用"
-          ariaLabel="启用按键语音"
-          title={state.voiceWaitHint || "控制设备端按键语音功能是否启用"}
-        />
-        <button
-          type="button"
-          className="btn-primary btn-sm voice-panel__listen-btn"
-          onClick={() => toggleAudioBridge(listening ? "stop" : "start")}
-          disabled={
-            !runtimeCurrent || state.voiceRuntime?.mode === "waiting_device"
-            || state.audioBridgePending
-            || (!listening && (!!audioBlockingReason || !voiceConfig.enabled))
-          }
-          title={
-            listening
-              ? "停止设备麦克风监听"
-              : !voiceConfig.enabled
-                ? "请先启用按键语音"
-                : audioBlockingReason || `使用设备麦克风录音并通过 ${voiceTransport} 转发。`
-          }
-        >
-          {state.audioBridgePending ? (
-            <Loader size={14} className="spin" aria-hidden="true" />
-          ) : listening ? (
-            <MicOff size={14} aria-hidden="true" />
-          ) : (
-            <Mic size={14} aria-hidden="true" />
-          )}
-          {state.audioBridgePending
-            ? "同步中…"
-            : listening
-              ? "停止语音监听"
-              : "启动语音监听"}
-        </button>
-        {formattedAudioBridgeMessage && (
-          <div
-            className={`voice-panel__command-message ${
-              state.audioBridgeLastResult === "ok"
-                ? "is-success"
-                : state.audioBridgeLastResult === "error"
-                  ? "is-error"
-                  : ""
-            }`}
-            role="status"
-          >
-            {formattedAudioBridgeMessage}
-          </div>
-        )}
       </section>
 
 
@@ -516,6 +494,17 @@ export default function VoiceAssistantPanel({
           </span>
         </button>
 
+        {state.selectedAgentId === "orca" ? (
+          <div className="voice-panel__accessibility-guide-tip">
+            <p>请在 Orca 中打开目标 Chat，录音期间保持同一对话。草稿写入后，请在 Orca 内确认发送。</p>
+          </div>
+        ) : windowsDraftOnly ? (
+          <div className="voice-panel__accessibility-guide-tip">
+            <p>{state.selectedAgentId === "mico"
+              ? "请在 MiCO 中打开目标对话，保留一个可编辑的聊天输入框。写入完成前请勿切换窗口或对话。"
+              : "请在 MiMo Desktop 中打开新任务或已有对话，保留一个可编辑的任务输入框。录音期间请勿切换窗口或对话。"}</p>
+          </div>
+        ) : state.selectedAgentId === "mico" ? null : (
         <details className="voice-panel__advanced voice-panel__advanced--diagnostics">
           <summary className="voice-panel__advanced-summary">
             <span className="voice-panel__advanced-icon" aria-hidden="true">
@@ -523,7 +512,7 @@ export default function VoiceAssistantPanel({
             </span>
             <span className="voice-panel__advanced-copy">
               <strong>诊断与测试</strong>
-              <small>{state.selectedAgentId === "workbuddy" ? "停止语音监听后，测试 WorkBuddy 草稿写入（不发送）" : "绕过麦克风与 ASR，直接验证当前 Agent 会话"}</small>
+              <small>{state.selectedAgentId === "workbuddy" ? "测试 WorkBuddy 草稿写入（不发送）" : "绕过麦克风与 ASR，直接验证当前 Agent 会话"}</small>
             </span>
             <span className="voice-panel__advanced-tag">高级</span>
             <ChevronDown
@@ -611,25 +600,26 @@ export default function VoiceAssistantPanel({
           )}
           </div>
         </details>
+        )}
       </div>
 
       {hasLiveActivity && (
         <section className="voice-panel__activity" aria-label="本次语音活动">
           <div className="voice-panel__activity-head">
             <Activity size={16} aria-hidden="true" />
-            <strong>本次语音</strong>
+            <strong>本次语音{recordedAgentId && ` · ${visibleVoiceAgentLabel}`}</strong>
           </div>
           {voicePhase !== "idle" && (
             <div
               className={`message-banner voice-panel__message message-banner--${voiceFlowTone(state.deviceVoiceFlow)}`}
             >
               {`设备语音状态：${
-                voicePhaseLabel(voicePhase)
+                voicePhaseLabel(voicePhase, state.deviceVoiceFlow.failureStage)
               }${
                 state.deviceVoiceFlow.updatedAt
                   ? `（${new Date(state.deviceVoiceFlow.updatedAt).toLocaleTimeString()}）`
                   : ""
-              }\n${formatVoiceUserMessage(voiceFlowMessage(state.deviceVoiceFlow))}${state.deviceVoiceFlow.phase === "draft_ready" ? ` ${usageHelp.confirm}` : ""}`}
+              }\n${formatVoiceUserMessage(voiceFlowMessage({ ...state.deviceVoiceFlow, phase: voicePhase }))}${voicePhase === "draft_ready" ? ` ${usageHelp.confirm}` : ""}`}
             </div>
           )}
 
@@ -641,12 +631,12 @@ export default function VoiceAssistantPanel({
               value={JSON.stringify(composerEvidence,null,2)} />
           </details>}
 
-          {state.selectedAgentId === "workbuddy" && (
+          {!hideConfirmation && state.selectedAgentId === "workbuddy" && (
             <p className="muted">
               请先在 WorkBuddy 打开目标对话，并保留一个主窗口。松开语音键后，完整识别结果会一次追加到输入框，确认后发送；写入完成前请保持该对话在前台。设备切换气泡不会自动切换 WorkBuddy 桌面对话。
             </p>
           )}
-          {dshTarget && (
+          {!hideConfirmation && dshTarget && (
             <p className="muted">
               打开 DeepSeek 目标对话，语音会追加到当前输入框，按确认键发送。
             </p>

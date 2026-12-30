@@ -1,0 +1,7 @@
+[
+  { "states": ["waiting_user", "waiting_user"], "ids": ["a", "b"] },
+  { "states": ["waiting_user", "done"], "ids": ["a", "b"] },
+  { "states": ["working", "done"], "ids": ["a", "b"] },
+  { "states": ["working", "thinking"], "ids": ["a", "b"] },
+  { "states": ["working", "working"], "ids": ["a"] }
+]

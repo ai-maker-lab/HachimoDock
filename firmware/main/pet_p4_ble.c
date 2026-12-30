@@ -1,4 +1,10 @@
-
+/*
+ * [Input] Bonded BLE link (NimBLE over ESP-Hosted VHCI), protocol line dispatcher.
+ * [Output] BLE desktop GATT service; inbound JSONL lines enter the shared
+ *          serialized protocol queue with a BLE send_line shim; outbound
+ *          replies are event-driven, bounded, and filtered by exact topic prefix.
+ * [Pos] Single-bond desktop data channel coexisting with BLE HID and accessory client.
+ */
 
 #include "pet_p4_ble.h"
 

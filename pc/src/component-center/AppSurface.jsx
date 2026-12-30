@@ -7,6 +7,7 @@ import {initialApp,appAction,appAdvance,appDashboard,appPage,appVisible,appTile,
 import icons from "./app-icons.json";
 import {loadSurfaceFace} from "./surface-font.mjs";
 import {glyphs,keyHint} from './app-typography.js';
+import ClassicPreviewControls from './ClassicPreviewControls.jsx';
 import {ClassicGameLayer} from './ClassicGameLayer.jsx';
 import {createClassicCore} from './classic-core.js';
 import classicUrl from './classic-core.wasm?url';
@@ -339,7 +340,7 @@ export function AppSurface({componentId,runtime,snapshot,images=emptyImages,bind
     </g>}
   </svg>{visibleToast&&<div role="status" aria-live="polite">{visibleToast.bubble}{visibleToast.text?`：${visibleToast.text}`:''}</div>}</>;
 }
-export function ComponentAppPreview({component,active,interactive,hostSnapshot,onHostAction}){
+export function ComponentAppPreview({component,active,interactive,hostSnapshot,onHostAction,reservedEvents}){
   // Each mounted preview owns its volatile vault, even for two previews of the same package.
   const runtime=component.appRuntime;
   const previewRuntime=useMemo(()=>runtime?.hachiCredentials?{...runtime}:runtime,[runtime,component.id,component.versionHash]);
@@ -347,7 +348,7 @@ export function ComponentAppPreview({component,active,interactive,hostSnapshot,o
   if(component.appRuntime?.program)return <React.Suspense fallback={<div role="status">正在准备受限程序预览</div>}><ProgramAppPreview component={component} active={active} interactive={interactive} hostSnapshot={hostSnapshot} onHostAction={onHostAction}/></React.Suspense>;
   if(component.appRuntime?.scene?.engine==='p4-side-scene-v1')return <SideAppPreview component={component} active={active} interactive={interactive}/>;
   if(component.appRuntime?.surface?.scene_view)return <SceneAppPreview component={component} active={active} interactive={interactive}/>;
-  if(component.appRuntime?.surface?.game_view)return <ClassicAppPreview component={component} active={active} interactive={interactive}/>;
+  if(component.appRuntime?.surface?.game_view)return <ClassicAppPreview key={component.id+":"+component.versionHash} component={component} active={active} interactive={interactive} reservedEvents={reservedEvents}/>;
   return <ToolAppPreview component={component} active={active} interactive={interactive} hostSnapshot={hostSnapshot} onHostAction={onHostAction}/>;
 }
 function SideAppPreview({component,active,interactive}){
@@ -410,7 +411,8 @@ function SceneAppPreview({component,active,interactive}){
   const hold=(phase,a)=>{if(!core.current)return;if(phase==='begin')action(a);else{core.current.release(phase!=='release',current.current.clock);update(current.current);}};
   return <AppSurface componentId={component.id} runtime={runtime} snapshot={state} images={component.sceneSprites} bindings={component.defaultBindings} active={active} onAction={interactive?action:undefined} onHold={interactive&&runtime.input?.hold?hold:undefined} onDrag={interactive&&runtime.input?.drag?drag:undefined} onConfirmationChange={confirmationChanged}/>;
 }
-function ClassicAppPreview({component,active,interactive}){
+function ClassicAppPreview({component,active,interactive,reservedEvents}){
+  const inputAction=useRef(null),[confirming,setConfirming]=useState(false);
   const runtime=component.appRuntime,core=useRef(null),clock=useRef(0);
   const [state,setState]=useState(()=>initialApp(runtime)),[error,setError]=useState('');
   // Runtime tick[] keeps running beside a native preset on the device; mirror it here (ms=0 for action refreshes).
@@ -418,7 +420,19 @@ function ClassicAppPreview({component,active,interactive}){
   useEffect(()=>{let cancelled=false;core.current=null;clock.current=0;setError('');setState(initialApp(runtime));fetch(classicUrl).then(r=>{if(!r.ok)throw Error('游戏引擎加载失败');return r.arrayBuffer();}).then(b=>createClassicCore(b,runtime)).then(c=>{if(!cancelled){core.current=c;refresh();}}).catch(e=>{if(!cancelled)setError(String(e.message));});return()=>{cancelled=true;core.current=null;};},[runtime]);
   useEffect(()=>{if(!active)return;const timer=setInterval(()=>{if(core.current){clock.current+=50;core.current.tick(clock.current);refresh(50);}},50);return()=>clearInterval(timer);},[active,runtime]);
   if(error)return <div role="alert">{error}</div>;
-  return <AppSurface componentId={component.id} runtime={runtime} snapshot={state} images={component.sceneSprites} bindings={component.defaultBindings} active={active} onAction={interactive?a=>{if(core.current){core.current.action(a,clock.current);refresh();}}:undefined}/>;
+  const action=a=>{
+    if(!active||!core.current)return;
+    core.current.action(a,clock.current);
+    setState(s=>appAction(runtime,s,a));
+    refresh();
+  };
+  const view=<AppSurface componentId={component.id} runtime={runtime} snapshot={state} images={component.sceneSprites}
+    bindings={component.defaultBindings} active={active} onAction={interactive?action:undefined}
+    inputActionRef={inputAction} onConfirmationChange={setConfirming}/>;
+  if(!interactive)return view;
+  return <ClassicPreviewControls bindings={component.defaultBindings} reservedEvents={reservedEvents}
+    enabled={active&&!!state.game} confirming={confirming} inputAction={inputAction}
+    allowed={action=>actionEnabled(runtime,state,action)}>{view}</ClassicPreviewControls>;
 }
 function ToolAppPreview({component,active,interactive,hostSnapshot,onHostAction}){
   const runtime=component.appRuntime;const [state,setState]=useState(()=>runtime?initialApp(runtime):null);

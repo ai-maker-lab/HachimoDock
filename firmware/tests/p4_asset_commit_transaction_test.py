@@ -47,7 +47,7 @@ static bool audio_patch_idle_due(uint64_t now){(void)now;return false;}
 #define pdTRUE 1
 typedef int BaseType_t;
 typedef void(*pet_p4_send_line_fn)(const char*,void*);
-typedef struct {char asset_manifest_json[65536];pet_p4_asset_catalog_t asset_catalog;unsigned asset_family_count,asset_revision;bool asset_transfer_active;}pet_p4_runtime_state_t;
+typedef struct {char asset_manifest_json[65536];pet_p4_asset_catalog_t asset_catalog;unsigned asset_family_count,asset_revision;bool asset_transfer_active;char screen_page[16],conversation_state[32];bool approval_active,session_voice_active;unsigned long long last_update_ms;}pet_p4_runtime_state_t;
 typedef struct {bool(*begin)(void*);void(*end)(void*);bool(*current)(void*);void*context;}pet_appearance_commit_io_t;
 typedef enum {PET_APPEARANCE_COMMIT_FAILED,PET_APPEARANCE_COMMIT_OK,PET_APPEARANCE_COMMIT_UNKNOWN}pet_appearance_commit_result_t;
 static pet_p4_runtime_state_t state,*g_state=&state;
@@ -138,6 +138,8 @@ static int fault_remove(const char*p){removes++;assert(!"no commit cleanup/remov
  fixture+=code[start:stop]
  fixture+='\n'.join(function(code,n) for n in ('prepare_asset_snapshot','write_asset_activation_marker',
   'pet_p4_appearance_mutation_blocked','asset_phase_send_current','commit_owner_current','write_ready_pack_exact','pet_p4_appearance_commit_slot'))
+ fixture+=function((SRC/'pet_p4_conversation.c').read_text(),'pet_p4_conversation_active')
+ fixture+=function(code,'appearance_leave_component')
  fixture+='\n'.join(function(code,n) for n in ('reset_asset_transfer_slot','abort_serial_asset_transfer','pet_p4_asset_transfer_process'))
  # Forward close/timeout helpers need this declaration only, not alternate logic.
  fixture=fixture.replace('static bool clear_slot_files(int s)', 'static bool pet_p4_appearance_mutation_blocked(void);\nstatic bool clear_slot_files(int s)')

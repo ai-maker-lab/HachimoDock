@@ -98,6 +98,7 @@ def test_dual_band_is_requested_only_for_detected_c5(tmp_path):
 #define ESP_HOSTED_EVENT_TRANSPORT_FAILURE 1
 #define WIFI_EVENT 2
 #define WIFI_EVENT_STA_DISCONNECTED 2
+#define WIFI_EVENT_SCAN_DONE 5
 #define IP_EVENT 3
 #define IP_EVENT_STA_GOT_IP 3
 #define IP_EVENT_STA_LOST_IP 4
@@ -116,7 +117,7 @@ typedef struct { unsigned major1, minor1, patch1; } esp_hosted_coprocessor_fwver
 static atomic_uint hosted_probe_step;
 static bool started, dual_band, verified;
 static struct { unsigned radio_version; int band_mode_error; bool dual_band; } link_status;
-static unsigned detected, band_calls;
+static unsigned detected, band_calls, scan_handler_calls;
 static int band_result;
 static struct { int status; } view;
 enum { PET_WIFI_IDLE, PET_WIFI_INIT_RETRY, PET_WIFI_UNAVAILABLE, PET_WIFI_REBOOT_REQUIRED };
@@ -140,7 +141,11 @@ static int esp_wifi_set_storage(int n) {assert(n==WIFI_STORAGE_RAM);return ESP_O
 static int esp_wifi_set_mode(int n) {assert(n==WIFI_MODE_STA);return ESP_OK;}
 static void wifi_event(void) {}
 static int esp_event_handler_register(int base, int id, void (*event)(void), void *arg) {
-    (void)base; (void)id; (void)event; (void)arg; ++handler_calls; return ESP_OK;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        assert(event == wifi_event && !arg);
+        ++scan_handler_calls;
+    }
+    ++handler_calls; return ESP_OK;
 }
 static unsigned pet_p4_hosted_radio_chip_id(void) {return detected;}
 static int esp_wifi_set_band_mode(int mode) {assert(mode==WIFI_BAND_MODE_AUTO);band_calls++;return band_result;}
@@ -169,7 +174,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     assert(start_radio() && started && verified && view.status==PET_WIFI_IDLE);
-    assert(start_radio() && sta_calls==2 && attach_calls==1 && handler_calls==4);
+    assert(start_radio() && sta_calls==2 && attach_calls==1 && handler_calls==5 && scan_handler_calls==1);
     assert(band_calls==(detected==HOSTED_CHIP_ESP32C5));
     assert(link_status.dual_band==(detected==HOSTED_CHIP_ESP32C5 && !band_result));
     assert(link_status.band_mode_error==(detected==HOSTED_CHIP_ESP32C5 ? band_result : 0));

@@ -1,6 +1,10 @@
 "use strict";
 
-
+/*
+ * [Input] Mock Agent adapters, hook-backed session status fixtures, and HTTP requests.
+ * [Output] Agent Session Bus route coverage for cursor lifecycle events, desktop-only discovery, duplicate rejection, and terminal-stream cleanup.
+ * [Pos] HTTP integration tests for Agent Session Bus.
+ */
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
@@ -436,6 +440,50 @@ test("GET /agent/sessions includes cloud-only Devin sessions", async () => {
     assert.equal(session.state, "working");
     assert.equal(session.summary, "Devin 云端任务");
     assert.equal(session.displayContent, "正在处理");
+  } finally {
+    await bus.stop();
+  }
+});
+
+test("GET /agent/sessions preserves a MiCo GUI reply beginning with a progress phrase only on the GUI card", async () => {
+  const id = "gui-" + "a".repeat(24);
+  const { bus, port } = await startBus({
+    agentId: "mico",
+    sessionStatusProvider: () => [
+      { id, state: "done", displayContent: "正在处理表示服务仍在运行。" },
+      { id: "task", state: "done", displayContent: "正在处理" },
+    ],
+  });
+  try {
+    const { status, body } = await jsonRequest(port, "GET", "/agent/sessions?agentId=mico");
+    assert.equal(status, 200);
+    const contents = Object.fromEntries(body.sessions.map(row => [row.id, row.displayContent]));
+    assert.equal(contents[id], "正在处理表示服务仍在运行。");
+    assert.equal(contents.task, "已完成");
+  } finally {
+    await bus.stop();
+  }
+});
+
+test("GET /agent/sessions preserves MiMo Desktop answers on both merged and status-only cards", async () => {
+  const { bus, port } = await startBus({
+    agentId: "mimocode",
+    sessionStatusProvider: () => [
+      { id: "mock-session-001", state: "done", mimoDesktopReply: true, displayContent: "正在处理表示服务仍在运行。" },
+      { id: "desktop-only", state: "done", mimoDesktopReply: true, displayContent: "正在回复是第二个阶段。" },
+      { id: "mock-session-002", state: "done", displayContent: "正在处理" },
+      { id: "cli-only", state: "done", displayContent: "正在执行工具" },
+    ],
+  });
+  try {
+    const { status, body, raw } = await jsonRequest(port, "GET", "/agent/sessions?agentId=mimocode");
+    assert.equal(status, 200);
+    const contents = Object.fromEntries(body.sessions.map(row => [row.id, row.displayContent]));
+    assert.equal(contents["mock-session-001"], "正在处理表示服务仍在运行。");
+    assert.equal(contents["desktop-only"], "正在回复是第二个阶段。");
+    assert.equal(contents["mock-session-002"], "已完成");
+    assert.equal(contents["cli-only"], "已完成");
+    assert.doesNotMatch(raw, /mimoDesktopReply/);
   } finally {
     await bus.stop();
   }
@@ -896,6 +944,46 @@ test("Codex Desktop lists and merges multiple live sessions without a CLI", asyn
       ["thread-b", "speaking"],
       ["thread-a", "working"],
     ]);
+  } finally {
+    await bus.stop();
+  }
+});
+
+test("GET /agent/sessions includes live MiniMax desktop cards and retains real final prose", async () => {
+  const { bus, port } = await startBus({
+    agentId: "minimax",
+    sessionStatusProvider: () => [
+      { id: "mini-session", state: "done", displayTitle: "测试任务", displayContent: "正在处理是状态词。" },
+    ],
+  });
+  try {
+    const { status, body } = await jsonRequest(port, "GET", "/agent/sessions?agentId=minimax");
+    assert.equal(status, 200);
+    const session = body.sessions.find(row => row.id === "mini-session");
+    assert.equal(session.surface, "desktop");
+    assert.equal(session.displayTitle, "测试任务");
+    assert.equal(session.displayContent, "正在处理是状态词。");
+  } finally {
+    await bus.stop();
+  }
+});
+
+test("Orca exposes live Chat cards, including genuine final prose starting with a status verb", async () => {
+  const { bus, port } = await startBus({
+    agentId: "orca",
+    sessionStatusProvider: () => [
+      { id: "chat", state: "done", displayContent: "正在处理是状态词。" },
+      { id: "chat2", state: "working", displayTitle: "测试会话", displayContent: "正在思考" },
+    ],
+  });
+  try {
+    const { status, body } = await jsonRequest(port, "GET", "/agent/sessions?agentId=orca");
+    assert.equal(status, 200);
+    const chat = body.sessions.find(row => row.id === "chat");
+    assert.equal(chat.surface, "desktop");
+    assert.equal(chat.displayTitle, "Orca 会话");
+    assert.equal(chat.displayContent, "正在处理是状态词。");
+    assert.equal(body.sessions.find(row => row.id === "chat2").displayTitle, "测试会话");
   } finally {
     await bus.stop();
   }

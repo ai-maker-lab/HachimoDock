@@ -40,10 +40,18 @@ static bool lan_panel_remove_valid(const cJSON *request) {
 }
 
 __attribute__((optimize("Oz"), noinline))
-static cJSON *lan_panel_run(unsigned action, const cJSON *request, pet_p4_runtime_state_t *state, bool admitted, bool audio_idle) {
+static cJSON *lan_panel_run(unsigned action, const cJSON *request, pet_p4_runtime_state_t *state, pet_setting_gate_t gate, bool audio_idle) {
   const char *error = NULL;
   char storage_error[160] = {0};
+  const bool admitted = gate == PET_SETTING_READY;
   const bool storage_admitted = admitted && audio_idle;
+  if ((action == PET_LAN_PANEL_SLEEP_SCHEDULE || action == PET_LAN_PANEL_READ_DIAGNOSTICS)
+      && admitted && !audio_idle) {
+    /* An audio tail or a held mixer lock also denies LAN storage. The detail
+     * can refine this rejection, never turn it back into an admission. */
+    gate = pet_setting_audio_gate();
+    if (gate == PET_SETTING_READY) gate = PET_SETTING_AUDIO_BUSY;
+  }
   switch (action) {
 #ifdef ESP_PLATFORM
     case PET_LAN_PANEL_TEST_MESSAGE: {
@@ -95,8 +103,12 @@ static cJSON *lan_panel_run(unsigned action, const cJSON *request, pet_p4_runtim
       }
       return reply;
     }
-    case PET_LAN_PANEL_READ_DIAGNOSTICS:
-      return pet_p4_diagnostics_lan_snapshot(state);
+    case PET_LAN_PANEL_READ_DIAGNOSTICS: {
+      cJSON *snapshot = pet_p4_diagnostics_lan_snapshot(state);
+      pet_sleep_schedule_add_readiness(cJSON_GetObjectItemCaseSensitive(snapshot, "runtime"),
+                                       state->board_device_id, pet_p4_boot_identity(), gate);
+      return snapshot;
+    }
     case PET_LAN_PANEL_RETURN_HOME:
       if (!admitted) error = "device busy; screen was not changed";
       else {
@@ -104,6 +116,12 @@ static cJSON *lan_panel_run(unsigned action, const cJSON *request, pet_p4_runtim
         ++state->last_update_ms;
       }
       break;
+    case PET_LAN_PANEL_SLEEP_SCHEDULE:
+      return pet_sleep_schedule_reply(request, state->board_device_id,
+                                      pet_p4_boot_identity(), false, gate);
+    case PET_LAN_PANEL_BOOT_TARGET:
+      return pet_boot_target_reply(request, state->board_device_id, pet_p4_boot_identity(),
+                                   false, storage_admitted && pet_p4_miniapp_lan_install_idle());
     case PET_LAN_PANEL_BUBBLE_OPACITY: {
       const cJSON *op = cJSON_GetObjectItemCaseSensitive(request, "opacity");
       if (op) {

@@ -61,6 +61,29 @@ export function canSaveCachedClip(action, automatic) {
   return action.validated === true || (!automatic && !action.reviewMotion && !action.failed);
 }
 
+// Only non-secret, provider-assigned UUIDs are permitted in job records.
+// The image account can differ from the video account (e.g. Kling + Ark).
+export function generationAccount(config, skipProcessing) {
+  const revision = value => typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : "";
+  const video = revision(config?.credentialVersion);
+  const image = skipProcessing ? "" : revision(config?.imageEdit?.credentialVersion) ||
+    (config?.provider === "volcengine" && !config.imageEdit?.apiKey ? video : "");
+  return video && (skipProcessing || image) ? JSON.stringify([config.provider, video, image]) : "";
+}
+
+export function hasLocalWriteback(session) {
+  return session?.manifest?.entries?.some(({family}) => {
+    const action = session.actions?.[family];
+    return canSaveCachedClip(action, session.automatic) &&
+      (action.savedToAppearance === false || !session.appearanceId || action.validated);
+  });
+}
+
+function supportsSavedProvider(session) {
+  return ["volcengine", "kling"].includes(session.config?.provider);
+}
+
 export function summarizeGenerationSession(session) {
   const ids = session.manifest?.entries?.map(e => e.family) || CUSTOM_GENERATION_FAMILIES.map(e => e.family);
   const actions = session.actions || {};
@@ -88,7 +111,16 @@ export function summarizeGenerationSession(session) {
   else if (completed > 0 && !session.trialApproved) label = "试片已保存，等待确认";
   else if (session.reference && !session.referenceApproved) label = "参考图已准备，等待确认";
   else if (completed > 0) label = "部分已保存，可继续";
-  const families = Object.fromEntries(ids.map(id => [id, { status: hasResult(id) ? "done" : actions[id]?.failed ? "failed" : actions[id]?.taskId ? "polling" : "pending" }]));
+  const families = Object.fromEntries(ids.map(id => {
+    const action = actions[id];
+    const done = hasResult(id);
+    const status = done ? "done" : action?.failed ? "failed" : action?.deferred ? "deferred" : action?.taskId ? "polling"
+      : action?.startFrameRaw || action?.startFrameApproved ? "frame_ready" : "pending";
+    return [id, { status,
+      ...(action?.motionAttempt ? { motionAttempt: action.motionAttempt } : {}),
+      ...(done && action.motionQuality?.motionAdvisory ? { warning: action.motionQuality.motionAdvisory } : {}),
+    }];
+  }));
   const localInspectionNotice=localVideoInspectionNotice(session);
   if(status==="failed" && localInspectionNotice)label="视频已保存，本地检查未通过";
   const manualNotice = manualActionNotice(session, ids, actions);
@@ -100,12 +132,21 @@ export function summarizeGenerationSession(session) {
       canSaveCachedClip(actions[id], session.automatic)).length;
     if (pending) label = `有 ${pending} 段动画已生成，恢复时会先保存到形象库`;
   }
-  return { sessionId: session.id, status, label, completed, total, failed, families, motionRepairs, motionResume, resumeOtherActions, localInspectionNotice, manualNotice, unknownFrames: unknownStartFrames(session), rejectedFrames: rejectedStartFrames(session) };
+  const conversionPending = ["conversion_failed", "converting"].includes(session.phase);
+  const providerNotice = session.phase === "waiting_network" && !hasLocalWriteback(session) && !supportsSavedProvider(session)
+    ? "该接口不支持恢复云端查询，请在原服务核对结果。" : "";
+  if (providerNotice) label = providerNotice;
+  if (conversionPending) label = session.conversionError || "动画已保存，设备格式待完成";
+  if (session.conflictFamily) label = "此动作已手动更新，请选择要保留的视频";
+  return { sessionId: session.id, localWriteback: hasLocalWriteback(session), conflictFamily: session.conflictFamily, conversionPending, providerNotice, status, label, completed, total, failed, families, motionRepairs, motionResume, resumeOtherActions, localInspectionNotice, manualNotice, unknownFrames: unknownStartFrames(session), rejectedFrames: rejectedStartFrames(session) };
 }
 
 export function canAutoResume(session) {
   if(!session?.automatic || session.finished || session.dismissed || session.pausedByUser || (session.autoResumes||0)>=3)return false;
-  if(['failed','conversion_failed'].includes(session.phase))return false;
+  if (session.conflictFamily || ["failed","conversion_failed"].includes(session.phase)) return false;
+  // Local conversion only reads the existing appearance, regardless of provider.
+  if (session.appearanceId && session.phase === "converting") return true;
+  if (!supportsSavedProvider(session)) return false;
   if(session.imageIntent&&!session.reference&&!session.imageResult || session.thinkingIntent&&!session.manifest || session.referenceQualityIntent&&!session.referenceQuality)return false;
   if(session.referenceQuality?.pass===false)return false;
   // Mixed batches can contain both a rejected clip and a paid job that is
@@ -160,7 +201,7 @@ export function assertResumableAction(action, provider) {
 // accepted/unknown video submission or a partially saved appearance implicitly.
 export function generationSessionNeedsProtection(session) {
   if (!session || session.finished || session.dismissed) return false;
-  if (session.appearanceId || session.reference || session.imageResult) return true;
+  if (session.appearanceId || session.reference || session.imageIntent || session.imageResult) return true;
   return Object.values(session.actions || {}).some(action =>
     action && (action.intent || action.taskId || action.videoBytes || action.videoUrl || action.startFrameResult));
 }
@@ -175,19 +216,99 @@ async function database() {
   });
 }
 
-export async function loadGenerationSession(key = "current") {
+// Keep the v1 object store. The caller treats a downloaded Uint8Array as
+// immutable and replaces it on repair. A tag is an identity, never proof of a
+// committed write: the transaction checks the small set of durable keys first.
+// Separate namespaces let an archive survive edits to a restored current job.
+const clipTags = new WeakMap();
+const clipPrefix = key => "clip:" + JSON.stringify(key) + ":";
+
+function* clips(session) {
+  for (const action of Object.values(session?.actions || {})) {
+    if (action) yield action;
+    if (action?.rejectedClip) yield action.rejectedClip;
+  }
+}
+
+function putJournalEntry(store, key, entry, abort) {
+  const prefix = clipPrefix(key);
+  const payloads = new Map();
+  // Detach only the action metadata. Neither the runner nor the quota retry
+  // sees the disk representation, and the media bytes themselves are not copied.
+  const record = { ...entry };
+  if (entry.actions) {
+    record.actions = Object.fromEntries(Object.entries(entry.actions).map(([family, action]) => [
+      family, action && { ...action, ...(action.rejectedClip && { rejectedClip: { ...action.rejectedClip } }) },
+    ]));
+  }
+  for (const clip of clips(record)) {
+    if (clip.videoRef) throw new Error("任务摘要不能覆盖生成记录。");
+    const bytes = clip.videoBytes;
+    if (!bytes?.byteLength) continue;
+    const tag = clipTags.get(bytes) || crypto.randomUUID();
+    clipTags.set(bytes, tag);
+    payloads.set(prefix + tag, bytes);
+    clip.videoRef = { tag, byteLength: bytes.byteLength };
+    delete clip.videoBytes;
+  }
+  store.put(record, key);
+  const keys = store.getAllKeys(IDBKeyRange.bound(prefix, prefix + "\uffff"));
+  keys.onsuccess = () => {
+    try {
+      for (const oldKey of keys.result) {
+        if (!payloads.delete(oldKey)) store.delete(oldKey);
+      }
+      for (const [clipKey, bytes] of payloads) store.put(bytes, clipKey);
+    } catch (error) { abort(error); }
+  };
+}
+
+// Only use byte counts for summaries. No marker is exposed to a resumed run.
+function summarySource(record) {
+  if (!record?.actions) return record;
+  const actions = { ...record.actions };
+  for (const [family, action] of Object.entries(actions)) {
+    if (action?.videoRef) actions[family] = { ...action, videoBytes: { byteLength: action.videoRef.byteLength } };
+  }
+  return { ...record, actions };
+}
+
+export async function loadGenerationSession(key = "current", { metadataOnly = false } = {}) {
   const db = await database();
   try {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction("jobs", "readonly");
-      const request = tx.objectStore("jobs").get(key);
-      tx.oncomplete = () => resolve(request.result || null);
+      const store = tx.objectStore("jobs");
+      const request = store.get(key);
+      let missing = false;
+      request.onsuccess = () => {
+        if (metadataOnly) return;
+        for (const clip of clips(request.result)) {
+          const ref = clip.videoRef;
+          if (!ref) continue; // legacy inline media
+          const media = store.get(clipPrefix(key) + ref.tag);
+          media.onsuccess = () => {
+            const bytes = media.result;
+            if (!bytes?.byteLength || bytes.byteLength !== ref.byteLength) {
+              missing = true;
+              return;
+            }
+            clipTags.set(bytes, ref.tag);
+            clip.videoBytes = bytes;
+            delete clip.videoRef;
+          };
+        }
+      };
+      tx.oncomplete = () => missing
+        ? reject(new Error("生成任务的视频记录不完整，已保留任务回执，未重新提交。"))
+        : resolve((metadataOnly ? summarySource(request.result) : request.result) || null);
       tx.onabort = () => reject(new Error("读取生成任务失败"));
     });
   } finally { db.close(); }
 }
 
-function historyRow(s, key) {
+function historyRow(record, key) {
+  const s = summarySource(record);
   return { appearanceId: s.appearanceId, key, id: s.id, appearanceName: s.appearanceName,
     createdAt: s.createdAt, finished: !!s.finished, dismissed: !!s.dismissed,
     ...summarizeGenerationSession(s) };
@@ -323,7 +444,7 @@ async function writeJournal(update, message) {
 export async function saveGenerationSession(session) {
   const entry = await journalEntry(session);
   entry.journalRevision = crypto.randomUUID();
-  return writeJournal(store => store.put(entry, "current"),
+  return writeJournal((store, abort) => putJournalEntry(store, "current", entry, abort),
     "保存生成任务失败，后续付费请求已停止。");
 }
 
@@ -346,12 +467,65 @@ export async function beginGenerationSession(session) {
       try {
         if (archive) {
           const key = "archive:" + (archive.id || crypto.randomUUID());
-          store.put(archive, key);
+          putJournalEntry(store, key, archive, abort);
           if (withIndex) store.put(historyRow(archive, key), "summary:" + key);
           else store.delete("summary:" + key);
         }
-        store.put(entry, "current");
+        putJournalEntry(store, "current", entry, abort);
       } catch (error) { abort(error); }
     };
   }, "无法保留任务记录，新任务尚未提交。");
+}
+
+
+// Single-action receipts live alongside (never inside) the whole-set journal.
+// CAS prevents two views from replacing the same pending intent after a read.
+export async function openSingleActionJournal({ appearanceId, family }) {
+  const key = "single:" + JSON.stringify([appearanceId, family]);
+  const previous = await loadGenerationSession(key);
+  let revision = previous?.journalRevision;
+  async function checkpoint(entry) {
+    const next = entry && { ...entry, journalRevision: crypto.randomUUID() };
+    await writeJournal((store, abort) => {
+      const request = store.get(key);
+      request.onsuccess = () => {
+        if (request.result?.journalRevision !== revision) {
+          const error = new Error("动作记录已变化。");
+          error.name = "JournalChangedError";
+          abort(error);
+          return;
+        }
+        try {
+          if (next) store.put(next, key);
+          else store.delete(key);
+        } catch (error) { abort(error); }
+      };
+    }, "无法保存动作进度，已停止后续请求。");
+    revision = next?.journalRevision;
+  }
+  return { previous, checkpoint };
+}
+
+export function chooseSingleAction(previous, input, confirm) {
+  const { expectedVideoPath, prompt, providerConfig, skipProcessing } = input;
+  if (previous?.videoBytes?.byteLength && previous.expectedVideoPath === expectedVideoPath) {
+    return confirm("上次视频已下载，尚未写入形象。继续保存原视频吗？不会提交新请求。") ? previous : null;
+  }
+  const account = generationAccount(providerConfig, input.recoverOnly ? previous?.skipProcessing : skipProcessing);
+  if (!account) throw Error("无法确认生成账号。请先在模型配置中保存所需的服务凭据。");
+  if (input.recoverOnly && !previous) throw Error("此动作没有可恢复的记录。");
+  if (previous) {
+    const canRecover = previous.expectedVideoPath === expectedVideoPath && previous.account === account &&
+      ["volcengine", "kling"].includes(previous.config.provider);
+    if (canRecover && previous.taskId && confirm("已找到上次受理的视频任务。查询并保存原任务的结果吗？不会重复生成。")) return previous;
+    if (canRecover && previous.stage === "image_ready" && previous.imageResult &&
+        confirm("已找到上次处理的参考图。复用该图片和上次的动作描述继续生成视频吗？视频生成会产生费用。")) return previous;
+    const reason = previous.account !== account ? "生成账号或图片配置已变化。" :
+      previous.stage === "image" ? "上次图片处理请求结果未知。" :
+      previous.stage === "video" ? "上次视频生成请求结果未知。" : "上次生成结果尚未保存到此动作。";
+    if (input.recoverOnly) throw Error(reason + "未发起新请求。");
+    if (!confirm(reason + "原请求可能已计费，请先核对服务商记录。仍要放弃上次恢复记录并重新提交可能收费的请求吗？")) return null;
+  }
+  return { id: crypto.randomUUID(), account, config: publicGenerationConfig(providerConfig),
+    expectedVideoPath, prompt, skipProcessing, stage: "new" };
 }

@@ -1,4 +1,12 @@
-
+/**
+ * [Input] Desktop sources (DeviceContext, DeviceDashboard, RealtimeChatPanel, ApiSettings,
+ *         PersonaVoiceModal), the Tauri Rust modules, the ESP32-P4 firmware sources and protocol doc.
+ * [Output] Cross-module contract coverage for 实时对话: native hardware-key admission,
+ *          projected UI state, the persona/voice start payload, credential storage, the streamed playback and
+ *          conversation topics, the HUD/animation override, and the docs that declare them.
+ * [Pos] test node in ref/src
+ * [Sync] If this file changes, update `ref/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -89,18 +97,19 @@ test("Rust owns the conversation loop and exposes the commands the UI calls", ()
   assert.match(rtc, /"audio\/play_end"/);
   assert.match(rtc, /"ui\/conversation"/);
   assert.match(rtc, /IDLE_TIMEOUT: Duration = Duration::from_secs\(60\)/);
-  assert.match(rtc, /REQUEST_EVENT: &str = "realtime-chat-request"/);
+  assert.match(rtc, /hardware::usb_key/);
   const tts = read("pc/src-tauri/src/doubao_tts.rs");
   assert.match(tts, /wss:\/\/openspeech\.bytedance\.com\/api\/v3\/tts\/bidirection/);
   assert.match(tts, /VOICE_CLONE_RESOURCE_ID: &str = "seed-icl-2\.0"/);
 });
 
-test("DeviceContext resolves the board key into the current appearance and mirrors Rust state", () => {
+test("DeviceContext mirrors Rust state and only starts a conversation on a UI action", () => {
   const context = read("pc/src/shell/DeviceContext.jsx");
-  assert.match(context, /listen\("realtime-chat-request"/);
+  assert.doesNotMatch(context, /realtime-chat-request|lan-realtime-press|lan_realtime_toggle/);
+  assert.match(context, /listen\("realtime-chat-start-error"/);
   assert.match(context, /listen\("realtime-chat-state"/);
-  assert.match(context, /invoke\("realtime_chat_start", \{ input: buildRealtimeChatStartInput\(appearance, boardDeviceId\) \}\)/);
-  assert.match(context, /还没有设置人设与声音/);
+  assert.match(context, /invoke\("realtime_chat_start", \{ input: \{ boardDeviceId, appearanceId \} \}\)/);
+  assert.match(read("pc/src-tauri/src/realtime_chat/native_persona.rs"), /还没有设置人设与声音/);
   assert.match(context, /startRealtimeChat,\n\s+stopRealtimeChat,/);
 });
 
@@ -161,7 +170,8 @@ test("saved persona refreshes the device target and the active session without s
   assert.match(store, /emitPersonaVoiceUpdated\(appearanceId, saved\)/);
   assert.match(store, /invoke\("realtime_chat_update_persona"/);
   assert.match(context, /addEventListener\(PERSONA_VOICE_UPDATED_EVENT/);
-  assert.match(context, /await getAppearance\(selectedAppearance.id\)/);
+  assert.doesNotMatch(context, /await getAppearance\(selectedAppearance.id\)/);
+  assert.match(rtc, /native_persona::load\(app, requested_board, appearance_id\)/);
   assert.match(rtc, /pending_persona: Mutex<Option<RealtimeChatStartInput>>/);
   assert.match(rtc, /status.appearance_id != input.appearance_id/);
   assert.match(rtc, /current.system_prompt = next.system_prompt/);
@@ -174,7 +184,9 @@ test("firmware implements conversation capture, streamed playback, the key actio
   assert.match(audio, /PET_P4_AUDIO_STREAM_START_BYTES 6400/);
   assert.match(audio, /if \(playback_gates_capture\(now_ms\)\) \{/);
   assert.match(audio, /if \(atomic_load\(&g_instrument_enabled\) \|\| pet_p4_audio_conversation_active\(\)\s*\|\| atomic_load_explicit\(&g_stream_active, memory_order_acquire\)\) return;/);
-  assert.match(audio, /!conversation && now_ms - started_ms >= PET_P4_AUDIO_MAX_CAPTURE_MS/);
+  assert.match(audio, /#define PET_P4_AUDIO_MAX_CAPTURE_MS 30000ULL/);
+  assert.match(audio, /!conversation && \(now_ms - started_ms >= PET_P4_AUDIO_MAX_CAPTURE_MS \|\|\s*\(feedback_token && chunks >= PET_P4_AUDIO_MAX_CAPTURE_MS \/ PET_P4_AUDIO_FRAME_MS\)\)/);
+  assert.match(audio, /if \(!conversation_claim_transition\(\)\)/);
   const protocol = read("firmware/main/pet_p4_protocol.c");
   for (const topic of ["audio/conversation", "audio/play_begin", "audio/play_chunk", "audio/play_end", "audio/play_flush", "ui/conversation"]) {
     assert.match(protocol, new RegExp(`strcmp\\(topic, "${topic.replace("/", "\\/")}"\\) == 0`), topic);
@@ -188,7 +200,11 @@ test("firmware implements conversation capture, streamed playback, the key actio
   assert.match(doc, /## Realtime Conversation Audio/);
   assert.match(doc, /audio\/play_chunk/);
   const ini = read("firmware/platformio.ini");
-  assert.match(ini, /custom_p4_project_version = 0\.7\.59-p4/);
+  for (const board of ["wifi6", "pico"]) {
+    const versions = ini.match(new RegExp(`^custom_p4_project_version = 0\\.7\\.\\d+-p4-r\\d+-${board}$`, "gm"));
+    assert.equal(versions?.length, 2, board);
+    assert.equal(versions[0], versions[1], board);
+  }
 });
 
 test("failure status survives fast exit, cancellation bypasses audio queues, device logs are forwarded", () => {

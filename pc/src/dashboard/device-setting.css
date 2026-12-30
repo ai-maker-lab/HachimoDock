@@ -1,0 +1,28 @@
+.boot-target,
+.device-setting-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.boot-target select.ui-control {
+  flex: 1 1 175px;
+  min-width: 0;
+  max-width: 320px;
+  text-overflow: ellipsis;
+}
+
+.device-setting-actions p {
+  flex: 1 1 220px;
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.device-setting-actions p[role="alert"] { color: var(--danger); }
+@media (max-width: 660px) {
+  .device-setting-actions { justify-content: flex-end; }
+  .device-setting-actions p { flex-basis: 100%; }
+}

@@ -53,6 +53,9 @@ bool pet_p4_conversation_update(pet_p4_runtime_state_t *s, const char *id,
   if (!s || !id || !id[0] || strlen(id) >= sizeof(s->conversation_id) || !phase || !name || !text) return false;
   if (strcmp(phase, "preparing") && strcmp(phase, "listening") && strcmp(phase, "thinking")
       && strcmp(phase, "speaking") && strcmp(phase, "error") && strcmp(phase, "ended")) return false;
+  /* Both USB and LAN may deliver a delayed preparation or startup error. */
+  if ((s->approval_active || strcmp(s->screen_page, "main")) && (!strcmp(phase, "preparing")
+      || (!strcmp(phase, "error") && !s->conversation_id[0]))) return false;
   if (!pet_p4_conversation_active(s) && strcmp(phase, "preparing") && strcmp(phase, "error")
       && strcmp(phase, "ended")) return false; // Late packets cannot reopen an ended conversation.
   if (!strcmp(phase, "preparing") && strcmp(s->conversation_id, id)) pet_p4_conversation_clear(s);

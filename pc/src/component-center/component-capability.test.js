@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { legacyAudioInstallBlockedReason, componentInstallBlockedReason } from "./library-order.js";
+import { inventoryTargetKey, normalizeDeviceInventory, inventoryFailure } from "./device-inventory.js";
+import { COMPONENT_CONTROL_OPTIONS, componentControlOptionAllowed, componentInputEventSlots, resolveGlobalExitEvents } from "./button-config.js";
 import { parseSync } from "@babel/core";
 import traverseModule from "@babel/traverse";
 const source = readFileSync(new URL("../ComponentCenter.jsx", import.meta.url), "utf8");
@@ -51,13 +53,13 @@ function syncFixture(overrides={}) {
 test("a downgrade confirmation is tied to target, session, package and freshly read version",async()=>{
  const component={id:"synthetic-component",version:"1.0.0"};
  const target={transport:"usb",boardDeviceId:"A",connectionId:1};
- const key=actual("inventoryTargetKey",{activeComponentTargetKey:t=>t.boardDeviceId});
+ const key=inventoryTargetKey;
  const inventory={scope:key(target),freshness:"live",items:[{id:component.id,version:"2.0.0"}]};
  const targetRef={current:target};
  let approval,readback=inventory;
  const f=syncFixture({liveInventoryTarget:target,inventoryTargetKey:key,targetRef,
    deviceInventory:inventory,devicePackageState:()=>({key:"newer"}),
-   setDowngradeComponent:value=>approval=value,SESSION_DEVICE_INVENTORY_REQUESTS:new Map(),
+   setDowngradeComponent:value=>approval=value,invalidateSessionDeviceInventory:()=>{},
    refreshDeviceInventory:async()=>readback});
  await f.run(component);assert.equal(f.installs(),0);assert.equal(approval.version,"2.0.0");
  targetRef.current={...target,boardDeviceId:"B"};
@@ -77,7 +79,7 @@ test("a delayed retry re-reads the original device before audio preflight or wri
  const run=actual("performOtaInstall",{
    transferInFlight:{current:false},installEpoch:{current:1},setOtaProgress:()=>{},setOtaPhase:p=>phases.push(p),
    readConfiguredComponentSshHost:()=>"",targetRef:{current:target},inventoryTargetKey:t=>t.boardDeviceId,
-   SESSION_DEVICE_INVENTORY_REQUESTS:new Map(),refreshDeviceInventory:async()=>({scope:"A",freshness:"live",items:[{id:"x",version:"3"}]}),
+   invalidateSessionDeviceInventory:()=>{},refreshDeviceInventory:async()=>({scope:"A",freshness:"live",items:[{id:"x",version:"3"}]}),
    invoke:async command=>commands.push(command),componentTransferError:String,componentCommitOutcomeUnknown:()=>false,
    USB_HANDSHAKE_PENDING_ERROR:"no-id",setOtaError:e=>errors.push(e),push:()=>{}
  });
@@ -85,11 +87,11 @@ test("a delayed retry re-reads the original device before audio preflight or wri
  assert.deepEqual(commands,[]);assert.deepEqual(phases,["installing","error"]);assert.match(errors[0],/版本已变化/);
 });
 test("malformed inventory and USB timeout cannot impersonate a legacy device",()=>{
- const normalize=actual("normalizeDeviceInventory");
+ const normalize=normalizeDeviceInventory;
  assert.throws(()=>normalize({freshness:"live"}),/有效/);
  assert.throws(()=>normalize({freshness:"live",items:[{id:"a"},{id:"a"}]}),/重复/);
  assert.equal(normalize({}).freshness,"error");
- const failure=actual("inventoryFailure",{EMPTY_DEVICE_INVENTORY:{}});
+ const failure=inventoryFailure;
  assert.equal(failure("widgetInventory timed out",{transport:"usb"}).freshness,"error");
  assert.equal(failure("未声明组件清单能力",{transport:"usb"}).freshness,"unsupported");
 });
@@ -127,12 +129,36 @@ function conflict(bindings,exitEvents=[]){return actual("bindingConflictForCompo
  readsGlobalButtons:true,
  liveInventoryTarget:{transport:"usb",boardDeviceId:"synthetic-board"},
  inventoryTargetKey:target=>`usb:${target.boardDeviceId}`,
- globalExitBinding:{scope:"usb:synthetic-board",status:"ready"},globalExitEvents:exitEvents,globalRealtimeEvents:[],
- resolveComponentBindings:()=>bindings,componentInputEventSlots:event=>[event],
+ globalExitBinding:{scope:"usb:synthetic-board",status:"ready"},globalExitEvents:exitEvents,
+ resolveComponentBindings:()=>bindings,componentInputEventSlots,
 })({});}
 test("actual screen binding is not refused due to readiness",()=>{assert.equal(conflict([{label:"action",event:"screen.tap",controlLabel:"touch"}]),"");});
 test("actual global exit and duplicate binding conflicts are retained",()=>{
  const b={label:"action",event:"screen.tap",controlLabel:"touch"};assert.match(conflict([b],["screen.tap"]),/全局退出/);assert.match(conflict([b,{...b,label:"other"}]),/都绑定/);
+});
+test("pet-home chat shortcuts leave legal component controls available, including lyrics", () => {
+  const chatEvents = ["button.sw1.short_press", "button.sw1.long_press", "button.sw2.short_press", "joystick.up"];
+  const back = "button.encoder.long_press";
+  const bindings = [...chatEvents.map(event => ({event, action: "realtime_chat"})), {event: back, action: "page_back"}];
+  const globalExitEvents = resolveGlobalExitEvents({config: {bindings}});
+  assert.deepEqual(globalExitEvents, [back]);
+  const options = actual("controlOptionsForBinding", {
+    COMPONENT_CONTROL_OPTIONS, componentControlOptionAllowed, componentInputEventSlots, globalExitEvents,
+    resolveControlOption: binding => binding,
+    resolveComponentBindings: () => [{action: "other", event: "knob.rotate_cw"}],
+  });
+  const available = options({action: "instrument.strike", event: "button.sw1.short_press"}, {});
+  const lyrics = options({action: "media.lyrics", event: "button.sw1.long_press"}, {mediaSource: "audio.player"});
+  for (const event of chatEvents) {
+    const choices = event === "button.sw1.long_press" ? lyrics : available;
+    assert.equal(choices.find(option => option.event === event)?.disabled, false, event);
+    assert.equal(conflict([{event, label: "action"}], globalExitEvents), "");
+  }
+  assert.ok(!available.some(option => option.event === "button.sw1.long_press"));
+  assert.ok(!lyrics.some(option => option.event === "button.sw2.long_press" || option.event.endsWith(".hold")));
+  assert.equal(available.find(option => option.event === back)?.disabled, true);
+  assert.equal(available.find(option => option.event === "knob.rotate_cw / knob.rotate_ccw")?.disabled, true);
+  assert.match(source, /reservedEvents=\{globalExitEvents\}/);
 });
 test("no implicit touch-refresh hook or forced query remains in component installation UI",()=>{
  assert.equal(source.includes("touchRefresh: true"),false);assert.equal(source.includes("previewTouchCheck"),false);assert.equal(source.includes("deviceTouchReady"),false);
@@ -172,4 +198,12 @@ test("online Wi-Fi install checks the bound capability report for the selected t
     assert.equal(count,0);
     assert.match(message,reason);
   }
+});
+
+test("inventory timeout keeps state unknown and points to the non-destructive refresh", () => {
+  const result = inventoryFailure("device response timed out for widget/list", {transport:"usb"});
+  assert.equal(result.freshness, "error");
+  assert.match(result.warnings[0], /清单超时.*刷新组件库/);
+  assert.doesNotMatch(result.warnings[0], /widget\/list/);
+  assert.match(inventoryFailure("设备拒绝", {transport:"usb"}).warnings[0], /设备拒绝/);
 });

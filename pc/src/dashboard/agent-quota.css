@@ -1,0 +1,187 @@
+/* The dial occupies the old action row's height. The outer tick marks extend
+   into row padding, leaving long Agent names and the follow controls intact. */
+:is(.agent-quota__dial, .agent-quota__panel) {
+  --quota-accent: #ff700d;
+  --quota-track: #e2e3e4;
+  --quota-empty: #c9cbce;
+  --quota-dash: #94979b;
+  --quota-ink: #292726;
+  --quota-meter: #f56b11;
+  --quota-meter-base: #ededeb;
+  --quota-surface: #fffffffa;
+  --quota-rule: #dededb;
+  --quota-tag: #f2f2f0;
+  --quota-secondary: #69696a;
+  --quota-title: #272829;
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"])
+  :is(.agent-quota__dial, .agent-quota__panel) {
+  --quota-accent: var(--hd-primary);
+  --quota-track: var(--hd-line);
+  --quota-empty: var(--line-strong);
+  --quota-dash: var(--hd-low);
+  --quota-ink: var(--hd-ink);
+  --quota-meter: var(--hd-primary);
+  --quota-meter-base: var(--surface-sunken);
+  --quota-surface: var(--hd-neutral);
+  --quota-rule: var(--hd-border);
+  --quota-tag: var(--surface-muted);
+  --quota-secondary: var(--hd-soft);
+  --quota-title: var(--hd-ink);
+}
+
+:root[data-desktop-theme="strawberry"] :is(.agent-quota__dial, .agent-quota__panel) {
+  --quota-accent: var(--hd-primary);
+  --quota-meter: var(--hd-primary);
+  --quota-ink: var(--hd-selected-ink);
+  --quota-track: #ffddd2;
+}
+
+:root[data-desktop-theme="pine"] :is(.agent-quota__dial, .agent-quota__panel) {
+  --quota-accent: var(--hd-green);
+  --quota-meter: var(--hd-green);
+  --quota-title: var(--pine-heading);
+  --quota-ink: var(--pine-heading);
+  --quota-tag: var(--hd-pale);
+}
+
+.agent-quota__dial {
+  width: 40px;
+  height: 34px;
+  padding: 0;
+  flex: none;
+  display: flex;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  outline-offset: 5px;
+  border-radius: 50%;
+  overflow: visible;
+  transition: transform .15s;
+}
+.agent-quota__dial > svg {
+  position: absolute;
+  display: block;
+  left: -1px;
+  top: -4px;
+  width: 42px;
+  height: 42px;
+  max-width: none;
+  overflow: visible;
+  font-family: Inter, "Helvetica Neue", Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.agent-quota__indicator {
+  color: var(--quota-secondary);
+  font: 550 11px/1 var(--font-sans);
+  white-space: nowrap;
+}
+.agent-quota__dial:is(:hover, [aria-expanded="true"]) { transform: scale(1.1); }
+.agent-quota__dial:focus-visible { outline: 2px solid var(--accent-strong); box-shadow: none; }
+@media (max-width: 1060px) {
+  .agent-quota__dial { width: 35px; }
+  .agent-quota__dial > svg { max-width: 39px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-quota__dial { transition: none; }
+}
+
+.agent-quota__panel {
+  position: fixed;
+  z-index: calc(var(--z-modal) - 1);
+  box-sizing: border-box;
+  width: min(270px, 100vw - 20px);
+  max-height: calc(100vh - 20px);
+  padding: 16px 17px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  color: var(--quota-title);
+  border-radius: 15px;
+  box-shadow: 0 10px 40px #191b2319, 0 2px 8px #22232309;
+  border: 1px solid var(--quota-rule);
+  background: var(--quota-surface);
+  backdrop-filter: blur(16px);
+  font: 13px/1.4 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+.agent-quota__head, .agent-quota__slot > div, .agent-quota__source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.agent-quota__head strong { font-size: 14px; font-weight: 600; }
+.agent-quota__refresh {
+  flex: none;
+  margin-left: auto;
+  padding: 4px 6px;
+  border: 1px solid var(--quota-rule);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--quota-title);
+  font: 500 12px/1.3 var(--font-sans);
+  cursor: pointer;
+}
+.agent-quota__refresh:is(:hover, :focus-visible):enabled { background: var(--quota-tag); }
+.agent-quota__refresh:disabled { color: var(--quota-secondary); cursor: wait; }
+.agent-quota__head small {
+  flex: none;
+  padding: 1px 6px;
+  font-size: 10px;
+  border-radius: 6px;
+  background: var(--quota-tag);
+  color: var(--quota-secondary);
+}
+.agent-quota__plan { margin-top: 3px; color: var(--quota-secondary); font-size: 12px; }
+.agent-quota__slot { margin-top: 16px; }
+.agent-quota__slot b, .agent-quota__slot strong, .agent-quota__note b {
+  font-weight: 550;
+  line-height: 1.33;
+}
+.agent-quota__slot strong { flex: none; }
+.agent-quota__meter {
+  height: 6px;
+  border-radius: 5px;
+  background: var(--quota-meter-base);
+  overflow: hidden;
+  margin: 8px 0;
+}
+.agent-quota__meter i { display: block; border-radius: 4px; height: 100%; background: var(--quota-meter); }
+.agent-quota__panel[data-status="stale"] .agent-quota__meter i { background: var(--quota-dash); }
+.agent-quota__meta, .agent-quota__source { color: var(--quota-secondary); font-size: 11px; }
+.agent-quota__meta, .agent-quota__source { flex-wrap: wrap; }
+.agent-quota__extra { margin: 8px 0 0; line-height: 1.6; color: var(--quota-secondary); font-size: 12px; }
+.agent-quota__note, .agent-quota__source {
+  border-top: 1px solid var(--quota-meter-base);
+  padding: 12px 0 0;
+  margin: 12px 0 0;
+}
+.agent-quota__action {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--quota-rule);
+  border-radius: 8px;
+  color: var(--quota-title);
+  background: var(--quota-surface);
+  font-size: 12px;
+}
+.agent-quota__action:is(:hover, :focus-visible):not(:disabled) { background: var(--quota-tag); }
+.modal-card.agent-quota__accounts { width: min(900px, 100%); }
+
+@media (forced-colors: active) {
+  :root[data-desktop-theme] :is(.agent-quota__dial, .agent-quota__panel) {
+    --quota-accent: Highlight;
+    --quota-ink: ButtonText;
+    --quota-dash: GrayText;
+    --quota-empty: GrayText;
+    --quota-track: GrayText;
+  }
+  .agent-quota__dial > svg { forced-color-adjust: none; }
+}

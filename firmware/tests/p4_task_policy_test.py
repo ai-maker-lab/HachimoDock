@@ -47,3 +47,34 @@ def test_real_task_creation_and_both_animation_boosts_use_policy():
     assert "CONFIG_ESP_H264_DUAL_TASK_CORE == 1" in renderer
     assert "PET_P4_H264_PACK_TASK_PRIORITY PET_P4_H264_TASK_PRIORITY" in renderer
     assert "CONFIG_ESP_H264_DUAL_TASK_PRIORITY=17" in (ROOT / "sdkconfig.defaults").read_text()
+
+
+def test_serial_video_prefetch_uses_other_core_only_on_dual_core_wifi():
+    source = r"""
+#define CONFIG_ESP_H264_DUAL_TASK_CORE 1
+#include "pet_p4_task_policy.h"
+#define xTaskCreate(f,n,s,a,p,h) ((s)==4096 && (p)==1 ? 0 : 10)
+#define xTaskCreatePinnedToCore(f,n,s,a,p,h,c) ((s)==4096 && (p)==1 ? (c)+1 : 10)
+int main(void){
+  return pet_p4_asset_worker_create(0,0,4096,0,1,0) != EXPECTED ||
+         PET_P4_H264_PACK_CORE != PACK_CORE || CONFIG_ESP_H264_DUAL_TASK_CORE != 1;
+}
+"""
+    flags = ["PET_P4_SYSTEM_WIFI", "PET_P4_H264_SERIAL_DECODE", "PET_P4_H264_PREFETCH",
+             "CONFIG_FREERTOS_NUMBER_OF_CORES", "CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0"]
+    with tempfile.TemporaryDirectory() as temp:
+        src, exe = Path(temp) / 'policy.c', Path(temp) / 'policy'
+        src.write_text(source)
+        for disabled in [None, *flags, 'PET_P4_H264_WORKER_PACK']:
+            values = dict.fromkeys(flags, 1)
+            values["CONFIG_FREERTOS_NUMBER_OF_CORES"] = 2
+            values["PET_P4_H264_WORKER_PACK"] = 1
+            if disabled:
+                values[disabled] = int(disabled == "CONFIG_FREERTOS_NUMBER_OF_CORES")
+            subprocess.run(["cc", "-I", str(ROOT / 'main'), str(src), "-o", str(exe),
+                            *[f"-D{k}={v}" for k, v in values.items()],
+                            f"-DEXPECTED={0 if disabled in flags else 2}",
+                            f"-DPACK_CORE={1 if disabled else 0}"], check=True)
+            subprocess.run([str(exe)], check=True)
+    renderer = (ROOT / "main/pet_p4_renderer.c").read_text()
+    assert renderer.index("PET_P4_H264_PACK_CORE", renderer.index('"h264-pack"')) < renderer.index("if (task_result != pdPASS)", renderer.index('"h264-pack"'))

@@ -1,5 +1,25 @@
 #include "pet_p4_protocol.h"
-
+/*
+ * [Input] Debounced SW1-SW3/shared center-key/legacy encoder GPIO events,
+ *         calibrated four-direction joystick ADC samples, and validated
+ *         desktop bindings.
+ * [Output] Persisted configurable input actions, context-local previous/next
+ *          selection plus SW2 top-level page toggling, center-aware joystick
+ *          decoding and ADC diagnostics with legacy encoder-event aliases, and component-local
+ *          button routing that is active only while the component page is
+ *          open. Only the pet home page can start dictation or realtime chat.
+ *          The persisted global page-back gesture always wins and
+ *          every other unmapped system-navigation gesture is suppressed, and
+ *          package-authored navigation actions are ignored, plus correlated snapshots of the authoritative NVS-backed
+ *          input configuration with versioned SW1-confirm/SW3-back and
+ *          joystick-up/down Previous/Next defaults, and cached telemetry replay
+ *          immediately after a mini-app is activated; conversation clearing
+ *          preserves ongoing physical voice-hold feedback; a DSH approval modal
+ *          turns SW1/SW3 short presses into one allow/deny decision and swallows
+ *          all other gestures until that decision is sent.
+ * [Pos] ESP32-P4 physical-input runtime.
+ * [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
+ */
 
 #include "pet_p4_input.h"
 #include "pet_component_network_device.h"
@@ -113,6 +133,8 @@ typedef struct {
   pet_p4_input_control_t control;
   pet_p4_input_gesture_t gesture;
   int delta;
+  unsigned int rtc_home, rtc_exit;
+  unsigned int hold_id;
   unsigned long long ts_ms;
 } pet_p4_input_event_t;
 
@@ -134,6 +156,13 @@ static atomic_bool g_recalibrate_joystick;
 static atomic_uint g_dropped_events;
 static unsigned int g_event_sequence;
 static unsigned int g_input_config_epoch;
+static atomic_uint g_rtc_home, g_rtc_exit;
+/* Sampler publishes physical edges independently of the bounded UI queue.
+ * A dropped release revokes only its own microphone request. */
+static atomic_uint g_held[PET_P4_INPUT_CONTROL_ENCODER_PRESS + 1];
+static atomic_uint g_lost_hold[PET_P4_INPUT_CONTROL_ENCODER_PRESS + 1];
+/* Input owner only. */
+static unsigned g_voice_button, g_voice_home, g_button_feedback_token, g_voice_hold_id;
 static adc_oneshot_unit_handle_t g_joystick_adc;
 /* The existing input task is the only model writer. Diagnostics/providers read
  * only completed immutable observations, never these partially updated fields.
@@ -789,19 +818,127 @@ static const char *button_event_prefix(pet_p4_input_control_t control) {
   }
 }
 
+/* Only the state owner publishes this token. The GPIO task must never read
+ * runtime state or bindings. A fresh visit or remap invalidates queued starts,
+ * even when the key is still down after returning from another page. */
+static void publish_realtime_home(const pet_p4_runtime_state_t *state, bool keyboard) {
+  static unsigned int visit, config_epoch, exit_epoch;
+  static char exit_session[sizeof(state->conversation_id)];
+  if (state && pet_p4_conversation_active(state)) {
+    if (!atomic_load(&g_rtc_exit) || strcmp(exit_session, state->conversation_id)) {
+      copy_text(exit_session, sizeof(exit_session), state->conversation_id);
+      if (!++exit_epoch) ++exit_epoch;
+      atomic_store(&g_rtc_exit, exit_epoch);
+    }
+  } else if (atomic_load(&g_rtc_exit)) {
+    atomic_store(&g_rtc_exit, 0);
+  }
+  const unsigned int current = atomic_load_explicit(&g_rtc_home, memory_order_relaxed);
+  if (!state || keyboard || state->approval_active || strcmp(state->screen_page, "main")
+      || pet_p4_conversation_active(state)) {
+    if (current) atomic_store_explicit(&g_rtc_home, 0, memory_order_release);
+  } else if (!current || config_epoch != g_input_config_epoch) {
+    config_epoch = g_input_config_epoch;
+    if (!++visit) ++visit;
+    atomic_store_explicit(&g_rtc_home, visit, memory_order_release);
+  }
+}
+
+static bool realtime_start_allowed(const pet_p4_runtime_state_t *state,
+                                   const pet_p4_input_event_t *event) {
+  return state && event && !strcmp(state->screen_page, "main") && event->rtc_home &&
+    event->rtc_home == atomic_load_explicit(&g_rtc_home, memory_order_acquire);
+}
+
+/* Run before any modal, HID or component can consume a release. A page
+ * change also cancels an in-flight hold if no further edge is queued. */
+static bool reconcile_voice_hold(pet_p4_runtime_state_t *state,
+                                 const pet_p4_input_event_t *event) {
+  static unsigned cancelled;
+  if (!state) return false;
+  /* Keep the physical owner even if the LAN sampler already saw UP. */
+  const unsigned button = g_voice_button;
+  bool lan = false;
+#if PET_P4_SYSTEM_WIFI
+  lan = state->session_voice_lan_button != 0;
+#endif
+  const unsigned edge = event ? event->control + 1u : 0;
+  const bool down = event && event->gesture == PET_P4_INPUT_GESTURE_DOWN;
+  const bool up = event && event->gesture == PET_P4_INPUT_GESTURE_UP;
+  const bool end = event && event->gesture == PET_P4_INPUT_GESTURE_HOLD_END;
+  const unsigned lost = button ? atomic_load(&g_lost_hold[button - 1]) : 0;
+  /* Several whole gestures may have been dropped while rendering stalled. */
+  const bool missing_end = lost && (uint32_t)(lost - g_voice_hold_id) < UINT32_C(0x80000000);
+  if (button && ((missing_end && !lan) || !state->session_voice_active ||
+      g_voice_home != atomic_load_explicit(&g_rtc_home, memory_order_acquire) ||
+      (g_button_feedback_token && g_button_feedback_token != state->voice_feedback.token) ||
+      state->ble_only_desktop || (edge == button && (down || (up && !lan))))) {
+    cancelled |= 1u << button;
+    if (state->session_voice_active) {
+#if PET_P4_SYSTEM_WIFI
+      if (state->session_voice_lan_button) {
+        pet_p4_lan_voice_cancel();
+        state->session_voice_lan_button = 0;
+      } else
+#endif
+      {
+        pet_p4_audio_capture_drop_hold(g_voice_hold_id);
+        pet_voice_feedback_clear(&state->voice_feedback);
+      }
+      state->session_voice_active = false;
+    }
+    g_voice_button = 0;
+  }
+  const bool swallow = (up || end) && (cancelled & (1u << edge));
+  /* A full queue can also lose the next DOWN. A new hold is an independent
+   * physical press, so its END must not inherit the old cancellation. */
+  if (down || up || (event && event->gesture == PET_P4_INPUT_GESTURE_HOLD_START))
+    cancelled &= ~(1u << edge);
+  return swallow;
+}
+
 static void queue_event(
   pet_p4_input_control_t control,
   pet_p4_input_gesture_t gesture,
   int delta
 ) {
+  static unsigned int down_home[PET_P4_INPUT_CONTROL_ENCODER_PRESS + 1];
+  static unsigned down_exit[PET_P4_INPUT_CONTROL_ENCODER_PRESS + 1];
+  unsigned exit_epoch = atomic_load(&g_rtc_exit);
+  static unsigned next_hold;
+  unsigned hold_id = 0;
+  unsigned int home = atomic_load_explicit(&g_rtc_home, memory_order_acquire);
+  if (control <= PET_P4_INPUT_CONTROL_ENCODER_PRESS) {
+    if (gesture == PET_P4_INPUT_GESTURE_HOLD_START) {
+      if (!++next_hold) ++next_hold;
+      hold_id = next_hold;
+      atomic_store(&g_held[control], hold_id);
+    } else if (gesture == PET_P4_INPUT_GESTURE_HOLD_END) {
+      hold_id = atomic_exchange(&g_held[control], 0);
+    }
+    if (gesture == PET_P4_INPUT_GESTURE_DOWN) {
+      down_home[control] = home;
+      down_exit[control] = exit_epoch;
+    }
+    if (down_exit[control]) exit_epoch = down_exit[control];
+    if (down_home[control] != home) home = 0;
+    if (gesture == PET_P4_INPUT_GESTURE_UP) down_home[control] = 0;
+  }
   pet_p4_input_event_t event = {
     .control = control,
     .gesture = gesture,
     .delta = delta,
+    .rtc_home = home,
+    .rtc_exit = exit_epoch,
+    .hold_id = hold_id,
     .ts_ms = (unsigned long long) (esp_timer_get_time() / 1000ULL),
   };
   if (!g_event_queue || xQueueSend(g_event_queue, &event, 0) != pdTRUE) {
     atomic_fetch_add_explicit(&g_dropped_events, 1, memory_order_relaxed);
+    if (gesture == PET_P4_INPUT_GESTURE_HOLD_END && hold_id) {
+      atomic_store(&g_lost_hold[control], hold_id);
+      pet_p4_audio_capture_drop_hold(hold_id);
+    }
   }
 }
 
@@ -1060,6 +1197,20 @@ static void send_input_event(
   const char *resolved_action = action_override && action_override[0]
     ? action_override
     : (binding ? binding->action : "disabled");
+  if ((!strcmp(resolved_action, "voice_ptt") || !strcmp(resolved_action, "voice_key_forward")) &&
+      (!binding || (action_override && action_override[0]) || !realtime_start_allowed(state, event))) {
+    resolved_action = "disabled";
+    handled_locally = true;
+  }
+  /* The USB and LAN producers share this boundary. An overridden local action
+   * name is never a physical RTC shortcut, even if a package chose that name. */
+  if (!strcmp(resolved_action, "realtime_chat") &&
+      (!state || !binding || handled_locally || (action_override && action_override[0]) ||
+       (event->rtc_exit && event->rtc_exit != atomic_load(&g_rtc_exit)) ||
+       (strcmp(state->screen_page, "main") && !pet_p4_conversation_active(state)))) {
+    resolved_action = "disabled";
+    handled_locally = true;
+  }
   char *line;
 #if PET_P4_SYSTEM_WIFI
   if (state && !handled_locally && !strcmp(resolved_action, "page_enter") &&
@@ -1113,6 +1264,9 @@ static void send_input_event(
       ||!cJSON_AddNumberToObject(payload, "delta", event->delta)
       ||!cJSON_AddStringToObject(payload, "event", event_name ? event_name : "")
       ||!cJSON_AddStringToObject(payload, "context", state ? state->screen_page : "main")
+      ||(!strcmp(resolved_action, "realtime_chat") && pet_p4_conversation_active(state) &&
+         (!cJSON_AddBoolToObject(payload, "stopOnly", true) ||
+          !cJSON_AddStringToObject(payload, "stopSessionId", state->conversation_id)))
       ||!cJSON_AddStringToObject(payload, "action", resolved_action)){
     cJSON_Delete(payload);
     cJSON_Delete(root);
@@ -1256,18 +1410,7 @@ static bool handle_approval_input(
   char request_id[PET_P4_APPROVAL_REQUEST_ID_MAX] = {0};
   bool allow = false;
   if (!state || !event || !state->approval_active) return false;
-  if (event->gesture == PET_P4_INPUT_GESTURE_HOLD_END && state->session_voice_active) {
-    /* A voice hold that began before the modal must not leave capture running
-     * now that its release is swallowed by the modal. */
-    state->session_voice_active = false;
-#if PET_P4_SYSTEM_WIFI
-    if (state->session_voice_lan_button) {
-      state->session_voice_lan_button = 0;
-      pet_p4_lan_voice_cancel();
-    } else
-#endif
-    (void) pet_p4_audio_capture_stop();
-  }
+  /* reconcile_voice_hold already cancelled any physical dictation. */
   if (event->gesture != PET_P4_INPUT_GESTURE_SHORT_PRESS) return true;
   if (!approval_decision_for_event(event, &allow)) return true;
   if (!pet_p4_state_approval_pending(state,event->ts_ms)) {
@@ -1323,19 +1466,23 @@ static bool apply_local_action(
       return true;
     }
     if (state->session_voice_active || pet_p4_conversation_active(state) || pet_p4_audio_conversation_active()
-        || (state->voice_feedback.phase >= PET_VOICE_LISTENING && state->voice_feedback.phase <= PET_VOICE_SUBMITTING)) {
+        || (state->voice_feedback.phase >= PET_VOICE_LISTENING && state->voice_feedback.phase <= PET_VOICE_FINALIZING)
+        || state->voice_feedback.phase == PET_VOICE_SUBMITTING) {
       copy_text(state->current_session_notice, sizeof(state->current_session_notice), "请先完成当前语音");
       state->session_notice_until_ms = ts_ms + 1600;
       copy_text(action_override, action_override_size, "navigation_blocked");
       return true;
     }
+    /* A completed draft lives in the old agent. Drop only its local prompt
+     * and any latched confirmation, never synthesize an Enter on navigation. */
+    if (!horizontal && state->session_queue_count == 0) return false;
+    if (state->voice_feedback.phase == PET_VOICE_DRAFT) pet_voice_feedback_clear(&state->voice_feedback);
     if (horizontal) {
 #if PET_P4_SYSTEM_WIFI
       pet_p4_lan_select_session(state, direction);
 #endif
       return true;
     }
-    if (state->session_queue_count == 0) return false;
     unsigned int selected = state->current_session_index > 0
       ? state->current_session_index - 1
       : 0;
@@ -1473,9 +1620,7 @@ static const pet_p4_input_binding_t *active_global_priority_binding(
 ) {
   if (!state) return NULL;
   const pet_p4_input_binding_t *binding = active_binding(event_name);
-  // Realtime is global, including component lists. It must win over a package
-  // action even when the user remaps it away from the factory SW2 long press.
-  if (binding && strcmp(binding->action, "realtime_chat") == 0) return binding;
+  // Inside a component only the configured exit outranks its own actions.
   return binding && strcmp(state->screen_page, "app") == 0
     && strcmp(binding->action, "page_back") == 0 ? binding : NULL;
 }
@@ -1493,6 +1638,8 @@ static bool dispatch_component_binding_event(
   char action_override[PET_P4_MINIAPP_ACTION_MAX] = {0};
   bool handled_locally;
   if (!state || strcmp(state->screen_page, "app") != 0) return false;
+  if (strcmp(gesture, "short_press") == 0 && pet_p4_miniapp_hid_button(event_name, event->ts_ms))
+    return true;
   if (!pet_p4_miniapp_resolve_input(
         event_name,
         component_action,
@@ -1622,10 +1769,9 @@ static void dispatch_binding_event(
   }
 #endif
 #if PET_P4_HAS_BLE
-  if (state && state->ble_only_desktop && binding
+  if (state && state->ble_only_desktop && binding && realtime_start_allowed(state, event)
       && (!strcmp(binding->action, "voice_ptt") || !strcmp(binding->action, "realtime_chat"))) {
-    if (strcmp(gesture, "hold_end") != 0
-        && (!strcmp(state->screen_page, "main") || !strcmp(binding->action, "realtime_chat"))) {
+    if (strcmp(gesture, "hold_end") != 0 && !strcmp(state->screen_page, "main")) {
       pet_p4_renderer_voice_usb_notice(event->ts_ms);
     }
     send_ignored_component_event(state, send_line, ctx, event, event_name, gesture);
@@ -1642,12 +1788,11 @@ static void dispatch_binding_event(
   }
   const pet_p4_input_binding_t *global_exit = active_global_priority_binding(state, event_name);
   if (state && !strcmp(state->screen_page, "touch_test")) {
-    /* Diagnostic input is isolated; configured global Back/realtime wins. */
-    if (binding && (!strcmp(binding->action, "page_back") || !strcmp(binding->action, "realtime_chat"))) {
+    /* Diagnostic input is isolated; only the configured Back exits. */
+    if (binding && !strcmp(binding->action, "page_back")) {
       copy_text(state->screen_page, sizeof(state->screen_page), "main");
       state->touch_test.pointer_down = false;
-      send_input_event(state, send_line, ctx, event, event_name, gesture, binding, "",
-                       !strcmp(binding->action, "page_back"));
+      send_input_event(state, send_line, ctx, event, event_name, gesture, binding, "", true);
     } else if (!strcmp(event_name, "button.sw1.short_press")) {
       pet_p4_slice_start(&state->touch_test, event->ts_ms);
       state->touch_test_until_ms = event->ts_ms + 120000;
@@ -1684,10 +1829,25 @@ static void dispatch_binding_event(
         event_name,
         gesture
       )) return;
+  if (binding && (!strcmp(binding->action, "realtime_chat") || !strcmp(binding->action, "voice_ptt")
+                  || !strcmp(binding->action, "voice_key_forward")) && !realtime_start_allowed(state, event)) {
+    send_ignored_component_event(state, send_line, ctx, event, event_name, gesture);
+    return;
+  }
+  if (binding && !strcmp(binding->action, "voice_ptt") &&
+      ((!strcmp(gesture, "hold_start") && (state->session_voice_active || !event->hold_id ||
+          event->control > PET_P4_INPUT_CONTROL_ENCODER_PRESS ||
+          atomic_load(&g_held[event->control]) != event->hold_id)) ||
+       (!strcmp(gesture, "hold_end") && (g_voice_button != event->control + 1u ||
+                                        g_voice_hold_id != event->hold_id ||
+                                        !state->session_voice_active)))) {
+    send_ignored_component_event(state, send_line, ctx, event, event_name, gesture);
+    return;
+  }
   // While a component is open, its package owns optional gameplay buttons.
   // An unmapped system-navigation gesture must not fall through to the global
   // action (for example SW2 -> component_center) and look like a second exit.
-  // The configured page_back and realtime_chat gestures were handled above.
+  // The configured page_back was handled before package bindings.
   if (state
       && strcmp(state->screen_page, "app") == 0
       && binding
@@ -1722,7 +1882,11 @@ static void dispatch_binding_event(
       !strcmp(gesture, "hold_start") &&
       !pet_p4_state_usb_client_connected(state, (uint64_t)(esp_timer_get_time() / 1000))) {
     if (pet_p4_lan_voice_press(state, event->control, (uint64_t)(esp_timer_get_time() / 1000))) {
-      state->session_voice_lan_button = event->control + 1u;
+      g_voice_home = event->rtc_home;
+      g_voice_hold_id = event->hold_id;
+      g_button_feedback_token = 0;
+      g_voice_button = event->control + 1u;
+      state->session_voice_lan_button = g_voice_button;
       state->session_voice_active = true;
     }
     return;
@@ -1730,6 +1894,7 @@ static void dispatch_binding_event(
 #endif
   if (binding && strcmp(binding->action, "voice_ptt") == 0) {
     if (strcmp(gesture, "hold_end") == 0) {
+      g_voice_button = 0;
       handled_locally = pet_p4_audio_capture_stop() == ESP_OK;
       if (state) {
         if (handled_locally && state->session_voice_active && event->control == PET_P4_INPUT_CONTROL_SW1) {
@@ -1746,7 +1911,18 @@ static void dispatch_binding_event(
       if (state && !strcmp(state->screen_page, "main")
           && pet_p4_state_usb_client_connected(state, now))
         token = pet_voice_feedback_begin(&state->voice_feedback, now);
-      handled_locally = pet_p4_audio_capture_start_button(state, token) == ESP_OK;
+      handled_locally = pet_p4_audio_capture_start_button(state, token, event->hold_id) == ESP_OK;
+      /* Admission can block behind codec work while the sampler loses END. */
+      if (handled_locally && atomic_load(&g_lost_hold[event->control]) == event->hold_id) {
+        pet_p4_audio_capture_drop_hold(event->hold_id);
+        handled_locally = false;
+      }
+      if (handled_locally) {
+        g_voice_hold_id = event->hold_id;
+        g_voice_button = event->control + 1u;
+        g_button_feedback_token = token;
+        g_voice_home = event->rtc_home;
+      }
       if (state) {
         state->session_voice_active = handled_locally;
         if (token && !handled_locally) {
@@ -1831,6 +2007,10 @@ static bool defer_device_click(pet_p4_runtime_state_t *state, pet_p4_send_line_f
   pending_button_click_t *click = &g_pending_clicks[event->control];
   if (click->waiting && pending_click_current(click, state)) {
     click->waiting = false;
+    /* Do not combine a stale first tap with a fresh tap to open RTC. */
+    if (!in_app && binding && (!strcmp(binding->action, "realtime_chat") ||
+        !strcmp(binding->action, "voice_ptt") || !strcmp(binding->action, "voice_key_forward")) &&
+        click->event.rtc_home != event->rtc_home) return true;
     dispatch_binding_event(state, send_line, ctx, event, double_event, "double_press");
     return true;
   }
@@ -1864,11 +2044,11 @@ static void process_button_event(
     snprintf(hold_name,sizeof(hold_name),"%s.hold",prefix);
     const pet_p4_input_binding_t *hold=active_binding(hold_name);
     const bool component_hold=pet_p4_miniapp_hold_input(event_name);
-    /* A declared hold owns the whole depression inside its component. Legacy
-     * PTT remains the fallback on the pet page, not a blocker for charge/release.
-     * Explicit global navigation/realtime and other hold bindings still win. */
+    /* A component can own a press or charge/release even with the default
+     * home-only PTT binding. Other explicit hold bindings still win. */
     const bool hold_reserved=hold&&strcmp(hold->action,"disabled")
-      &&!(component_hold&&!strcmp(hold->action,"voice_ptt"));
+      &&strcmp(hold->action,"realtime_chat")
+      &&strcmp(hold->action,"voice_ptt");
     if(state&&!pet_p4_conversation_active(state)&&!strcmp(state->screen_page,"app")
        &&(pet_p4_miniapp_input_policy(event_name,true)||component_hold)
        &&!active_global_priority_binding(state,event_name)
@@ -1904,6 +2084,13 @@ static void process_button_event(
     }
     snprintf(event_name, sizeof(event_name), "%s.hold", prefix);
     const pet_p4_input_binding_t *binding = active_binding(event_name);
+    if (binding && !strcmp(binding->action, "realtime_chat")) {
+      /* A toggle consumes only the leading edge. A legacy configuration can
+       * name the same action for both long_press and hold on one switch. */
+      const pet_p4_input_binding_t *long_binding = active_binding(long_event_name);
+      if (event->gesture == PET_P4_INPUT_GESTURE_HOLD_END ||
+          (long_binding && !strcmp(long_binding->action, "realtime_chat"))) return;
+    }
     if (binding && strcmp(binding->action, "disabled") != 0) {
       dispatch_binding_event(
         state,
@@ -2035,9 +2222,13 @@ void pet_p4_input_process(
   if (!g_event_queue) return;
 #if PET_P4_SYSTEM_WIFI
   const bool keyboard_connected = pet_ble_keyboard_connected();
+#else
+  const bool keyboard_connected = false;
 #endif
   static unsigned envelope_press;
   for(unsigned remaining=PET_P4_INPUT_QUEUE_LENGTH;remaining&&xQueueReceive(g_event_queue, &event, 0)==pdTRUE;--remaining) {
+    publish_realtime_home(state, keyboard_connected);
+    const bool cancelled_release = reconcile_voice_hold(state, &event);
     pet_p4_miniapp_hardware_guard(state && !strcmp(state->screen_page, "app")
       && !state->approval_active && !pet_p4_conversation_active(state)
       && !state->asset_transfer_active && !pet_p4_ota_transfer_active());
@@ -2057,15 +2248,34 @@ void pet_p4_input_process(
     if (state && state->session_voice_lan_button == event.control + 1u &&
         (event.gesture == PET_P4_INPUT_GESTURE_HOLD_END || event.gesture == PET_P4_INPUT_GESTURE_UP)) {
       if (state->approval_active || keyboard_owns) pet_p4_lan_voice_cancel();
+      g_voice_button = 0;
       state->session_voice_lan_button = 0;
       state->session_voice_active = false;
       continue;
     }
     if (keyboard_owns) { envelope_press=0; continue; }
 #endif
+    if (cancelled_release) continue;
     /* The pending DSH approval owns every physical event while it is visible. */
     if (handle_approval_input(state, send_line, ctx, &event)) {
       envelope_press=0;
+      memset(g_pending_clicks, 0, sizeof(g_pending_clicks));
+      continue;
+    }
+    // A new envelope can arrive between the HID warning and the user's tap.
+    // It takes ownership before any raw DOWN or SHORT can approve the old action.
+    if (state && !strcmp(state->screen_page,"app") &&
+        pet_component_card_visible(&state->component_card,event.ts_ms))
+      pet_p4_miniapp_hid_cancel();
+    if (state && !strcmp(state->screen_page,"app") &&
+        (event.control == PET_P4_INPUT_CONTROL_SW1 || event.control == PET_P4_INPUT_CONTROL_SW2) &&
+        !active_global_priority_binding(state,event.control == PET_P4_INPUT_CONTROL_SW1
+          ? (event.gesture == PET_P4_INPUT_GESTURE_LONG_PRESS ? "button.sw1.long_press" : "button.sw1.short_press")
+          : (event.gesture == PET_P4_INPUT_GESTURE_LONG_PRESS ? "button.sw2.long_press" : "button.sw2.short_press")) &&
+        pet_p4_miniapp_hid_edge(event.control == PET_P4_INPUT_CONTROL_SW1,
+          event.gesture == PET_P4_INPUT_GESTURE_DOWN,
+          event.gesture == PET_P4_INPUT_GESTURE_SHORT_PRESS, event.ts_ms)) {
+      envelope_press = 0;
       memset(g_pending_clicks, 0, sizeof(g_pending_clicks));
       continue;
     }
@@ -2230,6 +2440,8 @@ void pet_p4_input_process(
 #endif
   finish_pending_clicks(state, send_line, ctx, esp_timer_get_time() / 1000ULL);
   finish_pending_voice_press(state, send_line, ctx, esp_timer_get_time() / 1000ULL);
+  publish_realtime_home(state, keyboard_connected);
+  (void)reconcile_voice_hold(state, NULL);
   pet_p4_miniapp_activation_guard(state && !strcmp(state->screen_page, "components")
     && !pet_p4_conversation_active(state));
 }

@@ -21,7 +21,7 @@ def test_native_reused_transfer_id_closes_gate_before_storage_mutations(tmp_path
     # commit closure. New upload admission/phase/ACK logic is extracted below,
     # never replaced with successful phase/resource stubs.
     a=header.index('typedef struct {\n  pet_resource_owner_t owner;')
-    phase_type=header[a:header.index('bool pet_p4_appearance_phase_begin',a)]
+    phase_type=header[a:header.index('} pet_appearance_phase_t;',a)+len('} pet_appearance_phase_t;')]+'\n'
     end=native.index('native_phase_ack_t;')+len('native_phase_ack_t;')
     reply_type=native[native.rfind('typedef struct',0,end):end]
     declarations=phase_type+reply_type+r'''
@@ -52,7 +52,7 @@ static void send_topic_payload(const char*t,cJSON*p){
     # native_harness already extracts both actual native route helpers once.
     for name in ('native_route_context','pet_p4_native_usb_route_current'):
         assert code.count(function(native,name))==1
-    extra='\n'.join(function(protocol,n) for n in ['appearance_phase_try_begin','pet_p4_appearance_phase_begin','pet_p4_appearance_phase_end'])
+    extra='\n'.join(function(protocol,n) for n in ['pet_p4_appearance_upload_started','appearance_phase_try_begin','pet_p4_appearance_phase_begin','pet_p4_appearance_phase_end'])
     code=code.replace(function(code,'clear_slot_files'),extra+'\n'+function(code,'clear_slot_files'),1)
     at=code.index('static const unsigned char data[]=')
     extra='\n'.join(function(native,n) for n in ['native_failure_locked','handle_json_frame','handle_complete_frame'])
@@ -68,9 +68,12 @@ int main(void){
  snprintf(manifest,sizeof(manifest),"{\"packId\":\"%s\",\"format\":\"p4-h264-v1\",\"width\":640,\"height\":480,\"fps\":10,\"families\":[{\"family\":\"idle\",\"path\":\"p4/clip.h264\",\"frames\":1,\"streamBytes\":3}]}",PACK);
  raw_available=false;fail_at=0;
  for(unsigned round=0;round<2;round++){
+  assert(!atomic_load(&g_appearance_session.exit_component));
   suspended=false;worker_begin();begin("same-id","p4/test.bin",data,3);assert(ack_ok&&held);worker_retire();
+  assert(atomic_exchange(&g_appearance_session.exit_component,false));
   handle_complete_frame(PET_P4_NATIVE_KIND_FILE_DATA,data,3);end("same-id","p4/test.bin");assert(ack_ok&&held);
   begin("same-id","p4/manifest.json",(const uint8_t*)manifest,strlen(manifest));assert(ack_ok);
+  assert(!atomic_load(&g_appearance_session.exit_component));
   handle_complete_frame(PET_P4_NATIVE_KIND_FILE_DATA,(const uint8_t*)manifest,(uint32_t)strlen(manifest));end("same-id","p4/manifest.json");assert(ack_ok);
   commit("same-id",2,3+(unsigned)strlen(manifest));assert(ack_ok&&!state.asset_transfer_active&&!pet_p4_appearance_active()&&held);
  }

@@ -15,6 +15,13 @@ bool pet_storage_io_stop(uint32_t g){stops++;stopped=g;return true;}
 static void unlock(void *p){assert(p==(void*)1);unlocks++;}
 static void lock(void *p){assert(p==(void*)1);locks++;}
 static uintptr_t owner(void *p){assert(p==(void*)1);return task;}
+static bool current=true;
+static bool storage_work_current(void){return current;}
+static pet_storage_io_status_t sample;
+bool pet_storage_io_status(uint32_t g,pet_storage_io_status_t *out){
+ if(g!=sample.generation)return false;
+ *out=sample;return true;
+}
 #include "pet_p4_storage_cache_scope.inc"
 static void enter(pet_storage_scope_t *s){assert(pet_storage_lane_enter(&g_storage_lane));assert(pet_storage_scope_begin(&g_storage_lane,s));}
 static void finish(pet_storage_scope_t *s){assert(pet_storage_scope_finish(s));storage_cache_scope_finish(s);assert(pet_storage_lane_leave(&g_storage_lane));}
@@ -37,5 +44,22 @@ int main(void){
  assert(!pet_storage_scope_finish(&s));storage_cache_scope_finish(&s);assert(stops==1);
  assert(pet_storage_scope_advance(&s,PET_STORAGE_PUBLISHED));finish(&s);assert(stops==2&&stopped==8);
  storage_cache_scope_finish(&copy);assert(stops==2&&!g_storage_cache_scope.scope);
+ enter(&s);storage_cache_scope_begin(&s);
+ assert(pet_storage_scope_advance(&s,PET_STORAGE_PREPARE));
+ assert(pet_storage_scope_unlock(&s));
+ sample=(pet_storage_io_status_t){.generation=9,.complete=true};
+ copy=s;storage_cache_scope_step(&copy);
+ task=2;storage_cache_scope_step(&s);task=1;
+ current=false;storage_cache_scope_step(&s);current=true;
+ sample.active=true;storage_cache_scope_step(&s);sample.active=false;
+ sample.inflight=1;storage_cache_scope_step(&s);sample.inflight=0;
+ sample.complete=false;storage_cache_scope_step(&s);sample.complete=true;
+ sample.generation=10;storage_cache_scope_step(&s);sample.generation=9;
+ assert(begins==4&&stops==2);
+ available=false;storage_cache_scope_step(&s);available=true;
+ assert(begins==5&&g_storage_cache_scope.generation==9);
+ storage_cache_scope_step(&s);
+ assert(begins==6&&g_storage_cache_scope.generation==10);
+ finish(&s);assert(stops==3&&stopped==10);
  puts("PASS cache lifetime follows exact native scope completion; busy and copied owners cannot stop another window");return 0;
 }

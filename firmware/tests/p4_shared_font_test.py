@@ -118,6 +118,8 @@ def test_shared_font_covers_global_small_and_large_ui_and_center_settings_mask(t
     assert "!g_bubble_glyph_view" not in function(renderer, "draw_shared_bubble_glyph")
     code = r'''
 #include "pet_p4_shared_font.h"
+#include "pet_p4_caption_cache.h"
+static pet_caption_cache_t *g_caption_recording;
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>

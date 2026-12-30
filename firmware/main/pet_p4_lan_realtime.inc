@@ -87,24 +87,30 @@ static EXT_RAM_BSS_ATTR struct {
   lan_rtc_capture_t queue[LAN_RTC_CAPTURE_SLOTS];
 } rtc_wire;
 
-static void rtc_wire_tap(void *ctx, pet_p4_audio_wifi_session_t session, uint64_t now,
+static bool rtc_wire_tap(void *ctx, pet_p4_audio_wifi_session_t session, uint64_t now,
                         const uint8_t pcm[PET_LAN_RTC_PCM], bool speech) {
   (void)ctx;
   (void)session;
   if (xSemaphoreTake(rtc_wire.capture_lock, rtc_wire.ptt ? 1 : 0) != pdTRUE) {
     if (rtc_wire.ptt) atomic_store(&rtc_wire.ptt_overrun, true);
-    return;
+    return false;
   }
+  bool prefetch = false;
   if (rtc_wire.count < LAN_RTC_CAPTURE_SLOTS) {
     const unsigned slot = (rtc_wire.head + rtc_wire.count) % LAN_RTC_CAPTURE_SLOTS;
     rtc_wire.queue[slot].captured = now;
     rtc_wire.queue[slot].speech = speech;
     memcpy(rtc_wire.queue[slot].pcm, pcm, PET_LAN_RTC_PCM);
     ++rtc_wire.count;
+    /* Reserve half the queue for jitter. This affects only the video gate,
+     * never PCM admission, packet size or the realtime conversation path. */
+    prefetch = rtc_wire.ptt && rtc_wire.count <= LAN_RTC_CAPTURE_SLOTS / 2 &&
+      !atomic_load(&rtc_wire.ptt_overrun);
   } else if (rtc_wire.ptt) {
     atomic_store(&rtc_wire.ptt_overrun, true);
   }
   xSemaphoreGive(rtc_wire.capture_lock);
+  return prefetch;
 }
 
 static unsigned rtc_wire_take(uint8_t pcm[PET_LAN_RTC_PCM], bool wait_for_batch) {
@@ -190,10 +196,12 @@ static bool rtc_wire_retry_io(void) {
   return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
 }
 
+#include "pet_p4_lan_voice_buffer.inc"
+
 /* The audio task owns the descriptor after handoff. The management listener
  * never waits for media, audio ownership, or this task's cleanup. */
 /* Capture-only socket. A normal authenticated CLOSE is emitted only after
- * physical release and after the microphone worker can no longer enqueue PCM. */
+ * release or normal time limit, once the worker can no longer enqueue PCM. */
 static void rtc_wire_ptt(int fd, mbedtls_gcm_context *gcm, uint8_t *wire, uint8_t *body,
                          uint32_t *rx, uint32_t *tx, uint32_t pair_generation) {
   const uint32_t token = rtc_wire.ptt;
@@ -204,35 +212,40 @@ static void rtc_wire_ptt(int fd, mbedtls_gcm_context *gcm, uint8_t *wire, uint8_
   atomic_store(&voice_mic_token, token);
   const int power_save = pet_device_wifi_suspend_power_save();
   pet_p4_audio_wifi_session_t session = 0;
-  bool ok = pet_p4_lan_voice_mic_allowed() &&
-    pet_p4_audio_wifi_ptt_start(rtc_wire_tap, queue_empty, &session) == ESP_OK;
+  const bool buffered = ptt_adopt(token, &session);
+  bool ok = buffered ? !atomic_load(&ptt_failed) :
+    (pet_p4_lan_voice_mic_allowed() &&
+     pet_p4_audio_wifi_ptt_start(rtc_wire_tap, queue_empty, &session) == ESP_OK);
   if (ok) {
     body[0] = queue_empty;
     ok = rtc_wire_send(fd, gcm, wire, tx, LAN_RTC_PTT_READY, 0, body, 1);
   }
   while (ok && pet_p4_audio_wifi_live(session) &&
          pet_p4_lan_voice_mic_allowed() && rtc_wire_trusted(pair_generation)) {
-    if (atomic_load(&rtc_wire.ptt_overrun)) { ok = false; break; }
+    if (atomic_load(&rtc_wire.ptt_overrun) || (buffered && atomic_load(&ptt_failed))) { ok = false; break; }
     struct timeval timeout = {0, 0};
     fd_set readable;
     FD_ZERO(&readable);
     FD_SET(fd, &readable);
     if (select(fd + 1, &readable, NULL, NULL, &timeout) != 0) { ok = false; break; }
-    if (rtc_wire_take(body, false)) {
+    if ((buffered ? ptt_take(body) : rtc_wire_take(body, false))) {
       ok = rtc_wire_send(fd, gcm, wire, tx, PET_LAN_RTC_AUDIO, 0, body, PET_LAN_RTC_PCM);
     } else {
       vTaskDelay(1);
     }
   }
   atomic_store(&voice_mic_token, 0);
-  if (session) (void)pet_p4_audio_wifi_stop(session);
-  if (ok && lan_voice_released(token) && rtc_wire_trusted(pair_generation)) {
-    while (ok && rtc_wire_trusted(pair_generation) &&
-           !atomic_load(&rtc_wire.ptt_overrun) && rtc_wire_take(body, false))
-      ok = rtc_wire_send(fd, gcm, wire, tx, PET_LAN_RTC_AUDIO, 0, body, PET_LAN_RTC_PCM);
-    if (ok && !atomic_load(&rtc_wire.ptt_overrun) && rtc_wire_trusted(pair_generation))
-      rtc_wire_send(fd, gcm, wire, tx, PET_LAN_RTC_CLOSE, 0, body, 0);
-  }
+  if (session && pet_p4_audio_wifi_stop(session) != ESP_OK) ok = false;
+  if (buffered && atomic_load(&ptt_failed)) ok = false;
+  /* A page change or a new hold may revoke this token during a blocking
+   * tail write. Recheck after each write before publishing a normal CLOSE. */
+  while (ok && !atomic_load(&rtc_wire.ptt_overrun) && rtc_wire_trusted(pair_generation) &&
+         lan_voice_released(token) && (buffered ? ptt_take(body) : rtc_wire_take(body, false)))
+    ok = rtc_wire_send(fd, gcm, wire, tx, PET_LAN_RTC_AUDIO, 0, body, PET_LAN_RTC_PCM);
+  if (ok && !atomic_load(&rtc_wire.ptt_overrun) && rtc_wire_trusted(pair_generation) &&
+      lan_voice_released(token))
+    rtc_wire_send(fd, gcm, wire, tx, PET_LAN_RTC_CLOSE, 0, body, 0);
+  if (buffered) ptt_retire(token);
   pet_device_wifi_restore_power_save(power_save);
 }
 
@@ -258,7 +271,8 @@ static void rtc_wire_task(void *unused) {
   mbedtls_gcm_context gcm;
   mbedtls_gcm_init(&gcm);
   const uint8_t header[3] = {LAN_RTC_MODE, 0, rtc_wire.ptt ? LAN_VOICE_OFFER_BYTES : LAN_RTC_BOOT_BYTES};
-  const bool admitted = rtc_wire_trusted(pair_generation);
+  const bool admitted = rtc_wire_trusted(pair_generation) &&
+    (rtc_wire.ptt || pet_p4_lan_realtime_home());
   body[0] = admitted;
   bool ok = !mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, rtc_wire.handshake_key, 128) &&
     send_sealed_response(fd, &gcm, header, wire, body, 1, esp_timer_get_time() + LAN_IO_US);
@@ -293,11 +307,14 @@ static void rtc_wire_task(void *unused) {
   previous_power_save = pet_device_wifi_suspend_power_save();
   atomic_store(&rtc_wire_last_suspended_power_save, previous_power_save >= 0);
   reason = 3;
-  if (pet_p4_audio_wifi_start(rtc_wire_tap, NULL, &session) != ESP_OK) {
+  if (!pet_p4_lan_realtime_home() ||
+      pet_p4_audio_wifi_start(rtc_wire_tap, NULL, &session) != ESP_OK) {
     rtc_wire_send(fd, &gcm, wire, &tx, PET_LAN_RTC_CLOSE, 0, body, 0);
     goto cleanup;
   }
-  if (!rtc_wire_trusted(pair_generation) ||
+  /* Taking the audio lock may have waited for the previous stream. Never
+   * confirm activation or forward any PCM if the user left in that interval. */
+  if (!rtc_wire_trusted(pair_generation) || !pet_p4_lan_realtime_home() ||
       !rtc_wire_send(fd, &gcm, wire, &tx, PET_LAN_RTC_KEEPALIVE, 0, body, 0)) goto cleanup;
 
   last = esp_timer_get_time();

@@ -225,7 +225,7 @@ export default function SmartHome({ active = true }) {
         {!matchingDevices.length && <div className="home-empty">没有匹配的设备。请刷新列表，或调整家庭和搜索条件。</div>}
       </>}
       {tab === "tasks" && <>
-        <Card title="告诉哈基米，你想做什么" subtitle="例如：把客厅灯调暗，再关上窗帘。也可以长按设备上的实时对话快捷键提出需求。语音输入仍用于给外部 Agent 输入文字。">
+        <Card title="告诉哈基米，你想做什么" subtitle="例如：把客厅灯调暗，再关上窗帘。也可以先回到设备宠物主页，再用实时对话快捷键提出需求。语音输入仍用于给外部 Agent 输入文字。">
           <div className="home-chat">{messages.map((m, i) => <p key={i} className={m.role === "user" ? "is-user" : ""}><strong>{m.role === "user" ? "你" : "哈基米"}</strong>{m.content}</p>)}</div>
           <form className="home-chat-input" onSubmit={e => { e.preventDefault(); const content = text.trim(); if (!content) return; runControl(async () => { const reply = await invoke("smart_home_chat", { text: content, history: messages.slice(-10) }); setMessages(m => [...m, { role: "user", content }, { role: "assistant", content: reply }].slice(-12)); setText(current => current.trim() === content ? "" : current); }); }}><input aria-label="家居需求" value={text} onChange={e => setText(e.target.value)} maxLength={2000} placeholder="例如：帮我准备观影环境" /><button className="btn btn-primary" disabled={busy || !data.connected || !text.trim()}><MessageCircle size={15} />交给哈基米</button></form><button className="btn" disabled={busy} onClick={() => setMessages([])}>清空对话</button>
         </Card>

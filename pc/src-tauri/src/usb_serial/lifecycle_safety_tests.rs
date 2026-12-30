@@ -6,7 +6,7 @@ use std::io::{self,Cursor};
 
 const BOARD:&str="owned-board";
 const NONCE:&str="0123456789abcdef0123456789abcdef";
-#[derive(Clone,Copy)] enum Mode {Ack,Close,Drop,Partial,Nack}
+#[derive(Clone,Copy)] enum Mode {Ack,Close,Drop,Partial,Nack,UnindexedReady}
 struct MemoryWriter {
     pending:Vec<u8>,trace:Arc<Mutex<Vec<Value>>>,waiters:Arc<Mutex<Vec<AssetAckWaiter>>>,mode:Mode,
     raw:Option<(Value,usize)>,raw_bytes:Arc<AtomicUsize>,
@@ -31,7 +31,20 @@ impl Write for MemoryWriter {
             let bytes=self.pending.drain(..=end).collect::<Vec<_>>();let request:Value=serde_json::from_slice(&bytes).unwrap();
             self.trace.lock().unwrap().push(request.clone());let p=&request["payload"];
             let topic=request["topic"].as_str().unwrap();
-            if topic=="asset/raw-chunk" {self.raw=Some((p.clone(),p["size"].as_u64().unwrap() as usize));continue;}
+            if topic=="asset/raw-chunk" {
+                if matches!(self.mode, Mode::UnindexedReady) {
+                    resolve_asset_ack(&self.waiters, "asset/ack", &json!({
+                        "transferId":p["transferId"], "phase":"raw-ready", "path":p["path"], "ok":true
+                    }));
+                }
+                self.raw=Some((p.clone(),p["size"].as_u64().unwrap() as usize));continue;
+            }
+            if topic == "asset/begin" && p["progressV1"] == true {
+                resolve_asset_ack(&self.waiters, "asset/progress", &json!({
+                    "transferId":p["transferId"], "stage":"erasing_raw","elapsedMs":20,
+                    "doneBytes":4096,"totalBytes":8192
+                }));
+            }
             if matches!(self.mode,Mode::Close){self.waiters.lock().unwrap().clear();continue;}
             if matches!(self.mode,Mode::Drop){continue;}
             let phase=topic.strip_prefix("asset/").unwrap();
@@ -57,6 +70,32 @@ fn manager(mode:Mode)->(UsbSerialManager,Arc<Mutex<Vec<Value>>>,Arc<AtomicUsize>
     cache_usb_status(&manager.status_snapshot,Some(&conn));
     *manager.connection.lock().unwrap()=Some(conn);
     {let _owner=manager.inbound_owner.lock().unwrap();manager.inbound_owner.publish(1);}(manager,trace,raw)
+}
+#[test]
+fn preparation_progress_is_optional_and_never_replaces_the_terminal_begin_ack() {
+    for (mode, opted_in, expected) in [(Mode::Ack, false, true), (Mode::Ack, true, true), (Mode::Close, true, false)] {
+        let (manager,trace,_) = manager(mode);
+        let seen = Mutex::new(Vec::new());
+        let observe = |event: transaction_waiters::AssetPreparation| {
+            assert!(manager.asset_ack_waiters.try_lock().is_ok());
+            seen.lock().unwrap().push((event.stage,event.percent));
+        };
+        let result = manager.with_appearance_attempt(BOARD, || {
+            manager.send_asset_begin_checked_with_raw_bytes("prepare", 4096, Some(4096),
+                if opted_in { Some(&observe) } else { None })
+        });
+        assert_eq!(result.is_ok(), expected);
+        let messages = trace.lock().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["payload"].get("progressV1").is_some(), opted_in);
+        let observations = seen.into_inner().unwrap();
+        if opted_in {
+            assert_eq!(observations, [("erasing_raw",Some(50))]);
+        } else {
+            assert!(observations.is_empty());
+        }
+        assert!(manager.asset_ack_waiters.lock().unwrap().is_empty());
+    }
 }
 fn frame(topic:&str,payload:Value,guarded:bool)->Vec<u8>{
     let body=serde_json::to_vec(&json!({"topic":topic,"payload":payload})).unwrap();
@@ -344,6 +383,78 @@ pub(super) fn after_raw_ready() {
 }
 
 #[test]
+fn fast_raw_unindexed_grant_never_writes_body_or_discards_recovery_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut manager, trace, raw) = manager(Mode::UnindexedReady);
+    manager.appearance_journal = Arc::new(appearance_safety::Journal::open(directory.path()).unwrap());
+    manager.connection.lock().unwrap().as_mut().unwrap().capabilities["transport"] = json!({
+        "rawAssetChunks":true, "rawAssetReadyAck":true, "rawAssetFastControl":true,
+        "rawAssetChunkBytes":65536
+    });
+    let result = manager.with_appearance_attempt(BOARD, || {
+        manager.send_asset_raw_chunk_checked("bad-grant", "p4/a.h264", &[3; 16384], 8)
+    });
+    assert!(result.is_err());
+    assert_eq!(trace.lock().unwrap().len(), 1);
+    assert_eq!(raw.load(Ordering::Acquire), 0);
+    assert!(!manager.status().connected);
+    drop(manager);
+    let reopened = appearance_safety::Journal::open(directory.path()).unwrap();
+    assert!(reopened.reset_required(BOARD).unwrap());
+}
+
+#[test]
+fn fast_raw_binary_and_tail_survive_real_reader_with_verified_ack_per_chunk() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut manager, trace, _) = manager(Mode::Ack);
+    manager.appearance_journal = Arc::new(appearance_safety::Journal::open(directory.path()).unwrap());
+    let (send, receive) = mpsc::channel();
+    let body = Arc::new(Mutex::new(vec![]));
+    let (cancel, capture) = {
+        let mut slot = manager.connection.lock().unwrap();
+        let c = slot.as_mut().unwrap();
+        c.baud_rate = P4_UNIFIED_UART_BAUD;
+        c.capabilities["transport"] = json!({
+            "rawAssetChunks":true, "rawAssetReadyAck":true, "rawAssetFastControl":true,
+            "rawAssetChunkBytes":65536
+        });
+        c.writer = Box::new(WindowWriter {
+            tx:send.clone(), pending:vec![], raw:None, trace:trace.clone(), body:body.clone(), event:None,
+        });
+        (c.cancel_reader.clone(), c.capture_active.clone())
+    };
+    let size = p4_raw_chunk_size_for_link(&manager.status());
+    let input: Vec<u8> = (0..size + 37).map(|n| n as u8).collect();
+    let worker = manager.clone();
+    let reader = thread::spawn(move || worker.read_connected(
+        ChannelRead {rx:receive, bytes:vec![], offset:0}, 1, P4_UNIFIED_UART_BAUD,
+        cancel, capture, true, Some(NONCE.into()), |_, _| {}
+    ));
+    let mut timing = RawChunkTiming::default();
+    let result = manager.with_appearance_attempt(BOARD, || {
+        for (index, chunk) in input.chunks(size).enumerate() {
+            timing.add(manager.send_asset_raw_chunk_checked("fast-pack", "p4/a.h264", chunk, index as u32)?);
+            assert!(!manager.appearance_journal.reset_required(BOARD)?);
+        }
+        Ok(())
+    });
+    let _ = send.send(None);
+    reader.join().unwrap();
+    result.unwrap();
+    assert_eq!(timing.metadata()["rawBlocks"], 2);
+    assert_eq!(*body.lock().unwrap(), input);
+    let frames = trace.lock().unwrap();
+    assert_eq!(frames.len(), 4);
+    for (n, chunk) in input.chunks(size).enumerate() {
+        let header = &frames[2*n]["payload"];
+        assert_eq!(header["index"], n.to_string());
+        assert_eq!(header["size"], chunk.len());
+        assert_eq!(header["checksum"], asset_checksum_hex(chunk));
+        assert_eq!(frames[2*n+1]["kind"], "raw-body");
+    }
+}
+
+#[test]
 fn phase3_retirement_after_ready_never_writes_the_prepared_raw_body() {
     let directory = tempfile::tempdir().unwrap();
     let (mut manager, trace, _) = manager(Mode::Ack);
@@ -411,6 +522,9 @@ fn phase3_real_notes_stop_and_error_callbacks_leave_raw_stream_contiguous(){
 }
 
 fn usb_candidate(serial:&str)->UsbDeviceInfo{UsbDeviceInfo{port_name:"memory-candidate".into(),vid:0x1a86,pid:0x55d4,serial_number:serial.into(),manufacturer:String::new(),product:String::new()}}
+fn scanned(port: &str) -> UsbDeviceInfo {
+    UsbDeviceInfo {port_name: port.into(), ..usb_candidate("owned-serial")}
+}
 #[test]
 fn phase3_missing_ready_or_terminal_ack_blocks_notes_generic_and_probe_across_restart(){
     for ready in [true,false]{
@@ -428,8 +542,8 @@ fn phase3_missing_ready_or_terminal_ack_blocks_notes_generic_and_probe_across_re
             crate::component_notes::stop_recording("raw-unknown-notes");
             std::thread::spawn(||{crate::component_notes::drain_control();crate::component_notes::drain_control();}).join().unwrap();
             assert!(manager.send("system/heartbeat",&json!({})).is_err());
-            assert!(manager.connect_for_auto(port,|_,_|panic!("no probe/open/callback permitted")).is_err());
-            assert!(manager.connect_for_auto("/dev/tty.phase3-owned",|_,_|panic!("alias must remain quarantined")).is_err());
+            assert!(manager.connect_for_auto(&scanned(port),|_,_|panic!("no probe/open/callback permitted")).is_err());
+            assert!(manager.connect_for_auto(&scanned("/dev/tty.phase3-owned"),|_,_|panic!("alias must remain quarantined")).is_err());
             assert!(manager.ensure_probe_candidate("/dev/cu.renamed",Some(&usb_candidate("owned-serial"))).is_err());
             assert!(manager.ensure_probe_candidate("/dev/cu.other",Some(&usb_candidate("different-device"))).is_ok());
             assert!(manager.ensure_wire_available("/dev/cu.other",Some("other-board")).is_ok());
@@ -439,7 +553,7 @@ fn phase3_missing_ready_or_terminal_ack_blocks_notes_generic_and_probe_across_re
             assert_eq!(disk["pending"].as_array().unwrap().len(),1);assert_eq!(disk["quarantines"].as_array().unwrap().len(),1);assert_eq!(disk["quarantines"][0]["port"],port);
         }
         let mut reopened=UsbSerialManager::new();reopened.appearance_journal=Arc::new(appearance_safety::Journal::open(directory.path()).unwrap());
-        assert!(reopened.connect_for_auto(port,|_,_|panic!("restart cannot erase raw quarantine")).is_err());
+        assert!(reopened.connect_for_auto(&scanned(port),|_,_|panic!("restart cannot erase raw quarantine")).is_err());
         assert!(reopened.ensure_probe_candidate("/dev/cu.renamed",Some(&usb_candidate("owned-serial"))).is_err());
         assert!(reopened.ensure_probe_candidate("/dev/cu.other",Some(&usb_candidate("different-device"))).is_ok());
     }
@@ -463,7 +577,7 @@ fn phase3_legacy_empty_journal_migrates_but_missing_metadata_pending_never_guess
         let original=serde_json::to_vec(&json!({"pending":rows})).unwrap();std::fs::write(&path,&original).unwrap();
         let (mut manager,trace,_)=manager(Mode::Ack);manager.appearance_journal=Arc::new(appearance_safety::Journal::open(directory.path()).unwrap());
         if pending{
-            assert!(manager.connect_for_auto("memory-port",|_,_|panic!("legacy unknown cannot probe")).is_err());
+            assert!(manager.connect_for_auto(&scanned("memory-port"),|_,_|panic!("legacy unknown cannot probe")).is_err());
             assert!(manager.ensure_probe_candidate("memory-port",Some(&usb_candidate("unrelated-but-unprovable"))).is_err());
             assert_eq!(std::fs::read(&path).unwrap(),original);assert!(trace.lock().unwrap().is_empty());
         }else{
@@ -527,7 +641,7 @@ fn firmware_ota_owns_background_reconnect_until_validation_returns() {
     let ota = manager.firmware_reconnect_guard.lock().unwrap();
     let background = manager.clone();
     let skipped = std::thread::spawn(move || {
-        background.connect_for_auto("memory-port", |_, _| panic!("must not connect during OTA"))
+        background.connect_for_auto(&scanned("memory-port"), |_, _| panic!("must not connect during OTA"))
     });
     assert!(!skipped.join().unwrap().unwrap());
     drop(ota);
@@ -614,4 +728,94 @@ fn ota_rebind_reuses_writer_and_requires_new_boot_and_nonce() {
         assert_eq!(seen.into_inner().unwrap(), vec!["hello"]);
         assert_eq!(manager.ota_serial_rebind.lock().unwrap().rebound_generation, 2);
     }
+}
+
+#[test]
+fn discovery_rejects_missing_or_replaced_adapter_under_the_same_name() {
+    let old = usb_candidate("first");
+    assert!(!old.matches_scan(None));
+    assert!(!old.matches_scan(Some(&usb_candidate("second"))));
+    let mut current = old.clone();
+    assert!(old.matches_scan(Some(&current)));
+    current.pid ^= 1;
+    assert!(!old.matches_scan(Some(&current)));
+}
+
+#[test]
+fn usb_shutdown_drops_idle_port_without_waiting_for_an_open_or_replaying_data() {
+    let (manager, trace, _) = manager(Mode::Ack);
+    let guard = manager.connect_guard.lock().unwrap();
+    let cancelled = manager.connection.lock().unwrap().as_ref().unwrap().cancel_reader.clone();
+    manager.clone().shutdown();
+    manager.shutdown();
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(!manager.status().connected);
+    assert!(!manager.inbound_owner.is_current(1));
+    assert!(manager.connection.lock().unwrap().is_none());
+    drop(guard);
+    assert!(manager.connect_for_auto(&scanned("closed"), |_,_| panic!("no callbacks")).is_err());
+    assert!(manager.send("system/heartbeat", &json!({})).is_err());
+    assert!(trace.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_negotiated_heartbeat_probes_retire_a_confirmed_unresponsive_port() {
+    let (manager, trace, _) = manager(Mode::Drop);
+    let old = manager.status();
+    manager.send_host_heartbeat(&old, 1, true).unwrap();
+    assert!(trace.lock().unwrap()[0]["payload"]["requestId"].is_null());
+    {
+        let mut conn = manager.connection.lock().unwrap();
+        let conn = conn.as_mut().unwrap();
+        conn.protocol_schema = 7;
+        conn.capabilities = json!({
+            "debugBootId":"0123456789abcdef", "serialControlOffer":control_integrity::ENGINE,
+            "serialControlIntegrity":control_integrity::ENGINE, "serialControlNonce":NONCE,
+        });
+    }
+    let status = manager.status();
+    manager.send_host_heartbeat(&status, 2, true).unwrap();
+    let id = trace.lock().unwrap()[1]["payload"]["requestId"].clone();
+    assert!(id.is_string());
+    manager.heartbeat.lock().unwrap().observe_ack(1, &json!({
+        "requestId":id, "requestTopic":"system/heartbeat", "ok":true
+    }));
+    for now in [32_000, 34_000, 36_000] {
+        manager.send_host_heartbeat(&status, now, true).unwrap();
+        assert!(manager.status().connected);
+    }
+    manager.send_host_heartbeat(&status, 38_000, true).unwrap();
+    assert!(!manager.status().connected);
+    let sent = trace.lock().unwrap();
+    assert_eq!(sent.len(), 5);
+    assert!(sent.iter().all(|frame| frame["topic"] == "system/heartbeat"));
+}
+
+#[test]
+fn heartbeat_without_first_ack_renews_lease_and_requires_three_real_identity_queries() {
+    let (manager, trace, _) = manager(Mode::Drop);
+    {
+        let mut conn = manager.connection.lock().unwrap();
+        let conn = conn.as_mut().unwrap();
+        conn.protocol_schema = 7;
+        conn.capabilities = json!({
+            "debugBootId":"0123456789abcdef", "serialControlOffer":control_integrity::ENGINE,
+            "serialControlIntegrity":control_integrity::ENGINE, "serialControlNonce":NONCE,
+            "debugEvidenceIdentity": "p4-evidence-identity-v1"
+        });
+    }
+    let status = manager.status();
+    for (now, idle) in [(1,true), (32_000,true), (34_000,false), (36_000,true),
+                        (38_000,true), (40_000,true)] {
+        manager.send_host_heartbeat(&status, now, idle).unwrap();
+        assert!(manager.status().connected);
+    }
+    manager.send_host_heartbeat(&status, 42_000, true).unwrap();
+    assert!(!manager.status().connected);
+    let sent = trace.lock().unwrap();
+    let topics: Vec<_> = sent.iter().map(|frame| frame["topic"].as_str().unwrap()).collect();
+    let h = "system/heartbeat";
+    let i = "debug/identity";
+    assert_eq!(topics, [h, h,i, h, h,i, h,i, h,i]);
+    assert!(sent.iter().filter(|f| f["topic"]==i).all(|f| f["payload"]["requestId"].is_string()));
 }

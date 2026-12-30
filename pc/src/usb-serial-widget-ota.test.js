@@ -1,4 +1,14 @@
-
+/**
+ * [Input] usb_serial execution, transaction waiters, and widget policy.
+ * [Output] Static regression coverage that widget install cannot report success
+ *          when the board never acknowledges begin/chunk/commit, with per-file
+ *          integrity checks, exact ACK identity, bounded retry, and serialized
+ *          widget/appearance asset OTA before entering board staging, including
+ *          host cancellation and board-side appearance staging cleanup,
+ *          while board asset commit triggers a one-shot welcome replay and
+ *          agent state forwarding keeps USB as primary with SSH fallback.
+ * [Pos] test node in pc/src
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -111,7 +121,8 @@ test("appearance USB sync can be cancelled and both device runtimes discard stag
 test("agent state forwarding is USB-first with SSH fallback only when disconnected", () => {
   assert.match(tauriSource, /fn send_state_via_ssh_fallback/);
   assert.match(tauriSource, /PET_MANAGER_STATE_FALLBACK_SSH_HOST/);
-  const forwarderBody = tauriSource.match(/fn start_usb_state_forwarder\([\s\S]*?fn start_usb_auto_connect/);
+  const delivery = readFileSync(join(srcDir, "../src-tauri/src/agent_delivery.rs"), "utf8");
+  const forwarderBody = delivery.match(/fn start_usb_state_forwarder\([\s\S]*/);
   assert.ok(forwarderBody, "expected start_usb_state_forwarder body");
   const disconnectedBlock = forwarderBody[0].match(
     /if !status\.connected \{[\s\S]*?\r?\n\s+continue;\r?\n\s+\}/,

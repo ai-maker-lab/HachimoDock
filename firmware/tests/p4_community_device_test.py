@@ -72,6 +72,9 @@ def native(tmp, pub, dependencies=None, config=None):
     model = model.replace("pet_p4_component_metadata_t package_metadata;", "pet_p4_component_metadata_t package_metadata;char community_save[65];")
     model += '''
 #include "pet_p4_community.h"
+#include "pet_p4_boot_target.h"
+/* NVS boot preferences are exercised separately in p4_boot_target_test.py. */
+bool pet_boot_target_removed(const char *id){assert(id && *id);return true;}
 static char g_builtin_sync_version[48];
 static const size_t pet_p4_builtin_slice_count=1;
 static const char pet_p4_builtin_index_json[]="{\\"components\\":[{\\"id\\":\\"protected-tool\\"}]}";

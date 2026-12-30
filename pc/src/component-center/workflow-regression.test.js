@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {webcrypto} from 'node:crypto';
+import {revokePythonForRemoval} from './component-features.js';
 import {deviceDeletePolicy} from './component-transfer-policy.js';
-import {activeComponentTargetKey} from '../lib/active-component-store.js';
+import {inventoryTargetKey} from './device-inventory.js';
 import {wifiDeviceControl} from '../lib/wifi-device-control.js';
 const source=name=>readFileSync(new URL(name,import.meta.url),'utf8');
 test('UI confirmations stay inside app and publication sources retain custom variants',()=>{
@@ -122,13 +123,10 @@ test('publication starts with the component cover and preserves the package-chec
   await submission.submit();
   assert.deepEqual(submission.calls[0].input.covers,['b3RoZXI=']);
 });
-test('background refresh retains same-identity data but never reuses a different query result',()=>{
+test('desktop background refresh retains same-identity data but never reuses a different query result',()=>{
   const community=source('CommunityCenter.jsx');
   assert.match(community,/identityDependencies = dependencies/);
   assert.match(community,/data:sameRequest\?old\.data:null/);
-  const publicWeb=readFileSync(new URL('../../../server/community/web/app.js',import.meta.url),'utf8');
-  assert.match(publicWeb,/if\(turn!==epoch\)return/);
-  assert.match(publicWeb,/key!==`\$\{state.metric\}:\$\{state.window\}`/);
 });
 test('transport cancellation, retries and target changes are guarded before sending',()=>{
   const center=source('../ComponentCenter.jsx');
@@ -140,19 +138,20 @@ test('transport cancellation, retries and target changes are guarded before send
 
 // Execute the real deletion handler with an in-memory native boundary. No GUI,
 // device, library mutation or user configuration is involved.
-function deletionHarness({clearSave=true,mode='device-only',reply={ok:true},busy=false,capabilities={widgetDeletePreserveSave:true},target={transport:'usb',boardDeviceId:'fixture-board'},currentTarget=target}={}){
+function deletionHarness({revokePython=false,grant={enabled:false},clearSave=true,mode='device-only',reply={ok:true},busy=false,capabilities={widgetDeletePreserveSave:true},target={transport:'usb',boardDeviceId:'fixture-board',connectionId:'101',bootId:'0123456789abcdef'},currentTarget=target}={}){
   const center=source('../ComponentCenter.jsx');
   const handler=center.slice(center.indexOf('  async function confirmComponentAction('),center.indexOf('  function resolveControlOption('));
-  const scope=center.slice(center.indexOf('function inventoryTargetKey('),center.indexOf('function readSessionDeviceInventory('));
-  const inventoryTargetKey=new Function('activeComponentTargetKey',`${scope};return inventoryTargetKey;`)(activeComponentTargetKey);
   const calls=[],prompts=[],errors=[];
   const env={
-    pendingComponentAction:{component:{id:'test-component',path:'/fixture/component'},target,installedOnDevice:true,isLocal:true},
+    revokePython,revokePythonForRemoval,
+    pendingComponentAction:{component:{id:'test-component',path:'/fixture/component',versionHash:'revision',
+      isLocal:true,pcApplication:{content:[{sources:{feed:{kind:'python'}}}]}},target,installedOnDevice:true,isLocal:true},
     componentActionPending:busy,clearDeviceSave:clearSave,
     setClearSaveConfirmationMode:value=>prompts.push(value),
     setComponentActionPending:()=>{},setComponentActionError:value=>errors.push(value),
     deviceDeletePolicy,usb:{capabilities},wifiDeviceControl,inventoryTargetKey,targetRef:{current:currentTarget},
-    invoke:async(command,input)=>{calls.push({command,input});return reply;},
+    invoke:async(command,input)=>{calls.push({command,input});return command==='component_python_request'?grant:reply;},
+    invalidateSessionDeviceInventory:()=>{},inventoryRefreshRequestRef:{current:0},
     clearActiveComponentState:()=>{},setDeviceInventory:()=>{},setLocalComponents:()=>{},
     previewComponent:null,setPreviewComponent:()=>{},refreshComponentLibrary:async()=>{},
     push:()=>{},refreshDeviceInventory:async()=>{},setPendingComponentAction:()=>{},
@@ -183,13 +182,27 @@ test('confirmed save clearing sends exact intent once and archives only after de
   for(const mode of ['device-only','delete-library']){
     const h=deletionHarness({mode});
     await h.confirm(mode);await h.accept();
-    assert.deepEqual(h.calls[0],{command:'remove_widget_from_device',input:{input:{preserveSave:false,clearDeviceSaveConfirmed:true,componentId:'test-component',transport:'usb',boardDeviceId:'fixture-board',sshHost:''}}});
+    assert.deepEqual(h.calls[0],{command:'remove_widget_from_device',input:{input:{preserveSave:false,clearDeviceSaveConfirmed:true,componentId:'test-component',transport:'usb',boardDeviceId:'fixture-board',connectionId:'101',bootId:'0123456789abcdef',sshHost:''}}});
     assert.deepEqual(h.calls.map(call=>call.command),mode==='device-only'?['remove_widget_from_device']:['remove_widget_from_device','delete_component_from_library']);
     const rejected=deletionHarness({mode,reply:{ok:false,error:'fixture rejection'}});
     await rejected.confirm(mode);await rejected.accept();
     assert.deepEqual(rejected.calls.map(call=>call.command),['remove_widget_from_device']);
     assert.match(rejected.errors.at(-1),/fixture rejection/);
   }
+});
+
+test('Python revocation is opt-in, local-only and ordered before trashing after device success',async()=>{
+  const run=async (mode,extra={})=>{
+    const h=deletionHarness({mode,clearSave:false,revokePython:true,...extra});
+    await h.confirm(mode);
+    return h.calls.map(c=>c.command);
+  };
+  const device='remove_widget_from_device', disable='component_python_request', trash='delete_component_from_library';
+  assert.deepEqual(await run('device-only'),[device]);
+  assert.deepEqual(await run('delete-library',{revokePython:false}),[device,trash]);
+  assert.deepEqual(await run('delete-library',{reply:{ok:false}}),[device]);
+  assert.deepEqual(await run('delete-library',{grant:null}),[device,disable]);
+  assert.deepEqual(await run('delete-library'),[device,disable,trash]);
 });
 
 test('ordinary deletion preserves saves and pending or invalid actions cannot submit',async()=>{
@@ -289,4 +302,21 @@ test('my creations unlist requires in-app confirmation, stays off public web bri
     await blocked.confirmUnlist();
     assert.deepEqual(blocked.calls, []);
   }
+});
+
+test('USB removal pins the reviewed generation, allowing a missing legacy boot only on an unchanged link', async () => {
+  const target = { transport:'usb', boardDeviceId:'fixture-board', connectionId:'18446744073709551614' };
+  for (const currentTarget of [{ ...target, connectionId:'101' }, { ...target, bootId:'0123456789abcdef' }]) {
+    const h = deletionHarness({ clearSave:false, target, currentTarget });
+    await h.confirm('device-only');
+    assert.equal(h.calls.length, 0);
+    assert.match(h.errors.at(-1), /设备或连接已变化/);
+  }
+  const absent = deletionHarness({ clearSave:false, target:{ ...target, connectionId:'' } });
+  await absent.confirm('device-only');
+  assert.equal(absent.calls.length, 0);
+  const legacy = deletionHarness({ clearSave:false, target });
+  await legacy.confirm('device-only');
+  assert.equal(legacy.calls[0].input.input.connectionId, target.connectionId);
+  assert.equal(legacy.calls[0].input.input.bootId, '');
 });

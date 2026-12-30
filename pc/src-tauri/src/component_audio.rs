@@ -1,6 +1,7 @@
 //! Bounded component audio: original procedural soundscapes and configured TTS.
 //! One owner, exact-session stop, no automatic restart after voice or disconnect.
 use crate::usb_serial::UsbSerialManager;
+use crate::usb_serial::component_install_audio::{acquire_media, MediaPermit};
 use serde_json::{json,Value};
 use std::sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,AtomicU32,Ordering}};
 use std::time::{Duration,Instant};
@@ -8,6 +9,18 @@ use base64::Engine;
 mod speech_queue;
 mod speech_cache;
 pub use speech_queue::SpeechItem;
+
+// The same service or view can be opened again while its old decoder winds
+// down. Give each preparation a separate lease, never keyed just by app ID.
+pub(crate) fn next_media_operation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn reserve_playback(binding: &crate::lan_agent::component_av::Binding) -> Result<MediaPermit, String> {
+    let connection = if binding.is_wifi() { binding.radio_key() } else { binding.generation().to_string() };
+    acquire_media(binding.board(), &connection, &binding.boot, &binding.source, next_media_operation())
+}
 pub(crate) fn configure_speech_cache(root:std::path::PathBuf){speech_cache::configure(root);}
 pub(crate) fn prepare_news_voice(id:&str,board:&str,cfg:crate::doubao_tts::DoubaoTtsConfig,items:Vec<SpeechItem>){speech_cache::prepare(id,board,cfg,items);}
 struct Job{owner:crate::component_app::MediaAuthority,id:String,binding:crate::lan_agent::component_av::Binding,session:String,cancel:AtomicBool,volume:AtomicU32,phase:Mutex<String>,error:Mutex<String>,heartbeat:Mutex<Instant>,sound_total:AtomicU32,sound_offset:AtomicU32,speech_key:String,speech_item:Mutex<String>,speech_offset:AtomicU32,speech_gap_ms:AtomicU32}
@@ -74,24 +87,29 @@ fn prepare_authorized<T>(owner:&crate::component_app::MediaAuthority,prepare:imp
     Ok(prepared)
 }
 pub fn start(id:&str,usb:&UsbSerialManager,source:Source,volume:u32)->Result<(),String>{
+    let _update_permit = crate::desktop_update::begin_work()?;
     let owner=crate::component_app::media_authority(id)?;
     let binding=crate::lan_agent::component_av::Binding::open(id,usb)?;
     if voice_busy(){return Err("语音正在使用，请结束后再播放".into());}
+    let permit = reserve_playback(&binding)?;
     let cfg=prepare_authorized(&owner,||if matches!(source,Source::Speech(_)|Source::SpeechQueue{..}){crate::component_voice::config_for(binding.board(), Some(binding.route())).map(Some)}else{Ok(None)})?;
     if let Source::SpeechQueue{key,items}=&source{speech_queue::validate(key,items)?;}
-    if !owner.is_current(){return Err("组件已退出，未启动音频".into());}
+    if !owner.is_current() || !binding.local(usb) {return Err("组件已退出，未启动音频".into());}
     stop(None);crate::component_media::stop_all();
     let total=match &source{Source::Sound{minutes,..}=>(*minutes).clamp(1,60)*60*48000,_=>0};
     let speech_key=if let Source::SpeechQueue{key,..}=&source{key.clone()}else{String::new()};
     let j=Arc::new(Job{owner,id:id.into(),binding,session:format!("music-app-{}",uuid::Uuid::new_v4().simple()),cancel:AtomicBool::new(false),volume:AtomicU32::new(volume.min(100)),phase:Mutex::new("preparing".into()),error:Mutex::new(String::new()),heartbeat:Mutex::new(Instant::now()),sound_total:AtomicU32::new(total),sound_offset:AtomicU32::new(0),speech_key,speech_item:Mutex::new(String::new()),speech_offset:AtomicU32::new(0),speech_gap_ms:AtomicU32::new(0)});
     {let mut slot=jobs().lock().unwrap();if !j.owner.is_current(){return Err("组件已退出，未启动音频".into());}*slot=Some(j.clone());}let usb=usb.clone();
     report(id,"preparing","");
+    let submitted_job = j.clone();
     std::thread::Builder::new().name("component-audio".into()).spawn(move||{
-        let _gate=RUN.lock().unwrap();if stopped(&j,&usb){*j.phase.lock().unwrap()="idle".into();return;}
+        let _gate=RUN.lock().unwrap();
         #[cfg(target_os="macos")]
         let _activity=crate::realtime_audio_macos::AudioActivity::begin_on_player_thread();
+        let mut begun = false;
         let result=(||{
-            if let Source::SpeechQueue{items,..}=&source{return speech_queue::play(&j,&usb,cfg.unwrap(),items.clone());}
+            if stopped(&j,&usb){return Ok(());}
+            if let Source::SpeechQueue{items,..}=&source{return speech_queue::play(&j,&usb,cfg.unwrap(),items.clone(),&permit,&mut begun);}
             let pcm=if let Source::Speech(text)=&source{
                 let mut pcm=Vec::new();let mut overflow=false;let mut client=crate::doubao_tts::DoubaoTtsClient::new(cfg.unwrap());
                 let completed=tauri::async_runtime::block_on(async{
@@ -111,6 +129,8 @@ pub fn start(id:&str,usb:&UsbSerialManager,source:Source,volume:u32)->Result<(),
             if stopped(&j,&usb){return Ok(());}
             // Firmware rejects a source unless this exact host component is open.
             j.binding.media(&usb,"media/begin",json!({"source":format!("app.{}",j.id),"mode":"live","sessionId":j.session,"format":"ima-block-v1","sampleRate":48000,"durationMs":0,"offsetMs":0,"volume":100,"title":"组件音频","artist":"HachimoDock","queue":[],"keys":[]})).map_err(|_|"设备未接受播放，请在设备打开此组件并检查固件")?;
+            begun = true;
+            permit.started();
             *j.phase.lock().unwrap()="buffering".into();
             let (kind,seconds)=match source{Source::Sound{kind,minutes}=>(kind,(minutes.clamp(1,60)*60)as usize),Source::Speech(_)|Source::SpeechQueue{..}=>(0,0)};
             let total=pcm.as_ref().map(|p|p.len()/2).unwrap_or(seconds*48000);let mut synth=Synth::new(kind);
@@ -133,13 +153,27 @@ pub fn start(id:&str,usb:&UsbSerialManager,source:Source,volume:u32)->Result<(),
             Ok::<(),String>(())
         })();
         // A stale worker must never stop the next stream, task, or real-time conversation.
-        let _=j.binding.media(&usb,"media/stop",json!({"sessionId":j.session}));
+        if begun {let _=j.binding.media(&usb,"media/stop",json!({"sessionId":j.session}));}
+        drop(permit);
         if stopped(&j,&usb){*j.phase.lock().unwrap()="idle".into();}
         else{match result{Ok(())=>*j.phase.lock().unwrap()="completed".into(),Err(e)=>{*j.phase.lock().unwrap()="error".into();*j.error.lock().unwrap()=e;}}}
         let phase=j.phase.lock().unwrap().clone();
-        report(&j.id,if phase=="idle"{"stopped"}else{&phase},&j.error.lock().unwrap());
+        {
+            let slot = jobs().lock().unwrap();
+            if slot.as_ref().is_none_or(|current| !Arc::ptr_eq(current, &j)) { return; }
+            report(&j.id,if phase=="idle"{"stopped"}else{&phase},&j.error.lock().unwrap());
+        }
         if j.speech_key.starts_with("news-"){let error=j.error.lock().unwrap().clone();let phase=j.phase.lock().unwrap().clone();crate::realtime_chat_log::record("","news_playback",json!({"stage":"audio_end","state":phase,"errorKind":if error.is_empty(){"none"}else{crate::realtime_chat_log::error_kind(&error)}}));crate::component_news::playback_ended(&j.id,&j.speech_key,&phase,&error);}
-    }).map_err(|_|"无法启动组件音频")?;Ok(())
+    }).map_err(|_| {
+        let error = "无法启动组件音频";
+        let slot = jobs().lock().unwrap();
+        if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &submitted_job)) {
+            *submitted_job.phase.lock().unwrap() = "error".into();
+            *submitted_job.error.lock().unwrap() = error.into();
+            report(id, "error", error);
+        }
+        error
+    })?;Ok(())
 }
 fn stopped(j:&Job,usb:&UsbSerialManager)->bool{!j.owner.is_current()||j.cancel.load(Ordering::Acquire)||!j.binding.local(usb)||crate::realtime_chat::status().active||j.heartbeat.lock().unwrap().elapsed()>Duration::from_secs(8)}
 fn resample(bytes:&[u8])->Vec<u8>{let s:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();let mut out=Vec::with_capacity(s.len()*6);for(i,a)in s.iter().enumerate(){let b=s.get(i+1).unwrap_or(a);for part in 0..3{let v=(*a as i32+(i32::from(*b)-i32::from(*a))*part/3)as i16;out.extend_from_slice(&v.to_le_bytes());}}out}

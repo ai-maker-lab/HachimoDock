@@ -5,12 +5,20 @@ import { runAvatarPipeline } from "./run.js";
 import { CUSTOM_GENERATION_FAMILIES } from "./families.js";
 import { ACTION_REVIEW_VERSION } from "./quality.js";
 import { summarizeGenerationSession, canAutoResume, assertResumableAction } from "./session.js";
-import { motionRepairFamilies, reserveClipRepair } from "./motion-recovery.js";
+import { canAutoRepairClip, motionRepairFamilies, reserveClipRepair } from "./motion-recovery.js";
 
 const image = value => ({bytes: new Uint8Array([value]), mime: "image/png",
   dataUrl: "data:image/png;base64," + Buffer.from([value]).toString("base64")});
 const denied = {pass:false, motionOnly:true, issues:["准备姿态与参考图相似"]};
 const accepted = {pass:true, motionOnly:false, issues:[]};
+const evidence = {first_frame:"角色站立", middle_frame:"角色站立", last_frame:"角色站立", endpoint_comparison:"无变化"};
+const missing = {...evidence, pass:false, motionOnly:true, motionAssessment:"missing", issues:["主体静止，没有迎接动作"]};
+const defect = {...evidence, last_frame:"出现第二角色", endpoint_comparison:"角色数量变化",
+  pass:false, motionOnly:false, motionAssessment:"defect", issues:["第二角色入画"]};
+const uncertain = {...evidence, middle_frame:"中段无法确认", endpoint_comparison:"证据不足",
+  pass:false, motionOnly:false, motionAssessment:"uncertain", issues:["无法确认迎接动作"]};
+const minor = {...evidence, ...accepted, motionAssessment:"minor", middle_frame:"向前点头致意",
+  endpoint_comparison:"动作幅度偏小，未完整转向、前倾再舒展，但致意清晰"};
 function job(ids = ["welcome"]) {
   return {
     config:{provider:"volcengine"}, automatic:true, referenceApproved:true, referenceQuality:accepted,
@@ -104,9 +112,52 @@ test("old double-rejected trial resumes with the approved reference and verifies
   assert.equal(h.checks.length,22);
 });
 
+test("a clearly recognizable greeting with a smaller gesture unlocks the batch without a replacement",async t=>{
+  const session={...job(["welcome","working"]),autoRepairMotion:true};
+  const h=harness(t,{session,reviews:[accepted,minor]});
+  const progress=[];
+  await h.run({onProgress:p=>progress.push(p)});
+  assert.deepEqual(h.checks,[2,4,2,4]);
+  assert.equal(h.submissions.length,2);
+  assert.equal(session.actions.welcome.taskId,"video-1");
+  assert.equal(session.actions.welcome.rejectedClip,undefined);
+  assert.equal(session.actions.welcome.validated,true);
+  assert.match(session.actions.welcome.motionQuality.motionAdvisory,/略有差异/);
+  assert.ok(progress.some(p=>p.families.welcome?.status==="done" &&
+    p.families.welcome.warning===session.actions.welcome.motionQuality.motionAdvisory));
+  assert.deepEqual(h.saved,["welcome","working"]);
+  assert.deepEqual(motionRepairFamilies(session),[]);
+  await h.run();
+  assert.equal(h.submissions.length,2);
+  assert.equal(h.checks.length,4);
+});
+
+for (const [kind,review] of [
+  ["uncertain",uncertain],
+  ["legacy motion only",{...denied, issues:["整体动作幅度不足，未完成转向观众、向前倾再舒展的友好迎接动作"]}],
+  ["legacy mixed",{pass:false, issues:["幅度偏小且角色身份漂移"]}],
+  ["forged local flag",{pass:false, issues:["疑似黑屏"], localFailure:true}],
+]) {
+  test(kind+" rejection stays blocked and preserves bytes for a manual decision",async t=>{
+    const session={...job(["welcome","working"]),autoRepairMotion:true};
+    const h=harness(t,{session,reviews:[accepted,review]});
+    await assert.rejects(h.run(),/视频检查未通过/);
+    assert.deepEqual(h.checks,[2,4]);
+    assert.equal(h.submissions.length,1);
+    assert.deepEqual(h.saved,[]);
+    assert.ok(!session.trialApproved);
+    assert.equal(session.actions.welcome.videoBytes.byteLength,3);
+    assert.deepEqual(motionRepairFamilies(session),["welcome"]);
+    assert.equal(canAutoRepairClip(session.actions.welcome),false);
+    await assert.rejects(h.run(),/视频检查未通过/);
+    assert.equal(h.submissions.length,1);
+    assert.equal(h.checks.length,2);
+  });
+}
+
 test("one bounded retry changes the video prompt and only accepts the verified replacement",async t=>{
   const session={...job(),autoRepairMotion:true};
-  const h=harness(t,{session,reviews:[accepted,denied,accepted]});
+  const h=harness(t,{session,reviews:[accepted,missing,accepted]});
   await h.run();
   assert.deepEqual(h.checks,[2,4,4]);
   assert.equal(h.submissions.length,2);
@@ -121,7 +172,7 @@ test("one bounded retry changes the video prompt and only accepts the verified r
 
 test("charged retries remain bounded after restart and failed trial never unlocks siblings",async t=>{
   const session={...job(["welcome","working"]),autoRepairMotion:true};
-  const h=harness(t,{session,reviews:[denied,denied,denied]});
+  const h=harness(t,{session,reviews:[denied,defect,defect]});
   await assert.rejects(h.run(),/视频检查未通过/);
   await assert.rejects(h.run(),/视频检查未通过/);
   assert.equal(h.submissions.length,2);
@@ -138,7 +189,7 @@ test("charged retries remain bounded after restart and failed trial never unlock
 
 test("manual-only video correction keeps the clip, while unreadable review JSON never buys another clip",async t=>{
   const session={...job(),autoRepairMotion:false};
-  const h=harness(t,{session,reviews:[denied,"{broken",denied]});
+  const h=harness(t,{session,reviews:[denied,"{broken",missing]});
   await assert.rejects(h.run(),/格式异常/);
   assert.deepEqual(motionRepairFamilies(session),[]);
   assert.equal(session.actions.welcome.videoBytes.byteLength,3);
@@ -159,7 +210,7 @@ test("aborting before submit releases only the definitely unused reservation",as
 });
 
 test("no receipt after a paid replacement cannot trigger another submission",async t=>{
-  const h=harness(t,{session:{...job(),autoRepairMotion:true},reviews:[denied,denied],
+  const h=harness(t,{session:{...job(),autoRepairMotion:true},reviews:[denied,missing],
     onVideo:(_,n)=>{if(n===2)throw Error("unknown request outcome");}});
   await assert.rejects(h.run());
   assert.throws(()=>assertResumableAction(h.session.actions.welcome,"volcengine"),/不会自动/);
@@ -179,6 +230,17 @@ for (const [name, decoder] of [["black",["black","black"]],["static",["still"]]]
     assert.deepEqual(h.saved,["welcome"]);
     assert.match(session.actions.welcome.rejectedClip.verdict.issues[0],/黑屏|完全静止/);
     assert.equal(session.actions.welcome.rejectedClip.verdict.motionOnly,undefined);
+    assert.equal(session.actions.welcome.rejectedClip.verdict.localFailure,true);
+  });
+  test(name+" clip remains available but blocked when paid replacement is disabled",async t=>{
+    const session={...job(),autoRepairMotion:false};
+    const h=harness(t,{session,decoder:name==="black"?["black","black"]:["still"]});
+    await assert.rejects(h.run(),/视频检查未通过/);
+    assert.deepEqual(h.checks,[2]);
+    assert.equal(h.submissions.length,1);
+    assert.deepEqual(h.saved,[]);
+    assert.equal(session.actions.welcome.motionQuality.localFailure,true);
+    assert.deepEqual(motionRepairFamilies(session),["welcome"]);
   });
 }
 test("a transient black decode is retried on the same bytes before any purchase",async t=>{
@@ -190,7 +252,15 @@ test("a transient black decode is retried on the same bytes before any purchase"
 test("a decoder error preserves bytes and permits local reinspection without buying a video",async t=>{
   const h=harness(t,{session:{...job(),autoRepairMotion:true},decoder:["error"]});
   await assert.rejects(h.run());
-  assert.equal(h.session.actions.welcome.inspectionFailure.code,"VIDEO_INSPECTION_DECODE_ERROR");
+  const failure = h.session.actions.welcome.inspectionFailure;
+  assert.equal(failure.code,"VIDEO_INSPECTION_DECODE_ERROR");
+  assert.equal(failure.source,"media_error");
+  assert.equal(failure.family,"welcome");
+  assert.equal(failure.stage,"load");
+  assert.equal(failure.bytes,3);
+  assert.equal(failure.durationMs,5000);
+  assert.ok(failure.timestampMs > 0);
+  assert.doesNotMatch(JSON.stringify(failure),/fixture|video-1|https?:/);
   assert.deepEqual(motionRepairFamilies(h.session),[]);
   await h.run();
   assert.equal(h.submissions.length,1);
@@ -336,7 +406,37 @@ test("mixed network recovery polls only pending receipts and never auto-buys a s
   assert.deepEqual(h.polls,["c"]);
   assert.deepEqual(h.saved,[]);
   assert.deepEqual(h.submissions,[]);
-  assert.deepEqual(motionRepairFamilies(session),["working","done"]);
+  assert.deepEqual(motionRepairFamilies(session),["working"]);
+  assert.deepEqual(h.checks, []);
+  assert.ok(session.actions.done.videoBytes.byteLength);
+  assert.equal(session.actions.done.validated, undefined);
   assert.deepEqual(session.actions.error,{intent:true});
   assert.ok(!session.actions["touch.what"]);
+});
+
+test("restart after a receipt but before a network retry polls once and does not buy siblings", async t => {
+  const session = { ...job(["welcome", "working", "done"]), phase: "generating",
+    autoRepairMotion: true, trialApproved: true, appearanceId: "a" };
+  session.actions.welcome = { savedToAppearance: true, validated: true, videoBytes: image(4).bytes };
+  session.actions.working = { intent: true, taskId: "received" };
+  delete session.actions.done;
+  const h = harness(t, { session });
+  await h.run({ pollPendingOnly: true, retryReview: false });
+  assert.deepEqual(h.polls, ["received"]);
+  assert.deepEqual(h.saved, ["working"]);
+  assert.deepEqual(h.submissions, []);
+  assert.equal(session.actions.done, undefined);
+});
+
+test("automatic receipt recovery cannot regenerate a missing reference or prompt list", async t => {
+  const session = { ...job(), actions: { welcome: { taskId: "already-paid" } } };
+  const h = harness(t, { session });
+  session.referenceApproved = false;
+  await assert.rejects(h.run({ pollPendingOnly: true }), /未重新提交/);
+  session.referenceApproved = true;
+  session.manifest.entries = [];
+  await assert.rejects(h.run({ pollPendingOnly: true }), /未重新提交/);
+  assert.deepEqual(h.checks, []);
+  assert.deepEqual(h.submissions, []);
+  assert.deepEqual(h.polls, []);
 });

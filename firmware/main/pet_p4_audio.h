@@ -17,6 +17,8 @@ extern "C" {
 #define PET_P4_AUDIO_CHANNELS 1
 #define PET_P4_AUDIO_BITS_PER_SAMPLE 16
 #define PET_P4_AUDIO_FRAME_MS 20
+/* Lifetime counter for incomplete JSON audio body or LF driver submissions. */
+uint32_t pet_p4_audio_uart_failures(void);
 void pet_p4_audio_instrument_set(bool active, unsigned effect, unsigned ambience);
 void pet_p4_audio_fruit_sound(unsigned events,unsigned volume,bool active);
 /* p4-sfx-v1: bounded component cues. Same gating as the fruit/instrument paths:
@@ -60,6 +62,10 @@ void pet_p4_audio_meter_key(uint32_t owner, bool down, bool click, uint64_t even
 int pet_p4_audio_meter_read(uint32_t owner); /* -1 prompt, -2 busy, 0..100 level */
 /* Route capture to the client that enabled it, not every enumerated USB link. */
 void pet_p4_audio_set_transport(pet_p4_send_line_fn send_line, void *ctx);
+/* Retransmit only from the active negotiated USB button stream. Never
+ * starts a capture or changes the route. A terminal query uses count=0. */
+bool pet_p4_audio_ptt_retry(pet_p4_send_line_fn send, void *ctx, const char *stream,
+                            uint32_t seq, uint32_t count, bool end);
 bool pet_p4_audio_enabled(void);
 bool pet_p4_audio_active(void);
 const char *pet_p4_audio_codec_name(void);
@@ -75,7 +81,11 @@ esp_err_t pet_p4_audio_set_enabled(bool enabled);
  * prevents new admitted background FS work, not hard preemption of in-flight
  * flash calls, and does not alter audio format/DSP scheduling parameters. */
 esp_err_t pet_p4_audio_capture_start(bool session_queue_empty);
-esp_err_t pet_p4_audio_capture_start_button(const pet_p4_runtime_state_t *state, uint32_t feedback_token);
+esp_err_t pet_p4_audio_capture_start_button(const pet_p4_runtime_state_t *state, uint32_t feedback_token, uint32_t hold_id);
+/* Sampler fallback when HOLD_END cannot reach the UI. Only this physical press may stop. */
+void pet_p4_audio_capture_drop_hold(uint32_t hold_id);
+/* Discard an in-progress wired button recording without completing a draft. */
+void pet_p4_audio_capture_cancel_button(void);
 void pet_p4_audio_feedback_sync(pet_p4_runtime_state_t *state, uint64_t now_ms);
 esp_err_t pet_p4_audio_capture_stop(void);
 esp_err_t pet_p4_audio_capture_start_owned(bool session_queue_empty,const char *owner);
@@ -91,7 +101,9 @@ esp_err_t pet_p4_audio_conversation_set(bool enabled, bool half_duplex, const ch
 #if PET_P4_SYSTEM_WIFI
 #define PET_P4_AUDIO_WIFI_FRAME_BYTES 640U
 typedef uint32_t pet_p4_audio_wifi_session_t;
-typedef void (*pet_p4_audio_wifi_capture_fn)(void *ctx, pet_p4_audio_wifi_session_t session,
+/* True grants video prefetch for this frame. False can also mean accepted
+ * PCM under queue pressure, so the producer must never retry the frame. */
+typedef bool (*pet_p4_audio_wifi_capture_fn)(void *ctx, pet_p4_audio_wifi_session_t session,
     uint64_t now_ms, const uint8_t pcm[PET_P4_AUDIO_WIFI_FRAME_BYTES], bool speech);
 typedef enum {
   PET_P4_AUDIO_WIFI_PLAY_BEGIN,
@@ -150,9 +162,12 @@ void pet_p4_audio_process(
  * Unlike lifecycle cues this is event-driven and may repeat for another request. */
 esp_err_t pet_p4_audio_play_event_cue(const char *family);
 void pet_p4_audio_send_status(void);
+void pet_p4_audio_send_query_status(const char *request_id, const char *session_id);
 void pet_p4_audio_add_completion_counters(cJSON *payload);
 /* Cold master-volume persistence gate. No hardware/flash work here. */
 bool pet_p4_audio_master_idle(void);
+/* Installation snapshots and admission tolerate a brief idle speaker poll. */
+bool pet_p4_audio_install_idle(void);
 
 #ifdef __cplusplus
 }

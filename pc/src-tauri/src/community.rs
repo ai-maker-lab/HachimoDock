@@ -1,4 +1,5 @@
 //! Native community boundary: fixed public origin, OS/private credentials, safe packages.
+//! [Sync] Update pc/.folder.md when changing publication/download behavior.
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,7 +19,7 @@ use std::{
 };
 
 // This is the intentionally public community endpoint, not an internal API.
-const ORIGIN: &str = "https://115.191.67.48";
+pub(crate) const ORIGIN: &str = "https://115.191.67.48";
 const MAX_PACKAGE: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
 pub const PREVIEW_CACHE_DIR_NAME: &str = "community-preview-cache";
@@ -88,7 +89,7 @@ pub struct CommunityInput {
     pub privacy_confirmed: Option<bool>,
 }
 
-fn root(home: &Path) -> PathBuf {
+pub(crate) fn root(home: &Path) -> PathBuf {
     home.join(".claw-pet/components/community")
 }
 fn state(home: &Path) -> Result<LocalState, String> {
@@ -728,6 +729,7 @@ fn verify_download(bytes: &[u8], work: &Value) -> Result<bool, String> {
 }
 fn install_download(
     home: &Path, id: &str, version: &str, hash: &str, work: &Value, bytes: &[u8],
+    base: &crate::component_library::DownloadBase,
     before_import: impl FnOnce() -> Result<(), String>,
 ) -> Result<crate::component_library::ComponentLibraryEntry, String> {
     if digest(bytes) != hash || work["packageBytes"].as_u64() != Some(bytes.len() as u64) {
@@ -753,9 +755,7 @@ fn install_download(
     if validation.manifest.as_ref().is_none_or(|manifest| manifest.id != id) {
         return Err("下载的组件清单与作品不匹配".into());
     }
-    // Preserve provenance before the library entry becomes visible.
-    before_import()?;
-    let entry = crate::component_library::publish_source(home, &staged)?;
+    let entry = crate::component_library::publish_download(home, id, &staged, base, before_import)?;
     if entry.version_hash
         != work["contentHash"]
             .as_str()
@@ -1121,7 +1121,7 @@ fn execute_other(
             false,
         ),
         "config" => Ok(
-            json!({"baseUrl":ORIGIN,"contactUrl":"https://github.com/YizhengWw/HachimoDock/issues","schemaVersion":1}),
+            json!({"baseUrl":ORIGIN,"contactUrl":"https://github.com/ai-maker-lab/HachimoDock/issues","schemaVersion":1}),
         ),
         "local" => {
             let mut value =
@@ -1244,10 +1244,7 @@ fn execute_other(
                 return Err("此社区组件标识不可下载".into());
             }
             let mut local = state(home)?;
-            let existing = crate::component_library::list(home)?
-                .components
-                .into_iter()
-                .find(|c| c.id == id);
+            let base = crate::component_library::download_base(home, id)?;
             let ticket = request(
                 home,
                 &format!("/api/v1/works/{id}/download"),
@@ -1275,7 +1272,7 @@ fn execute_other(
                 return Err("下载回执与作品不匹配".into());
             }
             let version = work["version"].as_str().ok_or("版本无效")?;
-            if let Some(existing) = &existing {
+            if let Some(existing) = &base.entry {
                 let official_bundled = work["official"] == true && existing.is_bundled_copy;
                 if !official_bundled && !local.downloaded.contains_key(id) && !local.owned.contains_key(id) {
                     return Err("本机已有同 ID 的非社区组件，已停止下载，避免覆盖你的创作".into());
@@ -1296,7 +1293,7 @@ fn execute_other(
                 network::send(home,&format!("{ORIGIN}/api/v1/packages/{hash}"),None,Default::default())?,
                 MAX_PACKAGE as u64,
             )?;
-            let entry = install_download(home, id, version, hash, work, &bytes, || {
+            let entry = install_download(home, id, version, hash, work, &bytes, &base, || {
                 local.downloaded.insert(id.into(), work.clone());
                 save(home, &local)
             })?;
@@ -1417,7 +1414,8 @@ mod tests {
         assert_eq!(verify_download(&package.archive, &work), Ok(false));
         let other_home = tempfile::tempdir().unwrap();
         let installed = install_download(other_home.path(), &entry.id, &entry.version,
-            &digest(&package.archive), &work, &package.archive, || Ok(())).unwrap();
+            &digest(&package.archive), &work, &package.archive,
+            &crate::component_library::download_base(other_home.path(), &entry.id).unwrap(), || Ok(())).unwrap();
         assert_eq!(installed.cover_data_url, entry.cover_data_url);
         let mut src_tile = Vec::new();
         let mut dst_tile = Vec::new();
@@ -1755,7 +1753,7 @@ mod tests {
             let bytes = fs::read(&path).unwrap();
             let entry = install_download(
                 home.path(), id, work["version"].as_str().unwrap(), work["sha256"].as_str().unwrap(),
-                &work, &bytes, || Ok(()),
+                &work, &bytes, &crate::component_library::download_base(home.path(), id).unwrap(), || Ok(()),
             ).unwrap_or_else(|error| panic!("{id}: {error}"));
             assert!(entry.valid, "{id}: {:?}", entry.validation_errors);
             assert_eq!(Some(entry.version_hash.as_str()), work["contentHash"].as_str().map(|v| &v[..16]), "{id}");

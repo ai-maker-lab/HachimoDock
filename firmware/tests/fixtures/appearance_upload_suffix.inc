@@ -15,7 +15,8 @@ static void interleave(void){
     unsigned before=io_calls;
     cJSON*q=cJSON_Parse("{\"transferId\":\"probe\"}");send_asset_slot_query_ack(&state,q,sender,NULL,"probe");cJSON_Delete(q);
     assert(io_calls==before); /* busy query must neither stat nor inspect tracking */
-    pet_p4_asset_transfer_process(&state,90000);pet_p4_native_usb_process(90000);
+    if(!defer_transfer_tick)pet_p4_asset_transfer_process(&state,90000);
+    pet_p4_native_usb_process(90000);
     assert(io_calls==before&&generation==g_appearance_session.generation);
     pet_resource_owner_t owner={0};pet_resource_lease_t lease={0};
     assert(pet_resources_device_owner_open(PET_RESOURCE_MASK(PET_RESOURCE_STORAGE_WORK),&owner)==PET_RESOURCE_OK);
@@ -47,8 +48,156 @@ static void assert_quarantine(void){
   pet_p4_asset_transfer_process(&state,90000);pet_p4_native_usb_process(90000);
   assert(before==erase_calls+write_calls+rename_calls);
 }
+static void check_upload_navigation(const char *c){
+  bool is_native=!strncmp(c,"native-",7);
+  const char *scenario=c+7;
+  const char *serial_begin="{\"transferId\":\"tx\",\"totalBytes\":131072,\"rawBytes\":131072}";
+  const char *native_begin="{\"transferId\":\"tx\",\"path\":\"p4/a.h264\",\"size\":4,\"checksum\":\"be7a5e775165785d\",\"rawBytes\":131072}";
+  bool home=!strcmp(scenario,"home")||!strcmp(scenario,"legacy");
+  bool audio=!strcmp(scenario,"audio");
+  bool too_large=!strcmp(scenario,"too-large");
+  bool invalid=!strcmp(scenario,"invalid");
+  bool stale=!strcmp(scenario,"stale");
+  bool stat=!strcmp(scenario,"stat");
+  bool protected=!strcmp(scenario,"protected");
+  defer_transfer_tick=!strcmp(scenario,"cancel-before-tick");
+  bool rejected=too_large||invalid||stale||stat||protected;
+  const char *initial_page=!strcmp(scenario,"settings")?"settings":!strcmp(scenario,"components")?"components":"app";
+  strcpy(state.screen_page,initial_page);
+  const uint64_t initial_update=153;
+  state.last_update_ms=initial_update;
+  state.approval_active=!strcmp(scenario,"approval");
+  state.session_voice_active=!strcmp(scenario,"voice");
+  conversation_active=!strcmp(scenario,"conversation");
+  pet_resource_realtime_t realtime={0};
+  if(protected)assert(pet_resources_realtime_begin(&broker,&realtime)==PET_RESOURCE_OK);
+
+  if(!rejected&&!audio)expected_prepare_page=home?"main":initial_page;
+  if(is_native){
+    task=(void*)2;
+    if(stale)g_native_dispatch_connection=0;
+    if(too_large)native_begin="{\"transferId\":\"tx\",\"path\":\"p4/a.h264\",\"size\":4,\"checksum\":\"be7a5e775165785d\",\"rawBytes\":524288}";
+    if(audio)native_begin="{\"transferId\":\"tx\",\"path\":\"p4/audio.dat\",\"size\":4,\"checksum\":\"be7a5e775165785d\",\"rawBytes\":0}";
+    if(!strcmp(scenario,"legacy"))native_begin="{\"transferId\":\"tx\",\"path\":\"p4/a.h264\",\"size\":4,\"checksum\":\"be7a5e775165785d\"}";
+    native(PET_P4_NATIVE_KIND_FILE_BEGIN,native_begin);
+  }else if(stat){
+    serial("asset/stat","{\"transferId\":\"tx\",\"path\":\"p4/absent.json\"}");
+  }else if(stale){
+    cJSON *request=body(serial_begin);
+    handle_asset_topic(&state,"asset/begin",request,pet_p4_native_usb_send_json_line,(void*)1);
+    cJSON_Delete(request);
+  }else{
+    if(too_large)serial_begin="{\"transferId\":\"tx\",\"totalBytes\":524288,\"rawBytes\":524288}";
+    if(invalid)serial_begin="{\"transferId\":\"tx\",\"totalBytes\":0}";
+    if(audio)serial_begin="{\"transferId\":\"tx\",\"totalBytes\":32,\"rawBytes\":0}";
+    serial("asset/begin",serial_begin);
+  }
+  expected_prepare_page=NULL;
+
+  assert(held&&positive_acks==!rejected&&negative_acks==(rejected&&!stale));
+  if(!rejected&&!audio)assert(erase_calls&&observed_prepare_erases==erase_calls);
+  if(rejected||(audio&&is_native))assert(!erase_calls&&!write_calls);
+  assert(!strcmp(state.screen_page,home?"main":initial_page));
+  assert(state.last_update_ms==initial_update+home);
+  if(realtime.serial)assert(pet_resources_realtime_finish(&broker,realtime));
+
+  if(home){
+    /* After a deliberate reentry, ordinary transfer phases and a duplicate
+       begin from the same sender must never repeat the navigation. */
+    strcpy(state.screen_page,"app");
+    reset_counts();
+    if(is_native){
+      const uint8_t bytes[]={1,2,3,4};
+      handle_complete_frame(PET_P4_NATIVE_KIND_FILE_DATA,bytes,sizeof(bytes));
+      native(PET_P4_NATIVE_KIND_FILE_END,"{\"transferId\":\"tx\",\"path\":\"p4/a.h264\"}");
+      assert(positive_acks==1);
+      native(PET_P4_NATIVE_KIND_FILE_BEGIN,"{\"transferId\":\"tx\",\"path\":\"p4/manifest.json\",\"size\":4,\"checksum\":\"be7a5e775165785d\"}");
+      assert(positive_acks==2);
+    }else{
+      serial("asset/begin",serial_begin);
+      assert(negative_acks==1);
+      serial("asset/chunk","{\"transferId\":\"tx\",\"path\":\"p4/manifest.json\",\"index\":\"0\",\"data\":\"AQIDBA==\",\"size\":4}");
+      assert(positive_acks==1);
+    }
+  }
+  if(defer_transfer_tick){
+    serial("asset/abort","{\"transferId\":\"tx\"}");
+    assert(positive_acks==2&&!pet_p4_appearance_active());
+    defer_transfer_tick=false;
+    /* An accepted upload can be retired before the main task next runs.
+       A read-only successor must not inherit that transaction's navigation. */
+    serial("asset/stat","{\"transferId\":\"tx\",\"path\":\"p4/absent.json\"}");
+    assert(negative_acks==1);
+  }
+  pet_p4_asset_transfer_process(&state,1000);
+  assert(!strcmp(state.screen_page,initial_page));
+  assert(state.last_update_ms==initial_update+home);
+  pet_resource_usage_t usage;
+  pet_resources_usage(&broker,&usage);
+  assert(!usage.leases[PET_RESOURCE_STORAGE_WORK]&&!usage.live_owners);
+  assert(held&&json_allocations==json_frees);
+}
+static void check_preparation(const char *c) {
+  const char *with_progress="{\"transferId\":\"tx\",\"totalBytes\":258048,\"rawBytes\":258048,\"progressV1\":true}";
+  if(!strcmp(c,"rejected")) {
+    serial("asset/begin","{\"transferId\":\"tx\",\"totalBytes\":300000,\"rawBytes\":300000,\"progressV1\":true}");
+    assert(negative_acks==1&&!progress_count&&!dir_scans&&!erase_calls&&!write_calls);
+    return;
+  }
+  if(!strcmp(c,"non-uart")) {
+    cJSON *p=body(with_progress);
+    handle_asset_topic(&state,"asset/begin",p,sender,(void*)1);
+    cJSON_Delete(p);
+    assert(positive_acks==1&&!progress_count&&erase_calls==4);
+    return;
+  }
+  bool dir_fault=!strcmp(c,"dir-fail");
+  fault_dir_end=dir_fault?2:!strcmp(c,"dir-eof");
+  fail_remove=!strcmp(c,"remove-fail");
+  fail_dir_close=!strcmp(c,"close-fail");
+  fail_batch=!strcmp(c,"low-memory");
+  fail_at_erase=!strcmp(c,"partial-erase")?3:0;
+  gc_us=!strcmp(c,"slow-gc")?2000:0;
+  bool is_native=!strcmp(c,"native");
+  unsigned count=fault_dir_end||fail_dir_close||fail_remove?3:19;
+  char path[40];
+  held=false;
+  for(unsigned i=0;i<count;++i){
+    snprintf(path,sizeof(path),"s1_%016x.tmp",i);
+    FILE *f=fopen(path,"wb");assert(f&&!fclose(f));
+  }
+  FILE *keep=fopen("s0_ready","wb");assert(keep&&!fclose(keep));
+  held=true;
+  if(is_native){
+    task=(void*)2;
+    native(PET_P4_NATIVE_KIND_FILE_BEGIN,"{\"transferId\":\"tx\",\"path\":\"p4/a.h264\",\"size\":4,\"checksum\":\"be7a5e775165785d\",\"rawBytes\":258048,\"progressV1\":true}");
+  } else serial("asset/begin",with_progress);
+  assert(held&&acks==1&&!open_dirs&&json_allocations==json_frees);
+  if(dir_fault||fail_dir_close||fail_remove){
+    assert(negative_acks&&!deleted_files&&!erase_calls&&!gc_calls);
+    assert(dir_scans==(dir_fault?2:1)&&progress_count==1);
+    assert_quarantine();return;
+  }
+  assert(deleted_files==count);
+  assert(dir_scans==(fail_batch?count+1:!strcmp(c,"dir-eof")?3:4));
+  held=false;keep=fopen("s0_ready","rb");assert(keep&&!fclose(keep));held=true;
+  if(fail_at_erase){
+    assert(negative_acks&&erase_calls==3&&!gc_calls&&progress_count==4&&progress_last_done==131072);
+    assert_quarantine();return;
+  }
+  assert(positive_acks&&erase_calls==4&&state.asset_transfer_active);
+  if(is_native){assert(!progress_count&&!gc_calls);return;}
+  assert(progress_count==7&&!strcmp(progress_stages[0],"clearing_slot"));
+  for(unsigned i=1;i<=5;i++)assert(!strcmp(progress_stages[i],"erasing_raw"));
+  assert(!strcmp(progress_stages[6],"reclaiming_storage"));
+  assert(progress_total==262144&&progress_last_done==262144&&progress_last_ms==8);
+  assert(gc_calls==16&&admission_delays==(gc_us?19:4));
+  serial("asset/abort","{\"transferId\":\"tx\"}");
+  assert(positive_acks==2&&erase_calls==5&&!g_appearance_session.active&&progress_count==7);
+}
 int main(int argc,char**argv){
   assert(argc==2);cJSON_Hooks hooks={json_malloc,json_free};cJSON_InitHooks(&hooks);const char*c=argv[1];strcpy(state.board_device_id,"synthetic-board");
+  if(!strncmp(c,"prepare-",8)){check_preparation(c+8);return 0;}
   if(!strcmp(c,"cue-owner-lifetime")){
     assert(!cue_deferred);assert(pet_p4_appearance_claim(sender,NULL,"cue",PET_APPEARANCE_NATIVE));
     assert(cue_deferred);pet_p4_asset_transfer_process(&state,1);assert(cue_deferred);
@@ -162,12 +311,16 @@ int main(int argc,char**argv){
   }
   if(!strcmp(c,"query-idle")||!strcmp(c,"query-reborrow-fail")){
     assert(!cue_deferred);
+    strcpy(state.screen_page,"app");state.last_update_ms=153;
     if(!strcmp(c,"query-reborrow-fail"))fail_borrow=2;
     cJSON*q=body("{\"transferId\":\"q\"}");send_asset_slot_query_ack(&state,q,sender,NULL,"q");cJSON_Delete(q);
+    pet_p4_asset_transfer_process(&state,1000);
+    assert(!strcmp(state.screen_page,"app")&&state.last_update_ms==153);
     assert(!g_appearance_session.operation_active&&!state.asset_transfer_active);
     assert(acks==(!fail_borrow));
     pet_resource_usage_t u;pet_resources_usage(&broker,&u);assert(!u.leases[PET_RESOURCE_STORAGE_WORK]);assert(json_allocations==json_frees);return 0;
   }
+  if(!strncmp(c,"navigation-",11)){check_upload_navigation(c+11);return 0;}
   if(!strcmp(c,"serial-begin-erase"))fail_erase=true;
   if(!strcmp(c,"serial-begin-gc"))fail_gc=true;
   if(!strncmp(c,"serial-begin",12)){

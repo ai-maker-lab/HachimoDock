@@ -20,6 +20,12 @@ typedef struct {
   char lyric_lines[5][PET_P4_MEDIA_LYRIC_BYTES];
 } pet_p4_media_view_t;
 void pet_p4_media_init(void);
+/* One snapshot shared by the paired LAN capabilities and BLE diagnostics.
+ * The media lock also serializes install admission with all music producers. */
+void pet_p4_media_add_resources(cJSON *parent);
+bool pet_p4_media_install_hold(bool committing);
+bool pet_p4_media_install_pending(void);
+void pet_p4_media_install_release(void);
 #if PET_P4_SYSTEM_WIFI
 #define PET_P4_MEDIA_WIFI_SOURCE "wifi.audio"
 #define PET_P4_MEDIA_WIFI_PLAYLIST_MAX 16

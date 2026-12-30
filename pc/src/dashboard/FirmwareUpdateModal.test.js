@@ -1,4 +1,10 @@
-
+/**
+ * [Input] FirmwareUpdateModal.jsx and shared styles source.
+ * [Output] Static coverage for native .bin selection, ACK-gated Tauri update,
+ *          progress stages, reboot result, and stable modal geometry.
+ * [Pos] test node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -18,8 +24,8 @@ test("firmware modal selects only ESP32-P4 .bin images", () => {
 });
 
 test("firmware modal invokes the ACK-gated backend and listens for progress", () => {
-  assert.match(source, /invoke\("usb_update_firmware",\s*\{[\s\S]*?firmwarePath,[\s\S]*?expectedBoardDeviceId,[\s\S]*?\}\)/);
-  assert.match(source, /runFirmwareUpdate\(wireless, updateId =>/);
+  assert.match(source, /updateDeviceFirmware\(target, \{ source: "file", path: firmwarePath \}/);
+  assert.match(source, /wifiWriteTarget\(\{ boardDeviceId: expectedBoardDeviceId, bootId: expectedWifiBootId \}\)[\s\S]*?: directWriteTarget\(usb\)/);
   assert.match(source, /useFirmwareProgress\(Boolean\(pending\)\)/);
   assert.match(source, /progress\.detail[\s\S]*?progress\.elapsed/);
 });
@@ -35,7 +41,7 @@ test("firmware modal exposes only backend-validated version, partition and image
 test("firmware modal asks for an explicit board choice instead of guessing", () => {
   assert.match(source, /firmware_board_selection_required/);
   assert.match(source, /setBoardChoiceRequired\(true\)/);
-  assert.match(source, /confirmedBoardModel: boardModel/);
+  assert.match(source, /updateDeviceFirmware\(target, .*boardModel \|\| undefined\)/);
   assert.match(source, /\["wifi6", "WiFi6"\], \["pico", "Pico"\]/);
   // No default board: the start button stays disabled until the user picks one.
   assert.match(source, /\[confirmedBoardModel, setConfirmedBoardModel\] = useState\(""\)/);

@@ -1,9 +1,18 @@
-
+/**
+ * [Input] open/onClose callbacks, expected board identity, and ACK-gated P4
+ *         diagnostic Tauri commands.
+ * [Output] Live reset/crash, display, memory, storage, runtime and USB WASM capabilities with safe reboot
+ *          and input-binding reset actions that preserve appearance assets and
+ *          await client cache rehydration from the board.
+ * [Pos] component node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import { useDialogFocus } from "../component-center/use-dialog-focus.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, LoaderCircle, Power, RefreshCw, RotateCcw, X } from "lucide-react";
+import { captureDeviceDiagnostics } from "../lib/diagnostic-snapshot.js";
 import { wifiDeviceControl } from "../lib/wifi-device-control.js";
 import { componentReadiness } from "./component-readiness.js";
 
@@ -65,6 +74,38 @@ function Metric({ label, value, tone = "" }) {
   );
 }
 
+const LCD_SELECTION = new Map([
+  ["verified-panel-id", "已核对面板 ID"],
+  ["verified-touch", "根据触控模组推断"],
+  ["configured", "使用已保存的屏型配置"],
+  ["legacy-default", "回退到默认驱动，未确认屏型"],
+  ["pending", "尚未完成识别"],
+]);
+
+export function LcdMetrics({ runtime }) {
+  const { lcdPanel, lcdSelection, lcdDsiLanes, lcdDsiLaneMbps, lcdPixelClockMHz,
+    renderSubmittedFrames, renderUnchangedFrames } = runtime;
+  const token = value => typeof value === "string" && /^[a-zA-Z0-9._-]{1,48}$/.test(value);
+  const dsi = [];
+  if (Number.isSafeInteger(lcdDsiLanes) && lcdDsiLanes > 0) dsi.push(`${lcdDsiLanes} 通道`);
+  if (Number.isFinite(lcdDsiLaneMbps) && lcdDsiLaneMbps > 0) dsi.push(`每通道 ${lcdDsiLaneMbps} Mbps`);
+  if (Number.isFinite(lcdPixelClockMHz) && lcdPixelClockMHz > 0) dsi.push(`像素时钟 ${lcdPixelClockMHz} MHz`);
+  const frames = [];
+  if (Number.isSafeInteger(renderSubmittedFrames) && renderSubmittedFrames >= 0) {
+    frames.push(`提交 ${renderSubmittedFrames} 帧`);
+  }
+  if (Number.isSafeInteger(renderUnchangedFrames) && renderUnchangedFrames >= 0) {
+    frames.push(`画面未变跳过 ${renderUnchangedFrames} 帧`);
+  }
+  return <>
+    {token(lcdPanel) && <Metric label="固件选用的屏幕驱动" value={lcdPanel === "unidentified" ? "未识别" : lcdPanel} />}
+    {token(lcdSelection) && <Metric label="选屏依据"
+      value={LCD_SELECTION.get(lcdSelection) ?? `未知（${lcdSelection}）`} />}
+    {dsi.length > 0 && <Metric label="DSI 配置" value={dsi.join(" · ")} />}
+    {frames.length > 0 && <Metric label="渲染计数（本次开机）" value={frames.join(" · ")} />}
+  </>;
+}
+
 export default function DeviceDiagnosticsModal({
   open,
   onClose,
@@ -98,7 +139,11 @@ export default function DeviceDiagnosticsModal({
           || (response?.bootId && bootId && response.bootId !== bootId)) {
         throw new Error("设备或启动标识已变化，请重新打开设备诊断。");
       }
-      if (sequence === readSequence.current) setReading({ boardDeviceId: expectedBoardDeviceId, bootId, connectionId, response });
+      if (sequence === readSequence.current) {
+        const scope = { boardDeviceId: expectedBoardDeviceId, bootId, connectionId };
+        captureDeviceDiagnostics(response, scope);
+        setReading({ ...scope, response });
+      }
     } catch (loadError) {
       if (sequence === readSequence.current) {
         setReading(null);
@@ -194,6 +239,8 @@ export default function DeviceDiagnosticsModal({
   const storage = report?.storage || {};
   const audio = report?.audio;
   const scanout = runtime.lcdScanout;
+  const video = runtime.conversationVideo;
+  const hasVideoSample = video?.elapsedMs > 0 && Number.isFinite(video.fpsX10);
   const desktopBuild = report?.desktopBuild || {};
   const panicSites = report?.previousNativePanic?.available === true
     ? (report.previousNativePanic.sites || []).filter(site => Number.isInteger(site.pc))
@@ -263,9 +310,20 @@ export default function DeviceDiagnosticsModal({
               <Metric label="PC 构建" value={desktopBuild.buildId || "未知"} />
               <Metric label="协议 Schema（设备 / PC）" value={`${runtime.protocolSchema || "?"} / ${desktopBuild.protocolSchema || "?"}`} />
               <Metric label="启动 / 故障复位" value={`${report.bootCount || 0} / ${report.faultResetCount || 0}`} tone={report.lastResetWasFault ? "warning" : ""} />
+              <LcdMetrics runtime={runtime} />
               {Number.isInteger(scanout?.underruns) && <Metric label="LCD 供数不足（本次开机）"
                 value={scanout.underruns === 0 ? "0 次" : `${scanout.underruns} 次 · ${LCD_PHASE_LABELS[scanout.lastPhase] || "未知阶段"}${scanout.videoWorkerActive ? " · 视频解码或打包进行中" : ""}`}
                 tone={scanout.underruns > 0 ? "warning" : ""} />}
+              {hasVideoSample && <>
+                <Metric label={video.active ? "本次对话平均帧率" : "上次对话平均帧率"}
+                  value={`${(video.fpsX10 / 10).toFixed(1)} 帧/秒 · ${(video.elapsedMs / 1000).toFixed(1)} 秒`} />
+                <Metric label="超过 100 毫秒的停顿 / 最长帧间隔"
+                  value={`${video.stallsOver100Ms ?? "?"} 次 / ${video.peakGapMs ?? "?"} 毫秒`} />
+                <Metric label="播放欠载 / 音频处理超时"
+                  value={`${video.streamUnderruns ?? "?"} 次 / ${video.dspOver20msFrames ?? "?"} 次`}
+                  tone={video.streamUnderruns > 0 || video.dspOver20msFrames > 0 ? "warning" : ""} />
+                <Metric label="为音频降帧的时间" value={`${video.throttledMs ?? "?"} 毫秒`} />
+              </>}
               {panicSites.length > 0 && <Metric label="上次异常位置"
                 value={panicSites.map(site => `CPU ${site.core} · 0x${site.pc.toString(16)}`).join(" / ")} tone="warning" />}
               {audio && <Metric label="完成提示音（入队 / 获准播放 / 抑制）"

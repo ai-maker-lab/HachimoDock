@@ -10,6 +10,10 @@ import re
 import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Optional
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # Installed skills may be shared and receipt-checked.
+
 from device_json import strings_valid_text,value_within_depth,DEVICE_JSON_MAX_DEPTH
 
 
@@ -224,6 +228,10 @@ VAR_NAME_MAX_BYTES = 31
 STRING_VAR_MAX_BYTES = 63
 WIDGET_INT_MIN = -1_000_000_000
 WIDGET_INT_MAX = 1_000_000_000
+# Legacy contract defaults are also used by explicit compatibility fixtures.
+# load_capabilities(None) layers the generated shipping profiles over them.
+OFFLINE_PROFILE = json.loads((Path(__file__).resolve().parents[1] / "contracts/offline-capabilities.json").read_text(encoding="utf-8"))
+OFFLINE_BOARDS = OFFLINE_PROFILE["boards"]
 DEFAULT_CAPABILITIES = {
     "widgetInstrument": "p4-instrument-v1",
     "widgetMedia": "p4-media-v1",
@@ -2197,9 +2205,21 @@ def validate_buttons(
         errors.append(f"buttons.json 紧凑后超过 2047 字节: {compact_json_size(buttons)}")
 
 
-def load_capabilities(path: Optional[Path]) -> dict[str, Any]:
+def load_capabilities(path: Optional[Path], *, board: str | None = None) -> dict[str, Any]:
     if path is None:
-        return json.loads(json.dumps(DEFAULT_CAPABILITIES))
+        if board is not None and board not in OFFLINE_BOARDS:
+            raise ValueError("离线能力表中没有此板型")
+        profiles = OFFLINE_BOARDS.values() if board is None else [OFFLINE_BOARDS[board]]
+        caps = json.loads(json.dumps(DEFAULT_CAPABILITIES))
+        for profile in OFFLINE_BOARDS.values():
+            for key in profile:
+                caps.pop(key, None)
+        caps.update(OFFLINE_PROFILE["common"])
+        for profile in profiles:
+            caps.update(profile)
+        return caps
+    if board is not None:
+        raise ValueError("实机能力文件不能与离线板型同时使用")
     value = json.loads(path.expanduser().read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("能力文件必须是 JSON 对象")
@@ -2213,12 +2233,20 @@ def validate_widget(
     verified_wasm_gameplay: bool = False,
     community_publication: bool = False,
     publication_warnings: list[str] | None = None,
+    strict_preview: bool = False,
+    board: str | None = None,
 ) -> list[str]:
     widget_dir = widget_dir.expanduser().resolve()
     # An explicitly empty device report grants no capabilities. Only omission
     # selects the offline authoring defaults; never silently upgrade an old board.
     negotiated = capabilities is not None and not community_publication
-    capabilities = load_capabilities(None) if capabilities is None else capabilities
+    if capabilities is not None and board is not None:
+        return ["实机能力文件不能与离线板型同时使用"]
+    if capabilities is None:
+        capabilities = load_capabilities(None, board=board)
+        if publication_warnings is not None and not community_publication:
+            scope = board or "各板型能力并集"
+            publication_warnings.append(f"离线创作检查（{scope}），实际设备待核实")
     if community_publication:
         # Review checks declared contracts, never the uploader's attached board.
         capabilities = {**DEFAULT_CAPABILITIES, **capabilities}
@@ -2395,7 +2423,7 @@ def validate_widget(
             from side_scene import side_scene_errors
             errors.extend(side_scene_errors(runtime,capabilities,buttons))
     if not wasm_canvas:
-        validate_initial_preview(negative, runtime, warn_bucket, optional_visuals=True)
+        validate_initial_preview(negative, runtime, errors if strict_preview and not community_publication else warn_bucket, optional_visuals=True)
     if not wasm_owns_gameplay:
         validate_claimed_mechanics(manifest, negative, runtime, share, warn_bucket)
     if not isinstance(share, dict):
@@ -2409,7 +2437,9 @@ def validate_widget(
 def main() -> int:
     parser = argparse.ArgumentParser(description="校验 petui P4 .clawpkg 组件目录")
     parser.add_argument("widget_dir", type=Path, help="待校验组件目录")
-    parser.add_argument("--capabilities", type=Path, help="可选的设备能力 JSON")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--capabilities", type=Path, help="可选的设备能力 JSON")
+    target.add_argument("--board", choices=OFFLINE_BOARDS, help="按板型检查离线声明")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     parser.add_argument("--verified-wasm-gameplay", action="store_true", help="组件中的 WASM 已由发布端校验")
     parser.add_argument("--community-publication", action="store_true", help="社区发布仅检查影响使用的约束")
@@ -2418,7 +2448,7 @@ def main() -> int:
     try:
         capabilities = load_capabilities(args.capabilities) if args.capabilities else None
         widget_dir = args.widget_dir.expanduser().resolve()
-        errors = validate_widget(widget_dir, capabilities, verified_wasm_gameplay=args.verified_wasm_gameplay,
+        errors = validate_widget(widget_dir, capabilities, verified_wasm_gameplay=args.verified_wasm_gameplay, board=args.board,
                                  community_publication=args.community_publication, publication_warnings=warnings)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         errors = [f"能力或路径读取失败: {error}"]

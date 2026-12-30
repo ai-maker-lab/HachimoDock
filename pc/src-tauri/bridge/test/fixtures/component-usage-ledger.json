@@ -1,0 +1,16 @@
+{
+  "day": "2026-03-04",
+  "agents": {
+    "codex": { "today": 1010, "baselines": {}, "hasDaily": true },
+    "mimocode": {
+      "today": 7,
+      "baselines": {
+        "f976ea371ac710218a6d7299f26da31dc111dcbfe6d188fc59391c8c50968749": {
+          "count": 7,
+          "day": "2026-03-04"
+        }
+      }
+    }
+  },
+  "windows": { "1772596801": 10, "1772596802": 7 }
+}

@@ -157,7 +157,7 @@ The paired hardware uses ESP32-P4, 32 MiB Flash, 32 MiB PSRAM and a 480×640 MIP
 
 ### Source and release provenance
 
-Desktop 0.1.372 and firmware R398 are available as prebuilt downloads. GitHub’s automatic source archives contain the previously published code. See the [release manifest](latest-release.json) for SHA-256 checksums for all eight downloads.
+The [main branch](https://github.com/ai-maker-lab/HachimoDock/tree/main) contains source based on desktop 0.1.372 and firmware R398, with subsequent security and standalone build changes in development versions 0.1.373 and R399. The community backend is private. The automatic archives on the v0.1.372 release page still contain the earlier public code. See the [release manifest](latest-release.json) for SHA-256 checksums for all eight downloads.
 
 Resources are stored in ordinary Git; Git LFS is not required. Preserve dependency locks and choose the correct target configuration. Published binaries retain their original build contents even when `main` changes.
 

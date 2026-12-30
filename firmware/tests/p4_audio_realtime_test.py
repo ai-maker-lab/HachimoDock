@@ -20,11 +20,41 @@ def test_real_broker_atomic_priority_reserved_capacity_and_physical_completion(t
     compile_and_run(tmp_path, "p4_realtime_resources_test")
 
 
+def test_cached_video_admission_at_wired_and_wifi_playback_begin(tmp_path):
+    import re
+
+    source = (ROOT / "main/pet_p4_audio.c").read_text()
+
+    def entry(name):
+        match = re.search(rf"^(?:static )?(?:bool|esp_err_t) {name}\([^;]*?\) \{{.*?^\}}",
+                          source, re.MULTILINE | re.DOTALL)
+        assert match, name
+        return match[0]
+
+    # Exercise the actual interval between capture notification and permission
+    # to resume cached video. Simulate the result supplied by capture_start.
+    start = source.index("err = audio_capture_start(true, capture_owner, true, 0, NULL);")
+    end = source.index("if (!capture_owner[0]", start)
+    assert end < source.index("pet_resources_device_realtime_video_ready(g_conversation_realtime", start)
+    (tmp_path / "production_ring_reserve.inc").write_text(source[source.index("\n", start):end])
+    for wifi in (0, 1):
+        names = ["pet_p4_audio_conversation_active", "pet_p4_audio_conversation_video_ready",
+                 "audio_stream_begin"]
+        if wifi:
+            names += ["audio_wired_lock", "pet_p4_audio_wifi_live", "pet_p4_audio_wifi_play"]
+        names.append("pet_p4_audio_stream_begin")
+        (tmp_path / "production_playback_begin.inc").write_text(
+            "\n".join(entry(name) for name in names))
+        compile_and_run(tmp_path, "p4_audio_playback_admission_test",
+                        "-DPET_P4_CONVERSATION_VIDEO=1", f"-DPET_P4_SYSTEM_WIFI={wifi}",
+                        "-DPET_P4_H264_SERIAL_DECODE=1", "-DPET_P4_H264_PREFETCH=1")
+
+
 def test_actual_audio_control_overlap_aba_and_write_stop_completion(tmp_path):
     source = (ROOT / "main/pet_p4_audio.c").read_text()
     sections = {
         "production_voice_selection.inc": (
-            "typedef struct {\n  char agent[PET_P4_AGENT_MAX];\n  char id[PET_P4_SESSION_QUEUE_ID_MAX];\n} voice_selection_t;",
+            "typedef struct {\n  char agent[PET_P4_AGENT_MAX];\n  char id[PET_P4_SESSION_QUEUE_ID_MAX];",
             "#if PET_P4_SYSTEM_WIFI",
         ),
         "production_audio_resources.inc": ("/* Pending requests and physical workers", "static atomic_uint g_capture_tx_last_us"),

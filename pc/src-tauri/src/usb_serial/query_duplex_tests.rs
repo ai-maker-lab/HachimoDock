@@ -85,7 +85,8 @@ fn ordinary_mutation_still_pauses_and_keeps_legacy_flush_policy() {
 fn diagnostic_whitelist_does_not_include_nearby_actions_or_bulk() {
     assert!(serial_frame_is_bounded("diagnostics/query", false));
     assert!(serial_frame_is_bounded("system/heartbeat", false));
-    for topic in ["diagnostics/touch-test", "diagnostics/query-extra", "diagnostics/query/start",
+    assert!(serial_frame_is_bounded("debug/identity", false));
+    for topic in ["debug/identity/start", "debug/identity-extra", "debug/restart", "diagnostics/touch-test", "diagnostics/query-extra", "diagnostics/query/start",
         "widget/activate", "asset/query", "asset/raw-chunk", "firmware/query", "firmware/begin"] {
         assert!(!serial_frame_is_bounded(topic, false), "{topic}");
     }
@@ -111,5 +112,128 @@ fn connected_memory_fixture_cannot_send_after_dispatch_retirement_or_cancel() {
         assert!(error.contains("USB connection retired"));
         assert!(state.lock().unwrap().bytes.is_empty());
         assert!(manager.device_response_waiters.lock().unwrap().is_empty());
+    }
+}
+
+const RTC_BOOT: &str = "0123456789abcdef";
+
+// Exercise the real serial writer and ACK registry. Lose the first reply, send
+// it late during the second query, then answer busy and finally quiescent.
+struct AppearancePort {
+    pending: Vec<u8>,
+    queries: Arc<Mutex<Vec<serde_json::Value>>>,
+    waiters: Arc<Mutex<Vec<AssetAckWaiter>>>,
+}
+
+impl Write for AppearancePort {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use serde_json::json;
+        self.pending.extend_from_slice(bytes);
+        while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+            let line = self.pending.drain(..=end).collect::<Vec<_>>();
+            let frame: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(frame["topic"], "asset/slot-query");
+            let p = &frame["payload"];
+            assert_eq!(p["scope"], "global");
+            assert_eq!(p["expectedBoardDeviceId"], "p4-memory");
+            assert_eq!(p["expectedBootId"], RTC_BOOT);
+            assert_eq!(p["observationSchema"], appearance_recovery::SCHEMA);
+            assert_eq!(p["queryNonce"], p["transferId"]);
+            let mut queries = self.queries.lock().unwrap();
+            assert!(!queries.iter().any(|nonce| nonce == &p["queryNonce"]));
+            queries.push(p["queryNonce"].clone());
+            if queries.len() == 1 {
+                continue;
+            }
+            let ready = |nonce: &serde_json::Value| json!({
+                "phase":"slot-query", "transferId":nonce, "queryNonce":nonce, "ok":true,
+                "observationSchema":appearance_recovery::SCHEMA, "boardDeviceId":"p4-memory",
+                "bootId":RTC_BOOT, "serialized":true, "quiescent":true, "nativeIoEpoch":7,
+                "activeSlot":1, "slots":[{"slot":0,"valid":true,"packId":"builtin"},
+                                       {"slot":1,"valid":true,"packId":"current"}],
+                "snapshotChanged":false, "assetTransferActive":false, "rawReceiving":false,
+                "appearanceOwnerActive":false, "assetFileOpen":false, "assetSlotPending":false,
+                "nativeTransferActive":false, "nativeReceiving":false, "nativeWorkerPending":false,
+                "protocolWorkerPending":false, "storageWorkerPending":false,
+                "firmwareOtaActive":false, "rebootPending":false
+            });
+            if queries.len() == 2 {
+                resolve_asset_ack(&self.waiters, "asset/ack", &ready(&queries[0]));
+                resolve_asset_ack(&self.waiters, "asset/ack", &json!({
+                    "phase":"slot-query", "transferId":p["transferId"], "queryNonce":p["queryNonce"],
+                    "observationSchema":appearance_recovery::SCHEMA, "boardDeviceId":"p4-memory",
+                    "bootId":RTC_BOOT, "serialized":true, "quiescent":false, "proof":false,
+                    "ok":false, "errorCode":"appearance_query_busy"
+                }));
+            } else {
+                resolve_asset_ack(&self.waiters, "asset/ack", &ready(&p["queryNonce"]));
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn appearance_manager() -> (UsbSerialManager, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let (usb, _) = manager(false, false);
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut connection = usb.connection.lock().unwrap();
+        let port = connection.as_mut().unwrap();
+        port.capabilities = serde_json::json!({
+            "debugBootId":RTC_BOOT, "appearance":{"quiescentQuery":appearance_recovery::SCHEMA}
+        });
+        port.writer = Box::new(AppearancePort {
+            pending: Vec::new(), queries: queries.clone(), waiters: usb.asset_ack_waiters.clone(),
+        });
+        cache_usb_status(&usb.status_snapshot, Some(port));
+    }
+    (usb, queries)
+}
+
+fn assert_appearance_query_released(usb: &UsbSerialManager) {
+    assert!(!usb.appearance_sync_active.load(Ordering::Acquire));
+    assert!(usb.asset_transfer_guard.try_lock().is_ok());
+    assert!(usb.asset_ack_waiters.lock().unwrap().is_empty());
+}
+
+#[test]
+fn realtime_appearance_lost_ack_releases_owner_and_late_reply_cannot_satisfy_next_key() {
+    let (usb, queries) = appearance_manager();
+    let query = |deadline| usb.query_realtime_appearance("p4-memory", 1, RTC_BOOT, deadline);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(100);
+    assert_eq!(query(deadline).unwrap_err(), "appearance_recovery_query_unknown_no_replay");
+    assert!(Instant::now() >= deadline && started.elapsed() < Duration::from_secs(2));
+    assert_eq!(queries.lock().unwrap().len(), 1, "never replay a missing ACK");
+    assert_appearance_query_released(&usb);
+
+    let busy = query(Instant::now() + Duration::from_secs(1)).unwrap_err();
+    assert_eq!(busy, "appearance_recovery_waiting_quiescence");
+    assert_appearance_query_released(&usb);
+    let observed = query(Instant::now() + Duration::from_secs(1)).unwrap();
+    assert_eq!(observed["activeSlot"], 1);
+    assert_eq!(observed["activePackId"], "current");
+    assert_eq!(observed["boardDeviceId"], "p4-memory");
+    assert_eq!(observed["bootId"], RTC_BOOT);
+    assert_eq!(observed["connectionId"], "1");
+    assert_eq!(queries.lock().unwrap().len(), 3);
+    assert_appearance_query_released(&usb);
+}
+
+#[test]
+fn realtime_appearance_rejects_stale_origin_or_expired_key_before_writing() {
+    let (usb, queries) = appearance_manager();
+    let now = Instant::now();
+    let valid_until = now + Duration::from_secs(1);
+    for (generation, boot, deadline, expected) in [
+        (1, "fedcba9876543210", valid_until, "appearance_recovery_connection_changed"),
+        (2, RTC_BOOT, valid_until, "appearance_recovery_connection_changed"),
+        (1, RTC_BOOT, now, "appearance_recovery_key_expired"),
+    ] {
+        assert_eq!(usb.query_realtime_appearance("p4-memory", generation, boot, deadline).unwrap_err(), expected);
+        assert!(queries.lock().unwrap().is_empty());
+        assert_appearance_query_released(&usb);
     }
 }

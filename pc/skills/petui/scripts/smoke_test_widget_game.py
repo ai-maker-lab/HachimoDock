@@ -12,11 +12,16 @@ import argparse
 import copy
 import json
 import math
+import shutil
+import subprocess
 import sys
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # Installed skills may be shared and receipt-checked.
 
 from validate_generated_widget import load_capabilities, validate_widget
 from bounded_app import condition_holds
@@ -646,6 +651,21 @@ def smoke_test_media(runtime: dict[str, Any], buttons: list[dict[str, Any]]) -> 
             "visibleActions": sorted(declared), "scenarios": checks, "networkVerified": False, "deviceVerified": False}
 
 
+def smoke_with_node(widget_dir: Path, script: str) -> dict[str, Any]:
+    node = shutil.which("node")
+    if not node:
+        return {"ok": False, "skipped": True, "errors": [f"{script} 需要 Node.js，请先安装并检查 PATH"]}
+    result = subprocess.run(
+        [node, str(Path(__file__).with_name(script)), str(widget_dir / "runtime/widget.json"),
+         str(widget_dir / "buttons.json")],
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    if result.returncode:
+        reason = result.stderr.strip()[-1500:] or f"{script} 退出码 {result.returncode}"
+        return {"ok": False, "errors": [reason]}
+    return json.loads(result.stdout)
+
+
 def smoke_test_game(widget_dir: Path) -> dict[str, Any]:
     runtime = load_json(widget_dir / "runtime" / "widget.json")
     manifest = load_json(widget_dir / "component.json")
@@ -657,49 +677,23 @@ def smoke_test_game(widget_dir: Path) -> dict[str, Any]:
         return {"ok": True, "mode": "foreground-hardware-contract",
                 "service": runtime["hardware"]["service"], "consent": "physical-short-press",
                 "quietBelow": runtime["hardware"].get("quiet_below"), "deviceVerified": False}
-    if runtime.get('scene',{}).get('engine')=='p4-side-scene-v1':
-        import subprocess,shutil
-        node=shutil.which('node')
-        if not node:return {'ok':False,'errors':['横版场景自测需要 Node.js 同源核心']}
-        result=subprocess.run([node,str(Path(__file__).with_name('smoke_side.mjs')),str(widget_dir/'runtime/widget.json'),str(widget_dir/'buttons.json')],capture_output=True,text=True,encoding='utf-8',timeout=30)
-        return json.loads(result.stdout) if result.returncode==0 else {'ok':False,'errors':[result.stderr[-1500:]]}
-    if runtime.get('local'):
-        import subprocess,shutil
-        node=shutil.which('node')
-        if not node:return {'ok':False,'errors':['离线工具自测需要 Node.js']}
-        result=subprocess.run([node,str(Path(__file__).with_name('smoke_local.mjs')),str(widget_dir/'runtime/widget.json'),str(widget_dir/'buttons.json')],capture_output=True,text=True,encoding='utf-8',timeout=30)
-        return json.loads(result.stdout) if result.returncode==0 else {'ok':False,'errors':[result.stderr[-1500:]]}
-    if 'bodies' in runtime.get('scene',{}):
-        import subprocess,shutil
-        node=shutil.which('node')
-        if not node:return {'ok':False,'errors':['刚体自测需要 Node.js 同源核心']}
-        result=subprocess.run([node,str(Path(__file__).with_name('smoke_bodies.mjs')),str(widget_dir/'runtime/widget.json'),str(widget_dir/'buttons.json')],capture_output=True,text=True,encoding='utf-8',timeout=30)
-        return json.loads(result.stdout) if result.returncode==0 else {'ok':False,'errors':[result.stderr[-1500:]]}
-    if runtime.get('scene',{}).get('motion'):
-        import subprocess,shutil
-        node=shutil.which('node')
-        if not node:return {'ok':False,'errors':['连续运动自测需要 Node.js 同源核心']}
-        result=subprocess.run([node,str(Path(__file__).with_name('smoke_motion.mjs')),str(widget_dir/'runtime/widget.json'),str(widget_dir/'buttons.json')],capture_output=True,text=True,encoding='utf-8',timeout=30)
-        return json.loads(result.stdout) if result.returncode==0 else {'ok':False,'errors':[result.stderr[-1500:]]}
-    if runtime.get('surface',{}).get('game_view'):
-        import subprocess,shutil
-        node=shutil.which('node')
-        if not node:return {'ok':False,'errors':['游戏画面层需要 Node.js 运行同源游戏核心']}
-        result=subprocess.run([node,str(Path(__file__).with_name('smoke_classic.mjs')),str(widget_dir/'runtime/widget.json'),str(widget_dir/'buttons.json')],capture_output=True,text=True,encoding='utf-8',timeout=30)
-        return json.loads(result.stdout) if result.returncode==0 else {'ok':False,'errors':[result.stderr[-1500:]]}
-    if runtime.get('surface',{}).get('engine')=='p4-app-surface-v1' and not any(k in runtime for k in ('scene','data','media')):
+    scene = runtime.get("scene", {})
+    surface = runtime.get("surface", {})
+    if scene.get("engine") == "p4-side-scene-v1":
+        return smoke_with_node(widget_dir, "smoke_side.mjs")
+    if runtime.get("local"):
+        return smoke_with_node(widget_dir, "smoke_local.mjs")
+    if "bodies" in scene:
+        return smoke_with_node(widget_dir, "smoke_bodies.mjs")
+    if scene.get("motion"):
+        return smoke_with_node(widget_dir, "smoke_motion.mjs")
+    if surface.get("game_view"):
+        return smoke_with_node(widget_dir, "smoke_classic.mjs")
+    if surface.get("engine") == "p4-app-surface-v1" and not any(k in runtime for k in ("scene", "data", "media")):
         from bounded_app import smoke
-        return smoke(runtime,buttons)
-    if runtime.get("scene", {}).get("engine") == "p4-touch-slice-v1":
-        import subprocess, shutil
-        node = shutil.which("node")
-        if not node:
-            return {"ok": False, "errors": ["触控切果自测需要 Node.js 执行与固件同源的受控核心"]}
-        result = subprocess.run([node, str(Path(__file__).with_name("smoke_touch_slice.mjs")),
-            str(widget_dir/"runtime/widget.json"), str(widget_dir/"buttons.json")],capture_output=True,text=True,encoding="utf-8",timeout=30)
-        if result.returncode:
-            return {"ok": False, "errors": ["触控核心自测失败: " + result.stderr[-1500:]]}
-        return json.loads(result.stdout)
+        return smoke(runtime, buttons)
+    if scene.get("engine") == "p4-touch-slice-v1":
+        return smoke_with_node(widget_dir, "smoke_touch_slice.mjs")
     if isinstance(runtime.get("instrument"), dict):
         actions = [b.get("action") for b in buttons]
         # Contract-level reachable feedback model; native DSP/codec tests live in firmware/tests.
@@ -861,50 +855,85 @@ def run_smoke_test(
     capabilities: dict[str, Any] | None = None,
     *,
     community_publication: bool = False,
+    board: str | None = None,
 ) -> dict[str, Any]:
     widget_dir = widget_dir.expanduser().resolve()
     warnings: list[str] = []
-    validation_errors = validate_widget(widget_dir, capabilities, community_publication=community_publication,
-                                        publication_warnings=warnings)
+    validation_errors = validate_widget(
+        widget_dir, capabilities, community_publication=community_publication,
+        publication_warnings=warnings, strict_preview=not community_publication, board=board,
+    )
+    base = {"path": str(widget_dir), "warnings": warnings, "deviceVerified": False}
     if validation_errors:
-        return {"ok": False, "path": str(widget_dir), "errors": validation_errors}
+        return {**base, "ok": False, "smokeStatus": "failed", "errors": validation_errors}
+
+    from device_text import device_text_warnings
+    warnings.extend(device_text_warnings(widget_dir))
     try:
         result = smoke_test_game(widget_dir)
-    except (KeyError, TypeError, ValueError) as error:
-        result = {"ok": True, "errors": [], "smokeWarnings": [f"玩法模拟跳过: {error}"]}
-    smoke_notes = list(result.get("errors") or []) + list(result.pop("smokeWarnings", []))
-    result["ok"] = True
-    result["errors"] = []
-    from device_text import device_text_warnings
-    return {"path": str(widget_dir), "warnings": warnings + smoke_notes + device_text_warnings(widget_dir), **result}
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            raise ValueError("模拟器没有返回有效的自测结果")
+    except (OSError, KeyError, TypeError, ValueError, IndexError, subprocess.SubprocessError) as error:
+        result = {"ok": False, "skipped": True, "errors": [f"模拟未完成 ({type(error).__name__}) {error}"]}
+
+    errors = list(result.get("errors") or [])
+    if result.get("skipped"):
+        status = "not-run"
+        if not errors:
+            errors.append(result.get("reason") or "当前组件没有适用的自动模拟器，请在客户端试玩")
+    elif not result["ok"] or errors:
+        status = "failed"
+        if not errors:
+            errors.append("模拟失败，未返回详细原因")
+    else:
+        status = "passed"
+    # Keep the review decision separate from the observed play-test outcome.
+    if community_publication:
+        warnings.extend(errors)
+        errors = []
+    return {**base, **result, "smokeStatus": status, "ok": not errors, "errors": errors}
 
 
 def main() -> int:
+    from validate_generated_widget import OFFLINE_BOARDS
     parser = argparse.ArgumentParser(description="模拟验证 PetUI 游戏闭环、互动场景或实时列表分页")
     parser.add_argument("widget_dir", type=Path)
-    parser.add_argument("--capabilities", type=Path)
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--capabilities", type=Path)
+    target.add_argument("--board", choices=OFFLINE_BOARDS)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--community-publication", action="store_true")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--strict", action="store_true", help="作者自测（默认），失败或未执行均返回非零")
+    policy.add_argument("--community-publication", action="store_true", help="社区审核仅将模拟问题记录为警告")
     args = parser.parse_args()
-    result = run_smoke_test(args.widget_dir, load_capabilities(args.capabilities),
-                            community_publication=args.community_publication)
+    try:
+        caps = load_capabilities(args.capabilities) if args.capabilities else None
+        result = run_smoke_test(args.widget_dir, caps, community_publication=args.community_publication, board=args.board)
+    except (OSError, ValueError) as error:
+        result = {"ok": False, "path": str(args.widget_dir), "smokeStatus": "not-run",
+                  "errors": [f"能力或路径读取失败 {error}"]}
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
-    elif result.get("ok") and result.get("mode") == "host-application-contract":
-        print(f"CONTRACT_OK {result['path']} actions={result.get('actions', [])} hostServicesVerified=false")
-    elif result.get("ok") and result.get("mode") == "application":
-        print(f"APP_OK {result['path']} states={result.get('reachableStates', [])} completion={result.get('completionStates', [])} deviceVerified=false")
-    elif result.get("ok"):
-        print(
-            f"PLAYABLE {result['path']} "
-            f"states={result.get('visitedStates', 0)} "
-            f"outcome={result.get('outcomePath', [])}"
-        )
     else:
-        print(f"UNPLAYABLE {result['path']}", file=sys.stderr)
-        for error in result.get("errors", []):
-            print(f"- {error}", file=sys.stderr)
-    return 0 if result.get("ok") else 1
+        for warning in result.get("warnings", []):
+            print(f"- {warning}", file=sys.stderr)
+        status = result["smokeStatus"]
+        if status != "passed":
+            print("NOT_RUN" if status == "not-run" else "FAILED", result["path"], file=sys.stderr)
+            for error in result["errors"]:
+                print(f"- {error}", file=sys.stderr)
+        else:
+            mode = result.get("mode", "scene")
+            contract = mode.endswith("-contract") or mode == "foreground-ble-read"
+            summary = ["CONTRACT_OK" if contract else "SMOKE_OK", result["path"], f"mode={mode}"]
+            for key in ("visitedStates", "explorationStates", "visibleActions", "effectiveActions",
+                        "actions", "result", "restart", "restartPath", "hostServicesVerified", "networkVerified"):
+                if key in result:
+                    summary.append(f"{key}={result[key]}")
+            print(*summary, "deviceVerified=false")
+    if result["ok"]:
+        return 0
+    return 2 if result["smokeStatus"] == "not-run" else 1
 
 
 if __name__ == "__main__":

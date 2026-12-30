@@ -6,6 +6,13 @@ static inline int h264_luma_abs(int value) {
   return value < 0 ? -value : value;
 }
 
+/* Four beta comparisons per eligible pixel share one bias and bound. For a
+ * positive beta, map [1 - beta, beta - 1] to [0, 2 * beta - 2] using unsigned
+ * arithmetic. Keep the single alpha gate separate to limit register pressure. */
+static inline __attribute__((always_inline)) bool h264_luma_within_beta(int diff, int beta) {
+  return beta > 0 && (unsigned)diff + ((unsigned)beta - 1u) < 2u * (unsigned)beta - 1u;
+}
+
 static inline int h264_luma_clip(int value, int low, int high) {
   return value < low ? low : value > high ? high : value;
 }
@@ -14,15 +21,15 @@ typedef struct { int p1, p0, q0, q1; } h264_luma_samples_t;
 
 static inline __attribute__((always_inline)) bool h264_luma_edge_eligible(
     h264_luma_samples_t s, int alpha, int beta) {
-  return h264_luma_abs(s.p0 - s.q0) < alpha && h264_luma_abs(s.p1 - s.p0) < beta &&
-    h264_luma_abs(s.q1 - s.q0) < beta;
+  return h264_luma_abs(s.p0 - s.q0) < alpha && h264_luma_within_beta(s.p1 - s.p0, beta) &&
+    h264_luma_within_beta(s.q1 - s.q0, beta);
 }
 
 static inline __attribute__((always_inline)) h264_luma_samples_t h264_filter_luma_samples(
     h264_luma_samples_t source, int p2, int q2, int beta, int tc0) {
   const int p0 = source.p0, q0 = source.q0, p1 = source.p1, q1 = source.q1;
-  const int adjust_p1 = h264_luma_abs(p2 - p0) < beta;
-  const int adjust_q1 = h264_luma_abs(q2 - q0) < beta;
+  const int adjust_p1 = h264_luma_within_beta(p2 - p0, beta);
+  const int adjust_q1 = h264_luma_within_beta(q2 - q0, beta);
   const int mean = (p0 + q0 + 1) >> 1;
   if (adjust_p1) source.p1 = (uint8_t)(p1 + h264_luma_clip((p2 + mean - 2 * p1) >> 1, -tc0, tc0));
   if (adjust_q1) source.q1 = (uint8_t)(q1 + h264_luma_clip((q2 + mean - 2 * q1) >> 1, -tc0, tc0));
@@ -75,7 +82,7 @@ static inline __attribute__((always_inline)) void h264_filter_luma_lane(
 
 static void IRAM_ATTR h264_filter_horizontal_luma(uint8_t *p, uint8_t *q,
     int alpha, int beta, int tc0, ptrdiff_t stride, unsigned columns) {
-  if (!alpha || !beta) return;
+  if (alpha <= 0 || beta <= 0) return;
   // A flat column through all six samples has a zero filter delta.
   // Group four columns on naturally aligned paths without changing any pixels.
   if (!(((uintptr_t)p | (uintptr_t)q | (uintptr_t)stride) & 3U)) {

@@ -1,4 +1,4 @@
-
+/* [Sync] Only the tabs and actions paint over the page. Update component-center/.folder.md. */
 .community-center {
   min-width: 0;
   color: var(--text);
@@ -13,8 +13,10 @@
   z-index: 6;
   margin-bottom: 0;
   padding-block: 8px 12px;
-  background: var(--bg);
 }
+/* Keep scrolled content reachable between the two floating controls. */
+.community-center > .community-toolbar { pointer-events: none; }
+.community-center > .community-toolbar > * { pointer-events: auto; }
 .community-tabs {
   display: inline-flex;
   align-items: center;
@@ -271,10 +273,6 @@
   font-size: 15px;
   font-weight: 650;
   margin: 0;
-}
-.community-section-title h2 {
-  font-size: 21px;
-  margin: 0 0 6px;
 }
 .community-section-title > span {
   font-size: 11px;
@@ -1068,3 +1066,80 @@
 }
 /* Public UI is server-owned; only the constrained host stays in the client. */
 .community-web{position:relative;min-height:680px}.community-web iframe{display:block;width:100%;height:calc(100vh - 155px);min-height:680px;border:0;border-radius:16px;background:#f7f8fa}.community-web-loading{padding:24px;background:#fff5eb;border-radius:12px}.community-web-loading button{margin-left:12px}
+
+/* Community releases and local-to-device synchronization are separate actions. */
+.community-upgrade-summary,
+.community-upgrade-summary button,
+.candidate-card__upgrade-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.community-upgrade-summary {
+  flex-wrap: wrap;
+  column-gap: var(--space-2);
+}
+.community-upgrade-summary button {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent-strong);
+  font: inherit;
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+}
+.community-upgrade-summary button:hover { text-decoration: underline; }
+.candidate-card__upgrade-badge {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+  z-index: 1;
+  padding: 4px 9px;
+  border: 1px solid var(--surface);
+  border-radius: 999px;
+  box-shadow: var(--shadow-sm);
+  color: white;
+  background: color-mix(in srgb, var(--accent-strong) 79%, black);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.4;
+  pointer-events: none;
+}
+.candidate-card__upgrade.button {
+  flex: none;
+  font-size: var(--font-size-sm);
+}
+.component-workflow-confirm .component-upgrade-dialog {
+  width: min(480px, 100%);
+}
+.component-upgrade-dialog .modal-body {
+  overflow-y: auto;
+  max-height: 56vh;
+}
+.component-upgrade-versions {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 1fr auto 1fr;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  margin-bottom: var(--space-4);
+  background: var(--surface-muted);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  text-align: center;
+  font-size: var(--font-size-sm);
+}
+.component-upgrade-versions strong {
+  display: block;
+  color: var(--text);
+  font-size: var(--font-size-lg);
+  font-variant-numeric: tabular-nums;
+}
+.component-upgrade-versions > div:last-child strong { color: var(--accent-strong); }
+.component-upgrade-dialog h4 { margin: 0 0 var(--space-1); }
+.component-upgrade-notes { white-space: pre-line; }
+.component-upgrade-dialog .modal-body .component-upgrade-hint {
+  margin-top: var(--space-4);
+  font-size: var(--font-size-md);
+  color: var(--text-muted);
+}

@@ -1,4 +1,6 @@
-
+/** [Input] Public records, local library and live device inventory.
+ * [Output] Honest version states and bounded local-only favorites; no credentials.
+ * [Sync] Keep component-center/.folder.md and community-model.test.js in sync. */
 export const COMMUNITY_TABS = [
   ["local", "我的组件"],
   ["discover", "社区广场"],
@@ -25,7 +27,7 @@ export function publicationFormFields(pkg, previous) {
 }
 export const FAVORITES_KEY = "pet-manager:community-favorites:v1";
 export const NAME_KEY = "pet-manager:community-display-name:v1";
-export const CONTACT_URL = "https://github.com/YizhengWw/HachimoDock/issues";
+export const CONTACT_URL = "https://github.com/ai-maker-lab/HachimoDock/issues";
 import {compareVersions} from './catalog-state.js';
 import {isWithdrawnComponent} from './library-order.js';
 export {compareVersions};

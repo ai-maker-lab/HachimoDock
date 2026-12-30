@@ -1,5 +1,69 @@
 # ESP-P4 USB Protocol
 
+## 定时休眠
+
+USB `hello` 和配对 Wi-Fi 的完整能力查询（selector 3）提供 `sleepSchedule: "p4-sleep-schedule-v1"`。同级 `sleepScheduleValue` 包含设备保存的 `enabled`、`repeat`、`wakeMinute` 和 `sleepMinute`。设备使用本地时间，分钟数从当天零点算起。开启时间必须早于休眠时间，取值范围为 0 至 1439。`daily` 表示每天，`weekdays` 表示按设备支持的工作日日历执行。
+
+```json
+{"topic":"system/sleep-schedule","payload":{"requestId":"schedule-1","enabled":true,"repeat":"weekdays","wakeMinute":540,"sleepMinute":1200,"utcMs":1798440000123,"utcOffsetMinutes":480}}
+```
+
+USB 使用 `protocol/ack` 回传 `requestTopic` 和 `requestId`。受信任 Wi-Fi 的面板操作 15（模式 17）发送 16 字节启动标识、操作字节和不含 `requestId` 的同一 JSON 对象，JSON 最多 256 字节。蓝牙不支持设置。两条路径均需提供 UTC 毫秒时间戳及本机时区偏移分钟数。客户端应核验回复中的 `boardDeviceId`、`bootId`、四个配置值和 `ok`、`persisted` 两个成功标志。
+
+保存前可通过 USB 发送下列精简诊断请求。回复保留 `diagnostics/status` 的请求 ID、设备和启动标识、`ok`、`runtime.audioPlaybackActive` 和 `runtime.audioResources`。受信任 Wi-Fi 使用已有的面板操作 4，不修改请求格式。
+
+```json
+{"topic":"diagnostics/query","payload":{"requestId":"schedule-probe-1","audioOnly":true,"sleepScheduleOnly":true}}
+```
+
+两种诊断都在 `runtime` 增加 `sleepScheduleReady`，不可写时增加 `sleepScheduleBusyReason`。这些字段是本次只读检查的结果，不会写入存储、设置时钟或预留写权限。旧固件可能缺少这些字段。每次真正保存时仍需重新校验路由、设备身份和资源状态。
+
+设置被明确拒绝时，回复包含 `ok:false`、`persisted:false`、`code:"device_busy"` 和 `busyReason`。中文提示位于 USB 的 `error` 或 Wi-Fi 的 `message`。原因包括资源传输 `asset_transfer`、形象同步或存储不可写 `appearance` / `appearance_locked`、固件更新 `ota`、等待重启 `reboot`、录音 `recording`、实时对话 `conversation`、播放 `playback` / `music`、音频通道忙 `audio_busy`、存储忙 `storage`、存档中 `checkpoint`、等待确认 `approval` 和连接或身份不可用 `transport` / `identity`。Wi-Fi 的音频总线空闲检查即使只因锁占用失败，也不放行保存。
+
+仅在确认回复属于本次请求、同一设备及同一次启动，且明确拒绝并未写入时，客户端才可针对暂时忙碌做有限重试。断线、超时、身份不符、存储失败和外层 `reboot_pending` 均不提供重试凭据。
+
+首次使用默认关闭，预设法定工作日 20:00 休眠、09:00 开启。已有有效存档保留原开关、时间和重复方式。开机和普通保存后留出 60 秒调整时间。未校时、升级、安装、录音和实时对话期间暂缓休眠。设备先保存组件进度，确认定时唤醒可用后才关闭显示并进入深度休眠。休眠期间需要持续供电，USB、Wi-Fi 业务会断开。完全断电后设置仍保留，设备重新校时后恢复执行。
+
+USB 和已配对 Wi-Fi 通过 `capabilities.sleepWorkCalendar` 声明设备日历。值为 `cn-2025-2027-v1` 时，`weekdays` 按中国大陆 [2025 年](https://www.forestry.gov.cn/c/www/szxx/594663.jhtml)、[2026 年](https://www.beijing.gov.cn/zhengce/zhengcefagui/202511/t20251104_4258873.html) 和 [2027 年](https://chinajob.mohrss.gov.cn/h5/c/2026-11-09/635850.shtml) 公布的休假和补班日期计算下次开启时间，日期以设备当地时间为准。超出内置日历的年份和未声明该能力的旧设备按周一至周五执行。`daily` 始终每天执行。日历能力独立于 `sleepScheduleValue`，不改变写入字段和存档格式。只有声明此日历的 `weekdays` 休眠通知允许超过 4 天，最多 15 天。
+
+R377 在定时唤醒后的 `debug/identity` 中提供 `lcdSleepErrors`，其他启动方式省略。各位按位或，1 表示 PWM 关闭失败，2 表示背光输出配置失败，4 表示引脚睡眠配置失败，8 表示保持失败，16 表示入睡前引脚回读为高，32 表示关闭显示失败，64 表示面板休眠失败。零表示驱动未发现错误。GPIO26 的电平不能证明实际灯条电流，背光控制端直接接常供电的转接板仍可能发光。
+
+R378 仅在原 USB 转串口的 UART 路由完成完整性协商后，才在 `hello.capabilities` 声明 `sleepWake: "p4-sleep-wake-v1"`。该能力表示固件可以通知定时深睡。主机还需单独确认对应 USB 桥有可用的复位线路。
+
+完成存档、设置唤醒定时器并关闭显示后，设备在该 UART 上发送最后一条 `system/sleeping`，沿用协商好的 `!P4C1` 完整性帧。以下仅展示帧内 JSON。
+
+```json
+{"topic":"system/sleeping","payload":{"boardDeviceId":"p4-0123456789ab","bootId":"0123456789abcdef","serialControlNonce":"0123456789abcdef0123456789abcdef","wakeUtcMs":1798506000000,"enabled":true,"repeat":"daily","wakeMinute":540,"sleepMinute":1140}}
+```
+
+`wakeUtcMs` 为本次定时唤醒的 UTC 毫秒时间戳。主机须核对原端口、设备、启动标识、同一会话的 `serialControlNonce` 与有效计划。设备无需等待主机回复，发送失败仍会入睡。串口超时、拔线、失去 Wi-Fi 或缺失该通知均不能单独证明设备进入了定时休眠。
+
+Windows 客户端可在原 USB 桥连续接入期间跨进程恢复已校验的休眠通知。受保护的本机记录不包含串口会话密钥或控制随机数。启动时核对 USB 设备实例、接入时间、端口和记录有效期，发现串口数据即返回正常握手。恢复过程不发唤醒信号。用户选择临时唤醒时，在发出单次唤醒信号前作废记录，确认同一设备以新启动标识连接后即可结束，无需发送计划写入请求。
+
+用户在设备休眠时修改计划或关闭定时休眠，若支持的原 USB 桥仍连接同一台休眠设备，主机可通过该桥唤醒主板。重连后核对原设备、新启动标识和原计划，利用开机宽限期保存修改。关闭时沿用原计划的时间和重复方式，发送 `enabled: false`。收到匹配的持久化回执后再确认成功。定时唤醒、设备重新上线或更换连接时应作废旧的入睡通知。
+
+支持快速重评的固件在已协商的 USB 串口 `hello.capabilities` 中同时声明 `sleepWake` 和 `sleepScheduleApplyNow: "p4-sleep-apply-now-v1"`。仅在用户主动修改休眠设备上的计划、唤醒后重新确认上述能力时，主机才可追加布尔字段 `applyNow: true`。该字段要求 USB 请求且 `enabled: true`。普通保存、停用、Wi-Fi 和旧固件均省略该字段。
+
+```json
+{"topic":"system/sleep-schedule","payload":{"requestId":"schedule-2","enabled":true,"repeat":"daily","wakeMinute":540,"sleepMinute":1140,"utcMs":1798440000123,"utcOffsetMinutes":480,"applyNow":true}}
+```
+
+新计划立即持久化，成功回执额外回显 `applyNow: true`。向原 USB 发送回执后，设备给客户端留出 3 秒刷新计划，再按最新本地时间检查是否应当休眠。开启时段保持运行。休眠时段仍需通过原有空闲检查、组件存档和定时器保护。快速重评仅影响本次保存，后续开机或普通保存仍使用 60 秒宽限。R378 用普通请求保存新计划，仍须等待原宽限期结束才会重新休眠。
+
+## 开机进入
+
+USB `hello` 和已配对 Wi-Fi 的完整能力查询（selector 3）在 `capabilities` 中提供 `bootTarget: "p4-boot-target-v1"`。读取 `bootTargetValue.componentId` 获取本设备保存的选项。空字符串代表宠物首页，其他值必须是本设备已安装且能启动的组件 ID。ID 由 1 至 47 个 ASCII 字符组成，以小写英文字母开头，其余字符可用小写英文字母、数字、下划线和短横线。保存不会立即切换当前界面。
+
+```json
+{"topic":"system/boot-target","payload":{"requestId":"boot-1","componentId":"focus_timer"}}
+```
+
+开机和定时唤醒共用这项偏好。设备在启动时核实组件当前可见且资源完整，否则进入宠物首页。若因异常或看门狗复位，本次跳过打开组件，保留设置。主动卸载默认组件后，设备尝试恢复默认值并通过原 USB 连接刷新能力快照。
+
+USB 的 `payload` 仅包含 `requestId`（1 至 64 字节）和 `componentId`。受信任 Wi-Fi 使用模式 17 的面板操作 16，发送 16 字节启动标识、操作字节和仅包含 `componentId` 的 JSON 对象（最多 256 字节）。恢复宠物首页需显式传入 `"componentId":""`，缺少字段会被拒绝。蓝牙不支持设置。
+
+客户端需核对回复的 `boardDeviceId`、`bootId` 和 `componentId`，并确认 `ok` 与 `persisted` 均为 `true`。USB 通过 `protocol/ack` 回传 `requestTopic` 和 `requestId`。参数不合法、设备忙碌、组件不可用或设置写入失败时均不得视为设置成功。
+
 ## Component connectivity
 
 For news and watchlist quotes, a connected device Wi-Fi station takes priority even while USB is attached. On loss of Wi-Fi, an active USB client supplies news and quotes. Cached quotes may be shown until a fresh snapshot arrives. A cable supplying power alone does not establish a desktop session.
@@ -10,7 +74,7 @@ The device presents an accepted `widget/notify` as a temporary component card. A
 
 Wi-Fi 字幕按当前轮次的播放字节位置推进，USB 接管和配对代次变更会撤销旧轮次。设备按收到的顺序保留最近八条最终字幕。板上回放可记录 `audio/status` 的 `streamUnderruns`、`streamBufferedMs` 和 `streamReceivedBytes`，并按配对 Wi-Fi 状态的 `wirelessRealtimeLastExit` 核对结束原因。
 
-用 `./build firmware wifi6 v3 --rtc-hud-timing --build-id hud-measurement` 可生成单独的 Wi-Fi 6 诊断配置。使用目标板对应的 v1 或 v3；普通四板产物默认关闭测量。该配置在现有 `wifi/query` 的 `wifi/status` 回复中增加 `rtcHudMaxHoldUs` 和 `rtcHudMaxCues`，分别记录自开机以来主任务在取得锁后领取邮箱的最长耗时和一次取出的最多字幕数。渲染诊断的 `renderP95Us` 给出渲染耗时，`renderLifetime.maxGapUs` 给出渲染间隙峰值。
+启用 `CONFIG_PET_P4_RTC_HUD_TIMING` 可生成单独的 Wi-Fi 6 诊断配置。使用目标板对应的 v1 或 v3；普通四板产物默认关闭测量。该配置在现有 `wifi/query` 的 `wifi/status` 回复中增加 `rtcHudMaxHoldUs` 和 `rtcHudMaxCues`，分别记录自开机以来主任务在取得锁后领取邮箱的最长耗时和一次取出的最多字幕数。渲染诊断的 `renderP95Us` 给出渲染耗时，`renderLifetime.maxGapUs` 给出渲染间隙峰值。
 
 ## Display profile
 
@@ -567,6 +631,8 @@ R172 候选的 `widgetLocalToolsMasks=p4-local-masks-v2` 明确声明修复后�
 
 R172 候选的 `renderLifetime.sameFramePhases.contentStagesInclusive` 增加 bubbleSelectUs、pinnedBlitUs、bubbleDrawUs、sessionCacheFillUs、sessionCacheDrawUs、sessionCacheScanUs、sessionCacheCopyUs、voiceUs。全部跟随整帧 maxUs 的同一个获胜帧保留，较小帧不会混入独立阶段峰值；select/blit/voice 是 draw 的嵌套耗时，不能将八项简单相加。记录不重置 lifetime、样本数或原预算，也不从整帧扣除计时开销；新增数值字段本身不代表冷帧或声学验收通过。
 
+R369 上，独占存储通道的只读 `asset/slot-query` 不触发传输进度页，也不清空播放缓存。读锁期间可以短暂停留在上一帧。已有传输、激活、写入和 OTA 仍沿用原有互斥与缓存失效规则。
+
 现代 `asset/slot-query` 的 observationSchema、queryNonce、expectedBoardDeviceId、expectedBootId、transferId 必须逐项唯一、类型正确且与当前设备匹配。忙碌回复使用 `ok=false, proof=false, quiescent=false`，保留 queryNonce/boardDeviceId/bootId，并给出 errorCode=`appearance_query_busy`；这是身份绑定的“尚无证明”，不含 slots，不表示安全静默。操作结果未知优先给出 `appearance_query_outcome_unknown`，不得当成可重试的忙碌、升级提示或清理授权。PC 仅对前者在同一连接代次内做有界只读等待，完整正向静默证明前不归档旧未知操作、不重放写入。
 
 USB 与受信 Wi‑Fi 共用形象槽位读回。固件读到确定的空槽才报告无有效包。分区头暂时读失败、内存紧张或并发读取时，请求方应重新查询。设备包标识匹配时，只需激活并回读槽位，素材传输量为零。
@@ -973,6 +1039,31 @@ validated `packId` stored in each slot. If the requested pack is already in the
 inactive slot, `asset/activate` with the exact `slot` and `packId` switches the
 marker and reloads that manifest without rewriting its files. Activation is
 rejected while another appearance/firmware transfer or reboot is active.
+Starting with R360, an admitted full upload requests a return from the
+foreground component to the pet home page before preparing storage. The
+main loop handles this once, through normal component lifecycle processing.
+It does not interrupt approval, voice or conversation screens. A cached
+activation returns home only on a successful slot change. Queries,
+same-slot checks and audio-only updates leave the page alone. Cancelling
+an upload does not reopen a component that has already exited.
+
+R361 UART links advertise `transport.rawAssetFastControl`. The receiver
+can drain short control lines during an owned appearance transfer. Raw
+bodies keep the normal bulk read, length checks, ready and terminal ACKs.
+The host never infers a larger block limit from this flag. The negotiated
+`rawAssetChunkBytes` ceiling still applies. For video files, `rawBytes`
+includes padding to start each video at a 4-byte boundary. File sizes,
+hashes and `totalBytes` still describe the unpadded payloads.
+
+On those UART links, an optional `progressV1: true` in `asset/begin`
+enables advisory `asset/progress` messages. Each carries the current
+`transferId`, device `elapsedMs` and one of `clearing_slot`, `erasing_raw`
+and `reclaiming_storage`. Erase samples also have `doneBytes` and
+`totalBytes` for the actual erase range including header and rounding.
+These counters are independent of uploaded bytes. Only a matching
+`asset/ack` can complete begin. Progress never extends the timeout or
+authorizes writing a body. LAN and legacy clients retain single replies.
+
 Firmware without the advertised `appearanceSlotReuse` capability keeps using
 the full transactional transfer path. When `rawAppearanceSlot1=true`, every
 cache-miss full sync targets the dedicated raw slot `1`. `asset/abort` closes
@@ -1205,6 +1296,15 @@ sorting would change image or sprite order. The old catalog and installed
 generation remain usable until that commit. Legacy installs and resource repairs
 keep the original envelope and uncertain-write behavior.
 
+When a realtime task revokes storage during preparation of the spare package,
+the installer stops writing and retains staging. A negative commit ACK reports
+`commit_audio_busy` while audio is busy or `commit_storage_interrupted`
+afterwards. On a new sync, check the transfer ID and package digest with
+`widget/status` before reusing a pending cursor. Neither code authorizes
+automatic replay. A missing ACK or uncertain catalog write still requires
+reconciliation. File preparation errors can identify the failing step
+(widget, buttons, thumbnail, title, sprites, media or readback).
+
   With `capabilities.widgetCenterTitle="rle4-v1"`, Pet Manager may add
   `runtime/center-title.rle` to the same transaction. The file contains the
   UTF-8 catalog title (up to 63 bytes), a NUL, then a little-endian width,
@@ -1225,7 +1325,7 @@ keep the original envelope and uncertain-write behavior.
   device runtime JSON. The device checks the installed ID and runtime before
   switching its catalog entry to the replacement tile. The existing component
   and its saved state stay active during a cover-only repair.
-  For the built-in `token-usage` package only, Pet Manager removes its Linux host
+  For the legacy `token-usage` package only, Pet Manager removes its Linux host
   reader/fetcher declarations before transfer. Firmware then updates its four
   declared display variables from the validated bounded stats model; arbitrary
   third-party readers and fetchers remain rejected. Chunk retries are idempotent,
@@ -1495,7 +1595,7 @@ requiring a full diagnostic snapshot on every poll. Only the final validation
 can complete the update. An optional `includeBootMemory` request provides
 timing diagnostics and falls back to ordinary diagnostics on older peers.
 
-默认组件名单由 `factory-config.json` 维护。设备完整出厂镜像和桌面安装包都包含 27 项，按同一顺序展示。消星星、今天吃点什么和成语笺的 WASM 随出厂存储镜像和桌面组件资源分发。设备 OTA 保留已安装的组件和存档。`bloomfrog_companion`（蛙蛙养成）仍可作为选装组件使用。
+默认组件名单由 `factory-config.json` 维护。设备完整出厂镜像和桌面安装包都包含 26 项，前六项依次为城市电台、敲敲猫、柚子汤屋、静心木鱼、自选股行情和墨线五子棋。旧版精简包的校验值只用于识别缺图状态，不参与新设备预装。敲敲猫、柚子汤屋、消星星、今天吃点什么和成语笺的 WASM 随出厂存储镜像和桌面组件资源分发。含音频库的组件将 `assets/speech.hab` 存入对应槽位的媒体文件，设备激活时独立核对 `hachiAudioSha256`。设备 OTA 保留已安装的组件和存档。`bloomfrog_companion`（蛙蛙养成）仍可作为选装组件使用。
 中国象棋、2046 和模拟琴键的 WASM 模块随固件压缩携带，首启时由原有组件事务写入并校验；
 出厂 SPIFFS 也预置相同模块。普通组件的完整美术资源仍由出厂或桌面资源提供。
 既有目录升级时保留安装记录、用户修订和存档。OTA 不自动补装用户目录中缺失的组件，
@@ -1676,11 +1776,13 @@ the counter-clockwise/clockwise compatibility event names. The internal `.hold`
 rows are never shown separately.
 A visible long-press row is encoded as two mutually exclusive board bindings:
 `.long_press` for one-shot actions and `.hold` for `voice_ptt` start/end.
-SW1 long press defaults to `voice_ptt`; the shared switch in Button
-Configuration and Voice Assistant decides whether its `.hold` binding is
-`voice_ptt` or `disabled`. Turning voice off retains the visible client
-selection but sends both SW1 long-press bindings as `disabled`. The complete
-ten-row client model therefore remains a fourteen-binding board map. Config
+SW1 long press defaults to `voice_ptt`. The synchronized button mapping
+controls activation. No separate microphone toggle is required.
+Starting with R373, only a gesture begun and recognized on the same visit
+to the pet home page (`main`) may start Agent dictation, including when
+remapped. A missing component binding never authorizes global dictation.
+Component recordings remain under their own capture owner. Leaving home
+during a held recording cancels that gesture without submitting a draft. Config
 version 3 migrates version-2 values that exactly match either previous default
 layout to this map while preserving unrelated custom actions.
 While `app` is open, the persisted global `page_back` event is resolved first.
@@ -1754,8 +1856,8 @@ cancel a stroke rather than synthesizing a swipe or connecting stale points.
 `diagnostics/touch-test` with `{"action":"start"}` enters a temporary single-fruit
 slicing test only when touch is ready and no conversation/transfer is active.
 `{"action":"stop"}` returns home. Replies use `diagnostics/action`; the test
-expires after 120 seconds. SW1 restarts, with configured global Back/realtime
-bindings taking priority. A captured stroke never becomes global swipe navigation.
+expires after 120 seconds. SW1 restarts unless configured as Back. A realtime
+binding cannot exit the test. A captured stroke never becomes global swipe navigation.
 Points stay local (no per-sample USB traffic); score appears in touch diagnostics.
 The native prototype uses swept hit testing, bounded trails and three-miss
 settlement. This diagnostic is independent of installed components.
@@ -1791,7 +1893,7 @@ For hold bindings, `hold_start` is emitted only after the 700ms threshold;
 
 ## USB PTT Audio
 
-The default `button.sw1.hold -> voice_ptt` mapping starts board-microphone capture on
+On the pet home page, the default `button.sw1.hold -> voice_ptt` mapping starts board-microphone capture on
 `hold_start` and stops it on `hold_end`. Audio is PCM S16LE, 16kHz, mono, in
 20ms (640-byte) frames. Capture stops automatically after 30 seconds.
 
@@ -1816,6 +1918,49 @@ recognition without opening the PC microphone; legacy boards may still use the
 local voice-service relay at `127.0.0.1:50001`. `audio/error` terminates the
 current session. `audioCapture.codec` reports `ES7210`, `ES8311`, or
 `unavailable` according to the initialized capture path.
+
+Starting with R368, a 640-byte frame from the pet page USB button capture
+can carry an optional `audio/chunk.payload.pttXor128` string. Initialize 128
+bytes to zero, then XOR each of the 856 ASCII bytes of `data`, including
+both trailing `=` characters, into byte `i % 128` using zero-based offsets.
+Encode those 128 bytes as standard padded Base64 (172 characters). Older
+clients can ignore this field. Wi-Fi, recorder, component and realtime
+capture retain their existing formats.
+
+The receiver can use this field to reconstruct a single contiguous deletion
+of 1–128 characters within `data`. Accept only a unique 640-byte PCM result
+matching the original frame checksum. Session, sequence, length and final
+`audio/end` checksum checks still apply.
+
+### USB button PCM recovery
+
+R372 advertises `capabilities.usbPtt = "p4-ptt-v2"`. A bound client opts in
+with the same top-level payload field in its nonce-bearing serial bind and
+ack. Only that UART or USB-JTAG control session may start or retry the stream.
+A new binding retires the previous owner. Legacy peers, lack of PSRAM,
+component capture, recorder, Wi-Fi and realtime conversation keep their
+existing protocols. Never switch formats during a recording.
+
+* A protected `audio/begin` keeps the original format fields and adds
+  `pttBinary: 1` and `pttStream`, a nonzero 64-bit random value in 16 lower-case
+  hexadecimal digits. Protected `audio/end` echoes the stream and original total
+  chunks, byte count and FNV-1a 64-bit checksum over the ordered PCM. Both
+  boundaries are sent twice and deduplicated per connection and stream.
+* A data line consists of ASCII `!P2:`, escaped bytes, then LF. Before escaping,
+  the body is the little-endian stream (8), zero-based sequence (4), original
+  20 ms mono 16 kHz signed PCM16LE (640) and little-endian FNV-1a 64-bit
+  checksum (8) over the preceding 652 bytes. Replace 0, 10, 13, 123, 91 and
+  126 with 126 followed by 1, 2, 3, 4, 5 and 6 respectively. No transcoding,
+  silence padding or interpolation is permitted.
+* `audio/ptt-retry` carries `boardDeviceId`, `pttStream`, `seq`, `count` (1–8)
+  and `end:false`. Use `seq:0,count:0,end:true` to request the terminal receipt.
+  The reply consists only of original frames. A 256-frame PSRAM ring retains
+  up to 5.12 s of PCM for at most 3 s after release or until a new capture.
+* The client admits only verified, contiguous data to its existing voice
+  pipeline. It waits for a valid terminal receipt and the complete PCM checksum
+  before finalization. If the retry budget expires it reports interruption.
+  Statistics include retry, missing, recovered, duplicate and TX failure counts.
+  The device TX counters are cumulative. Logs exclude PCM and transcript data.
 
 ### USB PTT bottom bar
 
@@ -1844,6 +1989,24 @@ emits the existing `input/event` with `voiceDraftVisible: true`,
 The desktop checks the native board, boot and connection as well. After
 12 seconds of draft display, the device discards the bottom bar and the
 draft stays on the desktop. The feedback topic carries display state only.
+
+## Paired Wi-Fi push-to-talk
+
+On WiFi6, a trusted mode 20 poll for the current boot makes the desktop
+eligible for early capture for 1,800 ms. A poll alone never starts capture.
+The microphone opens only after a physical hold mapped to dictation on the
+pet home page, with audio enabled, no approval prompt and no USB takeover.
+Only that hold can populate the volatile ring of 98 frames. Each frame
+contains 640 bytes of mono, 16 kHz, 16-bit little-endian PCM (20 ms).
+Without a recent poll, the desktop must claim while the key is still down.
+
+Release stops microphone input. The paired desktop may still claim a buffered
+hold once through mode 13, within 1,800 ms of the admitted hold. The original
+boot, pairing generation and token must match. The worker sends the retained
+frames in order, then closes normally only after release or the 29 s limit.
+Cancellation or claim timeout discards the buffer. A failed or interrupted
+transfer does not produce a successful close. Confirmation remains a separate
+physical gesture. No PCM is stored on flash.
 
 ## Realtime Conversation Audio
 
@@ -1874,6 +2037,20 @@ PC to board:
   everything for barge-in / session end. State WAV cues yield while a stream is
   active. `audio/status` gains `conversation`, `streamActive` and
   `streamBufferedMs`.
+- Starting with R381, a USB `audio/query` carrying `requestId` (1–96 bytes)
+  and `sessionId` (1–63 bytes) returns `audio/status` with that `requestId`,
+  `querySessionId` and `capturePending`. The latter covers capture requests
+  and conversation startup. `conversationSessionId` remains the observed
+  owner. The query ACK echoes `requestId` and `sessionId`. Unsolicited status
+  has no query identifiers.
+- To confirm shutdown on the original connection, the desktop requires
+  both terminal ACKs, a fresh query ACK and an idle observation. A matching
+  status must show no pending capture, capture, conversation, playback or
+  active stream. A fresh `diagnostics/query` with `audioOnly:true` can
+  independently establish idle on R375+ when tagged status is unavailable.
+  A replacement USB connection on the same boot requires its own fresh
+  resource observation. HELLO alone cannot prove idle. Rechecking issues
+  read-only queries and never replays flush or disable commands.
 - `audio/diagnostic` reports metadata-only lifecycle/error events (event, sessionId,
   sequence, bytes, bufferedMs, uptimeMs, ok). The PC persists these alongside its
   own realtime diagnostics; no PCM or dialogue text is logged. `audio/status.playbackVolume`
@@ -1897,10 +2074,20 @@ PC to board:
   overflow/invalid cues are rejected. `audio/play_flush` discards pending cues.
   Joystick/touch navigation only reviews this bounded history; new captions restore
   the live view. Exiting clears all caption/history text. No dialogue text is logged.
-- The `realtime_chat` input action is emitted as a normal `input/event`; the PC
-  starts conversations only from `main` (the pet screen). While active, it consumes
-  all input from that board; the realtime shortcut or configured back action ends
-  the conversation, and other keys cannot submit text or change Agent sessions.
+- The board and PC allow a `realtime_chat` shortcut to start a conversation
+  only from `main` (the pet screen). The rule applies to the default SW2 long
+  press and to remapped gestures over USB and LAN. Buttons must be pressed and
+  triggered during the same visit to `main`. A legacy `.hold` mapping toggles
+  on the leading edge only. A duplicate long-press mapping wins once.
+- In `app`, the configured Back gesture takes precedence over package actions.
+  A gesture bound to `realtime_chat` can still perform declared local gameplay.
+  An unclaimed gesture is consumed locally. Component lists and diagnostics
+  keep their own input rules, so the shortcut cannot leave `touch_test`.
+  A local action named `realtime_chat` cannot start a conversation. An ignored
+  USB `input/event` uses `action: "disabled"` and `handledLocally: true`.
+- While a conversation is active, it owns input from that board. The realtime
+  shortcut or configured Back action ends the conversation. Other keys cannot
+  submit text or change Agent sessions.
 
 ## Protocol ACK/NACK
 
@@ -2175,6 +2362,46 @@ state 只接受 idle/buffering/error，message 最多 240 UTF-8 字节；source 
 回复沿用 media/status；不匹配 source 或非法字段拒绝，正在播放时忽略通知。
 
 `media.source=pc.<component-id>`、`mode=live` 随 media/library、media/begin 和 media/event 标识所有者。设备通用 surface 由包声明 panel/text/meter/ticks/list/transport，最多 20 个节点、640×480、RGB565、无脚本。`media.sync` 通过列表操作请求 PC 同步；歌词与 seek 不适用于 live。全局停止事件带 `global:true`，PC 取消所有扩展的播放/准备，不取消实时语音。PC 配置不下发；契约详见 `pc/skills/petui/references/pc-extensions.md`。
+
+# 音频资源与组件安装（R375）
+
+从 R375 起，`media/notice` 可附带上次可见事件中的数字 `boot` 和 `epoch`。给出任一字段时须同时提供两者，并匹配当前可见的同一视图。即使旧客户端没有这两个字段，`buffering` 提示也只在来源可见时接受。离开页面会清除没有关联播放任务的连接提示。
+
+客户端在同一连接上读取新的资源快照，同时检查本机的媒体准备任务。设备提供以下只读入口。
+
+| 连接 | 请求 | 响应中的资源字段 |
+| --- | --- | --- |
+| USB 或蓝牙 | `diagnostics/query` 携带 `audioOnly:true` | `diagnostics/status` 的 `runtime.audioResources`，外层另含 `runtime.audioPlaybackActive`、`boardDeviceId`、`bootId` 和请求 ID |
+| USB | `media/query` | `media/status` 的顶层字段。未指定会话的查询不会续期播放器 |
+| 已授权 Wi-Fi | 完整组件能力查询，选择器 3 | `capabilities.audioResources`。若编码将超出原有 16,382 字节限制，保留原有能力回复并省略资源字段 |
+
+一次没有实际媒体占用的查询可以得到以下结果。
+
+```json
+{
+  "ok": true,
+  "bootId": "0123456789abcdef",
+  "sessionId": "",
+  "state": "buffering",
+  "displayState": "buffering",
+  "audioResourceState": "idle",
+  "audioActive": false,
+  "resourceSource": "",
+  "resourceSessionId": "",
+  "bufferedMs": 0,
+  "preparingOwner": null
+}
+```
+
+`state` 和 `displayState` 表示显示状态，旧的 `sessionId` 仍用于电脑传输。判断安装条件要读取 `audioResourceState`。
+
+- `idle` 表示检查时没有实际占用。需同时确认 `audioActive=false`、缓存为零、资源来源与会话均为空、准备任务为 `null`，且本机没有准备、发送、录音或实时对话任务。
+- `music` 表示音乐资源仍由 `resourceSource` 与 `resourceSessionId` 标识的任务持有。设备自行播放时，旧的 `sessionId` 可以为空。暂停或播完后仍需等底层释放。
+- `preparing` 表示设备已提交解码任务，例如尚未收到首段音频或正在重连。此时 `audioActive=false`，准备任务仍会阻止安装。`preparingOwner` 含 `source`、设备 `bootId`、正整数 `generation` 和 `instance`。后者由视图的 `boot` 和 `epoch` 各按 8 位小写十六进制表示，中间用短横线连接。其他状态下该字段为 `null`。
+- `capture`、`conversation` 和 `playback` 分别对应录音、实时对话和其他播放。`unknown` 可能表示实时任务已经预留了资源、缓存尚未排空或无法确认资源归属。字段缺失、矛盾、设备重启或连接更换时均需重新核实。R374 及更早版本没有完整快照。
+
+设备在接受 `widget/begin` 前重新检查实际占用，拒绝时保留原暂存内容。传输期间分片续期，连续 15 秒没有续期的临时占用会失效，后续分片必须重新通过检查。提交持有独立保护直至退出，覆盖释放状态锁进行闪存读写的时间。期间电脑和设备均不能启动新的媒体流。录音和实时对话仍可抢占，存储工作按原有规则中止。USB 与蓝牙的 `widget-install-ack` 分阶段返回 `begin_audio_busy`、`chunk_audio_busy` 或 `commit_audio_busy`。重试前需重新检查，不能用无条件的 `media/stop` 清除真实播放。
+
 # 媒体绘制性能说明（0.7.81）
 
 `p4-surface-images-v1` 的压缩格式、配额和事务协议不变。渲染器以 PSRAM 缓存首个静态全屏背景，在图片修订改变时失效；颜色预计算与 Q16 增量旋转避免逐像素浮点除法。带旋转节点的声明式媒体界面请求 33 ms 刷新，但实际帧率由设备日志验收，不作为网络音频无缓冲的承诺。
@@ -2378,6 +2605,7 @@ appElfSha256、协议版本和单调 uptimeUs。启动 nonce 不落盘，不是�
 网络输入不能设置、重置它，也不能凭该字段获得执行或外设权限。
 截图 begin 另带 bootId，旧收集器可以忽略；严格验收则要求截图与前后两次只读
 身份处于同一次启动及同一 ELF。源码/构建/截图一致性不替代长帧或语音/AEC 门禁。
+详见 `tests/FRAMEWORK_EVIDENCE.md`。
 
 # Renderer snapshot and lifetime diagnostics (unreleased r28)
 
@@ -2819,6 +3047,13 @@ On Wi-Fi 6 targets, `wifi/status` reports the Hosted INIT chip ID
 (`radioDualBand`), its RPC result (`radioBandModeError`), and the connected
 AP channel (`connectedChannel`, zero when offline).
 
+R369 adds optional fields to `wifi/status` on supported devices. `scanActive`
+indicates worker ownership of the current scan. `scanElapsedMs` is elapsed
+time for the active or last scan. `scanError` is an ESP status code. A
+timeout can be reported after 12 seconds even while a driver call is still
+active. A timeout does not erase network settings or authorize starting a
+second scan concurrently.
+
 Devices advertising `bluetoothKeyboardExtendedChords: true` accept a full
 HID modifier byte in the high eight bits of `keyboard/config.chord`.
 Usage zero with a nonzero modifier byte sends only those modifiers.
@@ -2837,6 +3072,9 @@ control worker.
 `renderTargetIntervalMs` for normal rendering. Use deltas of
 `renderSubmittedFrames` and `uptimeMs` to measure application frame submission.
 These fields do not establish that a physical panel supports the selected profile.
+The optional numeric `lcdBrightnessPercent` reports the last applied brightness
+setting (10 through 100) for a dimmable display. It is omitted when unavailable.
+It represents the requested output level, not a measurement of light.
 
 ## Paired LAN realtime key (rtcKey)
 
@@ -2846,13 +3084,25 @@ and bit 2 announces conversation HUD support on the RTC stream. Missing means
 unsupported. Legacy mode 0 (empty request and empty authenticated response) is
 unchanged. Pico builds do not compile the LAN producer or mailbox.
 
-Mode 16 uses the existing P4LAN1 authentication/GCM envelope. The request is
-exactly 36 bytes: boot ID (16 ASCII hex), desktop-process receiver nonce (16
-nonzero random bytes), accepted sequence (u32 BE; zero means peek). A successful
-response has its existing authenticated length prefix and exactly 12 bytes:
-owned (u8), context (0 main / 1 app / 2 components), remaining TTL (u16 BE),
-head sequence (u32 BE; zero means empty), last accepted ACK (u32 BE). A denial is
-12 zero bytes. The nonce is an opaque lease discriminator, not a credential.
+Mode 16 uses the existing P4LAN1 authenticated envelope. A 36-byte request
+contains the boot ID (16 ASCII hex bytes), desktop receiver nonce (16 bytes,
+all-zero forbidden) and accepted sequence (u32 BE, zero for peek). The nonce
+distinguishes leases. All successful replies start with 12 bytes following
+the authenticated length prefix. They contain owned (u8), context (0 main,
+1 app, 2 components), remaining TTL (u16 BE), head sequence (u32 BE, zero
+when empty) and last accepted ACK (u32 BE). A denial is 12 zero bytes.
+
+R381 recognizes a UUIDv8 receiver nonce with bytes 6 and 7 set to `82 4b`
+(hex, zero-based). For this receiver and a nonempty head the response is
+77 bytes. Byte 12 carries the original intent (1 start, 2 exit). Bytes 13–76
+carry a NUL-terminated UTF-8 conversation ID padded with zeros, all zeros
+for a start. The extension always describes the current head, including
+the next head returned after ACK. Empty replies remain 12 bytes. UUIDv4
+receivers get 12 bytes and a non-home context for exits, preventing an
+idle client from starting. Older boards return 12 bytes for either nonce.
+The new desktop uses TTL and observed session transitions to reject old
+legacy events. Enforcing the exact original conversation requires both
+the extended firmware and the updated client.
 
 Only a paired, control-trusted, online peer without USB priority can acquire a
 six-second receiver lease. Polls refresh client liveness. Four events maximum,
@@ -2863,12 +3113,18 @@ and sequence exhaustion refuse new events. Peek never dequeues, including on
 failed response writes. Only the current receiver's exact, live head ACK pops;
 repeating that ACK cannot pop the next event. New leases do not inherit events.
 
-PC emission to a webview is only an offer. `lan_realtime_toggle` is the explicit
-frontend acceptance, validates pairing/board/boot and USB priority again, and
-ACKs before dispatch. Idle starts first resolve current appearance/configuration;
-stops need no persona lookup. Original TTL is never extended by retries. Native
-and frontend dedup prevent repeated offers from toggling twice; final start/stop
-are bound to the same Wi-Fi boot and cannot target a successor USB session.
+The native receiver binds the first authenticated offer to a home-page start,
+an existing session stop, or a silent discard. It validates pairing/board/boot,
+TTL and USB priority again and ACKs the exact head before dispatch. Retries
+never extend the TTL or reinterpret an action using the next head's context.
+Only home starts resolve the appearance. USB input from an ongoing session
+carries `stopOnly:true` and, from R381, `stopSessionId`. A delayed exit can
+only end its original conversation. A second distinct USB key during native
+startup cancels that preparation. Repeated delivery of the same sequence
+does not cancel or restart it.
+For a bounded page check, `diagnostics/query` with `pageOnly:true` returns
+the small follow receipt including `runtime.screenPage` on R371. Older builds
+return full diagnostics. The device rechecks the page at audio activation.
 No identities, pairing material, transcripts or PCM are added to logs.
 
 LAN status encoding/PC receive capacity is 576 bytes in this revision, reusing
@@ -3014,3 +3270,53 @@ Devices advertising `nativeUsbHidChords: "hid-usage-v1"` alongside `nativeUsbHid
 ### Bubble background opacity (`bubbleOpacity`)
 
 Devices advertising `bubbleOpacity: "p4-bubble-opacity-v1"` (and current integer value `bubbleOpacityValue` in USB hello and trusted Wi-Fi capabilities) accept `ui/bubble-opacity` over USB (`{"opacity": 40..100}`) and paired Wi-Fi panel opcode 14 (`PET_LAN_PANEL_BUBBLE_OPACITY`, `{"opacity": 40..100}` or `{}` to read). The value persists as 1 byte in NVS (`pet_ui/bub_op`, default `100`). At `100`, rendering uses the unchanged opaque fast path; below `100`, home bubbles, session cards, and realtime subtitle interiors blend over the live pet frame while keeping borders, left accent bars, and text 100% opaque.
+
+## 组件电脑输入
+
+已连接的物理 USB 通过能力 widgetDesktopInput=hachi-input-v1、主题 component/input 和回执 component/input-result 协商。已配对的 Wi-Fi 使用加密模式 27，明文依次为 16 字节启动标识、15 字节板号、至多 1024 字节的 JSON 请求。回执是至多 256 字节的 JSON。两条路径均要求目标组件在设备前台。USB 占用、升级、重启或会话变更期间，无线请求不能写入。
+
+先发送仅含 widgetId、requestId 和 kind="probe" 的对象。成功回执包含 requestId、ok、非零 session 及 flags。位 0 表示敲击，位 1 表示主动提交的文字。后续请求必须带原 session、新 requestId 和匹配字段。kind="activity" 只带 count（0 为心跳，1 到 8 为增量）。kind="text" 只带 text（1 到 192 个 UTF-8 字节，允许换行与制表符）。回执确认前台队列已接收，应用处理结果由组件展示。超时后不自动重发。切换组件时清空未完成的输入。
+
+支持 `widgetKeyboardView=hachi-keyboard-view-v1` 的固件可在成功回执中用 `keyboardView=true` 公告前台组件的受保护反馈配置。原 `flags` 仍只使用位 0 和位 1。相同会话的 `kind="visual"` 请求携带一个数值字段 `preset`。0 启用或续期，有效期 4 秒。1 停止并清除待显示及待播放的反馈。租期内其余取值须是包内的 USB HID 物理键位。每条请求使用独立请求 ID。切换组件、停止或失去续期后清除反馈。
+
+固件在 LCD 面板缓冲上绘制包内矩形、短标签和小贴图，并可播放组件声明的本地采样。音色由组件可写存档槽选择。键位与绘制结果对 WASM 代码、逻辑截屏和诊断均不可读。带版本 3 配置的组件在租期内仍收到原本的匿名计数，其活动事件的参数 b 为 1，供组件跳过重复视觉和音频处理。b 与键位、音效是否播放及是否匹配预设无关。旧包与主动提交的文字维持原协议。
+
+`widgetKeyboardViewProfile: 4` 支持直接播放组件声明的贴图、移动轨道及连接笔刷。输入适配器按包内绑定表把输入转换成素材摆放和轨道目标。通用播放器只按给定的素材、位置和时间合成，轨道同时只取一个目标。向声明轨道的组件发送 `HACHI_DESKTOP_ACTIVITY(a=0,b=1)` 通知显示层接管，`a=0,b=0` 通知交回。两条通知仅由会话状态变化触发。宿主在同一张客体底图的交接标记下合成，避免同时出现客体素材和宿主素材。
+
+## 组件安装耗时
+
+启用 PET_P4_INSTALL_TIMING 时，diagnostics/query 传 includeInstallTiming=true 可读取 installTiming。只保留本次启动后最近结束的提交。seq 为零表示无记录，ok 表示提交结果。totalUs 等于准备、配置、封面、图像、WASM、媒体清理、语音包、回读、运行时准备、目录和发布阶段微秒数之和，不含 USB 分块。gcUs 与 gcCalls 统计 SPIFFS 空间检查及回收，已计入各阶段。reads、writes、erases 统计提交任务进入底层 API 的次数，gcReads 为其中在回收检查内的读取次数。无文件名或组件标识，不写入闪存。
+
+### 安装期间的空间压力
+
+启用安装计时后，eraseUs 统计本次提交中底层擦除调用总时间。maxGcUs 是最长的一次 SPIFFS 空间检查耗时。发生过检查时，firstLivePages、firstDeletedPages、firstFreeBlocks 来自首次检查入口，lastDeletedPages、lastFreeBlocks 来自最后一次检查出口。时间统计有重叠。计数只反映当时状态，不能用作容量承诺或授权删除的依据。已删除页仍然占用存储块，totalBytes 减去 usedBytes 包含尚未回收的页。
+
+备用程序文件只有长度相同、完整比对成功且变化区域不超过 4 KiB 时才局部更新。写后重新物理比对全部字节和文件末尾，随后执行原有整包回读和目录提交。缺失、长度不同或差异分散时使用完整写入。更新音频包前，固件可对确认存在的备用文件进行物理逐字节及末尾核对，完全相同时复用。操作不更改活动代文件、存档格式或分区表。
+
+### Conversation video metrics (P4 R370, optional)
+
+`diagnostics/status.runtime.conversationVideo` describes the current or last
+audio-ready interval on the main page. `active`, `elapsedMs`, `frames` and
+`fpsX10` count new H.264 frames confirmed by a successful LCD operation, including
+retained clips. Static repeats and HUD-only submissions do not advance this count.
+`peakGapMs` and `stallsOver100Ms` include the first frame and the final gap.
+From R390, `firstFrameMs` is the delay from audio-ready admission to the first
+confirmed motion frame. Check `frames > 0` before using it. In `nativePrefetch`,
+`lastQueueUs` measures enqueue to worker start, `lastTakeUs` measures enqueue
+to adoption by the renderer and `lastRestartUs` measures a successful restart
+job including frame zero. These fields can refer to different jobs. Do not
+add them. Wi-Fi 6 V3 links the CAVLC, bitstream and VLC helpers of the private
+SIMD decoder into internal RAM. The source format and frame order are unchanged.
+From R391, `lastReadyWaitUs` measures worker completion to renderer take for
+the same job as `lastTakeUs`, including any wait for playback time and LCD
+confirmation but excluding conversion and compositing.
+`intervalMs` is the requested schedule (33, 50 or 66 ms). `throttledMs`,
+`dspOver20msFrames` and `streamUnderruns` are sampled every 200 ms and at exit.
+An overrun, playback underrun or three DSP frames at or above 16 ms within a
+sampling interval reduce video work until one quiet second. Codec settings,
+PCM and the microphone processing pipeline are unchanged. Counters are numeric,
+reset on entry and retained in RAM until the next interval or reboot.
+
+### USB 导航与物理确认
+
+R386 的 hello 中 `capabilities.widgetUsbHid=p4-confirmed-navigation-v1` 表示支持单次导航。原生 USB 保留 Vendor 数据接口和键盘接口，新增独立指针接口。组件只通过 `buttons.json` 声明，详见 [PetUI USB 导航](../pc/skills/petui/references/hachiapp.md#组件-usb-导航)。只有前台实体短按可发起。屏幕提交后等待 500 ms，再接受新的按下与确认。USB 连接代次、页面、组件和可见性均需保持一致。不接受协议远程批准，无后台报告或自动重放。

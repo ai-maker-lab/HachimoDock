@@ -1,0 +1,7 @@
+{
+  "verificationPublicBase64": "bqd1CFOXpaGjTf7jsPfYZAYOT2QMcInwPq3/Rc6nwM4=",
+  "signed": {
+    "payload": "eyJzY2hlbWEiOjEsImFwcCI6ImNvbS5wZXRtYW5hZ2VyLmRlc2t0b3AiLCJjaGFubmVsIjoic3RhYmxlIiwidGFyZ2V0Ijoid2luZG93cy14ODZfNjQiLCJ2ZXJzaW9uIjoiMC4xLjMzMCIsInNpemUiOjEwNDg1NzYsInNoYTI1NiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJub3RlcyI6IuiBlOiwg+a1i+ivlSJ9",
+    "signature": "7IakcZMX9baqrBiPU4a0LJOoJznB9dr2t3IsE6fnvDX7oVYq7C6iFfRrW/J7pw/6nBNZzIURI/7evbXf9Z2TBQ=="
+  }
+}

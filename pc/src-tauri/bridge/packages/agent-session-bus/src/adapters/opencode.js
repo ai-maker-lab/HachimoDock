@@ -1,5 +1,10 @@
 "use strict";
-
+/**
+ * [Input] Local OpenCode V2 install markers or `OPENCODE_SERVER_URL`.
+ * [Output] A state-only `opencode` adapter: availability for the agent bus, live sessions from the hook status tracker, and an explicit "voice input unsupported" reply.
+ * [Pos] OpenCode V2 channel adapter; status arrives through hooks/opencode-remote-monitor.js or POST /state.
+ * [Sync] Keep the agent id equal to the hook `agent_id` ("opencode").
+ */
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");

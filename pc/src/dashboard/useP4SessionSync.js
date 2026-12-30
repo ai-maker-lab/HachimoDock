@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Followed Agent Session feed, P4 identity/connection, visibility policy, and dashboard notifications.
+ * [Output] Exact visible-card selection and native handoff, foreground-voice lease reconciliation, temporary routing target, encoder handling, and serialized P4 Session downlinks.
+ * [Pos] Dashboard-to-device Session synchronization boundary.
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md` and `pc/src/.folder.md`.
+ */
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -10,6 +15,7 @@ import {
   hasVerifiedUnknownActivity,
 } from "../lib/session-display.js";
 import {
+  buildP4ConversationQueue,
   buildP4DeviceSessionTransportPayload,
   enqueueP4SessionBinding,
   filterDismissedP4Sessions,
@@ -106,6 +112,18 @@ export function formatDeviceSessionContent(session, title = "") {
   return clampUtf8Text(summary, 383);
 }
 
+export function restoredSession(resume, {boardDeviceId, agentId, bootId, connectionId}, now = Date.now()) {
+  if (!boardDeviceId || !agentId || !bootId || resume?.boardDeviceId !== boardDeviceId
+      || resume.agentId !== agentId || resume.bootId !== bootId
+      || resume.connectionId !== connectionId) return null;
+  const { selectedAt, clearedAt, sessionId } = resume;
+  const dismissed = Number.isSafeInteger(clearedAt) && clearedAt > 0 && clearedAt <= now ? clearedAt : 0;
+  const manual = Number.isSafeInteger(selectedAt) && selectedAt > dismissed && selectedAt <= now
+    && now - selectedAt < P4_MANUAL_SESSION_TIMEOUT_MS
+    && normalizeText(sessionId) && sessionId !== "auto";
+  return { clearedAt: dismissed, selectedAt: manual ? selectedAt : 0, sessionId: manual ? sessionId : "auto" };
+}
+
 export function useP4SessionSync({
   enabled,
   boardDeviceId,
@@ -124,9 +142,16 @@ export function useP4SessionSync({
   formatSessionOption,
   push,
 }) {
-  const scope = JSON.stringify([boardDeviceId, agentId]);
+  const bootId = usbConnected ? usbBootId : lanTarget?.bootId;
+  const connectionId = usbConnected ? usbConnectionId : "";
+  const scope = JSON.stringify([boardDeviceId, agentId, bootId, connectionId]);
+  const restored = restoredSession(sessionHealth?.resume, {boardDeviceId, agentId, bootId, connectionId});
+  const dismissedAt = Math.max(clearedAt || 0, restored?.clearedAt || 0);
   const [selections, setSelections] = useState({});
-  const selection = selections[scope] || { sessionId: "auto", selectedAt: 0 };
+  const selection = selections[scope] || restored || { sessionId: "auto", selectedAt: 0 };
+  useEffect(() => {
+    if (dismissedAt > (clearedAt || 0)) onDismissSessions?.(dismissedAt);
+  }, [clearedAt, dismissedAt, onDismissSessions]);
   const [bindingSyncRevision, requestBindingSync] = useReducer(
     (revision) => revision + 1,
     0,
@@ -148,17 +173,27 @@ export function useP4SessionSync({
   const sessionId = selection.sessionId;
 
   const visibleSessions = useMemo(
-    () => filterDismissedP4Sessions(sessions, clearedAt),
-    [clearedAt, sessions],
+    () => filterDismissedP4Sessions(sessions, dismissedAt),
+    [dismissedAt, sessions],
   );
   const eligibleRoutingSessions = useMemo(
-    () => filterDismissedP4Sessions(routingSessions, clearedAt),
-    [clearedAt, routingSessions],
+    () => filterDismissedP4Sessions(routingSessions, dismissedAt),
+    [dismissedAt, routingSessions],
   );
-  const selectableSessions = useMemo(
-    () => displayEnabled ? visibleSessions : [],
-    [displayEnabled, visibleSessions],
-  );
+  const selectableSessions = useMemo(() => {
+    if (!displayEnabled) return [];
+    if (sessionId === "auto" || visibleSessions.some(row => normalizeText(row.id) === sessionId)) {
+      return visibleSessions;
+    }
+    // Native resume can arrive after the first automatic projection. Give
+    // the exact target a slot before the missing-selection effect runs.
+    const target = eligibleRoutingSessions.find(row => normalizeText(row.id) === sessionId);
+    if (!target || target.sessionClosed) return visibleSessions;
+    return buildP4ConversationQueue([target], visibleSessions, Date.now(), {
+      pinnedId: sessionId,
+      restoreRecentTerminal: true,
+    });
+  }, [displayEnabled, eligibleRoutingSessions, sessionId, visibleSessions]);
   const switchCandidates = selectableSessions;
   const explicitDshSessionRequired = agentId === "deepseek-harness" && (!sessionId || sessionId === "auto");
   const autoRoutingSession = explicitDshSessionRequired
@@ -234,7 +269,7 @@ export function useP4SessionSync({
   }, [agentId, hasDestination]);
 
   useEffect(() => {
-    if (!sessionsLoaded || sessionId === "auto") return undefined;
+    if (!sessionsLoaded || sessionHealth?.resumePending || sessionId === "auto") return undefined;
     const selectedStillExists = switchCandidates.some(
       (session) => normalizeText(session?.id) === normalizeText(sessionId),
     );
@@ -247,7 +282,7 @@ export function useP4SessionSync({
     const delay = Math.max(0, P4_MANUAL_SESSION_TIMEOUT_MS - elapsed);
     const timer = setTimeout(() => onSessionChange("auto"), delay);
     return () => clearTimeout(timer);
-  }, [agentId, onSessionChange, selection.selectedAt, sessionId, sessionsLoaded, switchCandidates]);
+  }, [agentId, onSessionChange, selection.selectedAt, sessionId, sessionHealth?.resumePending, sessionsLoaded, switchCandidates]);
 
   const lastWirelessSelection = useRef("");
   const wirelessSession = lanTarget?.selectionSequence && !lanTarget.selectionDirection &&
@@ -261,7 +296,7 @@ export function useP4SessionSync({
   }, [boardDeviceId, lanTarget, wirelessSession, switchCandidates, onSessionChange]);
 
   useEffect(() => {
-    if (!agentId || !hasDestination || !sessionsLoaded) return;
+    if (!agentId || !hasDestination || !sessionsLoaded || sessionHealth.resumePending) return;
     if (!sessionHealth.fresh()) {
       // Leave the selected card in the dashboard. Do not renew stale device
       // activity, or replay a deferred desktop navigation when data returns.
@@ -273,6 +308,9 @@ export function useP4SessionSync({
       return;
     }
     warnedScopeRef.current = null;
+    // Wait for the restored selection to appear in the live device queue.
+    // Do not submit an absent or dismissed ID during the first render.
+    if (sessionId !== "auto" && !selectedVisibleSession) return;
     const pendingNotice = pendingNoticeRef.current;
     const matchedNotice = pendingNotice?.sessionId === sessionId ? pendingNotice : null;
     const notice = matchedNotice?.message || "";
@@ -291,6 +329,7 @@ export function useP4SessionSync({
         input: {
           agentId, boardDeviceId, bootId: lanTarget.bootId,
           ...sessionHealth.checkpoint,
+          selectedAt: selection.selectedAt, clearedAt: dismissedAt,
           sessionCwd: selectedSessionCwd, sessionTitleUnique: selectedSessionTitleUnique, autoFollow,
           selectionSequence: lanTarget.selectionAgent && lanTarget.selectionAgent !== agentId
             ? null : lanTarget.selectionSequence,
@@ -301,6 +340,7 @@ export function useP4SessionSync({
           sessions: buildP4DeviceSessionTransportPayload(deviceSessions),
           activeSessionIds,
           displayEnabled: cardsEnabled,
+          backgroundDisplay: displayEnabled,
         },
       }).catch(() => {});
     }
@@ -317,6 +357,7 @@ export function useP4SessionSync({
           expectedConnectionId: usbConnectionId,
           expectedBootId: usbBootId,
           ...sessionHealth.checkpoint,
+          selectedAt: selection.selectedAt, clearedAt: dismissedAt,
           sessionId: requestedSessionId,
           autoFollow,
           sessionTitle: selectedSessionTitle,
@@ -329,6 +370,7 @@ export function useP4SessionSync({
           sessions: buildP4DeviceSessionTransportPayload(deviceSessions),
           activeSessionIds,
           displayEnabled: cardsEnabled,
+          backgroundDisplay: displayEnabled,
           notice,
         },
       }));
@@ -383,6 +425,9 @@ export function useP4SessionSync({
     selectedSessionIndex,
     selectedSessionTitle,
     selectedSessionTitleUnique,
+    selectedVisibleSession,
+    selection.selectedAt,
+    dismissedAt,
     sessionId,
     sessionsLoaded,
     usbConnected,

@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Codex pet summaries returned by the Tauri `list_codex_pets` command.
+ * [Output] Pure snapshot/diff and paste-input parsing helpers for the community import flow.
+ * [Pos] lib node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 export function normalizeCodexPetModifiedAt(value) {
   const n = Number(value);

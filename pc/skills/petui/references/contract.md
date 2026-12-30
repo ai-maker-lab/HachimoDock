@@ -164,7 +164,7 @@ screen.region.tap
 screen.region.long_press
 ```
 
-- SW1/SW2/SW3 默认只允许短按，禁止 `hold`。唯一受控例外：audio.player 媒体组件的 media.lyrics 可绑定 button.sw1.long_press，需要 widgetLyrics=p4-lrc-v1；全局实时对话与退出绑定优先于组件动作。
+- SW1/SW2/SW3 默认只允许短按，禁止 `hold`。唯一受控例外：audio.player 媒体组件的 media.lyrics 可绑定 button.sw1.long_press，需要 widgetLyrics=p4-lrc-v1；全局退出优先于组件动作。实时对话只在宠物主页启动，改绑后也不占用合法组件手势。
 - 触屏事件仅在 `touchInput.ready=true` 时允许。
 - `buttons.json` 最多 8 条；每条必须有非空 `action`、`control`、`event`、`label`。
 - `action` 唯一；物理事件槽位唯一；label 不超过 30 UTF-8 字节。
@@ -356,10 +356,10 @@ PC 文件不下发设备，收藏和凭据不能随包分发；不接受歌词�
 新游戏在发布前必须运行：
 
 ```bash
-python <skill-dir>/scripts/smoke_test_widget_game.py <component-dir>
+python -B <skill-dir>/scripts/smoke_test_widget_game.py <component-dir> --strict
 ```
 
-测试器从 `buttons.json` 的真实 action 出发探索可达局面，并要求：开始后进入 active state；每个玩法输入在可达局面中产生即时可见反馈；tick/自动实体真实推进；声明的得分或进展可达；成功或失败结算可达；结算后可以重新开始。只改变 `vx/vy`、隐藏变量或文案而没有当刻画面反馈的动作不通过。发布器会在 staging 中再次运行同一测试，失败包不能进入正式组件库。
+测试器从 `buttons.json` 的真实 action 出发探索可达局面，并要求：开始后进入 active state；每个玩法输入在可达局面中产生即时可见反馈；tick/自动实体真实推进；声明的得分或进展可达；成功或失败结算可达；结算后可以重新开始。只改变 `vx/vy`、隐藏变量或文案而没有当刻画面反馈的动作不通过。在发布前记录自测结果。未执行或失败均不能记为通过，社区审核模式的警告不能替代作者自测。
 
 带 `scene` 的互动工具也运行同一测试命令，但不强制游戏结算：测试器要求每个声明输入在可达状态中产生即时可见反馈，并要求声明的 tick 或自动运动在互动后的可达状态中真实推进。这样桌宠、互动摆件等被归类为 `tool` 的组件也不能绕过行为自测。
 

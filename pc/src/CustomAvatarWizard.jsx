@@ -1,4 +1,12 @@
-
+/**
+ * [Input] User-uploaded image + centrally managed provider config; orchestrates `lib/avatar-pipeline/run.js`.
+ * [Output] Session-only drafts, scoped configuration refresh and optional visual-style description and cancellable single-image preview, reused by animation generation; on success persists via `lib/appearance-store.js`, with clear GIF first-frame copy,
+ *          fixed-size reference upload preview, native macOS Photos/file-promise import with bounded local conversion, shared provider-config persistence with read-only credential readiness linked to the API configuration page,
+ *          entry-page automatic Ark model discovery (including bundled-key fresh installs), scoped cancellation and retry, plus persisted video parameters and Seedream cloud background editing,
+ *          fast low-resolution defaults, shared object-URL reference previews, reusable steps, optional early frame preparation, motion repair costs and portrait authorization guidance.
+ * [Pos] component node in pc/src
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 import { refreshGenerationFields, generationEndpointIssue } from "./lib/avatar-pipeline/provider-draft.js";
 import { formatModelIssue } from "./lib/model-issue.js";
@@ -81,6 +89,8 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
   const processBackground = removeBg && (providerId !== "kling" || Boolean(arkImage.apiKey));
   const [manualReview, setManualReview] = useState(false);
   const [autoRepairMotion, setAutoRepairMotion] = useState(true);
+  const [prepareDuringTrial, setPrepareDuringTrial] = useState(false);
+  const prepareHintId = React.useId();
   const motionReviewEnabled = isVolcengine && processBackground && !manualReview;
   const motionRepairHintId = React.useId();
   const [fastGeneration, setFastGeneration] = useState(true);
@@ -239,6 +249,7 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
     const trimmedModel = model.trim();
     const providerConfig = {
       provider: providerId,
+      credentialVersion: loadProviderConfig(providerId).credentialVersion,
       apiKey,
       baseUrl: isVolcengine ? VOLCENGINE_BASE_URL : baseUrl,
       model: trimmedModel,
@@ -267,6 +278,7 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
         skipProcessing: !processBackground,
         manualReview: manualReview || providerId === "kling",
         autoRepairMotion: motionReviewEnabled && autoRepairMotion,
+        prepareDuringTrial: motionReviewEnabled && prepareDuringTrial,
       });
     } catch (error) {
       startingRef.current = false;
@@ -302,6 +314,7 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
     manualReview,
     motionReviewEnabled,
     autoRepairMotion,
+    prepareDuringTrial,
     onExit,
   ]);
 
@@ -318,7 +331,13 @@ export default function CustomAvatarWizard({ onExit, onBack = onExit, onOpenApiS
           aria-describedby={motionRepairHintId} onChange={event => setAutoRepairMotion(event.target.checked)} />
         <strong>自动补救未通过的动画</strong>
       </label>
-      <p id={motionRepairHintId} className="muted small">开启后，每个未通过检查的动作最多额外生成 1 段视频并重新检查，费用由服务商收取。关闭后仍会检查动画，由你决定是否重做。</p>
+      <p id={motionRepairHintId} className="muted small">动作清晰、仅幅度略有偏差时保留原片。开启后，确认动作缺失、黑屏等明显问题时，每个动作最多额外生成 1 段视频并重新检查，费用由服务商收取。</p>
+      <label className="row" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <input type="checkbox" checked={prepareDuringTrial} disabled={starting || taskRunning}
+          aria-describedby={prepareHintId} onChange={event => setPrepareDuringTrial(event.target.checked)} />
+        <strong>试片生成时提前准备后续首帧</strong>
+      </label>
+      <p id={prepareHintId} className="muted small">最多提前生成 2 张首帧，试片通过后复用。即使试片未通过或中途取消，已提交的图片也可能计费。其余视频仍在试片通过后提交。</p>
     </section>
   );
   return (

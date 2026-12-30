@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {hasCodexAccounts,canDisplayEmail,displayChange,moveAccount,accountState,loginPhase} from './codex-accounts-model.js';
+import {supportsCodexAccountManager,hasCodexAccounts,canDisplayEmail,displayChange,moveAccount,accountState,loginPhase} from './codex-accounts-model.js';
 
 test('matches the registered provider without borrowing a stock ID or component title',()=>{
   const pcApplication={content:[{sources:{usage:{kind:'local-telemetry',source:'codex.accounts'}}}]};
@@ -39,4 +39,13 @@ test('does not equate a saved login or stale quota with current server authoriza
   assert.equal(accountState({loginSaved:true,status:'更新 00:00',observedAt:123}),'可用');
   assert.equal(loginPhase({phase:'cancelling'}),'正在取消登录…');
   assert.equal(loginPhase({phase:'error',error:'登录了另一个账号'}),'登录了另一个账号');
+});
+
+test('Windows does not offer an unavailable Codex account login in component details', () => {
+  for (const source of ['codex.accounts','codex.history']) {
+    const component={pcApplication:{content:[{sources:{usage:{kind:'local-telemetry',source}}}]}};
+    assert.equal(supportsCodexAccountManager(component,'Win32'),false);
+    assert.equal(supportsCodexAccountManager(component,'Linux'),false);
+    assert.equal(supportsCodexAccountManager(component,'MacIntel'),true);
+  }
 });

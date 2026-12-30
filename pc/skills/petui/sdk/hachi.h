@@ -27,7 +27,49 @@ enum {
     HACHI_TOUCH_CANCEL = 6,
     HACHI_BACKGROUND_TICK = 7,
     HACHI_QUICK_REPLY = 8,
+    HACHI_DESKTOP_ACTIVITY = 9, /* a=0 heartbeat/state change or 1..8 taps; b=0 or HOST_EFFECT */
+    HACHI_DESKTOP_TEXT = 10,    /* use hachi_input_text_push to collect UTF-8 */
 };
+
+/* A protected presentation session plays the component's declared effects.
+ * This flag carries no key identity. Keep counting without replaying effects. */
+enum { HACHI_ACTIVITY_HOST_EFFECT = 1 };
+
+/* Define HACHI_DESKTOP_INPUT before including this header. Bits: 1=activity,
+ * 2=explicitly submitted text. Other modules receive neither event. */
+#ifdef HACHI_DESKTOP_INPUT
+#if HACHI_DESKTOP_INPUT < 1 || HACHI_DESKTOP_INPUT > 3
+#error "HACHI_DESKTOP_INPUT must be 1, 2 or 3"
+#endif
+#if defined(__wasm__)
+#define HACHI_STRINGIFY_(n) #n
+#define HACHI_STRINGIFY(n) HACHI_STRINGIFY_(n)
+__asm__(".section \".custom_section.hachi-input-v1\",\"\",@\n"
+        ".int8 " HACHI_STRINGIFY(HACHI_DESKTOP_INPUT) "\n"
+        ".text\n");
+#endif
+#endif
+
+#define HACHI_INPUT_TEXT_MAX 192
+typedef struct {
+    uint8_t used, size;
+    char utf8[HACHI_INPUT_TEXT_MAX + 1];
+} hachi_input_text_t;
+
+/* Return 1 only for a complete message. Copy completed data before next use.
+ * Header carries total byte count and offset. Chunks may split a scalar. */
+static inline int hachi_input_text_push(hachi_input_text_t *line, int word, int header) {
+    unsigned n = (unsigned)header >> 8, at = (unsigned)header & 255u;
+    if (!line || !n || n > HACHI_INPUT_TEXT_MAX || at >= n || (at & 3u)) return 0;
+    if (!at) {
+        line->size = (uint8_t)n;
+        line->used = 0;
+    } else if (line->size != n || line->used != at) return 0;
+    for (unsigned i = 0; i < 4 && line->used < n; ++i)
+        line->utf8[line->used++] = (char)(((uint32_t)word >> (8 * i)) & 255u);
+    line->utf8[line->used] = 0;
+    return line->used == n;
+}
 
 enum {
     HACHI_LEFT = 1,

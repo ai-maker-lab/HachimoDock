@@ -32,6 +32,14 @@ def test_compressed_bootstrap_roundtrip_and_budget():
                 assert zlib.decompress(packed[name]) == raw
     assert render_data_source(bundle, packed) == source
 
+def test_retired_bootstraps_remain_recognizable_without_being_seeded():
+    ids = {entry["id"] for entry in json.loads(render_bundle())["components"]}
+    source = DATA_SOURCE_PATH.read_text()
+    for identifier, fnv in (("drink-reminder","a0749e61"), ("token-usage","af673721"),
+                            ("hope-train","811d91f5"), ("daily-news","953a8906")):
+        assert identifier not in ids
+        assert f'checksum == 0x{fnv}U && strcmp(id, "{identifier}") == 0' in source
+
 def test_bootstrap_preserves_game_and_actions_without_changing_source():
     root = ROOT / "pc/builtin-clawpkgs/snake-turn"
     source = json.loads((root / "runtime/widget.json").read_text())

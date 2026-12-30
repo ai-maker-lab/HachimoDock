@@ -170,7 +170,7 @@ def test_conflicting_hardware_and_diagnostics(bench):
 def test_offline_cli_exclusive_and_no_partial_reports(bench, monkeypatch, tmp_path):
     class OfflinePort(Replay):
         def open(self):
-            assert self.port == "/dev/cu.example" and self.dtr and self.rts
+            assert self.port == "/dev/cu.synthetic" and self.dtr and self.rts
 
         def __enter__(self):
             return self
@@ -180,11 +180,11 @@ def test_offline_cli_exclusive_and_no_partial_reports(bench, monkeypatch, tmp_pa
 
     io = OfflinePort()
     monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=lambda **kwargs: io))
-    monkeypatch.setattr(Path, "is_char_device", lambda path: str(path) == "/dev/cu.example")
+    monkeypatch.setattr(Path, "is_char_device", lambda path: str(path) == "/dev/cu.synthetic")
     ownership = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
     monkeypatch.setattr(bench.subprocess, "run", lambda *args, **kwargs: ownership)
     output = tmp_path / "offline.json"
-    monkeypatch.setattr(sys, "argv", ["creation_bench.py", "/dev/cu.example", "--samples", "5",
+    monkeypatch.setattr(sys, "argv", ["creation_bench.py", "/dev/cu.synthetic", "--samples", "5",
                                       "--output", str(output), "--board", "wifi6-v3"])
     with pytest.raises(SystemExit):
         bench.main()

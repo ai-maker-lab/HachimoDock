@@ -38,6 +38,46 @@ static struct dirent *local_readdir(DIR *dir) {
   if (fail_scans && scan_calls <= fail_scans) { errno=EIO; return NULL; }
   return readdir(dir);
 }
+#if PET_P4_SPARE_EXACT_REUSE
+#include "pet_p4_storage_lane.h"
+#include "pet_p4_storage_io_trace.h"
+#include "pet_p4_catalog_profile.h"
+#define MINIAPP_PACKAGE_GENERATION_COUNT 2u
+static uintptr_t task = 1;
+static uintptr_t owner(void *ctx) { (void)ctx; return task; }
+static pet_storage_lane_t g_storage_lane;
+static pet_storage_scope_t scope;
+static size_t g_catalog_count = 1;
+static struct { size_t slot, package_generation, resource_state; char widget_id[8]; }
+  g_catalog[1] = {{0, 0, 1, "demo"}};
+static struct { bool active, repair_resources; struct { bool enabled; } files; char widget_id[8]; }
+  g_staging = {true, false, {true}, "demo"};
+static bool g_builtin_sync_in_progress;
+static bool job_current = true;
+static bool unchanged_storage_current(void) { return job_current; }
+static unsigned begins, finishes;
+static bool bypass;
+enum { NONE, CANCEL_JOB, LOSE_OWNER, LOSE_SLOT, BEGIN_FAULT, FINISH_FAULT, READ_FAULT };
+static int fault;
+bool pet_storage_physical_begin(pet_storage_physical_scope_t *p) {
+  assert(!bypass); ++begins;
+  if (fault == BEGIN_FAULT) return false;
+  p->self = p; bypass = true; return true;
+}
+bool pet_storage_physical_finish(pet_storage_physical_scope_t *p) {
+  assert(bypass && p->self == p); ++finishes; bypass = false; return fault != FINISH_FAULT;
+}
+static size_t local_read(void *buf, size_t size, size_t n, FILE *file) {
+  if (bypass) {
+    if (fault == CANCEL_JOB) job_current = false;
+    if (fault == LOSE_SLOT) ++g_storage_lane.job_serial;
+    if (fault == LOSE_OWNER) task = 2;
+    if (fault == READ_FAULT) return 0;
+  }
+  return fread(buf, size, n, file);
+}
+#define fread local_read
+#endif
 #define readdir local_readdir
 #define opendir local_opendir
 #define fopen local_open
@@ -45,6 +85,10 @@ static struct dirent *local_readdir(DIR *dir) {
 #define unlink local_unlink
 #define stat(path, out) local_stat(path, out)
 #include "pet_p4_component_media.c"
+#if PET_P4_SPARE_EXACT_REUSE
+#include "speech_spare.inc"
+#undef fread
+#endif
 #undef opendir
 #undef readdir
 #undef fopen
@@ -180,7 +224,11 @@ int main(void) {
   g_speech_stage.bytes[8 + TEST_CUES * 8 + 3] = 1;
   assert(!pet_cext_speech_bank_valid(g_speech_stage.bytes, bank_size));
   g_speech_stage.bytes[8 + TEST_CUES * 8 + 3] = 0;
+  /* With only speech staged, budget and cleanup each get a fresh scan.
+   * The required a0.bin target is still checked even when absent. */
+  scan_calls = unlink_calls = 0;
   assert(pet_cmedia_persist(0, 0, &original));
+  assert(scan_calls == 2 && unlink_calls == 1);
   clock_t committed = clock();
   assert(pet_cmedia_speech_verify_file(0, 0, original.speech_sha256));
   assert(!pet_cmedia_speech_verify_file(0, 0, replacement.speech_sha256));
@@ -197,7 +245,52 @@ int main(void) {
   assert(!pet_cmedia_speech_pin_try_at(TEST_CUES, old_generation, &current));
 
   stage(b);
+  touch("p4m00-1-b1.tmp");
+  touch("p4m00-1-c0.bin");
+  touch("p4m00-0-c0.bin");
+  scan_calls = unlink_calls = 0;
   assert(pet_cmedia_persist(0, 1, &replacement));
+  assert(scan_calls == 2 && unlink_calls == 3);
+  assert(access("p4m00-1-b1.tmp", F_OK) != 0 && access("p4m00-1-c0.bin", F_OK) != 0);
+  assert(access("p4m00-0-c0.bin", F_OK) == 0);
+  assert(pet_cmedia_speech_verify_file(0, 0, original.speech_sha256));
+#if PET_P4_SPARE_EXACT_REUSE
+  assert(!begins); /* Neither missing sidecar prompted an extra read-open. */
+  scope = (pet_storage_scope_t){.lane=&g_storage_lane, .owner=1, .active=true,
+    .unlocked=true, .phase=PET_STORAGE_PREPARE};
+  g_storage_lane = (pet_storage_lane_t){.scope_owner=&scope, .owner=owner, .occupied=true};
+  unlink_calls = 0;
+  assert(pet_p4_miniapp_compare_spare_speech(0, 0, "/spiffs/p4m00-0-a0.bin", b, bank_size) == PET_FILE_EXACT_CANCELLED);
+  assert(!begins && !unlink_calls && pet_cmedia_speech_verify_file(0, 0, original.speech_sha256));
+  assert(pet_cmedia_persist(0, 1, &replacement));
+  assert(begins == 1 && finishes == 1 && !unlink_calls);
+  const char *spare = "p4m00-1-a0.bin";
+  for (int i = 0; i < 3; i++) {
+    FILE *bad = fopen(spare, "r+b"); assert(bad);
+    if (i == 0) assert(!ftruncate(fileno(bad), bank_size-1));
+    else if (i == 1) assert(!fseek(bad, 0, SEEK_END) && fputc(1, bad) == 1);
+    else assert(!fseek(bad, -1, SEEK_END) && fputc(b[bank_size-1]^1, bad) != EOF);
+    assert(!fclose(bad)); unlink_calls = 0;
+    assert(pet_cmedia_persist(0, 1, &replacement) && unlink_calls == 1);
+    assert(pet_cmedia_speech_verify_file(0, 1, replacement.speech_sha256));
+  }
+  for (int i = CANCEL_JOB; i <= FINISH_FAULT; ++i) {
+    fault=i; unlink_calls = begins = finishes = 0;
+    assert(!pet_cmedia_persist(0, 1, &replacement));
+    assert(!unlink_calls && !bypass && begins==1 && finishes==(i!=BEGIN_FAULT));
+    job_current = true; task = 1; g_storage_lane.job_serial=scope.job_serial;
+  }
+  fault = READ_FAULT;
+  assert(pet_cmedia_persist(0, 1, &replacement) && unlink_calls == 1);
+  fault = NONE; begins = unlink_calls = 0;
+  touch("p4m00-1-a0.tmp");
+  assert(pet_cmedia_persist(0, 1, &replacement) && unlink_calls == 1 && !begins);
+  g_catalog[0].resource_state=3;
+  assert(pet_cmedia_persist(0, 1, &replacement) && !begins && unlink_calls == 2);
+  assert(pet_cmedia_speech_verify_file(0, 0, original.speech_sha256));
+  g_catalog[0].resource_state=1;
+  g_catalog[0].package_generation=1;
+#endif
   pet_cmedia_ticket_t ticket = {0};
   assert(pet_cmedia_prepare(0, 1, &replacement, &ticket));
   /* Preparation cannot make the new generation visible. */

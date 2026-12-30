@@ -12,11 +12,15 @@ def test_wifi_profile_persistence_and_retry(tmp_path):
     storage = radio[radio.index("static esp_err_t write_profiles("):radio.index("static void wifi_event(")]
     association = radio[radio.index("static atomic_uint association_revision"):radio.index("static void clear_memory(")]
     callback = radio[radio.index("static void wifi_event("):radio.index("static atomic_uint hosted_probe_step")]
+    scan_state = radio[radio.index("enum { SCAN_INACTIVE"):radio.index("static portMUX_TYPE link_lock")]
+    scan_timeout = radio[radio.index("#define WIFI_SCAN_TIMEOUT_MS"):radio.index("#define WIFI_SCAN_RECORDS")]
+    link_status = radio[radio.index("pet_wifi_link_status_t pet_device_wifi_link_status("):radio.index("static void note_join(")]
+    snapshot = radio[radio.index("void pet_device_wifi_snapshot("):radio.index("static const char *security_label(")]
     address = radio[radio.index("static bool join_current("):radio.index("static bool connect_station(")]
     manual = radio[radio.index("static bool rediscover_station("):radio.index("static bool connected_link_lost(")]
     worker = radio[radio.index("static bool connected_link_lost("):radio.index("void pet_device_wifi_start(")]
     fixture = tmp_path / "wifi_profiles.c"
-    fixture.write_text(keys + r'''
+    fixture.write_text(keys + scan_timeout + r'''
 #include <assert.h>
 #include <setjmp.h>
 #include <stdatomic.h>
@@ -24,7 +28,8 @@ def test_wifi_profile_persistence_and_retry(tmp_path):
 
 typedef int nvs_handle_t;
 typedef int esp_err_t;
-enum { ESP_OK, ESP_ERR_NVS_NOT_FOUND, ESP_FAIL, NVS_READWRITE, NVS_READONLY };
+enum { ESP_OK, ESP_ERR_NVS_NOT_FOUND, ESP_FAIL, NVS_READWRITE, NVS_READONLY,
+       ESP_ERR_WIFI_STATE, ESP_ERR_TIMEOUT, ESP_ERR_INVALID_STATE };
 enum { WIFI_REASON_NO_AP_FOUND = 201, WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT = 15,
        WIFI_REASON_HANDSHAKE_TIMEOUT = 204 };
 typedef struct {
@@ -49,17 +54,21 @@ static unsigned attempts, scans, script_reason;
 static uint8_t channels[2];
 enum { WIFI_SCAN_RECORDS = 3 };
 typedef struct { uint8_t *ssid; bool show_hidden; } wifi_scan_config_t;
-typedef struct { char ssid[33]; uint8_t authmode, primary, bssid[6]; } wifi_ap_record_t;
+typedef struct { char ssid[33]; uint8_t authmode, primary, bssid[6]; int8_t rssi; } wifi_ap_record_t;
 static wifi_ap_record_t records[WIFI_SCAN_RECORDS];
 static bool security_matches(uint8_t requested, uint8_t actual) {return requested==actual;}
-static int esp_wifi_scan_start(wifi_scan_config_t *scan, bool wait) {
-  assert(wait && !strcmp((char *)scan->ssid,"shared") && scan->show_hidden);
-  ++scans; return ESP_OK;
-}
+static uint8_t security_for(uint8_t auth) {return auth;}
+enum { SYNC_DONE, LATE_DONE, MISSING_DONE, CANCEL, PREEMPT, FAILURE, TRANSPORT_LOSS,
+       FETCH_ERROR, SLOW_FETCH, BUSY, START_ERROR };
+static unsigned scenario, reads, stops, clears, recovery_scans;
+static int esp_wifi_scan_stop(void) { ++stops; return ESP_OK; }
+static void check_snapshot_timeout(void);
 static int esp_wifi_scan_get_ap_records(uint16_t *n,wifi_ap_record_t *out) {
-  assert(*n==WIFI_SCAN_RECORDS && out==records); return ESP_OK;
+  assert(*n==WIFI_SCAN_RECORDS && out==records); ++reads;
+  if (scenario == SLOW_FETCH) check_snapshot_timeout();
+  return scenario == FETCH_ERROR ? ESP_FAIL : ESP_OK;
 }
-static int esp_wifi_clear_ap_list(void) {return ESP_OK;}
+static int esp_wifi_clear_ap_list(void) {++clears; return ESP_OK;}
 static uint8_t connected_security;
 static unsigned note, joins, auto_joins, restores;
 static const char *auto_order[] = {"eligible-a", "eligible-b"};
@@ -95,7 +104,7 @@ static bool connect_station(const pet_wifi_station_t *station, const pet_wifi_ap
   return true;
 }
 static int esp_wifi_disconnect(void) { return ESP_OK; }
-pet_wifi_link_status_t pet_device_wifi_link_status(void) { return link; }
+pet_wifi_link_status_t pet_device_wifi_link_status(void);
 static void note_join(pet_wifi_join_stage_t stage, int error, bool interactive) {
   assert(interactive);
   if (stage == PET_WIFI_JOIN_SAVE) assert(error != ESP_OK);
@@ -154,10 +163,12 @@ typedef int wifi_config_t;
 typedef unsigned EventBits_t;
 typedef int esp_event_base_t;
 typedef struct { unsigned reason; uint8_t bssid[6]; } wifi_event_sta_disconnected_t;
+typedef struct { unsigned status, number; } wifi_event_sta_scan_done_t;
 enum { pdFALSE, pdTRUE, WIFI_IF_STA = 0, WIFI_GOT_IP = 1, WIFI_DISCONNECTED = 2, WIFI_LOST_IP = 4,
-       WIFI_TRANSPORT_FAILURE = 8 };
+       WIFI_TRANSPORT_FAILURE = 8, WIFI_SCAN_COMPLETE = 16 };
 enum { IP_EVENT, WIFI_EVENT, ESP_HOSTED_EVENT };
-enum { IP_EVENT_STA_GOT_IP, IP_EVENT_STA_LOST_IP, WIFI_EVENT_STA_DISCONNECTED, ESP_HOSTED_EVENT_TRANSPORT_FAILURE };
+enum { IP_EVENT_STA_GOT_IP, IP_EVENT_STA_LOST_IP, WIFI_EVENT_STA_DISCONNECTED, ESP_HOSTED_EVENT_TRANSPORT_FAILURE,
+       WIFI_EVENT_SCAN_DONE };
 #define portENTER_CRITICAL(lock) ((void)0)
 #define portEXIT_CRITICAL(lock) ((void)0)
 #define link_status link
@@ -173,6 +184,12 @@ static int events;
 static atomic_bool request_pending, reboot_ready;
 static request_t queued_request;
 static TickType_t ticks;
+static int64_t esp_timer_get_time(void) { return ticks * 1000LL; }
+static int snapshots = 1;
+static void xQueuePeek(int q, pet_wifi_snapshot_t *copy, int timeout) {
+  assert(q == snapshots && !timeout);
+  *copy = view;
+}
 static jmp_buf worker_exit;
 static void pet_wifi_clock_load_offset(void) {}
 static void refresh_requested_details(void) {}
@@ -196,14 +213,57 @@ static EventBits_t xEventGroupClearBits(int group, unsigned bits) {
 }
 static void xEventGroupSetBits(int group, unsigned bits) { assert(group == events); event_bits |= bits; }
 static EventBits_t xEventGroupGetBits(int group) { assert(group == events); return event_bits; }
+''' + scan_state + link_status + snapshot + association + callback + r'''
+static atomic_uint hosted_probe_step;
+static void check_snapshot_timeout(void) {
+  pet_wifi_snapshot_t copy;
+  ticks += WIFI_SCAN_TIMEOUT_MS;
+  pet_device_wifi_snapshot(&copy);
+  assert(copy.status == PET_WIFI_SCAN_FAILED && !copy.request_pending && request_pending);
+  ticks += 10000;
+  pet_device_wifi_snapshot(&copy);
+  assert(copy.status == PET_WIFI_REBOOT_REQUIRED && !copy.request_pending && request_pending);
+}
+static void scan_done(unsigned status) {
+  wifi_event_sta_scan_done_t done = {status, 7};
+  wifi_event(NULL, WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &done);
+}
+static int esp_wifi_scan_start(wifi_scan_config_t *scan, bool wait) {
+  assert(!wait && link.scan_active);
+  if (scan) {
+    assert(!strcmp((char *)scan->ssid,"shared") && scan->show_hidden);
+    ++scans;
+  } else ++recovery_scans;
+  if (scenario == START_ERROR) return ESP_FAIL;
+  if (scenario == BUSY) return ESP_ERR_WIFI_STATE;
+  if (scenario == SYNC_DONE || scenario == FETCH_ERROR || scenario == SLOW_FETCH) scan_done(0);
+  return ESP_OK;
+}
 static EventBits_t xEventGroupWaitBits(int group, unsigned bits, int clear, int all, unsigned timeout) {
-  assert(group == events && !all && timeout == 250);
+  assert(group == events && !all);
+  if (bits == WIFI_SCAN_COMPLETE) {
+    assert(timeout == 100 && clear);
+    ticks += timeout;
+    if (scenario == LATE_DONE) { scan_done(0); scan_done(1); }
+    if (scenario == CANCEL) cancelled = true;
+    if (scenario == PREEMPT) queued = true;
+    if (scenario == FAILURE) scan_done(1);
+    if (scenario == TRANSPORT_LOSS)
+      wifi_event(NULL, ESP_HOSTED_EVENT, ESP_HOSTED_EVENT_TRANSPORT_FAILURE, NULL);
+  } else assert(timeout == 250);
   EventBits_t before = event_bits;
   if (clear && (before & bits)) event_bits &= ~bits;
   return before;
 }
-static void vTaskDelay(unsigned ticks_to_wait) { assert(ticks_to_wait == 250); }
-''' + association + callback + r'''
+static void vTaskDelay(unsigned wait) {
+  assert(wait == 250 || wait == 100);
+  if (scenario == BUSY) {
+    scan_done(1);  // A stale event during backoff cannot complete the retry.
+    assert(scan_result == SCAN_INACTIVE);
+    scenario = SYNC_DONE;
+  }
+  ticks += wait;
+}
 static void accepted_lease(void) {
   event_bits = WIFI_GOT_IP;
   atomic_store(&verified_association, atomic_fetch_add(&association_revision, 1)+1);
@@ -221,17 +281,24 @@ static int esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap) {
 ''' + address + manual + r'''
 static bool pet_ble_shortcut_restore_requested(void) { return false; }
 static bool pet_p4_is_wifi6_hardware(void) { return true; }
-static unsigned early_failures, recovery_scans;
+static unsigned early_failures, start_calls, scan_tick;
+static bool partial_setup;
 static TickType_t worker_limit=2500;
 static bool start_radio(void) {
-  if (early_failures) { --early_failures; view.status=PET_WIFI_INIT_RETRY; return false; }
+  ++start_calls;
+  if (partial_setup) { view.status=PET_WIFI_REBOOT_REQUIRED; return false; }
+  if (early_failures) {
+    --early_failures;
+    view.status=start_calls < 3 ? PET_WIFI_INIT_RETRY : PET_WIFI_UNAVAILABLE;
+    return false;
+  }
   view.status=PET_WIFI_IDLE; return started = true;
 }
-static void scan(void) { ++recovery_scans; }
 static int xQueueReceive(int queue, request_t *out, TickType_t timeout) {
   (void)queue;
   ticks += timeout;
   if (ticks > worker_limit) longjmp(worker_exit, 1);
+  if (ticks==scan_tick) { queued=true; queued_request=(request_t){.operation=PET_WIFI_SCAN}; }
   if (!queued) return 0;
   *out = queued_request;
   queued = false;
@@ -300,6 +367,30 @@ static void test_first_boot_init_recovery(void) {
   if (!setjmp(worker_exit)) wifi_task(NULL);
   assert(started && recovery_scans==1 && !saved.count && !mutations);
   worker_limit=2500;
+}
+
+static void test_recover_unavailable(void) {
+  have_legacy=false; have_flash=true;
+  flash = (pet_wifi_profiles_t){.count=1, .items={
+    {.station={"eligible-b","",PET_WIFI_OPEN},.auto_join=1}}};
+  for (unsigned i=0;i<5;i++) {
+    have_flash=i!=4;
+    boot();
+    ticks=start_calls=0; auto_joins=1; queued=started=cancelled=false;
+    scenario=i==3 ? START_ERROR : SYNC_DONE;
+    partial_setup=i==1; early_failures=3;
+    // Inject a manual scan during backoff. Only a successful scan may reset it.
+    scan_tick=(i==2 || i==3) ? 3*WIFI_RETRY_FIRST_MS+1500 : 0;
+    worker_limit=scan_tick ? scan_tick+1000 : 7*WIFI_RETRY_FIRST_MS+1000;
+    if (i==4) { queued=true; queued_request=(request_t){.operation=PET_WIFI_START}; }
+    unsigned before=recovery_scans;
+    if (!setjmp(worker_exit)) wifi_task(NULL);
+    assert(!mutations);
+    if (i==1) assert(start_calls==1 && view.status==PET_WIFI_REBOOT_REQUIRED);
+    else if (i==3) assert(auto_joins==1 && view.status==PET_WIFI_SCAN_FAILED);
+    else if (i==4) { assert(started); assert(recovery_scans==before+1); assert(!saved.count); }
+    else assert(auto_joins==2 && !strcmp(view.connected,"eligible-b"));
+  }
 }
 
 static void test_legacy_password_recovery(unsigned failure, unsigned cut) {
@@ -425,6 +516,78 @@ static void test_recovery(void) {
   script_reason=0; link=(pet_wifi_link_status_t){0};
 }
 
+static void test_scan_lifecycle(void) {
+  legacy = original;
+  have_legacy = true;
+  have_flash = false;
+  boot();
+  strcpy(view.connected, original.ssid);
+  stops = clears = reads = 0;
+  request_pending = true;
+  ticks = UINT32_MAX - 300;
+  scenario = MISSING_DONE;
+  scan(true);
+  assert(view.status == PET_WIFI_SCAN_FAILED && !view.count && !link.scan_active);
+  assert(link.scan_error == ESP_ERR_TIMEOUT && link.scan_elapsed_ms == WIFI_SCAN_TIMEOUT_MS);
+  assert(stops == 1 && clears == 1 && reads == 0);
+  scan_done(0);  // Never accept an unsolicited completion as the next scan's result.
+  scenario = LATE_DONE;
+  scan(true);
+  assert(view.status == PET_WIFI_CONNECTED && link.scan_elapsed_ms == 100 && !link.scan_error);
+  assert(link.scan_found == 7 && link.scan_sampled == 3 && link.scan_listed == view.count && reads == 1);
+  scenario = CANCEL;
+  scan(true);
+  assert(view.status == PET_WIFI_CONNECTED && link.scan_error == ESP_ERR_INVALID_STATE);
+  assert(stops == 2 && clears == 2 && reads == 1 && link.scan_elapsed_ms == 100);
+  cancelled = false;
+  scenario = FAILURE;
+  scan(true);
+  assert(view.status == PET_WIFI_SCAN_FAILED && link.scan_error == ESP_FAIL && !link.scan_found);
+  assert(stops == 2 && clears == 3 && reads == 1);
+  scenario = FETCH_ERROR;
+  scan(true);
+  assert(view.status == PET_WIFI_SCAN_FAILED && clears == 4 && reads == 2);
+  scenario = SLOW_FETCH;
+  scan(true);
+  assert(view.status == PET_WIFI_SCAN_FAILED && link.scan_error == ESP_ERR_TIMEOUT);
+  scenario = BUSY;
+  scan(true);
+  assert(view.status == PET_WIFI_CONNECTED && link.scan_elapsed_ms == 100 && !link.scan_error);
+  scenario = START_ERROR;
+  scan(true);
+  assert(view.status == PET_WIFI_SCAN_FAILED && stops == 2 && clears == 4 && !link.scan_active);
+  scenario = TRANSPORT_LOSS;
+  scan(true);
+  assert(view.status == PET_WIFI_SCAN_FAILED && stops == 3 && clears == 5);
+  assert(link.scan_elapsed_ms == 100 && (event_bits & WIFI_TRANSPORT_FAILURE));
+  assert(!strcmp(view.connected, original.ssid));
+  event_bits = 0;
+  scenario = PREEMPT;
+  attempts = 0;
+  script_reason = WIFI_REASON_NO_AP_FOUND;
+  assert(!join_with_recovery(&original,NULL,false) && attempts == 1 && queued);
+  assert(stops == 4 && clears == 6 && link.scan_elapsed_ms == 100);
+  queued = false;
+  attempts = 0;
+  scenario = MISSING_DONE;
+  assert(!join_with_recovery(&original,NULL,false) && attempts == 1);
+  assert(stops == 5 && clears == 7 && link.scan_error == ESP_ERR_TIMEOUT);
+  scenario = SYNC_DONE;
+  script_reason = 0;
+  // Run an actual queued scan through timeout then retry on the same worker state.
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    ticks = 0;
+    scenario = pass ? SYNC_DONE : MISSING_DONE;
+    queued = request_pending = true;
+    queued_request = (request_t){.operation=PET_WIFI_SCAN};
+    worker_limit = pass ? 500 : WIFI_SCAN_TIMEOUT_MS + 500;
+    if (!setjmp(worker_exit)) wifi_task(NULL);
+    assert(!request_pending && !queued && !link.scan_active);
+    assert(view.status == (pass ? PET_WIFI_IDLE : PET_WIFI_SCAN_FAILED));
+  }
+  assert(!mutations && saved.count == 1 && !strcmp(saved.items[0].station.password, original.password));
+}
+
 static void test_link_events(void) {
   have_legacy = false;
   have_flash = true;
@@ -547,6 +710,8 @@ int main(void) {
   test_worker();
   assert(!recovery_scans);
   test_first_boot_init_recovery();
+  test_scan_lifecycle();
+  test_recover_unavailable();
 }
 ''')
     binary = tmp_path / "wifi_profiles"

@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn internal_action_scope_vectors_validate_complete_packages() {
-        let suite: Value = serde_json::from_str(include_str!("../../test-fixtures/petui/component-event-cases.json")).unwrap();
+        let suite = suite("internal-actions-v1");
         for vector in suite["vectors"].as_array().unwrap() {
             let runtime = &vector["runtime"];
             let expected: HashSet<String> = vector["internal"].as_array().unwrap().iter().map(|v|v.as_str().unwrap().to_string()).collect();

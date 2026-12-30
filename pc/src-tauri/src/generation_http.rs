@@ -49,7 +49,9 @@ pub async fn read_download_bytes(
 ) -> Result<Vec<u8>, String> {
     let limit = requested_limit.unwrap_or(MAX_RESPONSE_BYTES as u64)
         .clamp(1, MAX_RESPONSE_BYTES as u64) as usize;
+    if let Some(meta) = &mut diagnostic.download { meta.limit_bytes = Some(limit as u64); }
     let too_large = |diagnostic: &mut Record| {
+        if let Some(meta) = &mut diagnostic.download { meta.over_limit = true; }
         diagnostic.outcome = "invalid_output".into();
         format!("素材超过下载字节上限（{limit} 字节），请使用较小的素材。")
     };
@@ -69,6 +71,9 @@ pub async fn read_download_bytes(
             read.await
         }.map_err(|error| diagnostic.transport_error(&error))?;
         let Some(chunk) = chunk else { break };
+        if let Some(meta) = &mut diagnostic.download {
+            meta.received_bytes = bytes.len().saturating_add(chunk.len()) as u64;
+        }
         if chunk.len() > limit - bytes.len() { return Err(too_large(diagnostic)); }
         bytes.extend_from_slice(&chunk);
     }
@@ -87,6 +92,24 @@ mod tests {
         assert_eq!(request_timeout_ms(None,Some("thinking"),"POST"),120_000);
         assert_eq!(request_timeout_ms(None,Some("image_edit"),"GET"),120_000);
         assert_eq!(request_timeout_ms(Some(900_000),Some("video_poll"),"GET"),900_000);
+    }
+    #[tokio::test]
+    async fn download_log_keeps_size_and_type_but_discards_header_and_body_content() {
+        for limit in [3, 64] {
+            let response: reqwest::Response = tauri::http::Response::builder()
+                .header("content-type", "text/html; charset=private-value")
+                .body(b"private-body".to_vec()).unwrap().into();
+            let mut diagnostic = Record::new("download", 100);
+            diagnostic.headers(&response);
+            let result = read_download_bytes(response, &mut diagnostic, Some(limit)).await;
+            assert_eq!(result.is_err(), limit == 3);
+            let meta = diagnostic.download.as_ref().unwrap();
+            assert_eq!(meta.media, "html");
+            assert_eq!(meta.limit_bytes, Some(limit));
+            assert_eq!(meta.over_limit, limit == 3);
+            if result.is_ok() { assert_eq!(meta.received_bytes, 12); }
+            assert!(!serde_json::to_string(&diagnostic).unwrap().contains("private"));
+        }
     }
     #[test]
     fn response_size_is_checked_without_overflow_or_large_allocations() {

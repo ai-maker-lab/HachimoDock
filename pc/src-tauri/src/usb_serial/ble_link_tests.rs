@@ -130,16 +130,19 @@ fn paired_wifi_takes_over_ble_data_and_releases_it_when_offline() {
     let started = Instant::now();
 
     assert_eq!(manager.link_status().transport, "ble");
-    manager.observe_paired_wifi(pairing, started, true);
+    manager.observe_paired_wifi(pairing, started, Some((BOARD, BOOT)));
+    assert_eq!(manager.paired_wifi_identity(), Some((BOARD.to_owned(), BOOT.to_owned())));
     assert!(manager.prefers_wifi());
     assert!(!manager.link_status().connected);
     assert!(mock.status().connected);
     assert_eq!(mock.tx_queue_clears(), 1);
     assert!(manager.verify_ble_board(BOARD, BLE_GEN).is_err());
 
-    manager.observe_paired_wifi(pairing, started - Duration::from_secs(1), false);
+    manager.observe_paired_wifi(pairing, started - Duration::from_secs(1), None);
+    assert_eq!(manager.paired_wifi_identity(), Some((BOARD.to_owned(), BOOT.to_owned())));
     assert!(manager.prefers_wifi(), "an older result must not change the active route");
-    manager.observe_paired_wifi(pairing, Instant::now(), false);
+    manager.observe_paired_wifi(pairing, Instant::now(), None);
+    assert_eq!(manager.paired_wifi_identity(), None);
     assert_eq!(manager.link_status().transport, "ble");
     manager.verify_ble_board(BOARD, BLE_GEN).unwrap();
 }
@@ -147,7 +150,7 @@ fn paired_wifi_takes_over_ble_data_and_releases_it_when_offline() {
 #[test]
 fn stale_wifi_observations_do_not_block_ble() {
     let now = Instant::now();
-    let observation = PairedWifiObservation { pairing: 1, started: now, online: true };
+    let observation = PairedWifiObservation { pairing: 1, started: now, identity: Some((BOARD.into(), BOOT.into())) };
     assert!(observation.is_current(1, now));
     assert!(!observation.is_current(2, now));
     assert!(!observation.is_current(1, now + Duration::from_secs(12)));
@@ -471,4 +474,36 @@ fn stale_ble_disconnect_does_not_clear_newer_generation_waiters() {
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
     assert_eq!(manager.link_status().connection_id, gen2.to_string());
+}
+
+#[test]
+fn ble_component_audio_uses_a_single_bound_resource_snapshot_and_never_assumes_idle() {
+    let manager = UsbSerialManager::new();
+    let mock = MockBle::connected();
+    manager.set_ble_backend(mock.clone());
+    for (boot, legacy, reason) in [(BOOT, true, "unknown"), ("aaaaaaaaaaaaaaaa", false, "unknown"), (BOOT, false, "notice")] {
+        let waiters = manager.device_response_waiters.clone();
+        mock.set_responder(move |generation, frame| {
+            assert_eq!(generation, BLE_GEN);
+            assert_eq!(frame["topic"], "diagnostics/query");
+            assert_eq!(frame["payload"]["audioOnly"], true);
+            let mut reply = json!({
+                "ok":true,"boardDeviceId":BOARD,"bootId":BOOT,
+                "requestId":frame["payload"]["requestId"],"runtime":{"audioPlaybackActive":false}
+            });
+            if !legacy {
+                reply["runtime"]["audioResources"] = json!({
+                    "ok":true,"bootId":boot,"state":"buffering","displayState":"buffering",
+                    "sessionId":"","bufferedMs":0,"audioResourceState":"idle","audioActive":false,
+                    "resourceSessionId":"","resourceSource":"","preparingOwner":null
+                });
+            }
+            resolve_device_response(&waiters,"diagnostics/status",&reply);
+        });
+        let result = manager.component_sync_audio_status(BOARD).unwrap();
+        assert_eq!(result["reason"],reason);
+        assert_eq!(result["blocked"],reason!="notice");
+        assert!(manager.device_response_waiters.lock().unwrap().is_empty());
+    }
+    assert_eq!(mock.sent_messages().len(),3);
 }

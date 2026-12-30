@@ -3,6 +3,10 @@ export function hasCodexAccounts(component, provider = "codex.accounts") {
   return component?.pcApplication?.content?.some(plan => Object.values(plan?.sources || {})
     .some(source => source?.kind === 'local-telemetry' && source.source === provider)) === true;
 }
+// The independent multi-account service is registered only on macOS.
+export function supportsCodexAccountManager(component, platform) {
+  return /^Mac/i.test(platform) && (hasCodexAccounts(component) || hasCodexAccounts(component, 'codex.history'));
+}
 export function canDisplayEmail(runtime, email) {
   if (!email) return false;
   const fonts = runtime?.surface?.fonts;

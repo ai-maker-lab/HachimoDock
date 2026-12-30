@@ -180,3 +180,71 @@ test("version probe terminates an unresponsive executable", async () => {
   });
   assert.equal(version, null);
 });
+
+test("Windows npm CLI ignores sh and ps1 in overrides, home, npm prefix and inherited PATH", () => {
+  withTmp((home) => {
+    const dir = path.join(home, "Program Files", "nodejs");
+    const base = makeFakeBin(dir, "codex");
+    const ps1 = makeFakeBin(dir, "codex.ps1");
+    const opts = (values, fallbackPaths = []) => ({
+      platform: "win32", binName: "codex", envVar: "CODEX_CLI_PATH", fallbackPaths,
+      env: { USERPROFILE: home, PATHEXT: ".PS1;.bat;.cmd;.exe", ...values },
+    });
+    const sources = [
+      opts({ CODEX_CLI_PATH: base }),
+      opts({ CODEX_CLI_PATH: '"' + ps1 + '"' }),
+      opts({ Path: '"' + dir + '"' }),
+      opts({ PATH: dir, PATHEXT: ".PS1" }),
+      opts({ npm_config_prefix: dir }),
+      opts({}, ["~/Program Files/nodejs/codex"]),
+      { ...opts({}), extraPathDirs: [dir] },
+    ];
+    for (const source of sources) assert.equal(findExecutable(source), null);
+    const bat = makeFakeBin(dir, "codex.bat");
+    for (const source of sources) assert.equal(findExecutable(source), bat);
+    const cmd = makeFakeBin(dir, "codex.cmd");
+    for (const source of sources) assert.equal(findExecutable(source), cmd);
+    const exe = makeFakeBin(dir, "codex.exe");
+    for (const source of sources) assert.equal(findExecutable(source), exe);
+    assert.equal(findExecutable(opts({ CODEX_CLI_PATH: cmd })), cmd);
+    assert.equal(_internal.looksExecutable(base, "win32"), false);
+    assert.equal(_internal.looksExecutable(ps1, "win32"), false);
+  });
+});
+
+test("Windows invalid explicit shell can fall through to a different working CLI directory", () => {
+  withTmp((home) => {
+    for (const binName of ["codex", "claude", "mimo", "cursor-agent"]) {
+      const shell = makeFakeBin(path.join(home, "old"), binName);
+      const cmd = makeFakeBin(path.join(home, "new"), binName + ".cmd");
+      const result = findExecutable({
+        platform: "win32", binName, envVar: "CLI_PATH",
+        env: { CLI_PATH: shell, PATH: path.dirname(shell) + ";" + path.dirname(cmd) },
+      });
+      assert.equal(result, cmd);
+    }
+  });
+});
+
+test("an explicit npm shell path reaches the Windows cmd shim and its version command", () => {
+  const { resolveSpawnCommand } = require("../src/util/windows-cmd-spawn");
+  const { execFileSync } = require("node:child_process");
+  withTmp((home) => {
+    const dir = path.join(home, "Program Files", "nodejs");
+    const shell = makeFakeBin(dir, "codex");
+    makeFakeBin(dir, "codex.ps1");
+    const shim = path.join(dir, "codex.cmd");
+    fs.writeFileSync(shim, '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+    const script = path.join(dir, "node_modules", "@openai", "codex", "bin", "codex.js");
+    fs.mkdirSync(path.dirname(script), { recursive: true });
+    fs.writeFileSync(script, 'if (process.argv[2] !== "--version") process.exit(2); console.log("codex-cli 1.2.3");');
+    const env = { USERPROFILE: home, CODEX_CLI_PATH: shell, PATHEXT: ".PS1;.cmd" };
+    const bin = findExecutable({ binName: "codex", envVar: "CODEX_CLI_PATH", platform: "win32", env });
+    const command = resolveSpawnCommand(bin, ["--version"], env, { platform: "win32" });
+    assert.equal(bin, shim);
+    assert.equal(command.file, process.execPath);
+    assert.equal(command.options.shell, false);
+    const output = execFileSync(command.file, command.args, { ...command.options, encoding: "utf8", timeout: 4000 });
+    assert.equal(output.trim(), "codex-cli 1.2.3");
+  });
+});

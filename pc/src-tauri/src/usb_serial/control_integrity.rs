@@ -82,6 +82,10 @@ pub(super) fn ack_payload(desktop_id: &str,nonce: Option<&str>) -> Option<serde_
     let mut payload=serde_json::json!({"desktopDeviceId":desktop_id});
     if let Some(nonce)=nonce {
         payload["componentUsbRelay"]=serde_json::json!(1);
+        // Old peers ignore the top-level opt-in. Never change the control engine object.
+        if !desktop_id.trim().is_empty() {
+            payload["usbPtt"]=serde_json::json!(super::ptt_link::ENGINE);
+        }
         payload["serialControl"]=serde_json::json!({"engine":ENGINE,"nonce":nonce});
     }
     Some(payload)

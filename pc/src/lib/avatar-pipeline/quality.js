@@ -4,13 +4,36 @@ import { buildThinkingModelRequest, responseBlocked } from "./thinking-model.js"
 import { pipelineFetch, readJsonOrThrow } from "./http.js";
 import { modelOutputText, parseStrictModelJson, reviewSnapshot } from './model-json.js';
 import { recordDiagnostic } from './diagnostics.js';
+import { isInspectionFailure, recordInspectionFailure } from './export-diagnostics.js';
 import { HUMAN_CHIBI_STYLE_ZH } from './character-style.js';
 export const QUALITY_REVIEW_VERSION = 6;
 // Only action-specific checks changed. Do not invalidate reference or trial reviews.
 export const ACTION_REVIEW_VERSION = 7;
+// A change to video grading must not invalidate a paid start-frame review.
+export const ACTION_VIDEO_REVIEW_VERSION = 8;
+
+const VIDEO_EVIDENCE = ['first_frame', 'middle_frame', 'last_frame', 'endpoint_comparison'];
+const MOTION_ASSESSMENTS = {
+  clear:     {pass:true,  motionOnly:false},
+  minor:     {pass:true,  motionOnly:false},
+  missing:   {pass:false, motionOnly:true},
+  defect:    {pass:false, motionOnly:false},
+  uncertain: {pass:false, motionOnly:false},
+};
 
 function isActionReview(kind) {
   return kind === 'action_reference' || kind === 'action_video';
+}
+
+function reviewProperties(kind) {
+  const properties = kind === 'reference' || kind === 'action_reference'
+    ? {original_subject:{type:'string'}, result_subject:{type:'string'}}
+    : Object.fromEntries(VIDEO_EVIDENCE.map(key => [key, {type:'string'}]));
+  if (kind === 'action_video') properties.motionAssessment = {type:'string', enum:Object.keys(MOTION_ASSESSMENTS)};
+  properties.pass = {type:'boolean'};
+  properties.issues = {type:'array', items:{type:'string'}};
+  if (isActionReview(kind)) properties.motionOnly = {type:'boolean'};
+  return properties;
 }
 
 export async function inspectReference(file, signal) {
@@ -36,24 +59,28 @@ export async function inspectReference(file, signal) {
   } finally {URL.revokeObjectURL(url);}
 }
 
-const VIDEO_INSPECTION_STAGES = new Set(['input','load','seek','frame','canvas','validate']);
-const VIDEO_INSPECTION_CODES = new Set([
-  'VIDEO_INSPECTION_INPUT_INVALID','VIDEO_INSPECTION_ABORTED',
-  'VIDEO_INSPECTION_EVENT_TIMEOUT','VIDEO_INSPECTION_FRAME_TIMEOUT',
-  'VIDEO_INSPECTION_DECODE_ERROR','VIDEO_INSPECTION_CALLBACK_UNAVAILABLE',
-  'VIDEO_INSPECTION_DIMENSIONS_INVALID','VIDEO_INSPECTION_ASPECT_INVALID',
-  'VIDEO_INSPECTION_BLACK_FRAME','VIDEO_INSPECTION_LOCAL_ERROR',
-]);
-function videoInspectionError(code, stage, message) {
+const inspectionDiagnostics = new WeakMap();
+function reportInspection(error, family, bytes, video) {
+  try {
+    const row = recordInspectionFailure({
+      stage: error.inspectionStage, code: error.code, source: error.inspectionSource || 'other', family,
+    }, video, bytes);
+    if (row) inspectionDiagnostics.set(error, row);
+  } catch { /* Diagnostics are optional and never change the inspection verdict. */ }
+  return error;
+}
+function videoInspectionError(code, stage, message, source) {
   const error = Error(code === 'VIDEO_INSPECTION_ABORTED' ? '动画检查已取消' : message);
   if(code === 'VIDEO_INSPECTION_ABORTED')error.name='AbortError';
   error.code = code;
   error.inspectionStage = stage;
+  if (source) error.inspectionSource = source;
   return error;
 }
-export function videoInspectionFailure(error) {
+export function videoInspectionFailure(error, { details = false } = {}) {
   if (error?.name === 'AbortError') return null;
-  if (VIDEO_INSPECTION_CODES.has(error?.code) && VIDEO_INSPECTION_STAGES.has(error?.inspectionStage)) {
+  if (details && inspectionDiagnostics.has(error)) return inspectionDiagnostics.get(error);
+  if (isInspectionFailure(error?.inspectionStage, error?.code)) {
     return {stage:error.inspectionStage,code:error.code};
   }
   return {stage:'inspection',code:'VIDEO_INSPECTION_LOCAL_ERROR'};
@@ -71,7 +98,8 @@ function mediaEvent(video,event,signal,action,stage,presented,lastPresented) {
     };
     const maybeDone=()=>{if(eventSeen&&frameSeen)finish();};
     const ok=()=>{eventSeen=true;maybeDone();};
-    const bad=()=>finish(videoInspectionError('VIDEO_INSPECTION_DECODE_ERROR',stage,'动画无法解码，已保留下载结果'));
+    const fail=source=>finish(videoInspectionError('VIDEO_INSPECTION_DECODE_ERROR',stage,'动画无法解码，已保留下载结果',source));
+    const bad=()=>fail('media_error');
     const abort=()=>finish(videoInspectionError('VIDEO_INSPECTION_ABORTED',stage));
     const timer=setTimeout(()=>finish(eventSeen&&!frameSeen
       ?videoInspectionError('VIDEO_INSPECTION_FRAME_TIMEOUT','frame','动画采样帧尚未呈现，已保留下载结果，请稍后重新检查')
@@ -93,7 +121,7 @@ function mediaEvent(video,event,signal,action,stage,presented,lastPresented) {
           const fresh=Number.isFinite(mediaTime) && Number.isFinite(lastPresented.mediaTime)
             && mediaTime!==lastPresented.mediaTime;
           if(video.seeking===true && !fresh){
-            try{callback=video.requestVideoFrameCallback(onPresented);}catch{bad();}
+            try{callback=video.requestVideoFrameCallback(onPresented);}catch{fail('frame_callback_exception');}
             return;
           }
           lastPresented.sampleTime = mediaTime;
@@ -102,8 +130,8 @@ function mediaEvent(video,event,signal,action,stage,presented,lastPresented) {
         };
         callback=video.requestVideoFrameCallback(onPresented);
       }
-      action();
-    } catch {bad();}
+    } catch {return fail('frame_callback_exception');}
+    try {action();} catch {fail(stage === 'seek' ? 'seek_exception' : 'load_exception');}
   });
 }
 export function settleVideoFrame(signal) {
@@ -141,11 +169,11 @@ function acquireDecoder(signal) {
   });
 }
 
-export async function inspectVideo(bytes, signal, {assessMotion = false} = {}) {
+export async function inspectVideo(bytes, signal, {assessMotion = false, family} = {}) {
   if (signal?.aborted) throw videoInspectionError('VIDEO_INSPECTION_ABORTED', 'input');
   if (!bytes?.byteLength || bytes.byteLength > 100 * 1024 * 1024 ||
       !(bytes instanceof ArrayBuffer || ArrayBuffer.isView(bytes))) {
-    throw videoInspectionError('VIDEO_INSPECTION_INPUT_INVALID', 'input', '动画文件大小异常，已保留生成结果');
+    throw reportInspection(videoInspectionError('VIDEO_INSPECTION_INPUT_INVALID', 'input', '动画文件大小异常，已保留生成结果'), family, bytes);
   }
   // Snapshot the supplied view before yielding. Both attempts decode this same local Blob.
   const view = ArrayBuffer.isView(bytes)
@@ -154,13 +182,13 @@ export async function inspectVideo(bytes, signal, {assessMotion = false} = {}) {
   await acquireDecoder(signal);
   try {
     try {
-      return await inspectVideoOnce(blob, signal, assessMotion === true);
+      return await inspectVideoOnce(blob, signal, assessMotion === true, family, view);
     } catch (error) {
       if (signal?.aborted) throw videoInspectionError('VIDEO_INSPECTION_ABORTED', 'input');
       const black = assessMotion === true && error.code === 'VIDEO_INSPECTION_BLACK_FRAME';
       if (!black && error.code !== 'VIDEO_INSPECTION_FRAME_TIMEOUT' && error.code !== 'VIDEO_INSPECTION_EVENT_TIMEOUT') throw error;
       try {
-        return await inspectVideoOnce(blob, signal, assessMotion === true);
+        return await inspectVideoOnce(blob, signal, assessMotion === true, family, view);
       } catch (retryError) {
         // A single failed draw, especially after a timeout, is not evidence
         // of a bad clip. Only two independent decodes can confirm a blackout.
@@ -225,7 +253,7 @@ function selectMotionFrames(samples, frames, canvas) {
   return selection(best, distinct && unchanged);
 }
 
-async function inspectVideoOnce(blob, signal, assessMotion) {
+async function inspectVideoOnce(blob, signal, assessMotion, family, bytes) {
   let stage='input',video,url;
   try {
     if(signal?.aborted)throw videoInspectionError('VIDEO_INSPECTION_ABORTED',stage);
@@ -272,8 +300,9 @@ async function inspectVideoOnce(blob, signal, assessMotion) {
     return {duration:video.duration,width:video.videoWidth,height:video.videoHeight,...selected};
   } catch(error) {
     if(error?.name==='AbortError')throw videoInspectionError('VIDEO_INSPECTION_ABORTED',stage);
-    if(VIDEO_INSPECTION_CODES.has(error?.code)&&VIDEO_INSPECTION_STAGES.has(error?.inspectionStage))throw error;
-    throw videoInspectionError('VIDEO_INSPECTION_LOCAL_ERROR',stage,'动画本地检查未完成，已保留下载结果');
+    const failure = isInspectionFailure(error?.inspectionStage, error?.code) ? error
+      : videoInspectionError('VIDEO_INSPECTION_LOCAL_ERROR',stage,'动画本地检查未完成，已保留下载结果');
+    throw reportInspection(failure, family, bytes, video);
   } finally {
     // Cleanup must continue even if an individual WebKit media operation fails.
     if(video){
@@ -285,7 +314,7 @@ async function inspectVideoOnce(blob, signal, assessMotion) {
   }
 }
 
-export function parseQualityVerdict(raw) {
+export function parseQualityVerdict(raw, kind) {
   try {
     if (responseBlocked(raw)) throw Error('incomplete or refused review');
     const result=parseStrictModelJson(modelOutputText(raw));
@@ -300,6 +329,22 @@ export function parseQualityVerdict(raw) {
       }
       verdict.motionOnly = result.motionOnly;
     }
+    if (Object.hasOwn(result, 'motionAssessment')) {
+      // A warning is only possible on an explicit approval backed by the full
+      // video review. Never downgrade a rejection based on the text of issues.
+      const grade = result.motionAssessment;
+      const properties = reviewProperties('action_video');
+      if ((kind && kind !== 'action_video') || typeof grade !== 'string' ||
+          !Object.hasOwn(MOTION_ASSESSMENTS, grade) ||
+          VIDEO_EVIDENCE.some(key => typeof result[key] !== 'string' || !result[key].trim()) ||
+          Object.keys(result).some(key => !Object.hasOwn(properties, key)) ||
+          MOTION_ASSESSMENTS[grade].pass !== verdict.pass ||
+          MOTION_ASSESSMENTS[grade].motionOnly !== verdict.motionOnly) {
+        throw Error('inconsistent motion assessment');
+      }
+      verdict.motionAssessment = grade;
+      if (grade === 'minor') verdict.motionAdvisory = '动作清晰可辨，幅度、姿势或节奏与示例略有差异，已保留原片。';
+    }
     return verdict;
   } catch {
     const error=Error('自动检查返回格式异常，无法确认检查结论。已有图片和视频已保留；恢复任务只补做检查，不会重新生成已有视频。');
@@ -310,7 +355,8 @@ export function parseQualityVerdict(raw) {
 export async function checkpointedReview({owner,key,commit,retryReview=false,...options}) {
   const intent=key+'Intent', rawKey=key+'Response';
   const revisionKey=key+'Version';
-  const version = isActionReview(options.kind) ? ACTION_REVIEW_VERSION : QUALITY_REVIEW_VERSION;
+  const version = options.kind === 'action_video' ? ACTION_VIDEO_REVIEW_VERSION :
+    options.kind === 'action_reference' ? ACTION_REVIEW_VERSION : QUALITY_REVIEW_VERSION;
   const shouldRecheck = verdict => {
     if (!retryReview || verdict.pass !== false || (owner[revisionKey] ?? 0) >= version) return false;
     if (options.kind === 'action_video') return false;
@@ -329,7 +375,7 @@ export async function checkpointedReview({owner,key,commit,retryReview=false,...
   }
   if(owner[rawKey]) {
     let verdict;
-    try {verdict=parseQualityVerdict(owner[rawKey]);}
+    try {verdict=parseQualityVerdict(owner[rawKey], options.kind);}
     catch(error){if(error.code!=='QUALITY_OUTPUT_INVALID'||!retryReview)throw error;}
     if(verdict){
       if (!shouldRecheck(verdict)) {owner[key]=verdict;await commit({});return verdict;}
@@ -384,9 +430,17 @@ function visualReviewContent(kind, images, styleDescription) {
     const singleFrame = kind === 'action_reference';
     add(singleFrame
       ? '单帧只需有可见起势，完整动作的表达留给视频检查。'
-      : '依据首、中、尾帧确认实际动作符合目标，不能因首帧合格就放行视频。全程近乎静止或动作幅度不足以表达目标时，判为运动不足。');
+      : '依据首、中、尾帧确认实际动作符合目标，不能因首帧合格就放行视频。按可辨认的动作含义判断，不逐项核对示例的姿势、幅度、方向或节拍。');
     const deficiency = singleFrame ? '静态起势变化不足' : '可纠正的运动不足';
     add('按给定结构输出 JSON。通过时 pass=true，issues=[]，motionOnly=false。不通过时 pass=false，在 issues 列出具体可见的中文问题。仅当画质、身份一致性、完整性、构图、背景、配饰和安全要求全部通过，且唯一问题是' + deficiency + '时，才填 motionOnly=true。存在任何其他问题、混合问题、证据不足或无法判断时，pass 和 motionOnly 均须为 false。');
+    if (!singleFrame) {
+      add('根据四项画面描述填写 motionAssessment，按以下顺序判断。'
+        + '发现黑屏、身份漂移、明显模糊、破损、出框等任何画面或安全缺陷，含混合问题，填 defect，拒绝。'
+        + '证据不足、无法确认画面质量或动作含义，填 uncertain，拒绝。'
+        + '画面合格但主体静止或近乎静止、只有镜头在动、明确缺少目标动作或做了无关动作，填 missing，拒绝且 motionOnly=true。目标本身是微小起伏时，可辨认的起伏属于有效动作。'
+        + '只有画面全部合格且主体动作清晰表达目标时才通过。仅幅度、姿势或节奏略有差异填 minor，其余合格填 clear。'
+        + '仅在检查迎接时，例如能清楚看出友好致意，即使没有完整做出转向、前倾再舒展的组合也可填 minor。仅有呼吸起伏不能代替迎接。');
+    }
   }
   return content;
 }
@@ -399,12 +453,8 @@ export async function reviewVisual({thinking,images,kind,signal,onResponse,style
   const {apiUrl,body}=buildThinkingModelRequest({thinking,image:{dataUrl:images[0]},families:[]});
   if(!thinking.apiKey||body.input[0].content.every(c=>c.type!=='input_image'))throw Error("自动检查需要已配置的支持图片输入的分析模型，请在高级设置中更换模型");
   body.store=false;body.max_output_tokens=2048;
-  const properties=kind==='reference'||kind==='action_reference'
-    ? {original_subject:{type:'string'},result_subject:{type:'string'}}
-    : {first_frame:{type:'string'},middle_frame:{type:'string'},last_frame:{type:'string'},endpoint_comparison:{type:'string'}};
-  Object.assign(properties,{pass:{type:'boolean'},issues:{type:'array',items:{type:'string'}}});
   // Strict requests require every declared field. The reader also accepts old responses.
-  if (isActionReview(kind)) properties.motionOnly = {type:'boolean'};
+  const properties = reviewProperties(kind);
   body.text={format:{type:'json_schema',name:'visual_review',strict:true,schema:{type:'object',properties,required:Object.keys(properties),additionalProperties:false}}};
   body.input = [{role:'user', content:visualReviewContent(kind, images, styleDescription)}];
   const stage=kind==='reference'||kind==='action_reference'?'reference_review':'trial_review';
@@ -415,7 +465,7 @@ export async function reviewVisual({thinking,images,kind,signal,onResponse,style
   // A refusal in a separate output item can accompany a valid-looking
   // fragment. Keep its flag when reducing the response to the local journal.
   await onResponse?.({ ...reviewSnapshot(raw), ...(responseBlocked(raw) ? {blocked:true} : {}) });
-  try {return parseQualityVerdict(raw);}
+  try {return parseQualityVerdict(raw, kind);}
   catch(error){
     const diagnostic={...response.generationDiagnostic,stage,phase:'parse',outcome:'invalid_output',timestampMs:Date.now()};
     error.diagnostic=recordDiagnostic(diagnostic);throw error;

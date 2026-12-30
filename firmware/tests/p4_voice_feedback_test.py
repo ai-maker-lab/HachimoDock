@@ -19,7 +19,8 @@ def test_voice_capture_and_confirmation_lifecycle(tmp_path):
 def test_physical_confirmation_writes_the_existing_input_event_once(tmp_path):
     source = (ROOT / "main/pet_p4_input.c").read_text()
     start = source.index("static bool usb_voice_confirm_allowed(")
-    emit = source[start:source.index("/* R5 DSH approval", start)]
+    home = source.index("static bool realtime_start_allowed(")
+    emit = source[home:source.index("\n}", home)+2] + "\n" + source[start:source.index("/* R5 DSH approval", start)]
     harness = tmp_path / "voice-input.c"
     harness.write_text(r'''
 #include "pet_p4_protocol.h"
@@ -29,13 +30,13 @@ def test_physical_confirmation_writes_the_existing_input_event_once(tmp_path):
 #include <string.h>
 
 #define PET_P4_INPUT_CONFIG_VERSION 1
-typedef struct { unsigned control; int delta; uint64_t ts_ms; } pet_p4_input_event_t;
+typedef struct { unsigned control, rtc_home, rtc_exit; int delta; uint64_t ts_ms; } pet_p4_input_event_t;
 typedef struct { char action[20], value[20]; } pet_p4_input_binding_t;
 #define PET_P4_INPUT_CONTROL_SW1 0
 static unsigned g_event_sequence, g_input_config_epoch, allowed, refused;
 static bool online = true;
 static uint64_t submitted_at;
-static atomic_uint g_dropped_events;
+static atomic_uint g_dropped_events, g_rtc_home, g_rtc_exit;
 static bool queue_full;
 static bool pet_p4_input_try_decision(pet_p4_send_line_fn send,void *ctx,const char *line){
   if(queue_full)return false;
@@ -194,7 +195,6 @@ static bool full;
 static unsigned sent,cues;
 static void copy_text(char *out,size_t cap,const char *in){snprintf(out,cap,"%s",in);}
 static bool approval_decision_for_event(const pet_p4_input_event_t *e,bool *ok){(void)e;*ok=true;return true;}
-static void pet_p4_audio_capture_stop(void){}
 static void pet_p4_audio_play_event_cue(const char *name){assert(!strcmp(name,"permission_approved"));cues++;}
 static void sink(const char *line,void *ctx){
   pet_p4_runtime_state_t *state=ctx;
@@ -223,4 +223,62 @@ int main(void){
     vendor = ROOT / 'tests/vendor/cjson'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
                     '-I', ROOT / 'main', '-I', vendor, vendor / 'cJSON.c', harness, '-o', executable], check=True)
+    subprocess.run([executable], check=True)
+
+
+def test_draft_outcome_wire_scope_and_legacy_fallback(tmp_path):
+    from p4_render_trace_test import function
+    protocol = (ROOT / "main/pet_p4_protocol.c").read_text()
+    start = protocol.index('  if (!strcmp(topic, "ui/voice-feedback")) {')
+    handler = protocol[start:protocol.index('\n  }', start) + 4]
+    harness = tmp_path / "voice-wire.c"
+    harness.write_text(r'''
+#include <assert.h>
+#include <math.h>
+#include <string.h>
+#include "pet_p4_protocol.h"
+#include "cJSON.h"
+static struct { bool ready; char id[17]; } g_boot_identity = {true, "boot"};
+static uint64_t esp_timer_get_time(void) { return 350000; }
+static void pet_p4_audio_feedback_sync(pet_p4_runtime_state_t *state, uint64_t now) {
+  assert(state && now == 350);
+}
+''' + function(protocol, 'json_string') + function(protocol, 'json_bounded_u64') + r'''
+static bool handle(pet_p4_runtime_state_t *state, const char *wire) {
+  cJSON *root = cJSON_Parse(wire);
+  assert(root);
+  const cJSON *payload = root;
+  const char *topic = "ui/voice-feedback";
+''' + handler + r'''
+  return false;
+}
+static pet_voice_phase_t apply(const char *wire) {
+  pet_p4_runtime_state_t state = {.board_device_id="board"};
+  pet_voice_meter_t meter = {.capture_id="utterance", .ended=true};
+  meter.token = pet_voice_feedback_begin(&state.voice_feedback, 1);
+  assert(pet_voice_feedback_sync(&state.voice_feedback, &meter, 10));
+  assert(handle(&state, wire));
+  return state.voice_feedback.phase;
+}
+#define PREFIX "{\"token\":1,\"captureId\":\"utterance\",\"revision\":1,"
+#define SCOPE PREFIX "\"bootId\":\"boot\",\"boardDeviceId\":\"board\","
+#define NEW "\"phase\":\"submit_unknown\",\"draftOutcome\":\"inserted\",\"draftInserted\":true}"
+#define LEGACY "\"phase\":\"cancelled\",\"draftInserted\":true,\"text\":\"已写入草稿，未发送\"}"
+int main(void) {
+  assert(apply(SCOPE NEW) == PET_VOICE_DRAFT_INSERTED);
+  assert(apply(SCOPE LEGACY) == PET_VOICE_DRAFT_INSERTED);
+  assert(apply(SCOPE "\"draftOutcome\":null," LEGACY) == PET_VOICE_CANCELLED);
+  assert(apply(SCOPE "\"phase\":\"submit_unknown\",\"draftOutcome\":1}") == PET_VOICE_UNKNOWN);
+  assert(apply(SCOPE "\"phase\":\"submit_unknown\",\"draftOutcome\":\"inserted\"}") == PET_VOICE_DRAFT_UNCONFIRMED);
+  assert(apply(PREFIX "\"bootId\":\"other\",\"boardDeviceId\":\"board\"," NEW) == PET_VOICE_FINALIZING);
+  assert(apply(PREFIX "\"bootId\":\"boot\",\"boardDeviceId\":\"other\"," NEW) == PET_VOICE_FINALIZING);
+}
+''')
+    executable = tmp_path / "voice-wire"
+    vendor = ROOT / "tests/vendor/cjson"
+    subprocess.run([
+        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations",
+        "-fsanitize=address,undefined", "-I", ROOT / "main", "-I", vendor,
+        ROOT / "main/pet_p4_voice_feedback.c", vendor / "cJSON.c", harness, "-o", executable,
+    ], check=True)
     subprocess.run([executable], check=True)

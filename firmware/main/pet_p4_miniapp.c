@@ -1,12 +1,32 @@
+#if PET_P4_INSTALL_TIMING
+#include "pet_p4_install_timing.h"
+#endif
 #include "pet_p4_text_copy.h"
 #include "pet_component_network_device.h"
 #include "pet_component_vault.h"
 #include "pet_p4_wasm_trial.h"
 #include "hachi_runtime.h"
 #include "mbedtls/sha256.h"
-
+/*
+ * [Input] Bounded v3/v4 widget/button JSON, compiled RGB565-alpha sprites,
+ *         sprite-complete firmware-embedded built-ins, install/delete actions, ticks, and stats.
+ * [Output] Persisted declarative mini-app catalog, active state, context-resolvable
+ *          buttons, post-OTA built-in package migration, and fixed-size
+ *          dashboard/component-center views plus generation-safe sprite packs.
+ *          Newly installed user packages lead the device catalog; firmware-owned
+ *          defaults follow in product order without pinning over user content.
+ * [Pos] ESP32-P4 negative-screen runtime and transactional multi-widget installer.
+ * [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
+ */
 
 #include "pet_p4_miniapp.h"
+#include "pet_p4_component_hid.h"
+#ifndef ESP_PLATFORM
+// Host previews never forward actions to a physical keyboard or pointer.
+#define pet_component_hid_connection() 0u
+#define pet_component_hid_submit(name, connection) false
+#endif
+#include "pet_p4_boot_target.h"
 #include "pet_p4_builtin_index.h"
 #if PET_P4_SYSTEM_WIFI
 #include "pet_p4_community.h"
@@ -801,6 +821,24 @@ static int64_t local_wall_seconds(uint64_t ms) {
     ? (int64_t)(utc_ms / 1000) + offset * 60 : -1;
 }
 
+bool pet_p4_miniapp_clock_set(uint64_t ms, uint64_t utc_ms, int32_t offset_min) {
+  portENTER_CRITICAL(&g_clock_lock);
+  if (g_clock_generation == UINT64_MAX) {
+    portEXIT_CRITICAL(&g_clock_lock);
+    return false;
+  }
+  ++g_clock_generation;
+  g_utc_ms = utc_ms;
+  g_utc_offset_minutes = offset_min;
+  g_wall_at = ms;
+  g_wall_valid = true;
+  portEXIT_CRITICAL(&g_clock_lock);
+#if PET_P4_SYSTEM_WIFI
+  pet_wifi_clock_note_offset(offset_min);
+#endif
+  return true;
+}
+
 __attribute__((optimize("Os")))
 bool pet_p4_miniapp_clock_sync(const cJSON *payload,uint64_t ms){
   const cJSON *time = cJSON_GetObjectItemCaseSensitive(payload, "unixSeconds");
@@ -815,21 +853,7 @@ bool pet_p4_miniapp_clock_sync(const cJSON *payload,uint64_t ms){
   if (phase && (!cJSON_IsNumber(phase) || phase->valuedouble != phase->valueint
       || phase->valueint < 0 || phase->valueint >= 1000)) return false;
   uint64_t utc_ms = (uint64_t)seconds * 1000 + (phase ? phase->valueint : 0);
-  portENTER_CRITICAL(&g_clock_lock);
-  if (g_clock_generation == UINT64_MAX) {
-    portEXIT_CRITICAL(&g_clock_lock);
-    return false;
-  }
-  ++g_clock_generation;
-  g_utc_ms = utc_ms;
-  g_utc_offset_minutes = offset->valueint;
-  g_wall_at = ms;
-  g_wall_valid = true;
-  portEXIT_CRITICAL(&g_clock_lock);
-#if PET_P4_SYSTEM_WIFI
-  pet_wifi_clock_note_offset(offset->valueint);
-#endif
-  return true;
+  return pet_p4_miniapp_clock_set(ms, utc_ms, offset->valueint);
 }
 static bool g_input_visible;
 static EXT_RAM_BSS_ATTR miniapp_staging_t g_staging;
@@ -850,6 +874,8 @@ static uint32_t g_image_next;
 static char g_image_id[16];
 static bool g_builtin_sync_in_progress;
 static char g_builtin_sync_version[48];
+/* Boot storage worker only, consumed once by the immediately following sync. */
+static char g_boot_last_opened[PET_P4_MINIAPP_WIDGET_ID_MAX];
 /* Catalog absence is a durable membership tombstone after any user transaction.
  * Only an explicitly unfinished first-boot seed may add missing defaults. */
 static bool g_catalog_seed_pending;
@@ -880,8 +906,10 @@ void pet_p4_miniapp_lan_bundle_revoke(void) {
   atomic_store(&g_lan_bundle_revoked, true);
 }
 static void reap_lan_bundle(void) {
-  if (atomic_exchange(&g_lan_bundle_revoked, false) && g_lan_bundle_owned)
+  if (atomic_exchange(&g_lan_bundle_revoked, false) && g_lan_bundle_owned) {
     widget_install_stage_reset();
+    pet_p4_media_install_release();
+  }
 }
 #else
 static inline void reap_lan_bundle(void) {}
@@ -2079,7 +2107,9 @@ static bool parse_buttons(
     const char *action = json_string(item, "action");
     miniapp_button_t *button;
     if (!event[0] || strlen(event) >= sizeof(runtime->buttons[0].event)
-        || !safe_id(action, PET_P4_MINIAPP_ACTION_MAX)) {
+        || !safe_id(action, PET_P4_MINIAPP_ACTION_MAX)
+        || (!strncmp(action,"usb-hid.",8) &&
+            (!pet_component_hid_button(event) || !pet_component_hid_action(action)))) {
       cJSON_Delete(root);
       set_error(error, error_size, "button binding contains an invalid event or action");
       return false;
@@ -4214,6 +4244,7 @@ static bool sync_game_runtime(miniapp_runtime_t *runtime) {
 }
 
 #include "pet_p4_miniapp_wifi_data.inc"
+#include "pet_p4_component_hid_consent.inc"
 
 static bool dispatch_action_observed(const char *action,uint64_t now_ms,const pet_host_observation_t *observed) {
   bool accepted;
@@ -4226,6 +4257,7 @@ static bool dispatch_action_observed(const char *action,uint64_t now_ms,const pe
   pet_host_observation_t collection_observed;
 #endif
   miniapp_runtime_lock();
+  if (hid_pending()) { miniapp_runtime_unlock(); return true; }
 #if PET_HOST_COLLECTION_ENABLED
   if(g_runtime.active&&g_runtime.app_host&&g_runtime.surface.collection.enabled){
     const pet_host_collection_config_t *c=&g_runtime.surface.collection;
@@ -4613,6 +4645,7 @@ bool pet_p4_miniapp_dispatch_input(
 
 void pet_p4_miniapp_hardware_guard(bool foreground) {
   miniapp_runtime_lock();
+  hid_foreground_locked(foreground);
   bool requested=g_runtime.mic_mode!=0;
 #if PET_BLE_ACCESSORY
   requested |= g_runtime.accessory!=0;
@@ -4911,6 +4944,7 @@ static bool confirmation_locked(char prompt[121],uint64_t now_ms) {
   if(active&&g_runtime.variable_owners.mixed&&g_confirm_host_observation.valid
       &&!pet_app_host_owned_observation_current(g_runtime.widget_id,&g_confirm_host_observation,now_ms))active=false;
 #endif
+  if (hid_pending() && g_hid_connection && !hid_current(now_ms)) active=false;
   if(!active)g_confirm_action[0]=0;
   if(active&&prompt)copy_utf8(prompt,121,g_confirm_prompt);
   return active;
@@ -5032,12 +5066,13 @@ void pet_p4_miniapp_pointer(const pet_p4_pointer_event_t *event) {
   if(pet_p4_miniapp_confirmation(NULL,event->ts_ms)){
     static int confirm_button;
     if(event->kind==PET_P4_POINTER_DOWN){
-      confirm_button=event->y>=276&&event->y<332&&event->x>=136&&event->x<504?(event->x<312?1:2):0;
+      confirm_button=event->y>=276&&event->y<332&&event->x>=136&&event->x<504?(event->x<312?1:event->x>=328?2:0):0;
       start_x=event->x;start_y=event->y;start_ms=event->ts_ms;
     }else if(event->kind==PET_P4_POINTER_UP){
-      int target=event->y>=276&&event->y<332&&event->x>=136&&event->x<504?(event->x<312?1:2):0;
+      int target=event->y>=276&&event->y<332&&event->x>=136&&event->x<504?(event->x<312?1:event->x>=328?2:0):0;
       if(target&&target==confirm_button&&event->ts_ms-start_ms<700&&abs(event->x-start_x)<=14&&abs(event->y-start_y)<=14)
-        pet_p4_miniapp_dispatch_action(target==1?"input.cancel":"input.confirm",event->ts_ms);
+        if (!hid_touch_decision(target==2,start_ms,event->ts_ms))
+          pet_p4_miniapp_dispatch_action(target==1?"input.cancel":"input.confirm",event->ts_ms);
       confirm_button=0;
     }else if(event->kind==PET_P4_POINTER_CANCEL)confirm_button=0;
     stroke=pressed=dragging=false;g_pressed_node=-1;return;
@@ -5733,6 +5768,8 @@ bool pet_p4_miniapp_sync_stats(const pet_p4_stats_model_t *stats) {
     agent_label = "Claude";
   } else if (strcmp(stats->source, "mimocode") == 0 || strcmp(stats->source, "mimo-code") == 0) {
     agent_label = "MiMoCode";
+  } else if (strcmp(stats->source, "minimax") == 0) {
+    agent_label = "MiniMax Code";
   } else if (strcmp(stats->source, "openclaw") == 0) {
     agent_label = "OpenClaw";
   } else {
@@ -6425,6 +6462,38 @@ done:
  * zero sprite files; it is never existence or content authority. */
 static uint8_t g_sprite_count_seen[PET_P4_MINIAPP_CATALOG_MAX][MINIAPP_PACKAGE_GENERATION_COUNT];
 #endif
+#if PET_P4_SPARE_EXACT_REUSE
+static bool spare_window_current(const pet_storage_scope_t *scope, uint64_t job) {
+  return g_storage_lane.scope_owner == scope && g_storage_lane.job_serial == job
+      && scope->lane == &g_storage_lane && scope->phase == PET_STORAGE_PREPARE
+      && (!g_storage_lane.owner || scope->unlocked) && pet_storage_scope_cancel_allowed(scope)
+      && unchanged_storage_current();
+}
+
+/* Only the caller's proven unpublished generation may be opened for update.
+ * One bounded COW edit, no truncation or append. No retries after any error.
+ * Recheck the entire resulting file before the usual runtime/catalog checks. */
+static bool patch_spare_window(const char *path, const uint8_t *data, size_t length,
+    pet_file_window_t window, const pet_storage_scope_t *scope, uint64_t job) {
+  if (window.begin >= window.end || window.end > length || window.end - window.begin > 4096U
+      || !spare_window_current(scope, job)) return false;
+  FILE *file = fopen(path, "r+b");
+  if (!file) return false;
+  const size_t size = window.end - window.begin;
+  bool ok = setvbuf(file, NULL, _IONBF, 0) == 0
+      && fseek(file, (long)window.begin, SEEK_SET) == 0 && ftell(file) == (long)window.begin
+      && spare_window_current(scope, job)
+      && fwrite(data + window.begin, 1, size, file) == size
+      && spare_window_current(scope, job) && fflush(file) == 0 && !ferror(file);
+  if (fclose(file) != 0) ok = false;
+  if (!ok || !spare_window_current(scope, job)) return false;
+  pet_storage_physical_scope_t physical = {0};
+  if (!pet_storage_physical_begin(&physical)) return false;
+  int exact = pet_file_exact(path, data, length, NULL, 0, unchanged_storage_current);
+  return pet_storage_physical_finish(&physical) && exact == PET_FILE_EXACT_MATCH
+      && spare_window_current(scope, job);
+}
+#endif
 /* Like spare JSON, these bytes are not published until full physical
  * readback and the A/B catalog commit below. No temporary-name rename is
  * needed for an unreferenced image generation. Never use for a live package,
@@ -6445,6 +6514,36 @@ static bool write_spare_sprite(size_t slot, uint8_t generation, uint8_t index,
     if (g_catalog[i].slot == slot && g_catalog[i].package_generation == generation) return false;
   char path[48];
   catalog_sprite_path(slot, generation, index, false, path, sizeof(path));
+#if PET_P4_SPARE_EXACT_REUSE
+  /* Only an update of a ready package can reuse an existing spare WASM.
+   * Its live generation and checksums say nothing about the spare's bytes.
+   * The later full package readback and catalog publication remain mandatory. */
+  if (index == HACHI_WASM_FILE_INDEX && g_staging.active
+      && !g_staging.repair_resources && !g_builtin_sync_in_progress) {
+    for (size_t i = 0; i < g_catalog_count; ++i) {
+      if (g_catalog[i].slot != slot || g_catalog[i].resource_state != 1
+          || g_catalog[i].package_generation != 1u - generation
+          || strcmp(g_catalog[i].widget_id, g_staging.widget_id)) continue;
+      const pet_storage_scope_t *scope = g_storage_lane.scope_owner;
+      const uint64_t job = g_storage_lane.job_serial;
+      if (!spare_window_current(scope, job)) return false;
+      pet_storage_physical_scope_t physical = {0};
+      pet_file_window_t window = {0};
+      if (!pet_storage_physical_begin(&physical)) return false;
+      int exact = pet_file_compare(path, data, length, NULL, 0, unchanged_storage_current,
+                                   length >= 16384U ? &window : NULL);
+      bool finished = pet_storage_physical_finish(&physical);
+      if (!finished || exact == PET_FILE_EXACT_CANCELLED || !spare_window_current(scope, job)) return false;
+      if (exact == PET_FILE_EXACT_MATCH) return true;
+      if (exact == PET_FILE_EXACT_WINDOW) {
+        if (patch_spare_window(path, data, length, window, scope, job)) return true;
+        snprintf(g_storage_failure, sizeof(g_storage_failure), "spare WASM edit or verification failed");
+        return false;
+      }
+      break; /* Missing, different length, unreadable or widespread change. */
+    }
+  }
+#endif
   /* Recreate only this unpublished spare: avoid SPIFFS truncating an old
    * atlas page by page. The current catalog and its image files stay intact. */
   { PET_WIDGET_TRACE_SCOPE(trace_remove, PET_WTRACE_FS_REMOVE);
@@ -6467,13 +6566,20 @@ static bool write_spare_sprite(size_t slot, uint8_t generation, uint8_t index,
   int saved = ok ? 0 : EIO;
   while (ok && offset < length) {
     size_t bytes = length - offset;
-    if (bytes > 4096U) bytes = 4096U;
+    /* 32 complete data pages on the pinned 512-byte SPIFFS profiles.
+     * Avoid repeated copy-on-write index updates. Keep short yields for
+     * unrelated sprite writes, and keep each WASM append bounded. */
+    size_t limit = index == HACHI_WASM_FILE_INDEX ? 32U * 507U : 4096U;
+    if (bytes > limit) bytes = limit;
     { PET_WIDGET_TRACE_SCOPE(trace_data, PET_WTRACE_FS_DATA);
       ok = storage_work_current() && fwrite(data + offset, 1, bytes, file) == bytes;
       if (!ok) saved = errno;
     }
     if (!ok) break;
     offset += bytes;
+#if PET_P4_STORAGE_CACHE_SCOPE_ENABLED
+    storage_cache_scope_step(g_storage_lane.scope_owner);
+#endif
     /* fwrite has returned from VFS: no SPIFFS/cache-off lock spans this tick.
      * A whole JPEG/atlas must not monopolize the protocol worker until close. */
     vTaskDelay(1);
@@ -6582,6 +6688,9 @@ static bool persist_sprite_pack(
     if (!ok) break;
   }
   free(file_data);
+#if PET_P4_INSTALL_TIMING
+  if (ok && pack->wasm_size) pet_install_mark(INSTALL_WASM);
+#endif
   if(ok&&pack->wasm_size)
     ok=write_spare_sprite(slot,package_generation,HACHI_WASM_FILE_INDEX,
                           pack->pixels+pack->data_length,pack->wasm_size);
@@ -8559,8 +8668,23 @@ static miniapp_catalog_snapshot_t *catalog_latest_snapshot(miniapp_catalog_snaps
 
 #include "pet_p4_catalog_retire.inc"
 
+/* Resolve the target only against the validated, recovered catalog. Keep
+ * last-opened metadata independent of the runtime chosen for this boot.
+ * After built-in sync the final open is a no-op for an already active ID. */
+static bool catalog_restore_runtime(int preferred, bool open_boot_target) {
+  g_boot_last_opened[0] = 0;
+  if (open_boot_target && pet_boot_target_open()) {
+    /* A migration can reorder the catalog and rewrite its selection epoch.
+     * Preserve the user's previous ID before the first package is changed. */
+    if (preferred >= 0 && (size_t)preferred < g_catalog_count)
+      memcpy(g_boot_last_opened, g_catalog[preferred].widget_id, sizeof(g_boot_last_opened));
+    return true;
+  }
+  return preferred < 0 || activate_catalog_index_in_memory((size_t)preferred);
+}
+
 __attribute__((optimize("Oz")))
-esp_err_t pet_p4_miniapp_init(void) {
+esp_err_t pet_p4_miniapp_init(bool open_boot_target) {
   /* A prerequisite failure must not let sync seal an unread catalog. */
   g_catalog_recovery_blocked = true;
   if(!miniapp_runtime_lock_init())return ESP_ERR_NO_MEM;
@@ -8649,7 +8773,7 @@ esp_err_t pet_p4_miniapp_init(void) {
     }
     if(g_catalog_recovery_blocked){free(snapshot0);free(snapshot1);return ESP_ERR_INVALID_STATE;}
     preferred = catalog_visible_preferred(preferred);
-    bool activated = preferred < 0 || activate_catalog_index_in_memory((size_t) preferred);
+    bool activated = catalog_restore_runtime(preferred, open_boot_target);
     /* Import once before interaction starts. Otherwise the first new catalog
      * after upgrade could still be overridden by the untouched legacy file. */
     if(activated&&preferred>=0&&!selection_exists
@@ -8701,7 +8825,7 @@ esp_err_t pet_p4_miniapp_init(void) {
     if(g_catalog_recovery_blocked){free(snapshot0);free(snapshot1);return ESP_ERR_INVALID_STATE;}
     int preferred = catalog_find(g_catalog, g_catalog_count, widget_id);
     preferred = catalog_visible_preferred(preferred);
-    bool activated = preferred < 0 || activate_catalog_index_in_memory((size_t) preferred);
+    bool activated = catalog_restore_runtime(preferred, open_boot_target);
     free(snapshot0);
     free(snapshot1);
     if (!committed) {
@@ -8990,6 +9114,22 @@ bool pet_p4_miniapp_catalog_move(int delta) {
 
 #include "pet_p4_catalog_admin.inc"
 
+/* Resolve by stable ID after catalog recovery and built-in synchronization.
+ * Validation never activates a component or changes the user's selection. */
+bool pet_p4_miniapp_boot_component(const char *id, bool open) {
+  if (!safe_widget_id(id) || g_catalog_recovery_blocked || pet_p4_miniapp_storage_busy()) return false;
+  miniapp_runtime_lock();
+  int index = catalog_find(g_catalog, g_catalog_count, id);
+  bool installed = index >= 0 && catalog_entry_visible((size_t)index)
+    && g_catalog[index].resource_state == 1;
+  bool active = installed && g_runtime.active && !strcmp(g_runtime.widget_id, id);
+  miniapp_runtime_unlock();
+  if (!installed || !open || active) return installed;
+  /* This is the same startup-only load as the last opened package. It does
+   * not commit a navigation cursor or enqueue a second activation. */
+  return activate_catalog_index_in_memory((size_t)index);
+}
+
 bool pet_p4_miniapp_catalog_activate_selected(void) {
   miniapp_runtime_lock();
   size_t selected = g_catalog_selected;
@@ -9011,6 +9151,15 @@ static bool transfer_matches(const cJSON *payload) {
     && strcmp(json_string(payload, "transferId"), g_staging.transfer_id) == 0;
 }
 
+/* Only the current staging may relinquish its short between-packet hold.
+ * Keep the received bytes for a bounded retry. The next packet has to
+ * acquire the media admission again. A stale packet cannot unlock a commit. */
+static bool widget_transfer_return(const cJSON *payload, bool ok) {
+  if (!ok && transfer_matches(payload) && !pet_p4_miniapp_storage_busy())
+    pet_p4_media_install_release();
+  return ok;
+}
+
 #if PET_P4_SYSTEM_WIFI
 bool pet_p4_miniapp_lan_install_idle(void) {
   reap_lan_bundle();
@@ -9023,7 +9172,10 @@ bool pet_p4_miniapp_lan_new_id(const char *id) {
 }
 
 void pet_p4_miniapp_lan_abort(const cJSON *payload) {
-  if (transfer_matches(payload)) widget_install_stage_reset();
+  if (transfer_matches(payload)) {
+    widget_install_stage_reset();
+    pet_p4_media_install_release();
+  }
 }
 #endif
 
@@ -9093,9 +9245,10 @@ bool pet_p4_miniapp_install_begin(const cJSON *payload, char *error, size_t erro
     return false;
   }
   const bool repair_resources = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "repairResources"));
-  if (repair_resources && (pet_p4_audio_active() || pet_p4_audio_playback_active()
-      || pet_p4_audio_conversation_active() || pet_p4_audio_music_active())) {
-    set_error(error, error_size, "audio is active; resource repair deferred without changing data");
+  /* Desktop preflight can race a device-local decoder submit. Only the
+   * on-board media admission may grant staging, before any reset. */
+  if (!pet_p4_media_install_hold(false)) {
+    set_error(error, error_size, PET_P4_WIDGET_COMMIT_AUDIO_BUSY);
     return false;
   }
   widget_install_stage_reset();
@@ -9141,7 +9294,11 @@ bool pet_p4_miniapp_transfer_begin(const cJSON *payload, char *error, size_t err
   if (transfer_matches(payload)) {
     if (g_staging.files.enabled && !strcmp(g_staging.widget_id, widget_id)
         && !strcmp(g_staging.files.digest, digest) && g_staging.files.file_count == files
-        && g_staging.files.total_bytes == total && g_staging.repair_resources == repair_resources) return true;
+        && g_staging.files.total_bytes == total && g_staging.repair_resources == repair_resources) {
+      if (pet_p4_media_install_hold(false)) return true;
+      set_error(error, error_size, PET_P4_WIDGET_COMMIT_AUDIO_BUSY);
+      return false;
+    }
     set_error(error, error_size, "component transfer manifest changed; existing transfer preserved");
     return false;
   }
@@ -9150,6 +9307,7 @@ bool pet_p4_miniapp_transfer_begin(const cJSON *payload, char *error, size_t err
   mbedtls_sha256_init(&transfer->hash);
   if (mbedtls_sha256_starts(&transfer->hash, 0) != 0) {
     g_staging.active = false;
+    pet_p4_media_install_release();
     set_error(error, error_size, "component SHA-256 unavailable");
     return false;
   }
@@ -9240,6 +9398,10 @@ static bool install_chunk_owned(const cJSON *payload, char *error, size_t error_
   }
   if (!path[0] || !data[0] || index < 0) {
     set_error(error, error_size, "invalid mini-app chunk envelope");
+    return false;
+  }
+  if (!g_staging.files.enabled && !pet_p4_media_install_hold(false)) {
+    set_error(error, error_size, PET_P4_WIDGET_COMMIT_AUDIO_BUSY);
     return false;
   }
   if (strcmp(path, "runtime/widget.json") == 0) {
@@ -9397,7 +9559,8 @@ static bool install_chunk_owned(const cJSON *payload, char *error, size_t error_
 }
 
 bool pet_p4_miniapp_install_chunk(const cJSON *payload, char *error, size_t error_size) {
-  return !g_lan_bundle_owned && install_chunk_owned(payload, error, error_size);
+  return !g_lan_bundle_owned && !g_staging.files.enabled &&
+    widget_transfer_return(payload, install_chunk_owned(payload, error, error_size));
 }
 
 static bool install_component_sprite_bytes(const char *path, uint32_t file_size, uint32_t offset,
@@ -9424,6 +9587,10 @@ static bool transfer_chunk_owned(const cJSON *payload, char *error, size_t error
   if (!g_staging.files.enabled) return install_chunk_owned(payload, error, error_size);
   if (pet_p4_miniapp_storage_busy() || !transfer_matches(payload)) {
     set_error(error, error_size, "component staging unavailable for this transfer");
+    return false;
+  }
+  if (!pet_p4_media_install_hold(false)) {
+    set_error(error, error_size, PET_P4_WIDGET_COMMIT_AUDIO_BUSY);
     return false;
   }
   widget_file_transfer_t *transfer = &g_staging.files;
@@ -9507,7 +9674,7 @@ static bool transfer_chunk_owned(const cJSON *payload, char *error, size_t error
 }
 
 bool pet_p4_miniapp_transfer_chunk(const cJSON *payload, char *error, size_t error_size) {
-  return !g_lan_bundle_owned && transfer_chunk_owned(payload, error, error_size);
+  return !g_lan_bundle_owned && widget_transfer_return(payload, transfer_chunk_owned(payload, error, error_size));
 }
 
 #if PET_P4_SYSTEM_WIFI
@@ -9518,7 +9685,7 @@ bool pet_p4_miniapp_lan_bundle_begin(const cJSON *payload, char *error, size_t e
 }
 
 bool pet_p4_miniapp_lan_bundle_chunk(const cJSON *payload, char *error, size_t error_size) {
-  return g_lan_bundle_owned && transfer_chunk_owned(payload, error, error_size);
+  return g_lan_bundle_owned && widget_transfer_return(payload, transfer_chunk_owned(payload, error, error_size));
 }
 #endif
 
@@ -9589,6 +9756,39 @@ static bool resource_repair_package_matches(const miniapp_catalog_item_t *item,
 
 #if PET_P4_STORAGE_PRESERVE_UNCHANGED
 static bool unchanged_storage_current(void){return storage_work_current()&&!storage_audio_busy();}
+#if PET_P4_WASM_AUDIO && PET_P4_SPARE_EXACT_REUSE
+/* Media calls synchronously while holding the bank lock. Only the unlocked
+ * storage command owner may compare a verified, unreferenced generation.
+ * The regular package readback and bank verification still run afterward. */
+int pet_p4_miniapp_compare_spare_speech(size_t slot, uint8_t generation, const char *path,
+                                        const uint8_t *bytes, size_t length) {
+  const pet_storage_scope_t *scope = g_storage_lane.scope_owner;
+  const uint64_t job = g_storage_lane.job_serial;
+  if (!scope || scope->lane != &g_storage_lane || scope->phase != PET_STORAGE_PREPARE
+      || !pet_storage_scope_cancel_allowed(scope) || !unchanged_storage_current()
+      || (g_storage_lane.owner && !scope->unlocked)
+      || g_catalog_count > PET_P4_MINIAPP_CATALOG_MAX || slot >= PET_P4_MINIAPP_CATALOG_MAX
+      || generation >= MINIAPP_PACKAGE_GENERATION_COUNT || !path || !bytes || !length)
+    return PET_FILE_EXACT_CANCELLED;
+  bool eligible = false;
+  for (size_t i = 0; i < g_catalog_count; ++i) {
+    if (g_catalog[i].slot != slot) continue;
+    if (g_catalog[i].package_generation == generation) return PET_FILE_EXACT_CANCELLED;
+    eligible = g_catalog[i].package_generation == 1u - generation
+        && g_catalog[i].resource_state == 1 && !strcmp(g_catalog[i].widget_id, g_staging.widget_id);
+  }
+  if (!eligible || !g_staging.active || !g_staging.files.enabled
+      || g_staging.repair_resources || g_builtin_sync_in_progress) return PET_FILE_EXACT_DIFFERENT;
+  pet_storage_physical_scope_t physical = {0};
+  if (!pet_storage_physical_begin(&physical)) return PET_FILE_EXACT_CANCELLED;
+  int exact = pet_file_exact(path, bytes, length, NULL, 0, unchanged_storage_current);
+  if (!pet_storage_physical_finish(&physical) || !unchanged_storage_current()
+      || g_storage_lane.scope_owner != scope || g_storage_lane.job_serial != job
+      || scope->phase != PET_STORAGE_PREPARE || !pet_storage_scope_cancel_allowed(scope)
+      || (g_storage_lane.owner && !scope->unlocked)) return PET_FILE_EXACT_CANCELLED;
+  return exact;
+}
+#endif
 /* A checksum can reject a candidate cheaply, never authorize it. All accepted
  * filesystem bytes and EOF are read through the product HAL cache bypass;
  * native SPIFFS coherency is unchanged, not raw-media scrubbing. The existing
@@ -9708,6 +9908,10 @@ static bool widget_commit_audio_busy(void) {
   return usage.realtime_reservations != 0;
 }
 
+static void widget_release_media(bool *held) {
+  if (*held) pet_p4_media_install_release();
+}
+
 /* A repair carries only the thumbnail and a SHA-256 of the installed runtime.
  * Ownership, state, saved bindings and package generations stay in place. */
 static bool commit_thumb_repair(const cJSON *payload,widget_commit_live_fn live,void *context,char *error,size_t error_size) {
@@ -9761,6 +9965,9 @@ static bool commit_thumb_repair(const cJSON *payload,widget_commit_live_fn live,
 
 static bool transfer_commit_fenced(const cJSON *payload, char *error, size_t error_size,
                                    widget_commit_live_fn live, void *context) {
+#if PET_P4_INSTALL_TIMING
+  pet_install_scope_t timing __attribute__((cleanup(pet_install_end))) = pet_install_begin();
+#endif
   if (g_staging.files.enabled && (!transfer_matches(payload) || !widget_transfer_complete(payload))) {
     set_error(error, error_size, "component manifest is incomplete or SHA-256 differs; existing package preserved");
     return false;
@@ -9777,6 +9984,8 @@ static bool transfer_commit_fenced(const cJSON *payload, char *error, size_t err
     return false;
   }
   if (thumb_only) {
+    bool media_held __attribute__((cleanup(widget_release_media))) = pet_p4_media_install_hold(true);
+    if (!media_held) {set_error(error,error_size,PET_P4_WIDGET_COMMIT_AUDIO_BUSY);return false;}
     if (!report_receipt || !commit_thumb_repair(payload,live,context,error,error_size)) return false;
   } else if (!install_commit_fenced(payload, error, error_size, live, context)) return false;
   if (report_receipt) {
@@ -9785,18 +9994,23 @@ static bool transfer_commit_fenced(const cJSON *payload, char *error, size_t err
     copy_utf8(g_widget_transfer_receipt.widget_id, sizeof(g_widget_transfer_receipt.widget_id), json_string(payload, "widgetId"));
     g_widget_transfer_receipt.catalog_sequence = g_catalog_sequence;
   }
+#if PET_P4_INSTALL_TIMING
+  timing.ok = true;
+#endif
   return true;
 }
 
 bool pet_p4_miniapp_transfer_commit(const cJSON *payload, char *error, size_t error_size) {
-  return !g_lan_bundle_owned && transfer_commit_fenced(payload, error, error_size, NULL, NULL);
+  return !g_lan_bundle_owned && widget_transfer_return(payload,
+    transfer_commit_fenced(payload, error, error_size, NULL, NULL));
 }
 
 #if PET_P4_SYSTEM_WIFI
 bool pet_p4_miniapp_lan_commit(const cJSON *payload, bool (*live)(void *), void *context,
                                 char *error, size_t error_size) {
-  return live && (!g_lan_bundle_owned || g_staging.buttons_len || g_staging.thumb_match_present) &&
-    transfer_commit_fenced(payload, error, error_size, live, context);
+  return live && widget_transfer_return(payload,
+    (!g_lan_bundle_owned || g_staging.buttons_len || g_staging.thumb_match_present) &&
+    transfer_commit_fenced(payload, error, error_size, live, context));
 }
 #endif
 
@@ -9822,6 +10036,12 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
   }
   if (g_catalog_recovery_blocked) {
     set_error(error, error_size, "component directories need recovery; stored packages were preserved");
+    return false;
+  }
+  bool media_held __attribute__((cleanup(widget_release_media))) =
+    !g_builtin_sync_in_progress && pet_p4_media_install_hold(true);
+  if (!g_builtin_sync_in_progress && !media_held) {
+    set_error(error,error_size,PET_P4_WIDGET_COMMIT_AUDIO_BUSY);
     return false;
   }
   pet_storage_scope_t storage __attribute__((cleanup(storage_scope_finish))) = {0};
@@ -10076,33 +10296,66 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
     next_catalog[0] = installed;
     catalog_index = 0;
   }
-  if (!write_spare_package_json((size_t)slot,package_generation,false,
-                                g_staging.widget_json,g_staging.widget_len)
-      || !write_spare_package_json((size_t)slot,package_generation,true,
-                                   g_staging.buttons_json,g_staging.buttons_len)
-      || !stage_center_thumb(&next_catalog[catalog_index])
-      || (title_mask && !write_center_title((unsigned)slot, package_generation, title_mask, title_mask_length))
-      || !persist_sprite_pack((size_t) slot, package_generation, &g_staging.sprites)
-#if PET_P4_CAPABILITY_EXT
-      || !pet_cmedia_persist((size_t) slot, package_generation, &next->cext)
+  /* Only unpublished files are touched in this block. Keep the failed
+   * step distinct from the later, potentially ambiguous catalog write. */
+  const char *failed_step = "widget";
+  do {
+#if PET_P4_INSTALL_TIMING
+    pet_install_mark(INSTALL_CONFIG);
 #endif
-      || (memset(next, 0, sizeof(*next)),
-          !load_catalog_runtime_item(
-            &next_catalog[catalog_index],
-            next,
-            false,
-            error,
-            error_size
-          ))
-      ) {
+    if (!write_spare_package_json((size_t)slot, package_generation, false,
+                                  g_staging.widget_json, g_staging.widget_len)) break;
+    failed_step = "buttons";
+    if (!write_spare_package_json((size_t)slot, package_generation, true,
+                                  g_staging.buttons_json, g_staging.buttons_len)) break;
+#if PET_P4_INSTALL_TIMING
+    pet_install_mark(INSTALL_CENTER);
+#endif
+    failed_step = "thumbnail";
+    if (!stage_center_thumb(&next_catalog[catalog_index])) break;
+    failed_step = "title";
+    if (title_mask && !write_center_title((unsigned)slot, package_generation, title_mask, title_mask_length)) break;
+#if PET_P4_INSTALL_TIMING
+    pet_install_mark(INSTALL_SPRITES);
+#endif
+    failed_step = "sprites";
+    if (!persist_sprite_pack((size_t)slot, package_generation, &g_staging.sprites)) break;
+#if PET_P4_CAPABILITY_EXT
+#if PET_P4_INSTALL_TIMING
+    pet_install_mark(INSTALL_MEDIA);
+#endif
+    failed_step = "media";
+    if (!pet_cmedia_persist((size_t)slot, package_generation, &next->cext)) break;
+#endif
+#if PET_P4_INSTALL_TIMING
+    pet_install_mark(INSTALL_READBACK);
+#endif
+    failed_step = "readback";
+    memset(next, 0, sizeof(*next));
+    if (!load_catalog_runtime_item(&next_catalog[catalog_index], next, false, error, error_size)) break;
+    failed_step = NULL;
+  } while (0);
+  if (failed_step) {
     free(next);
-    if (!error || !error[0]) {
-      if (error && error_size) snprintf(error, error_size, "component commit failed: %s", g_storage_failure[0] ? g_storage_failure : "catalog allocation/validation");
+    /* Even a short sound can revoke this storage lease between two I/O
+     * calls. Stop immediately, but retain the validated transfer for the
+     * normal ID/digest-checked resume path. Never publish or retry here. */
+    if (!storage_work_current()) {
+      set_error(error, error_size, widget_commit_audio_busy()
+        ? PET_P4_WIDGET_COMMIT_AUDIO_BUSY : PET_P4_WIDGET_COMMIT_STORAGE_INTERRUPTED);
+      return false;
+    }
+    if (error && error_size && !error[0]) {
+      if (g_storage_failure[0]) snprintf(error, error_size, "component commit failed: %s", g_storage_failure);
+      else snprintf(error, error_size, "component commit failed: %s failed", failed_step);
     }
     widget_install_stage_reset();
-  g_image_used=0;g_image_next=0;g_image_id[0]=0;
+    g_image_used=0;g_image_next=0;g_image_id[0]=0;
     return false;
   }
+#if PET_P4_INSTALL_TIMING
+  pet_install_mark(INSTALL_ACTIVATE);
+#endif
   /* Preload the target save outside the state lane. Publication re-reads only
    * RAM after saving the still-running old runtime, so input during flash work
    * is never overwritten by a stale prepare-time snapshot. */
@@ -10152,6 +10405,9 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
   }
   const char *next_cursor=g_staging.repair_resources&&g_catalog_selected<g_catalog_count
     ?g_catalog[g_catalog_selected].widget_id:g_staging.widget_id;
+#if PET_P4_INSTALL_TIMING
+  pet_install_mark(INSTALL_CATALOG);
+#endif
   bool replace=!new_component&&!g_staging.repair_resources;
   if((replace&&!catalog_intent_prepare(RETIRE_REPLACE,&next_catalog[catalog_index],0))||
        !write_catalog_snapshot_at(next_catalog,next_count,
@@ -10167,6 +10423,9 @@ static bool install_commit_fenced(const cJSON *payload, char *error, size_t erro
       : "component catalog not committed; existing package preserved");return false;
   }
   (void)pet_storage_scope_advance(&storage,PET_STORAGE_DURABLE);
+#if PET_P4_INSTALL_TIMING
+  pet_install_mark(INSTALL_PUBLISH);
+#endif
   bool retired=!replace||retire_services(slot,g_staging.widget_id,&next_catalog[catalog_index]);
   (void)pet_storage_scope_lock(&storage);
   if(!retired){
@@ -10441,7 +10700,9 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
   if (g_catalog_recovery_blocked) return ESP_ERR_INVALID_STATE;
   char marker[128] = {0};
   char expected_marker[128] = {0};
-  char restore_widget_id[PET_P4_MINIAPP_WIDGET_ID_MAX] = {0};
+  char restore_widget_id[PET_P4_MINIAPP_WIDGET_ID_MAX];
+  memcpy(restore_widget_id, g_boot_last_opened, sizeof(restore_widget_id));
+  g_boot_last_opened[0] = 0;
   char restore_selected_id[PET_P4_MINIAPP_WIDGET_ID_MAX] = {0};
   const bool seed_missing=g_catalog_seed_pending;
   char error[160] = {0};
@@ -10485,7 +10746,7 @@ esp_err_t pet_p4_miniapp_sync_builtins(void) {
     ESP_LOGW(TAG, "embedded built-in component bundle is invalid");
     return ESP_ERR_INVALID_RESPONSE;
   }
-  (void) pet_p4_miniapp_active_id(restore_widget_id, sizeof(restore_widget_id));
+  if (!restore_widget_id[0]) (void) pet_p4_miniapp_active_id(restore_widget_id, sizeof(restore_widget_id));
   if(g_catalog_selected<g_catalog_count)
     copy_utf8(restore_selected_id,sizeof(restore_selected_id),g_catalog[g_catalog_selected].widget_id);
 

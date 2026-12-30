@@ -1,4 +1,11 @@
-
+/*
+ * [Input] Widget package paths/JSON bytes, bounded PNG sprite sheets, device capabilities, and chunk metadata.
+ * [Output] P4-safe widget payloads with legacy package-navigation bindings removed,
+ *          frame-contiguous RGB565-alpha sprite compilation, capability gates, path checks,
+ *          and OTA timing policy.
+ * [Pos] Pure component/widget transaction contract beneath usb_serial.rs.
+ * [Sync] If this file changes, update `pc/.folder.md`.
+ */
 
 use super::UsbConnectionStatus;
 use crate::clawpkg::validate_p4_vars_object_capped;

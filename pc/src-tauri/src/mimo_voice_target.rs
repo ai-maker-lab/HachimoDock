@@ -73,6 +73,16 @@ pub(super) fn unique_candidate(count: usize) -> Result<usize, &'static str> {
     match count { 1 => Ok(0), 0 => Err("composer_missing"), _ => Err("composer_ambiguous") }
 }
 
+/// Electron may finish restoring focus during discovery. Only allow the exact
+/// editor selected independently of focus. Once reached, it must stay focused.
+pub(super) fn editor_focused<T: PartialEq>(
+    previous: Option<&T>, now: Option<&T>, editor: &T,
+) -> Result<bool, &'static str> {
+    if now == Some(editor) { Ok(true) }
+    else if now == previous { Ok(false) }
+    else { Err("focus_changed") }
+}
+
 pub(super) fn append_guard(same_focus: bool, original: &str, current: &str,
     selection: Option<(isize, isize)>) -> bool {
     same_focus && original == current
@@ -82,6 +92,19 @@ pub(super) fn append_guard(same_focus: bool, original: &str, current: &str,
 #[cfg(test)]
 mod desktop_tests {
     use super::*;
+    #[test]
+    fn focus_can_settle_only_on_the_unique_task_editor() {
+        let (browser, task, other) = (1, 2, 3);
+        assert_eq!(editor_focused(Some(&browser), Some(&browser), &task), Ok(false));
+        assert_eq!(editor_focused(Some(&browser), Some(&task), &task), Ok(true));
+        assert_eq!(editor_focused(None, Some(&task), &task), Ok(true));
+        assert_eq!(editor_focused(Some(&task), Some(&task), &task), Ok(true));
+        for (before, after) in [(Some(&task), Some(&browser)), (Some(&browser), Some(&other)),
+            (Some(&task), None), (None, Some(&browser))] {
+            assert_eq!(editor_focused(before, after, &task), Err("focus_changed"));
+        }
+    }
+
     #[test]
     fn mimo_desktop_takes_priority_and_never_uses_unverified_focus() {
         assert_eq!(use_desktop(true, false), Ok(true)); // background Desktop

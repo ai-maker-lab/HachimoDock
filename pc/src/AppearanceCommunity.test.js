@@ -77,6 +77,78 @@ test("failed native reads stop and an old cover cannot receive late image data",
   assert.equal(stale.state(), "loading");
 });
 
+test("publishing protects edited fields and active uploads, not the remembered author or generated cover", async () => {
+  const module = { exports: {} }, state = [], tasks = new Map();
+  let index, reason, finish, fail, effect, author, file, reset;
+  const hooks = {
+    ...React,
+    createElement(tag, props, ...children) {
+      if (tag === "input" && props.required) author = props.onChange;
+      if (tag === "input" && props.type === "file") file = props.onChange;
+      if (children[0] === "恢复默认封面") reset = props.onClick;
+      return { tag, props, children };
+    },
+    useState(initial) {
+      const i = index++;
+      if (!(i in state)) state[i] = typeof initial === "function" ? initial() : initial;
+      return [state[i], value => { state[i] = value; }];
+    },
+    useRef(value) { return state[index++] ??= { current: value }; },
+    useEffect(fn) { effect = fn; },
+  };
+  const stubs = {
+    useDialogFocus() {}, shareVoice: () => ({ mode: "local" }),
+    coverBytes: async () => new Uint8Array([1]),
+    publishAppearance: () => new Promise((resolve, reject) => { finish = resolve; fail = reject; }),
+    useExitProtection(value) { reason = value; },
+    setExitReason(id, value) { if (value) tasks.set(id, value); else tasks.delete(id); },
+  };
+  runInNewContext(coverCode, {
+    module, require: name => name === "react" ? hooks : stubs,
+    localStorage: { getItem: () => "作者", setItem() {} }, Blob, URL,
+  });
+  const row = { families: [{ family: "working", ok: true, videoPath: "work.mp4" }], personaVoice: {} };
+  function render() {
+    index = 0;
+    return module.exports.PublishAppearance({ row, onSubmitted() {} }).children[0].props;
+  }
+  render();
+  assert.equal(reason, "");
+  const cleanup = effect();
+  await new Promise(setImmediate);
+  render();
+  assert.equal(reason, "");
+  author({ target: { value: "" } });
+  render();
+  assert.match(reason, /尚未提交/);
+  author({ target: { value: "作者" } });
+  render();
+  assert.equal(reason, "");
+  author({ target: { value: "另一位作者" } });
+  const failed = render().onSubmit({ preventDefault() {} });
+  render();
+  assert.equal(reason, "");
+  assert.deepEqual([...tasks.values()], ["形象正在发布"]);
+  fail(new Error("上传失败"));
+  await failed;
+  render();
+  assert.equal(tasks.size, 0);
+  assert.match(reason, /尚未提交/);
+  author({ target: { value: "作者" } });
+  file({ target: { files: [{ name: "cat.jpg" }] } });
+  render();
+  assert.match(reason, /尚未提交/);
+  reset();
+  const form = render();
+  assert.equal(reason, "");
+  const pending = form.onSubmit({ preventDefault() {} });
+  assert.deepEqual([...tasks.values()], ["形象正在发布"]);
+  cleanup();
+  finish({});
+  await pending;
+  assert.equal(tasks.size, 0);
+});
+
 test("AppearanceCommunity uses explicit click-button preview with action switching and no hover autoplay or background prefetch", () => {
   assert.match(source, /f\.family === "welcome"/, "default click preview prefers the welcome action");
   assert.match(source, /className="pet-media-preview"[\s\S]*?预览动作/, "cards show an explicit click-to-preview button on the cover");

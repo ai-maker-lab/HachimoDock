@@ -29,6 +29,8 @@
 #define WIFI_DISCONNECTED BIT1
 #define WIFI_LOST_IP BIT2
 #define WIFI_TRANSPORT_FAILURE BIT3
+#define WIFI_SCAN_COMPLETE BIT4
+#define WIFI_SCAN_TIMEOUT_MS 12000u
 #define WIFI_SCAN_RECORDS 36
 #define WIFI_RETRY_FIRST_MS 2000
 #define WIFI_RETRY_MAX_MS 120000
@@ -51,6 +53,9 @@ static atomic_bool reboot_ready;
 static atomic_uint_least64_t reboot_deadline_ms;
 static atomic_uint transport_failures;
 static atomic_uint disconnect_reason;
+enum { SCAN_INACTIVE = -3, SCAN_WAITING = -2, SCAN_ERROR = -1 };
+static atomic_int scan_result = SCAN_INACTIVE;
+static uint32_t scan_started_ms;
 static portMUX_TYPE link_lock = portMUX_INITIALIZER_UNLOCKED;
 static pet_wifi_link_status_t link_status;
 static uint8_t attempted_bssid[6];
@@ -134,7 +139,12 @@ void pet_device_wifi_note_https(pet_wifi_https_stage_t stage, int error) {
 pet_wifi_link_status_t pet_device_wifi_link_status(void) {
   portENTER_CRITICAL(&link_lock);
   pet_wifi_link_status_t copy = link_status;
+  const uint32_t start = scan_started_ms;
   portEXIT_CRITICAL(&link_lock);
+  if (copy.scan_active) {
+    copy.scan_elapsed_ms = (uint32_t)(esp_timer_get_time() / 1000) - start;
+    if (copy.scan_elapsed_ms >= WIFI_SCAN_TIMEOUT_MS) copy.scan_error = ESP_ERR_TIMEOUT;
+  }
   copy.transport_failures = atomic_load(&transport_failures);
   return copy;
 }
@@ -283,6 +293,13 @@ static esp_err_t update_saved_profile(unsigned index, pet_wifi_operation_t opera
 
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
   (void)arg;
+  if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+    const wifi_event_sta_scan_done_t *done = data;
+    int waiting = SCAN_WAITING;
+    const int result = done && !done->status ? (int)done->number : SCAN_ERROR;
+    if (atomic_compare_exchange_strong(&scan_result, &waiting, result))
+      xEventGroupSetBits(events, WIFI_SCAN_COMPLETE);
+  }
   if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
     pet_p4_finish_board_probe(true);
     xEventGroupClearBits(events, WIFI_LOST_IP);
@@ -348,6 +365,7 @@ static bool start_radio(void) {
   if (esp_wifi_init(&config) != ESP_OK ||
       esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK ||
       esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
+      esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, wifi_event, NULL) != ESP_OK ||
       esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifi_event, NULL) != ESP_OK ||
       esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL) != ESP_OK ||
       esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, wifi_event, NULL) != ESP_OK ||
@@ -405,23 +423,83 @@ static bool security_matches(uint8_t requested, wifi_auth_mode_t actual) {
 
 static EXT_RAM_BSS_ATTR wifi_ap_record_t records[WIFI_SCAN_RECORDS];
 
-static void scan(void) {
+static bool join_current(bool manual) {
+  return !atomic_load(&reboot_requested) && (manual ? !atomic_load(&cancelled) : !uxQueueMessagesWaiting(requests));
+}
+
+// One worker owns the Hosted scan and the record buffer. Do not wait for a
+// blocking scan RPC: a queued UI request must be able to preempt rediscovery.
+static bool scan_records(wifi_scan_config_t *config, bool manual, uint16_t *count, uint16_t *found) {
+  const unsigned failures = atomic_load(&transport_failures);
+  const uint32_t start = (uint32_t)(esp_timer_get_time() / 1000);
+  portENTER_CRITICAL(&link_lock);
+  scan_started_ms = start;
+  link_status.scan_active = true;
+  link_status.scan_error = ESP_OK;
+  if (!config) link_status.scan_found = link_status.scan_sampled = link_status.scan_listed = 0;
+  portEXIT_CRITICAL(&link_lock);
+  esp_err_t err = ESP_OK;
+  bool running = false, fetched = false;
+  unsigned busy = 0;
+  for (;;) {
+    if (!join_current(manual)) { err = ESP_ERR_INVALID_STATE; break; }
+    if (atomic_load(&transport_failures) != failures) { err = ESP_FAIL; break; }
+    if ((uint32_t)(esp_timer_get_time() / 1000) - start >= WIFI_SCAN_TIMEOUT_MS) {
+      err = ESP_ERR_TIMEOUT;
+      break;
+    }
+    if (fetched) break;
+    if (!running) {
+      xEventGroupClearBits(events, WIFI_SCAN_COMPLETE);
+      atomic_store(&scan_result, SCAN_WAITING);
+      err = esp_wifi_scan_start(config, false);
+      // A cancelled background reconnect may still be leaving STA_CONNECTING.
+      if (err == ESP_ERR_WIFI_STATE && busy++ < 2) {
+        atomic_store(&scan_result, SCAN_INACTIVE);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+      }
+      if (err != ESP_OK) break;
+      running = true;
+      continue;
+    }
+    const int result = atomic_load(&scan_result);
+    if (result == SCAN_WAITING) {
+      (void)xEventGroupWaitBits(events, WIFI_SCAN_COMPLETE, pdTRUE, pdFALSE, pdMS_TO_TICKS(100));
+      continue;
+    }
+    if (result < 0) { err = ESP_FAIL; break; }
+    if (found) *found = (uint16_t)result;
+    *count = WIFI_SCAN_RECORDS;
+    err = esp_wifi_scan_get_ap_records(count, records);
+    if (err != ESP_OK) break;
+    fetched = true;
+  }
+  const int state = atomic_exchange(&scan_result, SCAN_INACTIVE);
+  if (running && !fetched) {
+    if (state == SCAN_WAITING) (void)esp_wifi_scan_stop();
+    (void)esp_wifi_clear_ap_list();
+  }
+  const uint32_t elapsed = (uint32_t)(esp_timer_get_time() / 1000) - start;
+  portENTER_CRITICAL(&link_lock);
+  link_status.scan_elapsed_ms = elapsed;
+  link_status.scan_error = err;
+  link_status.scan_active = false;
+  portEXIT_CRITICAL(&link_lock);
+  return err == ESP_OK;
+}
+
+static bool scan(bool manual) {
   view.status = PET_WIFI_SCANNING;
   view.count = 0;
   publish();
-  if (esp_wifi_scan_start(NULL, true) != ESP_OK) {
-    view.status = PET_WIFI_SCAN_FAILED;
-    return;
-  }
   // Fetch more BSSIDs than the UI can list, so mesh nodes and extenders
   // don't displace all but the strongest names. Only this worker uses it.
-  uint16_t found = 0;
-  (void)esp_wifi_scan_get_ap_num(&found);
-  uint16_t count = WIFI_SCAN_RECORDS;
-  if (esp_wifi_scan_get_ap_records(&count, records) != ESP_OK) {
-    (void)esp_wifi_clear_ap_list();
-    view.status = PET_WIFI_SCAN_FAILED;
-    return;
+  uint16_t found = 0, count = 0;
+  if (!scan_records(NULL, manual, &count, &found)) {
+    view.status = join_current(manual) ? PET_WIFI_SCAN_FAILED :
+      (view.connected[0] ? PET_WIFI_CONNECTED : PET_WIFI_IDLE);
+    return false;
   }
   if (atomic_load(&hosted_probe_step)>=4) {
     atomic_store(&hosted_probe_step,6);
@@ -450,10 +528,7 @@ static void scan(void) {
   link_status.scan_listed = view.count;
   portEXIT_CRITICAL(&link_lock);
   view.status = view.connected[0] ? PET_WIFI_CONNECTED : PET_WIFI_IDLE;
-}
-
-static bool join_current(bool manual) {
-  return !atomic_load(&reboot_requested) && (manual ? !atomic_load(&cancelled) : !uxQueueMessagesWaiting(requests));
+  return true;
 }
 
 static bool associated_ap_matches(const wifi_ap_record_t *ap, const char *ssid, uint8_t security) {
@@ -465,8 +540,13 @@ static bool wait_for_station_address(const pet_wifi_station_t *station, bool int
   pet_wifi_join_stage_t stage = PET_WIFI_JOIN_ADDRESS_TIMEOUT;
   esp_err_t result = ESP_OK;
   for (int step = 0; step < 120 && join_current(interactive); ++step) {
-    const EventBits_t bits = xEventGroupWaitBits(events, WIFI_GOT_IP | WIFI_DISCONNECTED,
+    const EventBits_t bits = xEventGroupWaitBits(events, WIFI_GOT_IP | WIFI_DISCONNECTED | WIFI_TRANSPORT_FAILURE,
                                                  pdFALSE, pdFALSE, pdMS_TO_TICKS(250));
+    if (bits & WIFI_TRANSPORT_FAILURE) {
+      stage = PET_WIFI_JOIN_DISCONNECTED;
+      result = ESP_FAIL;
+      break;
+    }
     if (bits & WIFI_DISCONNECTED) {
       stage = PET_WIFI_JOIN_DISCONNECTED;
       break;
@@ -583,14 +663,10 @@ static bool connect_station(const pet_wifi_station_t *station, const pet_wifi_ap
 /* Saved profiles intentionally omit the BSSID. If a blind join cannot find
  * the AP, actively rediscover just that SSID, then try its strongest eligible
  * radio once. The worker owns the shared scan buffer throughout. */
-static bool rediscover_station(const pet_wifi_station_t *station, pet_wifi_ap_t *hint) {
+static bool rediscover_station(const pet_wifi_station_t *station, pet_wifi_ap_t *hint, bool manual) {
   wifi_scan_config_t scan_config = {.ssid=(uint8_t *)station->ssid, .show_hidden=true};
-  if (esp_wifi_scan_start(&scan_config, true) != ESP_OK) return false;
-  uint16_t count = WIFI_SCAN_RECORDS;
-  if (esp_wifi_scan_get_ap_records(&count, records) != ESP_OK) {
-    (void)esp_wifi_clear_ap_list();
-    return false;
-  }
+  uint16_t count = 0;
+  if (!scan_records(&scan_config, manual, &count, NULL)) return false;
   for (unsigned i=0; i<count; ++i) {
     const wifi_ap_record_t *ap=&records[i];
     if (!ap->primary || strncmp((const char *)ap->ssid,station->ssid,PET_WIFI_SSID_SIZE) ||
@@ -616,7 +692,7 @@ static bool join_with_recovery(const pet_wifi_station_t *station, const pet_wifi
    * driver find another node. A saved/unpinned join instead uses a fresh scan. */
   pet_wifi_ap_t found={0};
   if (hint && hint->channel) return connect_station(station,NULL,manual,false);
-  return rediscover_station(station,&found) && join_current(manual) &&
+  return rediscover_station(station,&found,manual) && join_current(manual) &&
          connect_station(station,&found,manual,false);
 }
 
@@ -730,10 +806,16 @@ static void wifi_task(void *arg) {
         retry_delay_ms = WIFI_RETRY_FIRST_MS;
         retry = xTaskGetTickCount() + pdMS_TO_TICKS(retry_delay_ms);
       } else if (request.operation == PET_WIFI_SCAN) {
-        scan();
+        if (scan(true) && !view.connected[0]) {
+          // A successful scan proves the radio recovered. Do not wait out
+          // a stale backoff or skip the first eligible saved network.
+          retry_index = 0;
+          retry_delay_ms = WIFI_RETRY_FIRST_MS;
+          retry = xTaskGetTickCount();
+        }
       } else if (request.operation == PET_WIFI_START) {
         /* A completed scan also proves a working C6 if version RPC is unavailable. */
-        if (!pet_p4_is_wifi6_hardware()) scan();
+        if (!pet_p4_is_wifi6_hardware()) scan(false);
       } else if (request.operation == PET_WIFI_CONNECT || request.operation == PET_WIFI_CONNECT_SAVED) {
         if (request.operation == PET_WIFI_CONNECT_SAVED) request.station = saved.items[index].station;
         view.saved_update_failed = false;
@@ -753,14 +835,16 @@ static void wifi_task(void *arg) {
       attempted_ble_restore = true;
       (void)start_radio();
     }
-    const bool init_retry = view.status == PET_WIFI_INIT_RETRY;
-    if ((init_retry || next_auto < saved.count) && !view.connected[0] && view.status != PET_WIFI_UNAVAILABLE &&
+    // UNAVAILABLE is a backoff before STA ownership, never re-enter a
+    // partial SDK setup (REBOOT_REQUIRED). Also recover first-boot scans.
+    const bool init_retry = view.status == PET_WIFI_INIT_RETRY || view.status == PET_WIFI_UNAVAILABLE;
+    if ((init_retry || next_auto < saved.count) && !view.connected[0] &&
         view.status != PET_WIFI_REBOOT_REQUIRED &&
         (int32_t)(xTaskGetTickCount() - retry) >= 0) {
       const bool ready = start_radio();
       if (ready && next_auto >= saved.count) {
         // Finish discovery even on the first boot with no saved credentials.
-        scan();
+        scan(false);
       } else if (ready) {
         const pet_wifi_station_t *candidate = &saved.items[next_auto].station;
         bool restored = join_with_recovery(candidate,NULL,false);
@@ -845,6 +929,16 @@ void pet_device_wifi_snapshot(pet_wifi_snapshot_t *snapshot) {
   if (!snapshots) snapshot->status = PET_WIFI_UNAVAILABLE;
   else (void)xQueuePeek(snapshots, snapshot, 0);
   snapshot->request_pending = pending;
+  // Even a stalled SPI/SDIO RPC must not leave the UI spinning indefinitely.
+  // Only the worker may release ownership of the outstanding operation.
+  if (pending || snapshot->status == PET_WIFI_SCANNING || snapshot->status == PET_WIFI_CONNECTING) {
+    const pet_wifi_link_status_t link = pet_device_wifi_link_status();
+    if (link.scan_active && link.scan_elapsed_ms >= WIFI_SCAN_TIMEOUT_MS) {
+      snapshot->status = link.scan_elapsed_ms >= WIFI_SCAN_TIMEOUT_MS + 10000u
+        ? PET_WIFI_REBOOT_REQUIRED : PET_WIFI_SCAN_FAILED;
+      snapshot->request_pending = false;
+    }
+  }
 }
 static const char *security_label(wifi_auth_mode_t mode) {
   switch (mode) {

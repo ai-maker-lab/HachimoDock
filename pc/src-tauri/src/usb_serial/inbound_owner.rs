@@ -6,6 +6,9 @@ use std::sync::{Mutex, MutexGuard, atomic::{AtomicBool,AtomicU64,Ordering}};
 #[derive(Default)]
 pub(super) struct Owner {gate:Mutex<()>,generation:AtomicU64}
 impl Owner {
+    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, ()>> {
+        self.gate.try_lock().ok()
+    }
     pub(super) fn lock(&self)->Result<MutexGuard<'_,()>,String>{
         self.gate.lock().map_err(|_|"USB dispatch owner unavailable".into())
     }

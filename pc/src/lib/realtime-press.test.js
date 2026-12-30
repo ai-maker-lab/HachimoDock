@@ -1,47 +1,64 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { createRealtimePressHandler } from './realtime-press.js';
-const token = { boardDeviceId: 'p4-0123456789ab', bootId: '0123456789abcdef', seq: 1 };
-const event = { payload: token };
-test('no frontend acceptance until a listener handles the offer; duplicate offers do not toggle twice', async () => {
-  let calls = 0, configure = 0;
-  const handler = createRealtimePressHandler({accept: async () => { calls++; return {}; }, configure: async () => configure++});
-  assert.equal(calls, 0);
-  await handler.handle(event); await handler.handle(event);
-  assert.equal(calls, 1); assert.equal(configure, 0);
-});
-test('idle press resolves persona only after native requests configuration; stop needs no persona', async () => {
-  const order = [];
-  const handler = createRealtimePressHandler({accept: async () => { order.push('offer'); return null; }, configure: async (t, live) => {assert.equal(t, token); assert.equal(live(),true); order.push('configure');}});
-  await handler.handle(event);assert.deepEqual(order,['offer','configure']);
-});
-test('pending offer is serialized; failed acceptance can retry original token', async () => {
-  let release, calls=0, errors=0;
-  const handler=createRealtimePressHandler({accept: async()=>{calls++; if(calls===1) await new Promise(resolve=>release=resolve); if(calls===1) throw Error('synthetic'); return {};}, configure:async()=>{},onError:()=>errors++});
-  const first=handler.handle(event);await handler.handle(event);assert.equal(calls,1);release();await first;
-  await handler.handle(event);assert.equal(calls,2);assert.equal(errors,1);
-});
-test('dispose between acceptance and configuration never starts a conversation', async()=>{
-  let release, starts=0;
-  const handler=createRealtimePressHandler({accept:()=>new Promise(resolve=>release=resolve),configure:async()=>starts++});
-  const pending=handler.handle(event);handler.dispose();release(null);await pending;await handler.handle(event);assert.equal(starts,0);
-});
-test('new boot may reuse sequence; malformed events never reach native',async()=>{
-  let calls=0;const handler=createRealtimePressHandler({accept:async()=>{calls++;return {};},configure:async()=>{}});
-  await handler.handle(event);await handler.handle({payload:{...token,bootId:'1123456789abcdef'}});
-  for(const seq of [0,-1,1.2,0x100000000])await handler.handle({payload:{...token,seq}});
-  await handler.handle({payload:{...token,boardDeviceId:'other'}});assert.equal(calls,2);
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { realtimeStartFailure } from "./realtime-press.js";
+import { buildRealtimeChatStartInput, normalizePersonaVoice } from "./persona-voice.js";
+import defaults from "./persona-defaults.json" with { type: "json" };
+
+const read = path => readFileSync(new URL("../../src-tauri/src/" + path, import.meta.url), "utf8");
+
+test("start failure belongs to an idle target and never overwrites an active session", () => {
+  const current = { active: false, state: "idle" };
+  const payload = { boardDeviceId: "p4-0123456789ab", error: "未设置声音" };
+  assert.equal(realtimeStartFailure(current, payload, "another"), current);
+  assert.equal(realtimeStartFailure(current, {}, ""), current);
+  assert.equal(realtimeStartFailure(current, { ...payload, error: "  " }, ""), current);
+  const active = { active: true, state: "listening", sessionId: "new" };
+  assert.equal(realtimeStartFailure(active, payload, payload.boardDeviceId), active);
+  assert.deepEqual(realtimeStartFailure(current, payload, payload.boardDeviceId), { ...current, ...payload });
 });
 
-test('configuration failure reports only the original Wi-Fi key and leaves the detailed error on PC', async () => {
-  const reported = [], errors = [];
-  const handler = createRealtimePressHandler({
-    accept: async () => null,
-    configure: async () => { throw Error('synthetic local configuration detail'); },
-    onConfigurationFailure: async (...args) => { reported.push(args); throw Error('receipt unavailable'); },
-    onError: error => errors.push(error.message),
-  });
-  await handler.handle(event);
-  assert.deepEqual(reported, [[token]]);
-  assert.deepEqual(errors, ['synthetic local configuration detail']);
+test("editor and native loader share factory persona, voice and language rules", () => {
+  const input=buildRealtimeChatStartInput({id:"builtin-terrier",personaVoice:normalizePersonaVoice(null,{isBuiltin:true})},"board");
+  assert.equal(input.voice.speaker, defaults.terrier.voice.speaker);
+  assert.equal(input.displayName, defaults.terrier.persona.display_name);
+  assert.equal(input.greeting, defaults.terrier.persona.greeting);
+  assert.ok(input.systemPrompt.endsWith(defaults.language.zh+"\n"+defaults.rules));
+  const loader = read("realtime_chat/native_persona.rs");
+  assert.match(loader,/include_str!\("\.\.\/\.\.\/\.\.\/src\/lib\/persona-defaults\.json"\)/);
+  assert.match(loader,/None if builtin/);
+  assert.match(loader,/None => return Err\(UNCONFIGURED/);
+});
+
+test("USB and Wi-Fi hardware paths use scoped native observations and consume only matching tokens", () => {
+  const rtc = read("realtime_chat.rs"), hardware = read("realtime_chat/hardware.rs"), wifi = read("lan_agent/press.rs");
+  assert.doesNotMatch(rtc+hardware+wifi,/realtime-chat-request|lan-realtime-press|lan_realtime_toggle/);
+  assert.match(rtc,/hardware::admit_key/);
+  assert.match(rtc,/usb_origin\.is_some_and/);
+  assert.match(hardware,/usb_query_active_appearance/);
+  assert.match(hardware,/lan_query_active_appearance/);
+  assert.match(hardware,/native_persona::load/);
+  assert.match(wifi,/admission\.claim/);
+  assert.match(wifi,/action\.accepts_session/);
+  assert.match(wifi,/binding\.exchange\(key.seq\)/);
+  assert.match(wifi,/failed_press/);
+  assert.match(hardware,/query_realtime_appearance/);
+  assert.match(hardware,/send_notice_bound/);
+  const fail = read("lan_agent/runtime_events.rs").split("fn failed_press(")[1].split("fn event(")[0];
+  assert.match(fail,/confirm\(\)\?/);
+  assert.match(fail,/exchange_checked\(1, Some\(&notice\)/);
+  assert.doesNotMatch(fail,/exchange\(usb, 2/);
+  assert.match(wifi,/stop_wifi_bound/);
+});
+
+test("a transcript is sent once, transport progress carries no second copy", () => {
+  const lib=read("lib.rs");
+  const emit=lib.slice(lib.indexOf("fn emit_device_voice_transcript("),lib.indexOf("fn complete_device_voice_context("));
+  assert.equal(emit.match(/emit\("voice-transcript",/g)?.length,1);
+  assert.doesNotMatch(emit,/usb-audio-stream/);
+  assert.match(lib,/emit_device_voice_transcript\(&context, "finalizing"/);
+  assert.match(lib,/finish_device_voice_capture\(&context, completed.total_bytes != 0\)/);
+  const relay=read("usb_audio.rs");
+  assert.doesNotMatch(relay,/session\.pcm/);
+  assert.match(relay,/session\.checksum = fnv1a64_update/);
 });

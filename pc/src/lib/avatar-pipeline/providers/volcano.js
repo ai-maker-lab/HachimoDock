@@ -1,8 +1,15 @@
 import {withSubjectMotionPolicy} from '../motion-semantics.js';
+/**
+ * [Input] per-family prompt + image payload + Volcengine Ark API-key/model-name config.
+ * [Output] submitted task id, identity-reference payload (legacy 1.5: first frame only),
+ *          stage-specific reference-image moderation/portrait and manual MP4 upload guidance, plus expiring/resettable model rejections,
+ *          explicit video parameters, adaptive read-only polling with normalized progress and refresh of expired video links.
+ * [Pos] provider node in pc/src/lib/avatar-pipeline/providers
+ * [Sync] If this file changes, update this header.
+ */
 
-
-import { pipelineFetch, readJsonOrThrow, sleep } from "../http.js";
-import { downloadTaskVideo, pendingResult, queryVideoTask, videoUrlOrEmpty } from "./provider-transport.js";
+import { pipelineFetch, readJsonOrThrow } from "../http.js";
+import { createVideoPoller, downloadTaskVideo, pendingResult, videoUrlOrEmpty } from "./provider-transport.js";
 
 export const DEFAULT_VOLCANO_BASE_URL = "https://ark.cn-beijing.volces.com";
 export const VOLCANO_TASK_PATH = "/api/v3/contents/generations/tasks";
@@ -200,6 +207,7 @@ function parseVolcanoErrorEnvelope(message) {
 // Only an explicit input-image code can stop a batch sharing that image.
 // Text/output moderation is per action, and must not block unrelated actions.
 export function getVolcanoInputImageRejection(error) {
+  if (error?.volcanoImageRejection) return error.volcanoImageRejection;
   const raw = String(error?.message || error || "").split(/\n(?:Volcano payload summary:|诊断摘要：)/)[0];
   const envelope = parseVolcanoErrorEnvelope(raw);
   const detail = envelope?.error || envelope?.data?.error || envelope?.task?.error;
@@ -275,7 +283,6 @@ function findVideoUrl(obj, depth = 0) {
 
 const TERMINAL_OK = new Set(["succeeded", "success", "done", "completed", "complete", "succeed"]);
 const TERMINAL_FAIL = new Set(["failed", "error", "cancelled", "canceled", "expired", "rejected"]);
-const STILL_RUNNING = new Set(["running", "pending", "processing", "queued", "waiting"]);
 
 async function submitTask({
   apiKey,
@@ -320,15 +327,18 @@ async function submitTask({
     if (["ModelNotOpen", "InvalidEndpointOrModel.NotFound"].includes(envelope?.error?.code)) rejectModel(apiKey, model);
     const diagnostics = JSON.stringify(buildVolcanoTaskDiagnostics(payload));
     const message = normalizeVolcanoSubmitErrorMessage(err?.message || String(err), model);
-    throw new Error(`${message}\nVolcano payload summary: ${diagnostics}`, { cause: err });
+    const failure = new Error(`${message}\nVolcano payload summary: ${diagnostics}`, { cause: err });
+    failure.status = err.status ?? err.diagnostic?.status;
+    throw failure;
   }
   const taskId = extractTaskId(json);
   if (!taskId) throw new Error("volcano submit: missing task_id in response");
   return { taskId, raw: json };
 }
 
-function queryTask({ apiKey, baseUrl, taskId, signal }) {
-  return queryVideoTask({
+function createVolcanoPoller({ apiKey, baseUrl, taskId, signal, onStage, timing }) {
+  return createVideoPoller({
+    taskId, onStage, timing, timeoutMessage: "火山任务查询超时，请稍后继续查询。",
     url: `${joinUrl(baseUrl, VOLCANO_TASK_PATH)}/${encodeURIComponent(taskId)}`,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
     signal, label: "volcano query",
@@ -336,11 +346,10 @@ function queryTask({ apiKey, baseUrl, taskId, signal }) {
       const status = String(json.status || json.data?.status || json.task?.status || "").trim().toLowerCase();
       const detail = json.error || json.data?.error || json.task?.error;
       if (TERMINAL_FAIL.has(status) || (!status && detail)) {
-        // Preserve explicit moderation codes but never echo the complete task.
-        if (detail) throw new Error(normalizeVolcanoSubmitErrorMessage(
-          `volcano task ${status || "failed"}: ${JSON.stringify({ error: detail })}`,
-        ));
-        throw new Error(`volcano task ${status}`);
+        // Keep the shared-image stop signal without logging the task or message.
+        const rejection = detail && getVolcanoInputImageRejection(JSON.stringify({ error: detail }));
+        if (rejection) throw Object.assign(new Error(rejection.message), { volcanoImageRejection: rejection });
+        throw new Error(`volcano task ${status || "failed"}`);
       }
       if (!status) throw pendingResult("火山任务暂未返回状态。");
       if (!TERMINAL_OK.has(status)) return { status };
@@ -349,35 +358,6 @@ function queryTask({ apiKey, baseUrl, taskId, signal }) {
       return { status, videoUrl, raw: json };
     },
   });
-}
-
-// Cap total polling time so a family stuck in Volcano's server-side queue
-// eventually fails instead of sitting in "生成中" forever. User can retry from
-// AppearanceDetail via runSingleFamilyRetry. 20 min covers normal generation
-// (~2-5 min) plus some queue headroom; anything longer is almost always the
-// account-level concurrency limit.
-const POLL_TIMEOUT_MS = 20 * 60 * 1000;
-
-async function pollUntilTerminal({ apiKey, baseUrl, taskId, signal, onPoll, start }) {
-  let attempt = 0;
-  while (true) {
-    if (signal?.aborted) throw new DOMException("aborted", "AbortError");
-    const elapsed = Date.now() - start;
-    if (elapsed > POLL_TIMEOUT_MS) {
-      throw pendingResult("火山任务查询超时，请稍后继续查询。");
-    }
-    const result = await queryTask({ apiKey, baseUrl, taskId, signal });
-    if (result.videoUrl) return result;
-    const { status } = result;
-    if (!STILL_RUNNING.has(status)) {
-      // unknown status: keep polling for a bit but cap attempts
-      if (attempt > 60) throw new Error(`volcano task unknown status: ${status}`);
-    }
-    onPoll?.({ status, attempt, elapsedMs: elapsed });
-    const intervalMs = elapsed < 30000 ? 5000 : 10000;
-    await sleep(intervalMs, signal);
-    attempt += 1;
-  }
 }
 
 /**
@@ -391,7 +371,7 @@ async function pollUntilTerminal({ apiKey, baseUrl, taskId, signal, onPoll, star
  * @param {(event: { stage: 'submitting'|'polling'|'downloading'|'done', detail?: any }) => void} [args.onStage]
  * @returns {Promise<{ taskId: string, videoBytes: Uint8Array, videoUrl: string, raw: object }>}
  */
-export async function runVolcanoFamily({ config, prompt, imageDataUrl, signal, onStage, resumeTaskId, onSubmitted }) {
+export async function runVolcanoFamily({ config, prompt, imageDataUrl, signal, onStage, resumeTaskId, onSubmitted, timing }) {
   if (!config?.apiKey) throw new Error("Volcano API key is required");
   if (Number.isSafeInteger(resumeTaskId)) resumeTaskId = String(resumeTaskId);
   if (resumeTaskId != null && (typeof resumeTaskId !== "string" || !resumeTaskId.trim())) {
@@ -417,16 +397,8 @@ export async function runVolcanoFamily({ config, prompt, imageDataUrl, signal, o
   });
   // Commit ID before polling. Failure here must never cause a second POST.
   if (!resumeTaskId) await onSubmitted?.(taskId);
-  onStage?.({ stage: "polling", detail: { taskId } });
-  const start = Date.now();
-  const poll = () => pollUntilTerminal({
-    start,
-    apiKey: config.apiKey,
-    baseUrl: config.baseUrl,
-    taskId,
-    signal,
-    onPoll: (e) => onStage?.({ stage: "polling", detail: { taskId, ...e } }),
-  });
+  const poll = createVolcanoPoller({ apiKey: config.apiKey, baseUrl: config.baseUrl, taskId, signal, onStage,
+    timing: resumeTaskId ? undefined : timing });
   const { videoBytes, videoUrl, raw: pollRaw } = await downloadTaskVideo({
     taskId, result: await poll(), refresh: poll, signal, onStage,
   });

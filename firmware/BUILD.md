@@ -20,7 +20,7 @@ Wi‑Fi 6 的发布目标覆盖普通版 C6 与 DB 版 C5 的 P4 主控构建。
 
 ## 获取与构建
 
-只想使用设备，无需编译：下载与芯片匹配的 [完整烧录包](https://github.com/YizhengWw/HachimoDock/releases/latest)。包内工具要求 Python **3.10+**，使用 **esptool 5.4.0**，检查芯片后才擦除。不要用 `--force` 绕过检查。
+只想使用设备，无需编译：下载与芯片匹配的 [完整烧录包](https://github.com/ai-maker-lab/HachimoDock/releases/latest)。包内工具要求 Python **3.10+**，使用 **esptool 5.4.0**，检查芯片后才擦除。不要用 `--force` 绕过检查。
 
 可选 Mirui 构建需 Python 3.12+、Rust 1.97.0 和 RISC-V 目标，参见 [Mirui 构建说明](native/sprite-stack/README.md)。
 
@@ -41,7 +41,7 @@ python -m platformio run -e esp32_p4_evboard_v3
 
 ### Wi-Fi 6 v1 链接器与 CMake 缓存说明
 
-- 构建 `esp32_p4_wifi6_system_settings_v1` 时，若需要兼容 v3 硬件循环重定位的外部链接器，可设置环境变量 `PET_P4_PRE_V3_LINKER_DIR` 指向包含 `ld` 的目录，`scripts/platformio_add_p4_toolchain.py` 会自动将其前置到构建进程 `PATH`。
+- 构建 `esp32_p4_wifi6_system_settings_v1` 时，必须设置环境变量 `PET_P4_PRE_V3_LINKER_DIR` 指向只含 v3 工具链兼容链接器 `ld` 的绝对路径目录。其余工具继续使用 v1 SDK。请按[四套 OTA 构建步骤](../pc/README.md#准备四套-ota-固件)准备 WAMR 和两套工具链。
 - 切换 `PLATFORMIO_CORE_DIR`、工具链版本或首次在新机器重配时，请先清除对应环境的 `CMakeCache.txt` 与 `CMakeFiles` 目录再重新构建，避免残留绝对路径导致 `ldgen` / `objdump` 找不到工具、生成 `sections.ld` 失败。
 
 ## 气泡字库与升级
@@ -57,6 +57,8 @@ Wi‑Fi 6 和 Pico 的 v1/v3 使用各自底板对应的通用镜像，空板首
 | ST7701S 老款 | 原有单通道 RGB565 | 自动模式下缺少有效模组证据时沿用老屏驱动，诊断显示 `legacy-default` |
 | BOE 2.83 英寸 ST7102 In-cell | 两条 DSI 数据通道，每条 600 Mbps，40 MHz 像素时钟，480×640 RGB565 | W280BF055I-20Z V0.2B 实测显示 ID 为 `80 A0 FB`，启动时交叉核对 `0x04` 与 `DA/DB/DC`。也可通过 ST7123 的运行状态、尺寸、触点数、稳定的版本字段和扫描计数识别该装配 |
 | NV3049F | 两条 DSI 数据通道，每条 500 Mbps，RGB888 | 通过显示排线读取 `30 49 03` 并逐字节复核，或通过已验证的 CST328 识别；带和不带触摸线共用显示驱动 |
+
+BOE ST7102 单排线模组每次上电都由固件自动打开背光。退出休眠并打开显示后，驱动通过 DSI 打开背光并恢复亮度，再启动视频输出。首次上电默认 100%。设备的「系统设置 → 声音与显示」提供 10% 到 100% 共 10 档，与 NV3049F 分开保存。无需连接客户端。定时休眠会先关闭背光，唤醒时重新点亮。
 
 启动时以已核实的显示 ID 为先，其次采用唯一匹配的触控模组证据，再使用已有配置。两种触控同时匹配时跳过触控判定。单个地址应答、全零、全 FF 和读超时均不足以确定显示控制器。对于已知装配且读不到识别信息的设备，维护人员可通过 USB 保存 `st7102` 或 `nv3049` 供后续启动使用。应用 OTA 保留配置，整片擦除会清空。见[设备协议](protocol.md#display-profile)。
 
@@ -91,7 +93,7 @@ Wi‑Fi 6 v3.2 带屏首刷实测覆盖整片 32 MiB 验空后的冷上电。包
 - `firmware-pico-v1.bin` 对应 Pico v1。
 - `firmware-pico-v3.bin` 对应 Pico v3，含 v3.2 原底板。
 
-桌面准备脚本检查版本与芯片范围。仅应用分区镜像可用于 OTA。默认出厂形象及 27 个组件按 `factory-config.json` 生成。三款新增 WASM 的完整模块随出厂存储镜像和桌面客户端提供，OTA 保留轻量目录。
+桌面准备脚本检查版本与芯片范围。仅应用分区镜像可用于 OTA。默认出厂形象及 26 个组件按 `factory-config.json` 生成。`factoryWasmIds` 中五款组件的完整模块和配套音效随出厂存储镜像和桌面客户端提供，OTA 保留轻量目录。
 
 ## 完整出厂镜像
 
@@ -143,12 +145,10 @@ protobuf-c 的精简描述表，以节省 OTA 空间。升级 ESP-Hosted 后须�
 
 ## 四板 OTA 预算与真机长稳
 
-同一批四板构建使用相同的 `./build firmware BOARD FAMILY --build-id ID` 批次标识。
-有正式固件基线时，每板完成后会显示四板实测大小、相对最近正式版的变化、距 128 KiB 硬门槛的距离，以及是否达到 192 KiB 建议余量。缺席的板型显示 pending。
-在工作区根目录可随时重算，路径由 `./build paths --build-id ID` 给出。
+四种板型和芯片组合应基于同一源码版本构建。使用已生成的四组报告与镜像时，可在仓库根目录运行以下命令，核对镜像大小和 OTA 分区余量。将 `reports` 和 `images` 分别设为本地报告和镜像的目录。
 
 ```sh
-python3 source/firmware/tools/ota_matrix.py --release-index releases/latest-release.json \
+python3 firmware/tools/ota_matrix.py --release-index latest-release.json \
   --reports "$reports" --images "$images" --require-complete
 ```
 

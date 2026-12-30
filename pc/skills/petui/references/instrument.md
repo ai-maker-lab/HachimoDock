@@ -4,7 +4,7 @@
 - 须先检查设备 `widgetInstrument=p4-instrument-v1`；没有该能力必须升级固件，不能退回假播放。
 - `instrument` 对象恰好包含 source、effect_volume、ambience_volume；两项音量均为 0–100 整数，建议 70/18。
 - vars={}，states 至少一个初始状态。不要声明 data、media、scene、game、pages，tick=[]。
-- transitions 恰好为一个 `{"on":"instrument.strike","from":"*"}`；buttons 恰好一个同名动作，默认 button.sw1.short_press。全局退出与实时对话优先，不声明 SW3 或 hold。
+- transitions 恰好为一个 `{"on":"instrument.strike","from":"*"}`；buttons 恰好一个同名动作，默认 button.sw1.short_press。全局退出优先，不声明 SW3 或 hold。
 - 每次输入一次敲击，原生回弹与声波；最多四个叠加余音，不排队补敲。没有计数、自动敲击或胜负。
 - 声音是本地木质敲击合成音和原创轻柔伴奏，不依赖网络、PC 持续传音频或用户歌曲列表。
 - 默认敲击音已定为 A「清脆短促」；55 ms 落槌后音画接触，随后衰减回弹。不增加音色选择功能。

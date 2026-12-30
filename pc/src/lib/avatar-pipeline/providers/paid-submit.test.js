@@ -75,3 +75,22 @@ test('Kling builds action prompts from the reference without a second API creden
   });
   assert.equal(posts, 1);
 });
+
+test("Kling honors Retry-After when the transport provides it, without re-submitting", async () => {
+  const controller = new AbortController();
+  const methods = [];
+  const events = [];
+  await isolated(async (_url, init) => {
+    methods.push(init.method);
+    return new Response("private transient response", { status: 429, headers: { "Retry-After": "75" } });
+  }, () => assert.rejects(runKlingFamily({
+    config: configs.kling, resumeTaskId: "fixture-task", signal: controller.signal,
+    onStage(event) {
+      events.push(event);
+      if (event.detail?.pressure) controller.abort();
+    },
+  }), { name: "AbortError" }));
+  assert.deepEqual(methods, ["GET"]);
+  assert.equal(events.at(-1).detail.nextPollMs, 75_000);
+  assert.doesNotMatch(JSON.stringify(events), /private transient response/);
+});

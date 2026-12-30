@@ -1,3 +1,22 @@
+"""
+[Input] ESP32-P4 source, protocol docs, desktop counterparts, and built-in and optional widgets.
+[Output] Static cross-module regression coverage for the P4 firmware contract,
+including client-authoritative NVS input-config reconciliation and desktop/device
+widget visual-preset parity, including SW1-confirm/SW2-page-toggle/SW3-back
+global defaults, page-local previous/next selection, global-exit-first component
+controls, and firmware-embedded built-ins.
+Also locks Session-independent daily Token telemetry and cached-stat replay on mini-app activation.
+Also locks selected-Session lifecycle authority for appearance playback.
+Also locks GPIO20/GPIO21 four-direction joystick decoding and legacy aliases.
+Also verifies the installable native Flappy Bird package and its one-button contract.
+Also locks logical RGB565 to the matching RGB element order used by the panel.
+Also locks completed conversation visibility to 60 seconds before returning idle.
+Also locks deterministic H.264 appearance pack IDs and protected slot roles.
+Also locks paced CH343 writes for firmware, raw appearance, and JSON control frames.
+Also locks interrupted OTA recovery, visible transfer feedback, the component-runtime
+indicator-free viewport, and sprite-complete built-in packages on the device.
+[Pos] Fast host-side contract suite run before firmware build and hardware smoke tests.
+"""
 
 from pathlib import Path
 from p4_render_trace_test import function
@@ -25,6 +44,12 @@ def read_workspace(rel):
     path = WORKSPACE / rel
     assert path.exists(), f"missing required workspace file: {rel}"
     return path.read_text(encoding="utf-8")
+
+
+def read_tool_json(widget_id, filename="runtime/widget.json"):
+    optional = widget_id in {"drink-reminder", "token-usage"}
+    group = "optional-clawpkgs" if optional else "builtin-clawpkgs"
+    return json.loads(read_workspace(f"pc/{group}/{widget_id}/{filename}"))
 
 
 def read_usb_serial_contract():
@@ -420,7 +445,7 @@ def test_p4_token_widget_uses_bounded_stats_instead_of_host_readers():
     assert '"P4 mini-apps do not allow fetchers or readers"' in miniapp
     assert "pet_p4_miniapp_sync_stats" in miniapp_header
     sync = function(miniapp, "pet_p4_miniapp_sync_stats")
-    widget = json.loads(read_workspace("pc/builtin-clawpkgs/token-usage/runtime/widget.json"))
+    widget = read_tool_json("token-usage")
     # The package displays the firmware's status field. The compiled C test in
     # p4_token_usage_widget_test.py exercises eligibility, validity and resets.
     assert widget["dashboard"]["headline"] == {"var": "headline_text"}
@@ -455,8 +480,8 @@ def test_p4_token_widget_uses_bounded_stats_instead_of_host_readers():
 
 def test_builtin_tool_widgets_declare_bounded_completion_cycles():
     miniapp = read_required("main/pet_p4_miniapp.c")
-    tomato = json.loads(read_workspace("pc/builtin-clawpkgs/tomato-clock/runtime/widget.json"))
-    token_usage = json.loads(read_workspace("pc/builtin-clawpkgs/token-usage/runtime/widget.json"))
+    tomato = read_tool_json("tomato-clock")
+    token_usage = read_tool_json("token-usage")
 
     assert '"when", "then"' in miniapp
     assert "tick->when_count" in miniapp  # p4-logic-v1 generalized the legacy {var,lte} guard
@@ -522,18 +547,12 @@ def test_builtin_tool_widgets_use_global_exit_and_fit_p4_limits():
         "token-usage": "tool",
     }
     for widget_id, expected_kind in kinds.items():
-        manifest = json.loads(
-            read_workspace(f"pc/builtin-clawpkgs/{widget_id}/component.json")
-        )
+        manifest = read_tool_json(widget_id, "component.json")
         assert manifest["kind"] == expected_kind
 
     for widget_id, actions in expected_actions.items():
-        runtime = json.loads(
-            read_workspace(f"pc/builtin-clawpkgs/{widget_id}/runtime/widget.json")
-        )
-        buttons = json.loads(
-            read_workspace(f"pc/builtin-clawpkgs/{widget_id}/buttons.json")
-        )
+        runtime = read_tool_json(widget_id)
+        buttons = read_tool_json(widget_id, "buttons.json")
         assert len(runtime["vars"]) <= 8
         assert len(runtime["states"]) <= 6
         assert runtime["input"]["engine"] == "p4-input-v1"
@@ -567,18 +586,14 @@ def test_builtin_tool_widgets_use_global_exit_and_fit_p4_limits():
         assert "visualPalette" in runtime["dashboard"]
         assert "visualSprite" in runtime["dashboard"]
 
-    drink = json.loads(
-        read_workspace("pc/builtin-clawpkgs/drink-reminder/runtime/widget.json")
-    )
+    drink = read_tool_json("drink-reminder")
     assert drink["states"] == ["counting", "paused", "due", "paused_due"]
     assert next(t for t in drink["transitions"] if t["from"]=="paused_due")["to"]=="due"
     assert [page["id"] for page in drink["pages"]] == ["countdown", "records"]
     assert all(set(page) == {"id"} for page in drink["pages"])
     assert drink["tick"][0]["then"] == {"to": "due", "set": {"remaining_min": 0}}
 
-    token = json.loads(
-        read_workspace("pc/builtin-clawpkgs/token-usage/runtime/widget.json")
-    )
+    token = read_tool_json("token-usage")
     assert set(token["vars"]) == {
         "agent_label",
         "headline_text",
@@ -719,12 +734,24 @@ def test_p4_ab_firmware_embeds_and_migrates_all_builtin_components():
     assert bundle["version"] == 1
     catalog = json.loads(read("factory-config.json"))["components"]
     builtin_ids = catalog["ids"]
-    assert len(builtin_ids) == 27 and "music-player" not in builtin_ids
-    assert builtin_ids[-3:] == ["decision-capsule", "answer-book", "hope-train"]
+    assert len(builtin_ids) == 26
+    assert {"music-player", "drink-reminder", "token-usage", "hope-train"}.isdisjoint(builtin_ids)
+    assert builtin_ids[:6] == [
+        "city-radio", "qiaoqiao-typing-cat", "yuzu-onsen",
+        "wooden-fish", "stock-watchlist", "inkline-gomoku",
+    ]
+    assert builtin_ids[-2:] == ["decision-capsule", "answer-book"]
     assert [item["id"] for item in bundle["components"]] == builtin_ids
+    assert sum("hachiWasm" in item["widget"] for item in bundle["components"]) == 8
+    assert [
+        (item["id"], item["version"]) for item in bundle["components"]
+        if "hachiAudioSha256" in item["widget"]
+    ] == [("qiaoqiao-typing-cat", "1.3.13"), ("yuzu-onsen", "1.1.5")]
     for item in bundle["components"]:
         component_id = item["id"]
         root = "optional-clawpkgs" if component_id in catalog["firmwareOnlyIds"] else "builtin-clawpkgs"
+        manifest = json.loads(read_workspace(f"pc/{root}/{component_id}/component.json"))
+        assert item["version"] == manifest["version"]
         source = json.loads(read_workspace(f"pc/{root}/{component_id}/runtime/widget.json"))
         if item["resourcePackage"] and "hachiWasm" not in source:
             assert source["surface"]["images"]
@@ -975,8 +1002,13 @@ def test_p4_identity_and_protocol_nack_are_explicit():
     assert "if (now_ms < state->host_last_seen_ms) return true;" in source
     assert "system/heartbeat" in doc
     desktop = read_workspace("pc/src-tauri/src/lib.rs")
-    assert '"system/heartbeat"' in desktop
-    assert "fn start_usb_host_heartbeat(" in desktop
+    delivery = read_workspace("pc/src-tauri/src/agent_delivery.rs")
+    recovery = read_workspace("pc/src-tauri/src/usb_serial/recovery.rs")
+    assert "start_usb_host_heartbeat(usb_for_auto.clone())" in desktop
+    assert "fn start_usb_host_heartbeat(" in delivery
+    assert "usb_manager.send_host_heartbeat(" in delivery
+    heartbeat = recovery.split("fn send_host_heartbeat(", 1)[1].split("#[cfg(test)]", 1)[0]
+    assert 'self.send_inner("system/heartbeat",&payload,' in ''.join(heartbeat.split())
 
 
 def test_p4_diagnostics_are_persisted_and_asset_safe():
@@ -1354,7 +1386,8 @@ def test_pc_uses_high_baud_for_p4_ch343_usb_uart():
     assert "DEFAULT_USB_SERIAL_BAUD: u32 = 921_600" in usb
     assert "serial_baud_candidates_for_device" in usb
     assert "probe_serial_port(port_name, &baud_candidates" in usb
-    assert "serialport::new(&port_name, baud)" in usb
+    handles = read_workspace("pc/src-tauri/src/usb_serial/connection_handle.rs")
+    assert handles.index("let name = port_name.to_owned();") < handles.index("serialport::new(&name, baud)")
     assert ".dtr_on_open(true)" in usb
     assert "write_request_to_send(true)" in usb
     assert "write_data_terminal_ready(true)" in usb
@@ -1534,7 +1567,9 @@ def test_p4_runtime_renders_pet_frames_to_lcd():
     assert "PET_P4_MAIN_LOOP_DELAY_MS 1" in main
     assert 'const bool animated_component = !strcmp(g_state.screen_page, "app")' in main
     assert 'pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated()' in main
-    assert '? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS;' in main
+    assert 'uint32_t animation_interval = 33;' in main
+    assert 'pet_p4_renderer_conversation_tick(rtc_ready,' in main
+    assert '? animation_interval : PET_P4_MAIN_RENDER_INTERVAL_MS;' in main
     assert 'const bool render_due = since_render >= render_interval' in main
     assert '(!defer_repeat || pet_p4_renderer_appearance_frame_due(now_ms))' in main
     assert "now_ms - last_render_ms >= 250ULL" not in main
@@ -1646,7 +1681,9 @@ def test_p4_h264_uses_the_v9_single_slice_full_duration_aspect_fit_contract():
     assert "h264_videotoolbox" in encoder
     assert "h264_mf" in encoder
     assert "exactly one slice per access unit" in desktop
-    assert "p4_h264_accepts_native_baseline_sps_and_rejects_unsupported_profiles" in desktop
+    tests = read_workspace("pc/src-tauri/src/usb_serial/tests.rs")
+    assert "mod tests;" in desktop
+    assert "fn p4_h264_accepts_native_baseline_sps_and_rejects_unsupported_profiles()" in tests
     assert "parse_p4_h264_stream" in desktop
     assert "esp_h264" in component
     assert "espressif__esp_h264" in cmake
@@ -1759,7 +1796,7 @@ def test_p4_renderer_keeps_screen_visible_when_assets_are_unusable():
     renderer = read("main/pet_p4_renderer.c")
 
     assert "bool drew_asset = component_media_idle" in renderer
-    assert "&& render_asset_pet_frame(state, view, now_ms, &presented_video_frame, &prefetched_tail);" in renderer
+    assert "&& render_asset_pet_frame(state, view, now_ms, &presented_video_frame, &lcd_h264_frame);" in renderer
     assert "if(!component_media_idle)g_asset_cache_pending=true;" in renderer
     assert "if (!drew_asset && !g_asset_cache_pending)" in renderer
     assert "g_asset_decode_blocked_until_ms" in renderer
@@ -1927,7 +1964,16 @@ def test_p4_ab_firmware_ota_is_verified_acknowledged_and_exposed_by_pc():
     assert "expected_board_device_id" in desktop_lib
     progress = read_workspace("pc/src/lib/firmware-progress.js")
     assert 'listen("usb-firmware-update-progress"' in progress
-    assert "runFirmwareUpdate" in desktop_ui
+    writes = read_workspace("pc/src/lib/device-write.js")
+    routes = read_workspace("pc/src-tauri/src/device_write.rs")
+    assert 'updateDeviceFirmware(target, { source: "file", path: firmwarePath }' in desktop_ui
+    assert 'updateDeviceFirmware(target, { source: "bundled" }' in bundled_ui
+    assert 'return runFirmwareUpdate(target.transport === "wifi", updateId =>' in writes
+    assert 'invoke("device_update_firmware", { target, image, updateId, confirmedBoardModel })' in writes
+    assert "device_write::device_update_firmware," in desktop_lib
+    assert "checked_route(usb_manager.inner(), &target, WriteOperation::Firmware)?" in routes
+    assert "FirmwareImage::File { path } => crate::usb_update_firmware(" in routes
+    assert "FirmwareImage::Bundled {} => crate::usb_update_bundled_firmware(" in routes
     assert "usb_get_bundled_firmware_info" in desktop_lib
     assert "usb_update_bundled_firmware" in desktop_lib
     assert "compare_firmware_versions" in desktop_lib
@@ -1935,7 +1981,6 @@ def test_p4_ab_firmware_ota_is_verified_acknowledged_and_exposed_by_pc():
     assert '"firmware/esp32-p4/firmware.bin"' in tauri_config
     assert "validateBundledP4Firmware" in resource_preflight
     assert "usb_get_bundled_firmware_info" in bundled_ui
-    assert "usb_update_bundled_firmware" in bundled_ui
     assert 'disposition === "update"' in bundled_ui
     assert 'disposition === "latest"' in bundled_ui
     assert "已最新" in bundled_ui
@@ -2132,7 +2177,7 @@ def test_p4_asset_transfer_prepares_spiffs_and_raw_slot_without_rereads():
     assert '!cJSON_IsNumber(r)||!pet_appearance_size(r->valuedouble,&raw_size)' in begin
     assert 'if(!r)raw_size=total;' in begin
     assert 'raw_size<=pet_p4_raw_assets_capacity_bytes()' in begin
-    assert 'pet_p4_raw_assets_prepare(raw_size,' in begin
+    assert 'pet_p4_raw_assets_prepare_progress(raw_size,' in begin
     assert "esp_partition_erase_range" in raw
     assert "erase_range_yielding" in raw
     # Erase on absolute 64 KiB boundaries so full slices use block erase.
@@ -2194,8 +2239,8 @@ def test_p4_serial_asset_sync_uses_replaceable_slot_until_commit():
     # This owned transaction clears only its pinned replaceable slot, not an
     # unscoped legacy namespace while another outcome may be Unknown.
     assert "pet_p4_asset_clean_legacy_files(" not in topic
-    assert topic.index('pet_p4_appearance_claim(') < topic.index('pet_p4_appearance_phase_begin(') < topic.index('ok=clear_slot_files(slot);')
-    assert "clear_slot_files(slot)" in topic
+    assert topic.index('pet_p4_appearance_claim(') < topic.index('pet_p4_appearance_phase_begin(') < topic.index('ok=pet_p4_appearance_clear_staging_files(slot);')
+    assert "pet_p4_appearance_clear_staging_files(slot)" in topic
     assert "pet_p4_asset_fs_path_for_slot(g_asset_transfer_slot, path" in source
     commit = ''.join(function(source, 'handle_serial_asset_commit').split())
     assert 'pet_p4_appearance_commit_slot(state,g_asset_transfer_slot,send,route,id,PET_APPEARANCE_SERIAL,patch,&io,error,sizeof(error))' in commit
@@ -2205,28 +2250,21 @@ def test_p4_serial_asset_sync_uses_replaceable_slot_until_commit():
     assert "reset_asset_transfer_slot()" in source
 
 
-def test_p4_inactive_slot_cleanup_restarts_after_each_spiffs_delete():
+def test_inactive_slot_cleanup_closes_snapshots_before_delete_and_excludes_builtin():
     serial = read("main/pet_p4_protocol.c")
     native = read("main/pet_p4_usb_native.c")
-    serial_clear = serial[
-        serial.index("static bool clear_slot_files"):
-        serial.index("static bool ensure_asset_transfer_slot")
-    ]
-    native_clear = native[
-        native.index("static bool clear_slot_files"):
-        native.index("static bool ensure_transfer_slot")
-    ]
-
-    for clear in (serial_clear, native_clear):
-        assert "while (true)" in clear
-        assert clear.index("closedir(dir)") < clear.index("remove(fs_path)")
-        assert "if (!found)" in clear
-        assert "errno != ENOENT" in clear
-        assert "pet_p4_raw_assets_invalidate" in clear
+    shared = function(serial,"pet_p4_appearance_clear_staging_files")
+    assert shared.index("slot != PET_P4_RAW_APPEARANCE_SLOT") < shared.index("opendir(")
+    assert shared.index("readdir(dir)") < shared.index("closedir(dir)") < shared.index("remove(paths[i])")
+    assert "errno != ENOENT" in shared
+    assert "pet_p4_raw_assets_invalidate" not in shared
+    for source in (serial,native):
+        abort_clear = function(source,"clear_slot_files")
+        assert abort_clear.index("pet_p4_appearance_clear_staging_files") < abort_clear.index("pet_p4_raw_assets_invalidate")
     begin = ''.join(function(serial, "handle_asset_topic").split())
-    assert begin.index('pet_p4_appearance_phase_begin(') < begin.index('ok=clear_slot_files(slot);')
+    assert begin.index('pet_p4_appearance_phase_begin(') < begin.index('ok=pet_p4_appearance_clear_staging_files(slot);') < begin.index('pet_p4_raw_assets_prepare_progress(')
     native_prepare = ''.join(function(native, "ensure_transfer_slot").split())
-    assert 'clear_slot_files(g_target_slot)' in native_prepare
+    assert 'pet_p4_appearance_clear_staging_files(g_target_slot)' in native_prepare
     native_dispatch = ''.join(function(native, "handle_complete_frame").split())
     assert native_dispatch.index('pet_p4_appearance_claim(') < native_dispatch.index('pet_p4_appearance_phase_begin(') < native_dispatch.index('ensure_transfer_slot(g_transfer_id)')
     assert native_dispatch.index('ensure_transfer_slot(g_transfer_id)') < native_dispatch.index('pet_p4_appearance_phase_end(')
@@ -2291,7 +2329,13 @@ def test_p4_appearance_slots_can_reactivate_an_exact_cached_pack():
     assert '"builtinProtected", true' in source
     assert "return PET_P4_RAW_APPEARANCE_SLOT" in source
     topic = ''.join(function(source, "handle_asset_topic").split())
-    assert 'if(!strcmp(topic,"asset/slot-query")){send_asset_slot_query_ack(state,payload,send,route,id);return;}' in topic
+    query = topic[topic.index('if(!strcmp(topic,"asset/slot-query")){'):topic.index('if(!strcmp(topic,"asset/activate")){')]
+    mark = ('if(state)state->asset_slot_read_only=!state->asset_transfer_active'
+            '&&!pet_p4_appearance_active()&&!pet_p4_appearance_mutation_blocked();')
+    ack = 'send_asset_slot_query_ack(state,payload,send,route,id);'
+    clear = 'if(state)state->asset_slot_read_only=false;'
+    assert query.index(mark) < query.index(ack) < query.index(clear) < query.index('return;')
+    assert query.count(ack) == 1 and query.endswith(clear + 'return;}')
     assert 'if(!strcmp(topic,"asset/activate")){handle_asset_activate(state,payload,send,route);return;}' in topic
     assert "read_slot_pack_id" in source
     assert "appearance pack is not present in requested slot" in source
@@ -2515,7 +2559,7 @@ def test_p4_device_ptt_stream_is_validated_and_relayed_by_pc():
     assert 'strcmp(binding->action, "voice_ptt") == 0' in input_source
     assert 'strcmp(gesture, "hold_start") == 0' in input_source
     assert 'strcmp(gesture, "hold_end") == 0' in input_source
-    assert "pet_p4_audio_capture_start_button(state, token)" in input_source
+    assert "pet_p4_audio_capture_start_button(state, token, event->hold_id)" in input_source
     assert "pet_p4_audio_init" in main
     assert "g_transport_mutex" in main
     assert 'strcmp(topic, "audio/control") == 0' in protocol
@@ -2791,8 +2835,11 @@ def test_p4_dsh_approval_modal_is_single_shot_and_bounded():
     ]
     assert "if (!state || !event || !state->approval_active) return false;" in approval_input
     assert "event->gesture != PET_P4_INPUT_GESTURE_SHORT_PRESS" in approval_input
-    assert "PET_P4_INPUT_GESTURE_HOLD_END && state->session_voice_active" in approval_input
-    assert "pet_p4_audio_capture_stop();" in approval_input
+    # A new modal cancels the hold before it can swallow the release, without
+    # treating it as a successful dictation or stopping an unrelated recorder.
+    assert input_process.index("reconcile_voice_hold(state, &event)") < input_process.index("handle_approval_input")
+    assert "pet_p4_audio_capture_drop_hold(g_voice_hold_id);" in function(input_source, "reconcile_voice_hold")
+    assert "pet_p4_audio_capture_stop();" not in approval_input
     assert "approval_decision_for_event(event, &allow)" in approval_input
     assert 'strcmp(binding->action, "page_enter") == 0' in approval_input
     assert 'strcmp(binding->action, "page_back") == 0' in approval_input

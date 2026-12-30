@@ -1,4 +1,12 @@
-
+/**
+ * [Input] The retry-intent / settled-announcement helpers, the real USB sync pipeline
+ *   (applyDesktopPetAssignment), and DeviceContext.jsx source.
+ * [Output] DeviceContext-level guarantees: a retry entry only runs on the failed device
+ *   session, a device-confirmed outcome is announced exactly once, and cancellations or
+ *   superseded clicks never claim a device outcome.
+ * [Pos] test node in pc/src/shell
+ * [Sync] If this file changes, update `pc/src/shell/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";

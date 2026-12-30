@@ -18,6 +18,28 @@
 #define PET_P4_STORAGE_WORKERS_CORE1 0
 #endif
 #define PET_P4_STORAGE_WORKER_CORE 1
+
+/* The serial decoder and packed-frame worker use P4 PIE instructions. An
+ * unpinned task can acquire affinity on first use, including on CPU0 alongside
+ * main, capture and playback. Choose the other core up front, keeping the
+ * cache worker's original stack, priority and cancellation/lease semantics. */
+#if PET_P4_SYSTEM_WIFI && PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PREFETCH \
+    && CONFIG_FREERTOS_NUMBER_OF_CORES == 2 && CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0
+#define pet_p4_asset_worker_create(fn,name,stack,arg,priority,handle) \
+  xTaskCreatePinnedToCore(fn,name,stack,arg,priority,handle,1)
+/* The worker above runs the first half of the row pack itself. Its helper
+ * must run on the opposite core to overlap those rows. Main, input and audio
+ * retain their existing priorities. Do not move the SDK decoder task. */
+#if PET_P4_H264_WORKER_PACK
+#define PET_P4_H264_PACK_CORE 0
+#endif
+#else
+#define pet_p4_asset_worker_create(fn,name,stack,arg,priority,handle) \
+  xTaskCreate(fn,name,stack,arg,priority,handle)
+#endif
+#ifndef PET_P4_H264_PACK_CORE
+#define PET_P4_H264_PACK_CORE CONFIG_ESP_H264_DUAL_TASK_CORE
+#endif
 /* Same arguments as xTaskCreate; only the private candidate pins the worker. */
 #if PET_P4_STORAGE_WORKERS_CORE1
 #define pet_p4_storage_worker_create(fn,name,stack,arg,priority,handle) \

@@ -15,7 +15,7 @@ description: Generate, validate, and publish ESP32-P4 desktop-pet games, tools, 
 
 为长列表、中文排版与焦点导航使用[自适应布局](references/creation-layout.md)。静态曲线可[预编译为精灵](references/creation-render.md)。实时字段使用[只读数值源](references/creation-source.md)，上次选择可用[版本化小存档](references/creation-state.md)。桌面组合应用之间共享指定整数时，须先核对工具支持 `fieldLinks: 1` 并由用户在组件详情[授权当前会话](references/creation-sharing.md)。
 
-进入「组件中心」会自动维护 PetUI 技能和命令入口。使用用户目录下的 `.claw-pet/authoring/petui`（Windows 使用同目录的 `petui.cmd`）构建、校验、打包和发布。路径含空格时加引号。构建可使用本机 Python，无可用 Python 时由 Rust 调用随包编译器。校验、打包与本地发布均使用 Rust。按工具版本缓存编译、运行自检；`petui doctor` 可查看诊断。
+打开「组件中心 → 创建组件」时，客户端自动维护 PetUI 技能和命令入口。当前页面首次准备成功后复用结果。若本地技能有自定义文件，查看创建面板列出的差异，保留自己的修改后再手动合并。使用用户目录下的 `.claw-pet/authoring/petui`（Windows 使用同目录的 `petui.cmd`）构建、校验、打包和发布。路径含空格时加引号。构建可使用本机 Python，无可用 Python 时由 Rust 调用随包编译器。校验、打包与本地发布均使用 Rust。按工具版本缓存编译、运行自检；`petui doctor` 可查看诊断。
 
 有设备诊断文件时，用 `petui data-link <runtime/widget.json> <diagnostics.json>` 离线核对该数据源的 USB 和 Wi-Fi 接收计数与时效。按 [实时数据验收](references/live-data.md#离线核对接收证据) 选定板卡和启动范围。
 
@@ -34,6 +34,16 @@ description: Generate, validate, and publish ESP32-P4 desktop-pet games, tools, 
 组件需要读写自己的凭据字节时，使用[组件凭据接口](references/hachiapp.md#组件自己的凭据)，单独声明 `hachiCredentials` 并核对 `widgetCredentialStore`。联网操作另按联网契约声明。
 
 WASM 组件在保持设备端独立运行的前提下，若希望在 PC 端「组件详情页」提供中文文本、单选、多选或开关等快捷配置，可在 `runtime/widget.json` 声明 `"hachiCredentials": "component-vault-v1"` 并在包内新增独立文件 `pc/wasm-config.json`（`engine: "p4-wasm-config-v1"`，复用槽位 0–7；**不要**写进 `runtime/widget.json`，否则设备固件会拒收未知顶层字段），见 [WASM 组件详情页通用配置](references/hachiapp.md#wasm-组件详情页通用配置pcwasm-configjson)。设备端必须始终可脱离 PC 独立完成核心流程，`pc/wasm-config.json` 仅在 PC 端使用，不发送给设备，不阻断旧固件同步。
+
+设备按键和触屏直接在组件内处理。需要电脑联动时，使用 PetUI 通用能力，避免新增依赖特定组件名称、ID 或摘要的客户端、固件分支。前台 WASM 通过 [电脑输入](references/hachiapp.md#电脑输入) 声明敲击增量后，打开即自动连接，无需用户在详情页启动跟随。macOS 和 Windows 跨应用场景中组件代码只接收匿名敲击增量和保活。文字由用户主动提交。累计、手速、连击、快捷键含义、动作和音效由组件实现。WASM 电脑输入可通过 USB 或已配对 Wi-Fi 传输，无需外部中继。
+
+需要具体键位时，声明 `HACHI_DESKTOP_KEYS 1` 和 `HACHI_DESKTOP_INPUT 2` 或 `3`。若 `petui tool-info` 报告 `desktopWindowKeys: 1`，用户可在 HachimoDock 前台主窗口的「我的组件」或当前组件详情空白处直接按键。桌面 0.1.318 起，桌宠伙伴、形象画廊、智能家居和其它设置的普通空白处也支持。仅已同步且版本匹配的设备前台组件可接收键名和修饰键。编辑区、交互控件、敏感页面、失焦窗口和其他应用均不发送键名。支持键位的旧客户端仍需聚焦详情页的键位区。模式 3 只用匿名增量累计次数，避免重复计数。
+
+在 `hachi_input_text_push` 收齐一条消息后，用 [`hachi_input_key_code(&pending, &mods)`](references/hachiapp.md#电脑输入) 读取主键和修饰键标志。仅在收到确定且可显示的键名时点亮对应键帽。匿名增量用于节奏反馈，不能据此推断键位。修饰键标志不区分左右。
+
+需要在其他应用里输入时精确展示按键反馈，使用[受保护的键位反馈](references/hachiapp.md#受保护的键位反馈)。设备报告 `widgetKeyboardViewProfile: 4` 时，键盘适配器按组件声明选择对应效果，通用播放器执行组件提供的贴图、动作图层和声音样本。组件脚本只收到匿名统计与保活。先用离线合成键位检查效果，再按 Mac 和 Windows、USB 和配对 Wi-Fi 组合验收。
+
+显示今日按键数、点击量、移动距离、点击热区或快捷操作汇总时，组合应用声明一个 [本机活动统计](references/composition.md#本机活动统计) 来源 `desktop.activity`。先核对 `petui tool-info`。有 `desktopActivityLifecycle: 1` 时，可用 `metrics` 只选所需指标，用 `lifecycle` 选择智能或仅前台。默认智能，设备首次在前台打开后激活，用户设置优先。旧客户端只有 `desktopActivity: 1` 时须省略这两个字段，按旧版流程启动统计。未运行、权限受限和零活动应有不同显示。
 
 ## 统一组件包
 
@@ -143,11 +153,17 @@ WASM 组件在保持设备端独立运行的前提下，若希望在 PC 端「�
    petui validate <component.hachiapp>
    ```
 
-10. 游戏、带 `scene` 的互动工具、声明 `data` 的实时列表、声明 `instrument` 的木鱼及声明 `media` 的播放器均执行自测。可用同一包的客户端试玩验证。若本机有 Python，也可运行自动自测：
+10. 游戏、带 `scene` 的互动工具、声明 `data` 的实时列表、声明 `instrument` 的木鱼及声明 `media` 的播放器均执行自测。在交付前对支持模拟的包运行严格自测，并在客户端用同一包复核。
 
    ```bash
-   python <skill-dir>/scripts/smoke_test_widget_game.py <component-dir>
+   python -B <skill-dir>/scripts/smoke_test_widget_game.py <component-dir> --strict
    ```
+
+   作者模式默认严格。`--json` 的 `smokeStatus` 为 `passed`、`failed` 或 `not-run`，退出码依次为 0、1、2。缺少 Node.js 时先解决依赖再重跑。没有对应模拟器时，记录未执行原因和客户端逐项试玩结果。`CONTRACT_OK` 只验证声明，宿主和硬件操作需另验。`--community-publication` 只用于社区审核，模拟警告不能作为交付通过依据。
+
+   离线自测和 `validate_generated_widget.py` 默认使用各板型能力并集。可加 `--board pico-v3` 指定板型，另支持 `pico-v1`、`wifi6-v1`、`wifi6-v3`。有实机能力 JSON 时改用 `--capabilities <文件>`，缺少的字段不会自动补齐。离线结果均需通过实机握手核实。
+
+   确认初始画面与声明一致，测试主要动作、退出和重新打开。经典预设在详情中按 `buttons.json` 显示模拟按键，例如 `{"action":"move_left","event":"knob.rotate_ccw","control":"前方摇杆","label":"左移"}` 对应左方向键。点击画面后使用标注的键位，按 Esc 退出详情。对支持撤回和重开的玩法还要验证撤回、结算及新一局。设备全局退出另行实测。
 
    游戏自测必须从真实输入映射出发，跑通开始、每个玩法动作的即时可见反馈、自动推进、得分或进展、成功/失败结算和重开。互动工具必须让每个声明输入在可达状态中产生即时可见变化，并验证声明的 tick/自动运动确实推进画面。只验证 action 名存在、速度字段变化或单帧动画不算通过。
    普通应用自测也探索同一状态/页面内的变量变化，例如先计数再清零。探索受 512 个快照和 32 层输入深度约束，并报告是否截断；这不是无限状态空间或全部路径证明。
@@ -230,7 +246,7 @@ WASM 组件在保持设备端独立运行的前提下，若希望在 PC 端「�
 
 ## 跨电脑交付与能力边界
 
-- 客户端每次进入组件中心会维护 Skill 和工具链；使用 `petui tool-info` 核对实际执行的客户端版本。不要从旧挂载镜像复制启动器。
+- 打开「组件中心 → 创建组件」时客户端会准备 Skill 和工具链。使用 `petui tool-info` 核对实际执行的客户端版本。不要从旧挂载镜像复制启动器。
 - 所有打包入口必须通过客户端统一校验。Python 包装工具调用原生校验，不手工绕过；缺失的空 vars/transitions 可补默认值，非法状态引用、损坏资源必须修复。
 - WASM 的通用实体输入是 KEY_DOWN 的 left/right/up/down/a/b（1–6）及触控。KEY_UP 与 SELECT 是保留 ABI 值，当前实体按键不派发，不要依赖它们启动游戏。
 - `media_cmd` 是旧城市电台兼容入口，不是任意本地音乐播放器。需要自定义播放器与导入本地音乐时使用受控 pc/application.json 服务桥，声明真实依赖；未知设备能力不妨碍打包和社区发布，同步时再提示实际兼容情况。
@@ -240,3 +256,5 @@ WASM 组件在保持设备端独立运行的前提下，若希望在 PC 端「�
 运行 `petui compatibility <包> --diagnostics <设备诊断>`，逐项核对 featureManifest 中的数据生产端和路径；混合组件要分别说明离线操作、联网刷新和 PC 管理功能。
 
 前台麦克风工具可以声明 hardware.service=microphone-level-v1。两个仓内样例包含精确握手、实体同意、忙态及退出验收说明。[前台硬件服务](references/foreground-hardware.md)
+
+组件需要操作电脑翻页、方向键、鼠标移动或滚轮时，先核对 `widgetUsbHid`，使用[逐次确认的 USB 导航](references/hachiapp.md#组件-usb-导航)。只接受前台实体键请求。

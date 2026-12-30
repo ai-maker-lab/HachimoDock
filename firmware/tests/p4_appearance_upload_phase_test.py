@@ -24,8 +24,10 @@ def build_upload_binary(B):
  code=(S/'pet_p4_protocol.c').read_text().replace('__attribute__((optimize("Os"))) ', '');native=(S/'pet_p4_usb_native.c').read_text();header=(S/'pet_p4_protocol.h').read_text()
  fixture=(FIXTURES/'appearance_upload_prefix.inc').read_text()
  # Actual private production struct/API definitions.
- a=header.index('typedef struct {\n  pet_resource_owner_t owner;');b=header.index('bool pet_p4_appearance_phase_begin',a);fixture+=header[a:b]
- fixture+='\n'.join((fn(code,n).replace('{','{if(len>128){assert(!held);hash_calls++;}',1) if n=='fnv1a64_bytes' else fn(code,n))+'\n' for n in ['copy_text','fnv1a64_update','fnv1a64_bytes','fnv1a64_file','json_string','json_u64','path_is_p4_asset','slot_is_valid','pet_p4_appearance_claim','pet_p4_appearance_owned','pet_p4_appearance_end','pet_p4_appearance_active','pet_p4_appearance_native_active','pet_p4_appearance_mutation_blocked','close_asset_chunk_file','reset_asset_chunk_tracking','reset_raw_asset_chunk','run_spiffs_gc_yielding','clear_slot_files','ensure_asset_transfer_slot','note_asset_transfer_activity','abort_serial_asset_transfer','pet_p4_asset_transfer_process','p4_asset_fs_path_for_slot','pet_p4_asset_fs_path_for_slot','read_active_slot_marker','pet_p4_asset_active_slot','p4_asset_fs_path','read_file_stat','send_asset_ack_indexed','send_asset_ack','send_asset_stat_ack','appearance_phase_try_begin','pet_p4_appearance_phase_begin','serial_raw_phase_begin_wait','pet_p4_appearance_phase_end','appearance_io_observe','appearance_io_busy','asset_query_refuse','asset_query_modern','asset_query_bound','asset_query_not_proof','asset_query_snapshot_videos','asset_query_video_proof','send_asset_slot_query_ack','write_asset_chunk_bytes','handle_asset_chunk','begin_raw_asset_chunk','pet_p4_raw_asset_chunk_active_for_route','pet_p4_raw_asset_chunk_active','handle_asset_stat','handle_asset_file'] if n not in ['appearance_phase_try_begin','serial_raw_phase_begin_wait'] or re.search(r'(?m)^static bool '+n+r'\(',code))
+ a=header.index('typedef struct {\n  pet_resource_owner_t owner;');b=header.index('} pet_appearance_phase_t;',a);fixture+=header[a:b+len('} pet_appearance_phase_t;')]+'\n'
+ for name in ('pet_p4_appearance_upload_started','appearance_leave_component'):
+  fixture+=fn(code,name)+'\n'
+ fixture+='\n'.join((fn(code,n).replace('{','{if(len>128){assert(!held);hash_calls++;}',1) if n=='fnv1a64_bytes' else fn(code,n))+'\n' for n in ['copy_text','fnv1a64_update','fnv1a64_bytes','fnv1a64_file','json_string','json_u64','path_is_p4_asset','slot_is_valid','pet_p4_appearance_claim','pet_p4_appearance_owned','pet_p4_appearance_end','pet_p4_appearance_active','pet_p4_appearance_native_active','pet_p4_appearance_mutation_blocked','close_asset_chunk_file','reset_asset_chunk_tracking','reset_raw_asset_chunk','run_spiffs_gc_yielding','pet_p4_appearance_clear_staging_files','clear_slot_files','ensure_asset_transfer_slot','note_asset_transfer_activity','abort_serial_asset_transfer','pet_p4_asset_transfer_process','p4_asset_fs_path_for_slot','pet_p4_asset_fs_path_for_slot','read_active_slot_marker','pet_p4_asset_active_slot','p4_asset_fs_path','read_file_stat','send_asset_ack_indexed','send_asset_ack','send_asset_stat_ack','appearance_phase_try_begin','pet_p4_appearance_phase_begin','serial_raw_phase_begin_wait','pet_p4_appearance_phase_end','appearance_io_observe','appearance_io_busy','asset_query_refuse','asset_query_modern','asset_query_bound','asset_query_not_proof','asset_query_snapshot_videos','asset_query_video_proof','send_asset_slot_query_ack','write_asset_chunk_bytes','handle_asset_chunk','begin_raw_asset_chunk','pet_p4_raw_asset_chunk_active_for_route','pet_p4_raw_asset_chunk_active','handle_asset_stat','handle_asset_file'] if n not in ['appearance_phase_try_begin','serial_raw_phase_begin_wait'] or re.search(r'(?m)^static bool '+n+r'\(',code))
  if 'finish_unpublished_raw_header' in code:
   a=code.index('enum {\n  RAW_PHASE_OPERATION=')
   b=code.index('static void asset_phase_capture(',a)
@@ -38,6 +40,8 @@ def build_upload_binary(B):
   b=code.index('static raw_ready_rejection_t raw_ready_rejection_snapshot',a)
   fixture+=code[a:b]+'\n'
   fixture+='\n'.join(fn(code,n)+'\n' for n in ['raw_ready_rejection_snapshot','raw_ready_rejection_message','send_raw_ready_rejection'])
+ a=code.index('typedef struct {\n  const pet_appearance_phase_t *owner;')
+ fixture+=code[a:code.index('static void handle_asset_topic(',a)]+'\n'
  fixture+='\n'.join(fn(code,n)+'\n' for n in ['asset_phase_deliver','serial_retire_locked','handle_asset_topic','pet_p4_asset_transfer_cleanup_worker','pet_p4_consume_raw_asset_bytes_scoped'])
  # Native and serial helpers share simple names; isolate native writer names via namespacing, keeping bodies unchanged.
  native_names=['pet_p4_native_usb_io_snapshot','native_now_ms','native_owned','native_retire','parse_payload_json','send_asset_ack','clear_slot_files','ensure_transfer_slot','handle_file_begin','handle_file_data','handle_file_end','native_commit_current','native_commit_io_begin','native_commit_io_end','handle_asset_abort_json','handle_json_frame','handle_identity_ping','native_failure_locked','native_idle_cleanup_worker','handle_complete_frame','pet_p4_native_usb_process']
@@ -72,6 +76,18 @@ def build_upload_binary(B):
  return B/'upload'
 
 CASES=['cue-owner-lifetime','cue-state-and-quarantine','header-lease-preempt','header-preempt-capture-invalid','header-body-before-grant','header-revision-invalid','header-already-granted','header-busy-grant','header-busy-timeout','header-busy-owner-change','header-busy-same-id-new-generation','header-busy-route-change','header-protected','header-foreign','header-capture-invalid','header-no-memory','header-invalid','header-active-zero-remaining','raw-storage-busy','native-fs-begin-close','native-fs-data-close','native-fs-data-write','query-idle', 'query-reborrow-fail', 'serial-admission', 'serial-raw-oom', 'serial-file-ok', 'serial-abort-fail', 'raw-route', 'native-fs-ok', 'native-fs-rename-fail', 'native-fs-close-fail', 'native-stale-frame', 'native-invalid-existing', 'serial-begin', 'serial-begin-erase', 'serial-begin-gc', 'serial-chunk', 'serial-file-close', 'serial-abort', 'serial-idle', 'serial-stat', 'raw-8192', 'raw-65536', 'raw-write-fail', 'raw-stale-revision', 'native-begin', 'native-begin-erase', 'native-data', 'native-data-fail', 'native-disconnect', 'native-abort', 'native-idle']
+CASES += [
+ 'prepare-progress','prepare-rejected','prepare-non-uart','prepare-native',
+ 'prepare-dir-eof','prepare-dir-fail','prepare-close-fail','prepare-remove-fail',
+ 'prepare-low-memory','prepare-partial-erase','prepare-slow-gc',
+ 'navigation-serial-home', 'navigation-native-home', 'navigation-native-legacy',
+ 'navigation-serial-settings', 'navigation-serial-components', 'navigation-serial-approval',
+ 'navigation-serial-voice', 'navigation-serial-conversation', 'navigation-serial-stat',
+ 'navigation-serial-invalid', 'navigation-serial-too-large', 'navigation-native-too-large',
+ 'navigation-serial-protected', 'navigation-native-protected', 'navigation-serial-stale',
+ 'navigation-native-stale', 'navigation-serial-audio', 'navigation-native-audio',
+ 'navigation-serial-cancel-before-tick',
+]
 
 @pytest.fixture(scope='module')
 def appearance_upload_binary(tmp_path_factory):

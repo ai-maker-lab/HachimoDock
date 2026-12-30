@@ -1,7 +1,7 @@
 //! Physical hold-to-dictate, using the paired control channel and the audio codec.
-use super::{exchange_response, load_peer, query_status, realtime::AudioTarget, Peer};
+use super::{load_peer, realtime::AudioTarget, Peer};
 use crate::{
-    active_device_voice_context, accept_device_voice_confirmation, DeviceVoiceContext, fail_device_voice_context,
+    incoming_voice_capture, accept_device_voice_confirmation, DeviceVoiceContext, fail_device_voice_stage,
     finish_device_voice_capture, push_device_voice_pcm, start_device_voice_context,
     realtime_chat::lan_audio::{LanAudio, Record, HEADER, PCM},
     usb_serial::UsbSerialManager,
@@ -19,7 +19,42 @@ use zeroize::Zeroizing;
 const CONTROL_MODE: u8 = 20;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
-const SELECTION_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const SELECTION_RETRY_INTERVAL: Duration = Duration::from_millis(120);
+const IDLE_INTERVAL: Duration = Duration::from_millis(350);
+const IDLE_AFTER: Duration = Duration::from_secs(10);
+const CONTROL_BUDGET: Duration = Duration::from_millis(480);
+const SELECTION_BUDGET: Duration = Duration::from_millis(300);
+const CONTROL_RETRY: Duration = Duration::from_millis(40);
+
+fn poll_delay(quiet: Duration, active: bool) -> Duration {
+    if !active && quiet >= IDLE_AFTER { IDLE_INTERVAL } else { POLL_INTERVAL }
+}
+
+fn selection(peer: &Peer, boot: &str) -> std::io::Result<super::LocalSelection> {
+    super::read_selection_until(peer, boot, 5, Some(Instant::now() + SELECTION_BUDGET))
+}
+
+// Mode 20 reads tokens for this boot. Retry only this read, never a claim,
+// capture, confirmation or write. A slow handshake shares the reply budget.
+fn control_poll(peer: &Peer, request: &[u8], length: usize) -> std::io::Result<Vec<u8>> {
+    super::exchange_link_bounded(peer, CONTROL_MODE, request, Some(length), CONTROL_BUDGET,
+        Some(Instant::now() + CONTROL_BUDGET)).map(|link| link.reply)
+}
+
+fn read_controls(
+    mut poll: impl FnMut() -> std::io::Result<Vec<u8>>,
+    current: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    use std::io::ErrorKind::*;
+    match poll() {
+        Ok(data) => Some(data),
+        Err(e) if matches!(e.kind(), TimedOut | WouldBlock | ConnectionReset | UnexpectedEof | BrokenPipe) => {
+            thread::sleep(CONTROL_RETRY);
+            if current() { poll().ok() } else { None }
+        }
+        Err(_) => None,
+    }
+}
 const MAX_CAPTURE: Duration = Duration::from_secs(31);
 const MAX_FRAMES: u64 = 1500;
 
@@ -37,6 +72,12 @@ pub(crate) struct Route {
 }
 
 impl Route {
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        self.pairing_revision == other.pairing_revision
+            && Arc::ptr_eq(&self.valid, &other.valid)
+            && self.valid.load(Ordering::Acquire)
+    }
+
     fn active_link(&self) -> bool {
         self.valid.load(Ordering::Acquire)
             && !super::link_preempts_board(&self.usb, Some(self.target.board_id()))
@@ -50,7 +91,7 @@ impl Route {
     }
 
     // A retained press may wait for ASR. Authenticate the original boot
-    // again at submission even if the 250 ms control poll still looks live.
+    // again at submission even if the last control poll still looks live.
     pub(crate) fn confirmation_boot_is_current(&self) -> bool {
         self.active_link() && self.target.ensure_current_pair().is_ok()
             && self.target.verify_voice_boot() && self.active_link()
@@ -122,35 +163,43 @@ fn capture(
     token: u32,
     pressed: Option<super::LocalSelection>,
 ) -> Option<Capture> {
-    let _peer = load_peer().filter(|peer| route.target.matches_peer(Some(peer)))?;
-    let (mut stream, key) = route.target.open_voice(token).ok()?;
-    if !route.is_current() {
-        return None;
-    }
-    let mut codec = LanAudio::new(key);
-    stream.write_all(&codec.seal(Record::Keepalive, &[])?).ok()?;
-    let (Record::VoiceReady, ready) = read_record(&mut stream, &mut codec)? else {
-        return None;
-    };
-    let queue_empty = match ready.get(HEADER) {
-        Some(0) => false,
-        Some(1) => true,
-        _ => return None,
-    };
-    if !route.is_current() {
-        return None;
-    }
     let board = route.target.board_id();
     let boot = route.target.boot_id();
-    let target = super::voice_target(board, boot);
-    if !capture_selection_matches(queue_empty, pressed.as_ref(), target.as_ref()) {
-        return None;
-    }
     let utterance_id = uuid::Uuid::new_v4().to_string();
-    start_device_voice_context(app, board, &utterance_id, &utterance_id, "", boot,
+    let order = crate::next_device_voice_order();
+    let setup = (|| {
+        let _peer = load_peer().filter(|peer| route.target.matches_peer(Some(peer)))?;
+        let (mut stream, key) = route.target.open_voice(token).ok()?;
+        if !route.is_current() { return None; }
+        let mut codec = LanAudio::new(key);
+        stream.write_all(&codec.seal(Record::Keepalive, &[])?).ok()?;
+        let (Record::VoiceReady, ready) = read_record(&mut stream, &mut codec)? else {
+            return None;
+        };
+        let queue_empty = match ready.get(HEADER) {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return None,
+        };
+        if !route.is_current() { return None; }
+        let target = super::voice_target(board, boot);
+        capture_selection_matches(queue_empty, pressed.as_ref(), target.as_ref())
+            .then_some((stream, codec, queue_empty, target))
+    })();
+    let Some((mut stream, mut codec, queue_empty, target)) = setup else {
+        if route.is_current() {
+            let _ = app.emit("voice-transcript", serde_json::json!({
+                "phase":"error", "ok":false, "boardDeviceId":board, "bootId":boot,
+                "transport":"wifi", "utteranceId":utterance_id, "captureId":utterance_id,
+                "captureOrder":order, "code":"VOICE_SETUP_FAILED",
+                "error":"Wi-Fi 录音未就绪，本次未发送。请核对设备连接和所选会话后重新按住说话。"
+            }));
+        }
+        return None;
+    };
+    start_device_voice_context(app, order, board, &utterance_id, &utterance_id, "", boot,
         queue_empty, Some(route.clone()), None, target);
-    let context = active_device_voice_context().lock().ok()
-        .and_then(|current| current.as_ref().filter(|context| context.utterance_id == utterance_id).cloned())?;
+    let context = incoming_voice_capture().filter(|context| context.utterance_id == utterance_id)?;
 
     let deadline = Instant::now() + MAX_CAPTURE;
     let mut next_pair_check = Instant::now();
@@ -172,19 +221,21 @@ fn capture(
                 sequence += 1;
             }
             Some((Record::Close, _)) if route.is_current() => {
+                let until = context.draft_confirmation.close_wireless_capture();
                 finish_device_voice_capture(&context, sequence > 0);
-                return Some(Capture { token, context: Arc::downgrade(&context), until: Instant::now() + Duration::from_secs(20) });
+                return Some(Capture { token, context: Arc::downgrade(&context), until });
             }
             _ => break,
         }
     }
-    fail_device_voice_context(&context, "Wi-Fi 录音未完整结束，请重新按住说话。");
+    fail_device_voice_stage(&context, crate::device_voice_feedback::INTERRUPTED,
+        "Wi-Fi 录音未完整结束，请重新按住说话。");
     None
 }
 
 fn probe(peer: &Peer, usb: &UsbSerialManager, previous: Option<&Route>) -> Option<Route> {
     let pairing_revision = super::component_events::pairing_revision();
-    let status = query_status(peer).ok()?;
+    let status = super::query_status_until(peer, Some(Instant::now() + CONTROL_BUDGET)).ok()?;
     // A verified takeover retires the original route even on the same boot.
     // A lost poll alone must not invalidate an existing draft.
     if status.usb_active() {
@@ -202,7 +253,7 @@ fn probe(peer: &Peer, usb: &UsbSerialManager, previous: Option<&Route>) -> Optio
     // Selector 5 answering proves the device supports pending-card selection.
     // A transient miss stays retryable instead of disabling the check for the
     // lifetime of this route.
-    let selection = status.control_trusted.then(|| super::read_local_selection(peer, &status.boot_id, 5).ok()).flatten();
+    let selection = status.control_trusted.then(|| selection(peer, &status.boot_id).ok()).flatten();
     Some(Route {
         navigation_poll: selection.as_ref().is_some_and(|s| s.navigation_poll),
         session_selection: Arc::new(AtomicBool::new(selection.is_some())),
@@ -218,13 +269,19 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
     thread::spawn(move || {
         let mut route: Option<Route> = None;
         let mut completed: Option<Capture> = None;
+        let mut last_activity = Instant::now();
         let mut last_navigation = 0;
         let mut last_offer = 0;
         let mut next_probe = Instant::now();
         let mut next_selection_check = Instant::now();
         let mut next_selection_retry = Instant::now();
         loop {
-            thread::sleep(POLL_INTERVAL);
+            if route.is_none() && completed.is_none() {
+                super::idle_poll::wait(POLL_INTERVAL);
+            } else {
+                let pending = completed.is_some() || route.as_ref().is_none_or(|r| r.uncertain.load(Ordering::Acquire));
+                thread::sleep(poll_delay(last_activity.elapsed(), pending));
+            }
             if completed.as_ref().is_some_and(|capture| Instant::now() >= capture.until) {
                 completed = None;
             }
@@ -251,12 +308,16 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
             if route.as_ref().is_none_or(|r| r.uncertain.load(Ordering::Acquire)) {
                 if Instant::now() < next_probe { continue; }
                 next_probe = Instant::now() + STATUS_INTERVAL;
+                last_activity = Instant::now();
                 let Some(new) = probe(&peer, &usb, route.as_ref()) else { continue };
                 if let Some(old) = route.as_mut().filter(|old| old.active_link()
                     && old.target.board_id() == new.target.board_id()
                     && old.target.boot_matches(new.target.boot_id())) {
                     old.uncertain.store(false, Ordering::Release);
                     old.navigation_poll = new.navigation_poll;
+                    if new.session_selection.load(Ordering::Acquire) {
+                        old.session_selection.store(true, Ordering::Release);
+                    }
                 } else {
                     if let Some(old) = route.replace(new) { old.retire(); }
                     completed = None;
@@ -269,11 +330,15 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
             let mut request = current.target.boot_id().as_bytes().to_vec();
             if current.navigation_poll { request.push(1); }
             let length = if current.navigation_poll { 12 } else { 8 };
-            let controls = exchange_response(&peer, CONTROL_MODE, &request, Some(length)).ok()
+            let controls = read_controls(
+                || control_poll(&peer, &request, length),
+                || current.active_link() && current.target.ensure_current_pair().is_ok(),
+            )
                 .filter(|reply| reply.len() == length).and_then(|reply| {
                     if current.navigation_poll {
                         let sequence = u32::from_be_bytes(reply[8..12].try_into().ok()?);
                         if sequence != 0 && sequence != last_navigation && current.active_link() {
+                            last_activity = Instant::now();
                             last_navigation = sequence;
                             let _ = app.emit("lan-navigation-changed", current.target.board_id());
                         }
@@ -286,13 +351,18 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
                 next_selection_check = Instant::now();
                 continue;
             };
+            if controls.hold != 0 || controls.confirm != 0 {
+                last_activity = Instant::now();
+            }
             if controls.hold == 0 {
                 next_selection_retry = Instant::now();
             }
+            let mut freshly_selected = None;
             if !current.session_selection.load(Ordering::Acquire)
                 && Instant::now() >= next_selection_check
             {
-                if super::read_local_selection(&peer, current.target.boot_id(), 5).is_ok() {
+                if let Ok(row) = selection(&peer, current.target.boot_id()) {
+                    freshly_selected = Some(row);
                     current.session_selection.store(true, Ordering::Release);
                 }
                 next_selection_check = Instant::now() + STATUS_INTERVAL;
@@ -303,7 +373,7 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
                 let mut start = true;
                 let mut pressed = None;
                 if current.session_selection.load(Ordering::Acquire) {
-                    match super::read_local_selection(&peer, current.target.boot_id(), 5) {
+                    match freshly_selected.map(Ok).unwrap_or_else(|| selection(&peer, current.target.boot_id())) {
                         Ok(selection) if selection.sequence == controls.hold => {
                             pressed = Some(selection);
                         }
@@ -327,13 +397,21 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
                 }
             }
             if completed.as_ref().is_some_and(|capture| capture.token == controls.confirm) {
-                let Some(capture) = completed.take() else { continue };
-                let Some(context) = capture.context.upgrade() else { continue };
-                if Instant::now() < capture.until
-                    && context.wireless_route.as_ref().is_some_and(|route| Arc::ptr_eq(&route.valid, &current.valid))
-                    && context.board_device_id == current.target.board_id() && context.boot_id == current.target.boot_id()
-                    && context.final_requested.load(Ordering::Acquire) && current.is_current() {
-                    accept_device_voice_confirmation(context, true);
+                let Some(capture) = completed.as_ref() else { continue };
+                let valid = capture.context.upgrade().filter(|context| {
+                    Instant::now() < capture.until && !context.cancelled.load(Ordering::Acquire)
+                        && context.wireless_route.as_ref().is_some_and(|route| route.same_owner(current))
+                        && context.board_device_id == current.target.board_id()
+                        && context.boot_id == current.target.boot_id()
+                        && context.final_requested.load(Ordering::Acquire)
+                });
+                // A buffered second capture has no writer yet. Keep its own
+                // token until promotion, never forward it to the first draft.
+                match valid {
+                    None => completed = None,
+                    Some(context) if current.is_current()
+                        && accept_device_voice_confirmation(context.clone(), true) => completed = None,
+                    _ => {}
                 }
             }
         }
@@ -343,6 +421,44 @@ pub(super) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_leaves_room_for_a_second_read_inside_the_firmware_offer() {
+        assert_eq!(poll_delay(IDLE_AFTER, true), POLL_INTERVAL);
+        assert_eq!(poll_delay(Duration::ZERO, false), POLL_INTERVAL);
+        assert_eq!(poll_delay(IDLE_AFTER, false), IDLE_INTERVAL);
+        assert!(IDLE_INTERVAL > POLL_INTERVAL);
+        assert!(IDLE_INTERVAL + CONTROL_BUDGET * 2 + CONTROL_RETRY + SELECTION_BUDGET
+            < Duration::from_millis(1800));
+    }
+
+    #[test]
+    fn transient_control_loss_retries_once_but_usb_takeover_and_invalid_data_do_not() {
+        use std::io::ErrorKind;
+        for (kind, current, expected) in [
+            (ErrorKind::TimedOut, true, 2),
+            (ErrorKind::ConnectionReset, false, 1),
+            (ErrorKind::InvalidData, true, 1),
+        ] {
+            let mut n = 0;
+            let result = read_controls(|| {
+                n += 1;
+                if n == 1 { Err(kind.into()) } else { Ok(vec![0; 8]) }
+            }, || current);
+            assert_eq!(n, expected);
+            assert_eq!(result.is_some(), expected == 2);
+        }
+    }
+
+    #[test]
+    fn silent_peer_does_not_consume_the_entire_voice_offer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = Peer { address: listener.local_addr().unwrap(), key: Zeroizing::new([0; 16]) };
+        let started = Instant::now();
+        let err = control_poll(&peer, b"0000000000000000", 8).unwrap_err();
+        assert!(matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock));
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
 
     #[test]
     fn wireless_capture_with_cards_requires_the_authenticated_selection() {

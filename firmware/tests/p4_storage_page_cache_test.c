@@ -15,7 +15,7 @@ pet_reset_phase_scope_t pet_reset_phase_enter(pet_reset_phase_t phase){assert(!i
 void pet_reset_phase_leave(pet_reset_phase_scope_t *scope){assert(!io_meta_depth&&scope->active);record_leaves++;scope->active=false;}
 void pet_reset_phase_set(pet_reset_phase_t phase){assert(!io_meta_depth&&phase>=PET_PHASE_HAL_READ_META&&phase<=PET_PHASE_HAL_ERASE_NATIVE);}
 #endif
-static uint8_t medium[4*1024*1024],data[1024],nested[512];
+static uint8_t medium[0x8e0000],data[1024],nested[512];
 static spiffs fs,other;
 static int64_t clock_us=100;
 static unsigned reads,writes,erases,hook;
@@ -60,7 +60,10 @@ static void read_at(uint32_t a){errno=EACCES;assert(!__wrap_spiffs_api_read(&fs,
 int main(void){
 #if PET_P4_STORAGE_PAGE_CACHE_STRIDE_HASH
  unsigned occupancy[PAGE_CACHE_SETS]={0};
- for(uint32_t n=0;n<2048;n++)assert(++occupancy[page_set(n*4096)]<=PAGE_CACHE_WAYS);
+ for(uint32_t addr=0;addr<sizeof(medium);addr+=4096U){
+   unsigned set=page_set(addr);
+   assert(set<PAGE_CACHE_SETS && ++occupancy[set]<=PAGE_CACHE_WAYS);
+ }
 #endif
  for(unsigned i=0;i<sizeof(medium);i++)medium[i]=(uint8_t)((i*37)^(i>>3)^0xa5);
  assert(pet_storage_io_register(PET_STORAGE_IO_MAIN,(void*)1));assert(pet_storage_io_register(PET_STORAGE_IO_SAVE,(void*)2));assert(pet_storage_io_register(PET_STORAGE_IO_PROTOCOL,(void*)3));
@@ -120,6 +123,22 @@ int main(void){
  g=window();read_at(a);assert(!__wrap_spiffs_api_write(&fs,8192,8193,&zero));before=reads;read_at(a);read_at(a);assert(reads==before+2);
  g=window();read_at(a);fail_read=true;assert(__wrap_spiffs_api_read(&fs,512,512,data)==-91);fail_read=false;
  assert(!pet_storage_io_status(g,(pet_storage_io_status_t*)page_bytes));
+#if PET_P4_STORAGE_PAGE_CACHE_STRIDE_HASH && PET_P4_STORAGE_PAGE_CACHE_APPLY
+ /* Two SPIFFS candidate scans. Without intervening writes, a second scan of
+  * all 2272 block headers must issue no physical reads in the same window. */
+ g=window();before=reads;
+ for(uint32_t addr=0;addr<sizeof(medium);addr+=4096U)read_at(addr);
+ assert(reads==before+sizeof(medium)/4096U);
+ before=reads;
+ for(uint32_t addr=0;addr<sizeof(medium);addr+=4096U)read_at(addr);
+ assert(reads==before);
+ const uint32_t last=sizeof(medium)-4096U;
+ assert(!__wrap_spiffs_api_write(&fs,last,1,&zero));
+ read_at(last);read_at(last);assert(reads==before+1);
+ clock_us+=PET_STORAGE_IO_MAX_WINDOW_US;
+ read_at(last);assert(reads==before+2);
+ g=window();read_at(last);assert(reads==before+3);
+#endif
  page_mutation=UINT64_MAX-1;assert(!__wrap_spiffs_api_write(&fs,a,1,&zero));before=reads;read_at(a);assert(reads==before+1);
  assert(pet_storage_io_stop(g));pet_storage_io_counter_t out;assert(pet_storage_io_read(g,3,0,&out)&&out.calls>0);
  for(unsigned s=0;s<PAGE_CACHE_SETS;s++)for(unsigned w=0;w<PAGE_CACHE_WAYS;w++)assert(!page_entry_pins(&page_entries[s][w])&&!page_entry_filling(&page_entries[s][w]));

@@ -1,7 +1,7 @@
 {
   "name": "pet-manager-client",
   "private": true,
-  "version": "0.1.308",
+  "version": "0.1.373",
   "author": "Yizheng Wang",
   "license": "SEE LICENSE IN ../LICENSE",
   "type": "module",
@@ -46,7 +46,7 @@
     "@vitejs/plugin-react": "^4.3.1",
     "lunar-javascript": "1.7.7",
     "playwright": "^1.59.1",
-    "vite": "6.4.5"
+    "vite": "6.4.6"
   },
   "overrides": {
     "@babel/core": "7.29.7",

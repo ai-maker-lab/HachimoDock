@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Volcano Ark Responses API thinking-model request builder.
+ * [Output] Node regression coverage for partial prompt receipts, model refusal handling and multimodal/text-only payloads.
+ * [Pos] test node in pc/src/lib/avatar-pipeline
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";

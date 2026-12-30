@@ -120,8 +120,29 @@ static pet_voice_phase_t parse_phase(const char *phase) {
   return PET_VOICE_IDLE;
 }
 
-bool pet_voice_feedback_update(pet_voice_feedback_t *view, uint32_t token, const char *capture,
-    uint32_t revision, const char *phase, const char *text, bool inserted, uint64_t now) {
+/* The wire retains a non-confirmable result understood by old firmware.
+ * Never classify user transcripts or infer success from the insertion bit
+ * alone. 0.1.366 used four exact, fixed notices on the cancelled path. */
+static pet_voice_phase_t draft_result(pet_voice_phase_t phase, const char *outcome,
+    const char *text, bool inserted) {
+  if (phase == PET_VOICE_CANCELLED && !outcome) {
+    if (!strcmp(text, "已写入草稿，未发送")) outcome = "inserted";
+    else if (!strcmp(text, "已尝试粘贴，请查看电脑")) outcome = "posted";
+    else if (!strcmp(text, "草稿已保留，未发送")) outcome = "retained";
+    else if (!strcmp(text, "未发送，请核对电脑草稿")) outcome = "unconfirmed";
+    else return phase;
+  } else if (phase != PET_VOICE_UNKNOWN || !outcome) {
+    return phase;
+  }
+  if (!strcmp(outcome, "inserted")) return inserted ? PET_VOICE_DRAFT_INSERTED : PET_VOICE_DRAFT_UNCONFIRMED;
+  if (!strcmp(outcome, "retained")) return inserted ? PET_VOICE_DRAFT_RETAINED : PET_VOICE_DRAFT_UNCONFIRMED;
+  if (!strcmp(outcome, "posted")) return PET_VOICE_DRAFT_POSTED;
+  if (!strcmp(outcome, "unconfirmed")) return PET_VOICE_DRAFT_UNCONFIRMED;
+  return phase;
+}
+
+bool pet_voice_feedback_update_outcome(pet_voice_feedback_t *view, uint32_t token, const char *capture,
+    uint32_t revision, const char *phase, const char *text, bool inserted, const char *outcome, uint64_t now) {
   pet_voice_phase_t next = parse_phase(phase);
   size_t bytes = strlen(text);
   if (!token || view->token != token || !view->capture_id[0] || strcmp(view->capture_id, capture)
@@ -130,10 +151,12 @@ bool pet_voice_feedback_update(pet_voice_feedback_t *view, uint32_t token, const
       || bytes >= sizeof(view->text) || (next == PET_VOICE_DRAFT && (!view->ended || !bytes))
       || ((next == PET_VOICE_SUBMITTING || next == PET_VOICE_SUBMITTED || next == PET_VOICE_QUEUED)
         && view->phase != PET_VOICE_SUBMITTING)) return false;
+  /* A real submit receipt (including an unknown one) must stay a submit receipt. */
+  if (!view->confirmed) next = draft_result(next, outcome, text, inserted);
   if (view->phase != next) view->since_ms = now;
   view->phase = next;
   view->revision = revision;
-  view->inserted |= inserted;
+  view->inserted = inserted;
   if (next >= PET_VOICE_SUBMITTING) view->pending_press_ms = 0;
   if (next == PET_VOICE_SUBMITTED) view->blocks_unscoped_confirm = false;
   memcpy(view->text, text, bytes + 1);

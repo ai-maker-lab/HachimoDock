@@ -1,8 +1,19 @@
+#if PET_P4_INSTALL_TIMING
+#include "pet_p4_install_timing.h"
+#endif
 #include "pet_p4_boot_memory.h"
 #include "pet_p4_protocol_budget.h"
-
+/*
+ * [Input] diagnostics/recovery topics, runtime state, and persistent boot data.
+ * [Output] bounded health/session-retention snapshots including stable queue
+ *          IDs, joystick ADC travel, optional sleep schedule readiness and
+ *          transfer-safe delayed reboot actions.
+ * [Pos] ESP32-P4 diagnostics and recovery node in firmware/main.
+ * [Sync] If this file changes, update firmware/protocol.md and .folder.md.
+ */
 
 #include "pet_p4_diagnostics.h"
+#include "pet_p4_media.h"
 #include "pet_p4_restart.h"
 #include "pet_p4_widget_data.h"
 #include "pet_p4_lcd.h"
@@ -27,6 +38,7 @@
 #include "nvs.h"
 
 #include "pet_p4_audio.h"
+#include "pet_p4_conversation_video.h"
 #include "pet_p4_build_info.h"
 #include "pet_p4_input.h"
 #include "pet_p4_miniapp.h"
@@ -295,6 +307,8 @@ static void add_retained_reset_details(cJSON *payload) {
 #if PET_P4_SYSTEM_WIFI
 __attribute__((optimize("Oz"), noinline))
 static void add_lcd_scanout(cJSON *runtime) {
+  const int lcd_brightness = pet_p4_lcd_brightness();
+  if (lcd_brightness >= 0) cJSON_AddNumberToObject(runtime, "lcdBrightnessPercent", lcd_brightness);
   cJSON *value = cJSON_AddObjectToObject(runtime, "lcdScanout");
   if (!value) return;
   const pet_lcd_underrun_t event = pet_p4_lcd_underrun();
@@ -373,6 +387,10 @@ static char *prepare_status(
   cJSON_AddNumberToObject(payload, "lastResetReasonCode", g_boot_record.last_reset_reason);
   cJSON_AddNumberToObject(payload, "lastResetRawReasonCpu0", g_raw_reset_reason[0]);
   cJSON_AddNumberToObject(payload, "lastResetRawReasonCpu1", g_raw_reset_reason[1]);
+#if PET_P4_INSTALL_TIMING
+  if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(request, "includeInstallTiming")))
+    pet_install_diagnostics(payload);
+#endif
 /* Opt-in immutable early-boot metadata. No runtime MMIO, reset or NVS IO. */
   if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(request,"includeBootDma"))){
     pet_boot_dma_snapshot_t boot_dma={0};bool observed=pet_boot_dma_observe(&boot_dma);
@@ -541,6 +559,23 @@ static char *prepare_status(
   cJSON_AddNumberToObject(runtime, "renderSubmittedFrames", render.submitted_frames);
   cJSON_AddNumberToObject(runtime, "renderUnchangedFrames", render.unchanged_frames);
 #if PET_P4_H264_PREFETCH
+#if PET_P4_CONVERSATION_VIDEO
+  cJSON *rtc = cJSON_AddObjectToObject(runtime, "conversationVideo");
+  if (rtc) {
+    const pet_rtc_video_t v = pet_p4_renderer_conversation_snapshot();
+    cJSON_AddBoolToObject(rtc, "active", v.active);
+    cJSON_AddNumberToObject(rtc, "elapsedMs", v.elapsed);
+    cJSON_AddNumberToObject(rtc, "frames", v.frames);
+    cJSON_AddNumberToObject(rtc, "fpsX10", v.elapsed ? (v.frames * 10000ULL + v.elapsed / 2) / v.elapsed : 0);
+    cJSON_AddNumberToObject(rtc, "peakGapMs", v.peak_gap);
+    cJSON_AddNumberToObject(rtc, "firstFrameMs", v.first_frame_ms);
+    cJSON_AddNumberToObject(rtc, "stallsOver100Ms", v.stalls);
+    cJSON_AddNumberToObject(rtc, "intervalMs", v.interval);
+    cJSON_AddNumberToObject(rtc, "throttledMs", v.limited_ms);
+    cJSON_AddNumberToObject(rtc, "dspOver20msFrames", v.late);
+    cJSON_AddNumberToObject(rtc, "streamUnderruns", v.underruns);
+  }
+#endif
   cJSON *prefetch=cJSON_AddObjectToObject(runtime,"nativePrefetch");
   if(prefetch){
     cJSON_AddNumberToObject(prefetch,"jobs",render.prefetch.jobs);
@@ -554,6 +589,14 @@ static char *prepare_status(
     cJSON_AddNumberToObject(prefetch,"lastClipExpectedMs",render.prefetch.last_clip_expected_ms);
     cJSON_AddNumberToObject(prefetch,"lastClipSourceFrames",render.prefetch.last_clip_source_frames);
     cJSON_AddNumberToObject(prefetch,"lastClipPresentedFrames",render.prefetch.last_clip_presented_frames);
+    if (render.prefetch.decoded_frames) {
+      cJSON_AddNumberToObject(prefetch,"lastDecodeCore",render.prefetch.last_decode_core);
+      cJSON_AddNumberToObject(prefetch,"lastSourceBytes",render.prefetch.last_source_bytes);
+      cJSON_AddNumberToObject(prefetch,"lastQueueUs",render.prefetch.last_queue_us);
+      cJSON_AddNumberToObject(prefetch,"lastTakeUs",render.prefetch.last_take_us);
+      cJSON_AddNumberToObject(prefetch,"lastReadyWaitUs",render.prefetch.last_ready_wait_us);
+      cJSON_AddNumberToObject(prefetch,"lastRestartUs",render.prefetch.last_restart_us);
+    }
     cJSON_AddNumberToObject(prefetch,"lastWorkerUs",render.prefetch.last_worker_us);
     cJSON_AddNumberToObject(prefetch,"maxWorkerUs",render.prefetch.max_worker_us);
     cJSON_AddNumberToObject(prefetch,"lastDecodeUs",render.prefetch.last_decode_us);
@@ -991,7 +1034,9 @@ bool pet_p4_diagnostics_handle_topic_with_reply(
   if (strcmp(topic, "diagnostics/query") == 0) {
     if (reply) reply->diagnostic_query = true;
     char *line = NULL;
-    if (state && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "followOnly"))) {
+    bool audio_only=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload,"audioOnly"));
+    if (state && (audio_only || cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "followOnly")) ||
+                  cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "pageOnly")))) {
       // Small read-only receipt. Do not scan storage or build full diagnostics on every switch.
       cJSON *proof = cJSON_CreateObject();
       cJSON *runtime = proof ? cJSON_AddObjectToObject(proof, "runtime") : NULL;
@@ -999,7 +1044,15 @@ bool pet_p4_diagnostics_handle_topic_with_reply(
         add_request_id(proof, payload);
         cJSON_AddStringToObject(proof, "boardDeviceId", state->board_device_id);
         cJSON_AddStringToObject(proof, "bootId", pet_p4_boot_identity());
-        cJSON_AddStringToObject(runtime, "currentSessionAgent", state->current_session_agent);
+        if (audio_only) {
+          cJSON_AddBoolToObject(runtime,"audioPlaybackActive",pet_p4_audio_playback_active());
+          pet_p4_media_add_resources(runtime);
+          if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "sleepScheduleOnly")))
+            pet_p4_sleep_schedule_probe(runtime, state, send_line, ctx);
+        } else {
+          cJSON_AddStringToObject(runtime, "currentSessionAgent", state->current_session_agent);
+          cJSON_AddStringToObject(runtime, "screenPage", state->screen_page);
+        }
         cJSON_AddBoolToObject(proof, "ok", true);
         line = prepare_topic("diagnostics/status", proof);
       } else cJSON_Delete(proof);

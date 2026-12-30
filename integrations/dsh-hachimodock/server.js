@@ -26,6 +26,7 @@
 
 const { createServer } = require('node:http')
 const { randomUUID } = require('node:crypto')
+const { performance } = require('node:perf_hooks')
 const { secret, equal, writeDescriptor, prepareDirectory } = require('./capability')
 
 /** Protocol version advertised by `GET /health`. */
@@ -50,6 +51,25 @@ const SSE_KEEPALIVE_MS = 15000
 const MAX_EVENT_STRING = 200
 
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+
+// Rebuild the response field by field. Preserve decimal strings and distinct
+// wallets, including multiple grants denominated in the same currency.
+function projectBalance(result) {
+  if (result?.status !== 'ready') return null
+  const output = { status: 'ready', value: [], bonusWallets: [] }
+  for (const group of ['value', 'bonusWallets']) {
+    const rows = result[group]
+    if (!Array.isArray(rows) || rows.length > 16) return null
+    for (const row of rows) {
+      const { currency, balance } = row ?? {}
+      if ((currency !== 'CNY' && currency !== 'USD') || typeof balance !== 'string'
+          || balance.length > 48 || !/^[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,2})?$/.test(balance)
+          || Math.abs(Number(balance)) >= 1e15) return null
+      output[group].push({ currency, balance })
+    }
+  }
+  return output.value.length || output.bonusWallets.length ? output : null
+}
 
 /**
  * Whether a peer socket address is a loopback literal.
@@ -260,6 +280,9 @@ class BridgeServer {
     this.port = options.port ?? DEFAULT_PORT
     this.host = '127.0.0.1'
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
+    this.accountBalance = options.accountBalance
+    this.walletPending = false
+    this.walletNext = 0
     this.listSessions = options.listSessions ?? (() => [])
     this.inject =
       options.inject ??
@@ -300,7 +323,7 @@ class BridgeServer {
     if (this.httpServer) return this.listeningPort
     // Authenticate the storage boundary before generating any new capability.
     if (this.writeBootstrap) prepareDirectory(this.bootstrapFile)
-    this.epoch = secret(); this.tokens = { relay: secret(), bus: secret(), voice: secret() }
+    this.epoch = secret(); this.tokens = { relay: secret(), bus: secret(), voice: secret(), wallet: secret() }
     this.pairingCode = secret(); this.pairingExpires = Date.now() + 120000; this.pairingAttempts = 0
     if (this.didListen) {
       this.events = []; this.nextSeq = 1; this.resolved.clear(); this.injecting.clear()
@@ -683,6 +706,28 @@ class BridgeServer {
     sendJson(res, 200, { ok: true })
   }
 
+  async handleBalance(res) {
+    const failed = { status: 'failed' }
+    const now = performance.now()
+    if (this.walletPending || now < this.walletNext) return sendJson(res, 429, failed)
+    this.walletNext = now + 15000
+    this.walletPending = true
+    // getBalance takes no AbortSignal. Even after a timeout, never queue
+    // additional requests behind an unresolved host call or reuse its result.
+    const read = Promise.resolve().then(() => this.accountBalance?.())
+      .then(projectBalance).catch(() => null).finally(() => { this.walletPending = false })
+    let timer
+    try {
+      const timeout = new Promise(resolve => { timer = setTimeout(resolve, 4000) })
+      const balance = await Promise.race([read, timeout])
+      if (res.destroyed) return
+      if (!balance) return sendJson(res, balance === undefined ? 504 : 503, failed)
+      return sendJson(res, 200, balance)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   async handleRequest(req, res) {
     if (!isLoopbackAddress(req.socket.remoteAddress)) {
       sendJson(res, 403, { ok: false, error: 'forbidden' })
@@ -701,6 +746,10 @@ class BridgeServer {
       return sendJson(res, 403, { ok: false, error: 'forbidden' })
     }
     const origin = req.headers.origin
+    // No browser access, even for paired clients, preflight, or allowed origins.
+    if (path === '/account/balance' && (origin !== undefined || req.headers['sec-fetch-site'] !== undefined)) {
+      return sendJson(res, 403, { status: 'failed' })
+    }
     if (origin !== undefined && (!this.origins.has(origin) || origin === 'null')) return sendJson(res, 403, { ok: false, error: 'forbidden-origin' })
     if (origin) { res.setHeader('access-control-allow-origin', origin); res.setHeader('vary', 'Origin') }
     if (method === 'OPTIONS') {
@@ -725,10 +774,16 @@ class BridgeServer {
     }
     req.caller = this.authenticate(req)
     if (!req.caller) return sendJson(res, 401, { ok: false, error: 'unpaired' })
-    const routes = { relay: ['/events', '/approval/decision', '/relay/close'], bus: ['/sessions', '/inject', '/interrupt'], voice: ['/voice/status', '/voice/begin', '/voice/draft', '/voice/submit', '/interrupt', '/pair/ticket'], web: ['/events', '/voice/ack'] }
+    const routes = { relay: ['/events', '/approval/decision', '/relay/close'], bus: ['/sessions', '/inject', '/interrupt'], voice: ['/voice/status', '/voice/begin', '/voice/draft', '/voice/submit', '/interrupt', '/pair/ticket'], web: ['/events', '/voice/ack'], wallet: ['/account/balance'] }
     if (!Object.values(routes).some(r => r.includes(path)) && path !== '/health') return sendJson(res, 404, { ok: false, error: 'not-found' })
     if (path === '/health') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
     if (!routes[req.caller.role].includes(path)) return sendJson(res, 403, { ok: false, error: 'forbidden' })
+    if (path === '/account/balance') {
+      if (method !== 'GET') return sendJson(res, 405, { status: 'failed' })
+      if (req.url !== path || req.headers['transfer-encoding'] !== undefined ||
+          (req.headers['content-length'] ?? '0') !== '0') return sendJson(res, 400, { status: 'failed' })
+      return this.handleBalance(res)
+    }
     if (path === '/relay/close' && method === 'POST') {
       const b = await readJsonBody(req); checkBody(b, ['epoch', 'lease'])
       const s = [...this.subscribers].find(s => s.role === 'relay' && s.clientId === req.caller.clientId && s.lease === b.lease && b.epoch === this.epoch)

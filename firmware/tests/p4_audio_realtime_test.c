@@ -87,7 +87,6 @@ static int64_t esp_timer_get_time(void) { return capture_loop_testing?capture_te
 static void pet_p4_afe_reference(const int16_t *pcm, size_t count) { (void)pcm; (void)count; }
 static void pet_p4_afe_reference_abort(void) {}
 static void pet_p4_afe_reset_stream(void) { resets++; }
-static void send_audio_error(const char *owner, const char *session, const char *error, const char *detail) { (void)owner; (void)session; (void)error; (void)detail; }
 void pet_p4_audio_send_status(void) {assert(!ingress_held);}
 void pet_p4_audio_diagnostic(const char *event, const char *session, size_t bytes, bool ok) { assert(!ingress_held); (void)event; (void)session; (void)bytes; (void)ok; }
 bool pet_p4_audio_stream_playing(void) { return atomic_load(&g_stream_playing); }
@@ -117,6 +116,7 @@ static int esp_codec_dev_write(int device, const void *data, int bytes) {
 // Production control now queries AFE readiness; its test implementation is below.
 static bool pet_p4_afe_ready(void);
 #include "production_voice_selection.inc"
+static void send_audio_error(const char *owner, const char *session, const char *error, const char *detail);
 #include "production_audio_resources.inc"
 #include "production_stream_buffered.inc"
 #include "production_stream_drain.inc"
@@ -360,6 +360,23 @@ static atomic_uint g_session_sequence,g_capture_tx_last_us,g_capture_tx_max_us;
 static unsigned capture_fault,capture_begins,capture_ends,new_chunks,old_chunk_attempts;
 static bool replaced;
 static char capture_sessions[2][64];
+enum { CANCEL_JSON = 6, CANCEL_BINARY = 7 };
+static void send_audio_error(const char *owner, const char *session, const char *error, const char *detail) {
+  (void)detail;
+  if (strcmp(error, "ptt_cancelled")) return;
+  assert(capture_fault == CANCEL_JSON && !owner[0] && !strcmp(session, capture_sessions[0]));
+  assert(capture_begins == 1 && capture_ends == 0);
+  ++capture_ends; /* A legacy receiver must never see a valid End for this utterance. */
+}
+static void leave_home_during_chunk(void) {
+  assert(capture_begins == 1 && !replaced);
+  pet_p4_audio_capture_cancel_button();
+  assert(!atomic_load(&g_capture_requested));
+  assert(pet_p4_audio_capture_start(false) == ESP_OK);
+  pet_p4_audio_capture_cancel_button(); /* A later cleanup must not cancel the replacement. */
+  assert(atomic_load(&g_capture_requested) && reservations() == 2);
+  replaced = true;
+}
 static void replace_capture_request(void){
   assert(!replaced&&capture_begins==1);replaced=true;
   assert(pet_p4_audio_capture_stop()==ESP_OK);
@@ -424,8 +441,8 @@ static bool capture_frame(const char *capture_owner, const char *topic, cJSON *p
   const cJSON *session=cJSON_GetObjectItemCaseSensitive(payload,"sessionId");
   const cJSON *owner=cJSON_GetObjectItemCaseSensitive(payload,"captureOwner");
   const cJSON *token = cJSON_GetObjectItemCaseSensitive(payload, "voiceFeedbackToken");
-  if (capture_fault == 5 && capture_begins == 0) {
-    assert(replaced && !g_capture_feedback_token);
+  if (capture_fault >= 5 && capture_begins == 0) {
+    if (capture_fault == 5) assert(replaced && !g_capture_feedback_token);
     assert(!strcmp(cJSON_GetObjectItemCaseSensitive(payload,"targetAgentId")->valuestring,"workbuddy"));
     assert(cJSON_IsNumber(token) && token->valueint == 37);
   } else assert(!token);
@@ -441,13 +458,29 @@ static bool capture_frame(const char *capture_owner, const char *topic, cJSON *p
   cJSON_Delete(payload);
   return true;
 }
+/* CANCEL_BINARY models a negotiated peer. The wire encoding and recovery
+ * are tested separately with real packets and an independent decoder. */
+#define PTT_END_GRACE_MS 3000
+static bool ptt_open(void) { return capture_fault == CANCEL_BINARY; }
+static void ptt_retire(void) { assert(capture_fault == CANCEL_BINARY && capture_ends == 1); }
+static void ptt_metadata(cJSON *payload, bool end) {
+  assert(capture_fault == CANCEL_BINARY && !end);
+  assert(capture_frame("", "audio/begin", payload, false));
+}
+static bool ptt_send_frame(uint32_t seq, const uint8_t *pcm) {
+  assert(capture_fault == CANCEL_BINARY && seq == 0 && pcm);
+  leave_home_during_chunk();
+  return true;
+}
 #include "production_audio_begin.inc"
 static bool send_audio_chunk(const char *owner, const char *session,uint32_t index,const uint8_t *pcm,
-  size_t length,bool processed,bool speech,const char *conversation){
+  size_t length,bool processed,bool speech,const char *conversation,bool usb_button_ptt){
   assert(owner && !owner[0]);
+  assert(usb_button_ptt == (capture_fault == CANCEL_JSON && capture_begins == 1));
   (void)pcm;(void)processed;(void)speech;(void)conversation;
   assert(index==0&&length==PET_P4_AUDIO_FRAME_BYTES);
   if(capture_begins==1){
+    if (capture_fault == CANCEL_JSON) { leave_home_during_chunk(); return true; }
     assert(capture_fault==3&&!strcmp(session,capture_sessions[0]));
     old_chunk_attempts++;replace_capture_request();return false;
   }
@@ -455,7 +488,14 @@ static bool send_audio_chunk(const char *owner, const char *session,uint32_t ind
   new_chunks++;assert(pet_p4_audio_capture_stop()==ESP_OK);return true;
 }
 static void send_audio_end(const char *owner, const char *session,const char *reason,uint32_t chunks,
-  uint64_t bytes,uint64_t hash){
+  uint64_t bytes,uint64_t hash,bool binary_ptt){
+  if (capture_fault >= CANCEL_JSON && capture_ends == 0) {
+    assert(capture_fault == CANCEL_BINARY && binary_ptt && !strcmp(reason, "cancelled"));
+    assert(!strcmp(session, capture_sessions[0]) && chunks == 1 && bytes == 640);
+    ++capture_ends;
+    return;
+  }
+  assert(!binary_ptt);
   assert(!strcmp(owner, capture_fault == 4 && capture_ends == 0 ? "old-owner" : ""));
   (void)hash;assert(capture_ends<2&&!strcmp(session,capture_sessions[capture_ends]));
   if(capture_ends==0){
@@ -469,11 +509,12 @@ static atomic_uint g_usb_capture_tx_pending;
 static void *run_actual_capture(void *unused){audio_task(unused);return NULL;}
 static void actual_capture_stop_start_sessions(void){
   pet_p4_runtime_state_t button_state = {0};
+  strcpy(button_state.screen_page, "main");
   strcpy(button_state.current_session_agent, "workbuddy");
-  for(capture_fault=0;capture_fault<6;capture_fault++){
+  for(capture_fault=0;capture_fault<=CANCEL_BINARY;capture_fault++){
     capture_begins=capture_ends=new_chunks=old_chunk_attempts=0;replaced=false;
     capture_loop_testing=true;
-    assert((capture_fault == 5 ? pet_p4_audio_capture_start_button(&button_state, 37)
+    assert((capture_fault >= 5 ? pet_p4_audio_capture_start_button(&button_state, 37, 41)
                                : pet_p4_audio_capture_start_owned(true, capture_fault == 4 ? "old-owner" : ""))
       == ESP_OK);
     pthread_t thread;assert(!pthread_create(&thread,NULL,run_actual_capture,NULL));

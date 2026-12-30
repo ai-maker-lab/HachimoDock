@@ -62,7 +62,7 @@ function getSessionDirs(sessionDir = SESSION_DIR, nowMs = Date.now()) {
 }
 
 function extractSessionId(fileName) {
-  // rollout-2026-03-25T15-10-51-019d23d4-f1a9-7633-b9c7-758327137228.jsonl
+  // rollout-2026-03-25T15-10-51-00000000-0000-7000-8000-000000000001.jsonl
   const base = fileName.replace(".jsonl", "");
   const parts = base.split("-");
   if (parts.length < 10) return null;

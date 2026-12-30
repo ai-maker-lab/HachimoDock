@@ -1,6 +1,8 @@
 #include "pet_p4_wasm_trial.h"
 #include "pet_p4_audio_patch.h"
 #include "pet_p4_audio.h"
+#include "pet_p4_ptt_transport.h"
+#include "pet_p4_conversation_video.h"
 #include "pet_p4_conversation.h"
 #if PET_P4_SYSTEM_WIFI
 #include "pet_p4_lan.h"
@@ -28,6 +30,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -219,6 +222,7 @@ static char g_capture_owner[64];
 typedef struct {
   char agent[PET_P4_AGENT_MAX];
   char id[PET_P4_SESSION_QUEUE_ID_MAX];
+  uint32_t hold_id;
 } voice_selection_t;
 static voice_selection_t g_capture_selection;
 #if PET_P4_SYSTEM_WIFI
@@ -258,6 +262,10 @@ static void capture_request_cancel(void) {
   portEXIT_CRITICAL(&g_capture_resource_lock);
 }
 static uint32_t g_capture_feedback_token;
+/* A released button can still own a physical read and its final USB packet.
+ * Keep that ownership separate from a newly queued recording. */
+static bool g_button_capture_pending, g_button_capture_running;
+static atomic_bool g_button_capture_cancelled;
 static portMUX_TYPE g_voice_meter_lock = portMUX_INITIALIZER_UNLOCKED;
 static pet_voice_meter_t g_voice_meter;
 
@@ -266,6 +274,7 @@ static bool capture_request_publish(pet_resource_realtime_t *reservation,
   portENTER_CRITICAL(&g_capture_resource_lock);
   bool expected = false;
   bool admitted = reservation->serial && !g_capture_pending.serial
+    && (!selection || (!atomic_load(&g_conversation) && !atomic_load(&g_conversation_starting)))
     && atomic_compare_exchange_strong_explicit(&g_capture_requested, &expected, true,
       memory_order_acq_rel, memory_order_acquire);
   if (admitted) {
@@ -275,6 +284,7 @@ static bool capture_request_publish(pet_resource_realtime_t *reservation,
     atomic_store_explicit(&g_capture_session_queue_empty, queue_empty, memory_order_release);
     memcpy(g_capture_owner, owner, strlen(owner) + 1);
     g_capture_selection = selection ? *selection : (voice_selection_t){0};
+    g_button_capture_pending = selection != NULL;
     g_capture_feedback_token = feedback_token;
   }
   portEXIT_CRITICAL(&g_capture_resource_lock);
@@ -289,6 +299,8 @@ static bool capture_worker_take(pet_resource_realtime_t *reservation, bool *queu
     && atomic_load_explicit(&g_capture_requested, memory_order_acquire)
     && atomic_load_explicit(&g_enabled, memory_order_acquire);
   if (run) {
+    g_button_capture_running = g_button_capture_pending;
+    atomic_store(&g_button_capture_cancelled, false);
     atomic_store_explicit(&g_capture_active, true, memory_order_release);
     if (queue_empty) *queue_empty = atomic_load_explicit(&g_capture_session_queue_empty, memory_order_acquire);
     /* The admitted request owns this label even if stop/start or conversation
@@ -320,10 +332,21 @@ static void capture_worker_cancel(pet_resource_realtime_t reservation) {
 }
 static void capture_worker_done(void) {
   portENTER_CRITICAL(&g_capture_resource_lock);
+  g_button_capture_running = false;
   atomic_store_explicit(&g_capture_active, false, memory_order_release);
   if (!atomic_load_explicit(&g_capture_requested, memory_order_acquire))
     pet_resources_device_realtime_end(&g_capture_pending);
   portEXIT_CRITICAL(&g_capture_resource_lock);
+}
+/* Serialize both RTC start and stale RTC stop against button admission,
+ * including microphone-only boards without a playback mutex. */
+static bool conversation_claim_transition(void) {
+  portENTER_CRITICAL(&g_capture_resource_lock);
+  bool admitted = !atomic_load(&g_conversation_starting) && !g_button_capture_running
+    && !(g_button_capture_pending && atomic_load(&g_capture_requested));
+  if (admitted) atomic_store(&g_conversation_starting, true);
+  portEXIT_CRITICAL(&g_capture_resource_lock);
+  return admitted;
 }
 static void conversation_session_copy(char session[64]) {
   portENTER_CRITICAL(&g_conversation_lock);
@@ -337,6 +360,7 @@ void pet_p4_audio_feedback_sync(pet_p4_runtime_state_t *state, uint64_t now_ms) 
   if (!pet_p4_state_usb_client_connected(state, now_ms) || state->approval_active
       || state->asset_transfer_active || strcmp(state->screen_page, "main")
       || pet_p4_conversation_active(state) || pet_p4_audio_conversation_active()) {
+    pet_p4_audio_capture_cancel_button();
     pet_voice_feedback_clear(&state->voice_feedback);
     return;
   }
@@ -370,6 +394,7 @@ static void add_conversation_metadata(cJSON *payload) {
   cJSON_AddBoolToObject(payload, "captureTxAsync", g_usb_capture_tx_queue != NULL);
   cJSON_AddNumberToObject(payload, "captureTxPending", atomic_load(&g_usb_capture_tx_pending));
   cJSON_AddNumberToObject(payload, "captureTxLastUs", atomic_load(&g_capture_tx_last_us));
+  cJSON_AddNumberToObject(payload, "uartAudioFailures", pet_p4_audio_uart_failures());
   cJSON_AddNumberToObject(payload, "captureTxMaxUs", atomic_load(&g_capture_tx_max_us));
   if (g_audio_task) cJSON_AddNumberToObject(payload, "captureStackMinBytes", uxTaskGetStackHighWaterMark(g_audio_task));
 }
@@ -388,11 +413,20 @@ bool pet_p4_audio_stream_playing(void) { return atomic_load(&g_stream_playing); 
 static atomic_uint_least64_t g_stream_last_play_ms;
 static atomic_size_t g_stream_head;   /* producer writes */
 static atomic_size_t g_stream_tail;   /* consumer reads */
-/* 环形缓冲放 PSRAM，首次 play_begin 时分配；静态放片内 RAM 会挤掉任务栈导致启动自检失败回滚（0.7.54 教训）。 */
+/* Prefer PSRAM on demand. A static internal ring starved boot tasks in 0.7.54. */
 static uint8_t *g_stream_ring;
 static char g_stream_session[64];
 static atomic_uint g_diagnostic_sequence;
 static atomic_uint g_stream_underruns;
+#if PET_P4_CONVERSATION_VIDEO
+static atomic_uint g_lifetime_underruns;
+pet_rtc_audio_load_t pet_p4_audio_video_load(void) {
+  pet_rtc_audio_load_t load;
+  pet_p4_afe_video_load(&load.busy, &load.late);
+  load.underruns = atomic_load_explicit(&g_lifetime_underruns, memory_order_relaxed);
+  return load;
+}
+#endif
 static atomic_size_t g_stream_received_bytes;
 
 static bool conversation_mic_gain(bool duplex) {
@@ -509,7 +543,19 @@ void pet_p4_audio_add_completion_counters(cJSON *payload) {
 }
 
 void pet_p4_audio_send_status(void) {
+  pet_p4_audio_send_query_status(NULL, NULL);
+}
+
+void pet_p4_audio_send_query_status(const char *request_id, const char *session_id) {
   cJSON *payload = cJSON_CreateObject();
+  if (request_id && *request_id && strlen(request_id) <= 96 &&
+      session_id && *session_id && strlen(session_id) < 64) {
+    cJSON_AddStringToObject(payload, "requestId", request_id);
+    /* Keep observed conversationSessionId independent of the inquiry. */
+    cJSON_AddStringToObject(payload, "querySessionId", session_id);
+    cJSON_AddBoolToObject(payload, "capturePending",
+      atomic_load(&g_capture_requested) || atomic_load(&g_conversation_starting));
+  }
   cJSON_AddBoolToObject(payload, "ready", pet_p4_audio_ready());
   cJSON_AddBoolToObject(payload, "enabled", pet_p4_audio_enabled());
   cJSON_AddBoolToObject(payload, "active", pet_p4_audio_active());
@@ -563,8 +609,11 @@ static void send_audio_error(const char *owner, const char *session_id, const ch
   capture_frame(owner, "audio/error", payload, false);
 }
 
+#include "pet_p4_ptt_audio.inc"
+
 static void send_audio_begin(const char *session_id, bool session_queue_empty, const char *owner,
-                             uint32_t feedback_token, const voice_selection_t *selection) {
+                             uint32_t feedback_token, const voice_selection_t *selection,
+                             bool binary_ptt) {
   pet_p4_audio_diagnostic("capture_started", session_id, 0, true);
   cJSON *payload = cJSON_CreateObject();
   cJSON_AddStringToObject(payload, "sessionId", session_id);
@@ -584,7 +633,8 @@ static void send_audio_begin(const char *session_id, bool session_queue_empty, c
   cJSON_AddStringToObject(payload, "transport", "usb-jsonl-pcm-v1");
   cJSON_AddBoolToObject(payload, "conversation", pet_p4_audio_conversation_active());
   add_conversation_metadata(payload);
-  capture_frame(owner, "audio/begin", payload, false);
+  if (binary_ptt) ptt_metadata(payload, false);
+  else capture_frame(owner, "audio/begin", payload, false);
 }
 
 static bool send_audio_chunk(
@@ -595,7 +645,8 @@ static bool send_audio_chunk(
   size_t pcm_len,
   bool processed,
   bool speech,
-  const char *conversation_session
+  const char *conversation_session,
+  bool usb_button_ptt
 ) {
   char encoded[((PET_P4_AUDIO_FRAME_BYTES + 2) / 3) * 4 + 1];
   char checksum_hex[17];
@@ -612,12 +663,27 @@ static bool send_audio_chunk(
   cJSON_AddNumberToObject(payload, "seq", sequence);
   cJSON_AddNumberToObject(payload, "bytes", pcm_len);
   cJSON_AddStringToObject(payload, "checksum", checksum_hex);
-  cJSON_AddStringToObject(payload, "data", encoded);
+  cJSON *data = cJSON_AddStringToObject(payload, "data", encoded);
   cJSON_AddBoolToObject(payload, "aec", processed);
   /* Bind to the timeline captured BEFORE the codec read, never relabel a
    * queued PTT/previous conversation frame with the latest control session. */
   cJSON_AddStringToObject(payload, "conversationSessionId", conversation_session);
   if (processed) cJSON_AddBoolToObject(payload, "vadSpeech", speech);
+  if (usb_button_ptt && owner && !owner[0] && !processed && !conversation_session[0]
+      && data && pcm_len == 640 && encoded_len == 856) {
+    // R368: XOR columns of the exact Base64 wire text, including both '='.
+    // cJSON copied data above, so reuse its encoder scratch. The single
+    // capture worker needs just 128 additional bytes, no second line buffer.
+    uint8_t parity[128] = {0};
+    for (size_t i = 0; i < encoded_len; ++i)
+      parity[i % sizeof(parity)] ^= (uint8_t)encoded[i];
+    size_t parity_len = 0;
+    if (mbedtls_base64_encode((unsigned char *)encoded, sizeof(encoded), &parity_len,
+                              parity, sizeof(parity)) == 0 && parity_len == 172) {
+      encoded[parity_len] = '\0';
+      cJSON_AddStringToObject(payload, "pttXor128", encoded);
+    }
+  }
   return capture_frame(owner, "audio/chunk", payload, processed && conversation_session[0]);
 }
 
@@ -627,7 +693,8 @@ static void send_audio_end(
   const char *reason,
   uint32_t chunks,
   uint64_t total_bytes,
-  uint64_t checksum
+  uint64_t checksum,
+  bool binary_ptt
 ) {
   char checksum_hex[17];
   uint64_t bytes_per_second = PET_P4_AUDIO_SAMPLE_RATE * PET_P4_AUDIO_CHANNELS
@@ -641,7 +708,8 @@ static void send_audio_end(
   cJSON_AddNumberToObject(payload, "durationMs",
                           bytes_per_second ? (double) (total_bytes * 1000ULL / bytes_per_second) : 0);
   cJSON_AddStringToObject(payload, "checksum", checksum_hex);
-  capture_frame(owner, "audio/end", payload, false);
+  if (binary_ptt) ptt_metadata(payload, true);
+  else capture_frame(owner, "audio/end", payload, false);
 }
 
 static uint16_t read_le16(const uint8_t *bytes) {
@@ -780,6 +848,9 @@ static void stream_drain_step_locked(uint8_t *pcm, size_t capacity) {
       pet_p4_audio_diagnostic("playback_completed", g_stream_session, atomic_load(&g_stream_received_bytes), true);
       pet_p4_audio_send_status();
     } else {
+#if PET_P4_CONVERSATION_VIDEO
+      atomic_fetch_add_explicit(&g_lifetime_underruns, 1, memory_order_relaxed);
+#endif
       unsigned int n = atomic_fetch_add(&g_stream_underruns, 1);
       if (n == 0 || n % 100 == 0) pet_p4_audio_diagnostic("playback_underrun", g_stream_session, 0, false);
       if (atomic_load(&g_music)
@@ -1483,8 +1554,16 @@ static void meter_work(void) {
 static void audio_task(void *arg) {
   (void) arg;
   uint8_t pcm[PET_P4_AUDIO_FRAME_BYTES];
+  bool binary_ptt = false;
   while (true) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    /* No polling or extra task. The next recording supersedes the prior
+     * replay window immediately, otherwise wipe it after a single timeout. */
+    unsigned notified = ulTaskNotifyTake(pdTRUE, binary_ptt ? pdMS_TO_TICKS(PTT_END_GRACE_MS) : portMAX_DELAY);
+    if (binary_ptt) {
+      ptt_retire();
+      binary_ptt = false;
+    }
+    if (!notified) continue;
     meter_work();
     PET_AUDIO_REALTIME_SCOPE(capture_work);
     bool session_queue_empty = false;
@@ -1521,7 +1600,10 @@ static void audio_task(void *arg) {
     const unsigned wifi_owner = wifi_capture ? atomic_load(&g_wifi_audio_owner) : 0;
     if (!wifi_capture)
 #endif
-    send_audio_begin(session_id, session_queue_empty, capture_owner, feedback_token, &selection);
+    {
+      binary_ptt = feedback_token && !capture_owner[0] && !pet_p4_audio_conversation_active() && ptt_open();
+      send_audio_begin(session_id, session_queue_empty, capture_owner, feedback_token, &selection, binary_ptt);
+    }
 
     while (capture_worker_current(capture_work)) {
 #if PET_P4_SYSTEM_WIFI
@@ -1547,12 +1629,19 @@ static void audio_task(void *arg) {
           &&(atomic_load(&g_conversation_half_duplex)||pet_p4_afe_ready()))
           : pet_p4_audio_ptt_video_ready());
 #endif
-      if (!conversation && now_ms - started_ms >= PET_P4_AUDIO_MAX_CAPTURE_MS) {
+      if (!conversation && (now_ms - started_ms >= PET_P4_AUDIO_MAX_CAPTURE_MS ||
+          (feedback_token && chunks >= PET_P4_AUDIO_MAX_CAPTURE_MS / PET_P4_AUDIO_FRAME_MS))) {
         reason = "timeout";
         capture_worker_cancel(capture_work);
         break;
       }
       int read_result = esp_codec_dev_read(g_microphone, pcm, sizeof(pcm));
+#if PET_P4_SYSTEM_WIFI
+      /* Release may cancel this worker during a failed codec read. Latch
+       * the failure for its exact PTT owner before checking cancellation. */
+      if (wifi_ptt && read_result != ESP_OK && wifi_owner &&
+          wifi_owner == atomic_load(&g_wifi_audio_owner)) atomic_store(&g_wifi_audio_fault, true);
+#endif
       if (!capture_worker_current(capture_work)) break;
       if (read_result != ESP_OK) {
         reason = "read_error";
@@ -1613,18 +1702,30 @@ static void audio_task(void *arg) {
       if (wifi_capture) {
         /* No USB fallback. This frame belongs to the worker's original route
          * even when the network closes during a codec read. */
-        if ((processed || (wifi_ptt && pet_p4_lan_voice_mic_allowed())) &&
+        bool prefetch = false;
+        if ((wifi_ptt ? pet_p4_lan_voice_mic_allowed() : processed) &&
             wifi_owner && xSemaphoreTake(g_wifi_audio_tap_lock, 0) == pdTRUE) {
           if (g_wifi_audio_tap && wifi_owner == atomic_load(&g_wifi_audio_owner) &&
               !atomic_load(&g_wifi_audio_fault) && capture_worker_current(capture_work))
-            g_wifi_audio_tap(g_wifi_audio_ctx, wifi_owner, (uint64_t)esp_timer_get_time() / 1000, pcm, speech);
+            prefetch = g_wifi_audio_tap(g_wifi_audio_ctx, wifi_owner, (uint64_t)esp_timer_get_time() / 1000, pcm, speech);
           xSemaphoreGive(g_wifi_audio_tap_lock);
         }
+#if PET_P4_CONVERSATION_VIDEO
+        if (wifi_ptt) atomic_store_explicit(&g_ptt_pcm_ready, prefetch, memory_order_release);
+#else
+        (void)prefetch;
+#endif
         continue;
       }
 #endif
       uint64_t tx_started_us = esp_timer_get_time();
-      bool sent = send_audio_chunk(capture_owner, session_id, chunks, pcm, sizeof(pcm), processed, speech, conversation_session);
+      // Only a wired main-screen button hold owns a feedback token. Use
+      // this capture's snapshot, never the next request's global metadata.
+      bool sent = binary_ptt
+        ? (!conversation && !processed && !conversation_session[0] && ptt_send_frame(chunks, pcm))
+        : send_audio_chunk(capture_owner, session_id, chunks, pcm, sizeof(pcm),
+                                   processed, speech, conversation_session,
+                                   feedback_token != 0 && !conversation);
       uint64_t tx_elapsed = (uint64_t)esp_timer_get_time() - tx_started_us;
       unsigned tx_us = tx_elapsed > UINT32_MAX ? UINT32_MAX : (unsigned)tx_elapsed;
       atomic_store(&g_capture_tx_last_us, tx_us);
@@ -1648,7 +1749,9 @@ static void audio_task(void *arg) {
       chunks += 1;
       } while (processed && pet_p4_afe_take((int16_t *)pcm, &speech));
     }
-    if (!atomic_load_explicit(&g_enabled, memory_order_acquire)) reason = "disabled";
+    const bool cancelled_button = atomic_load(&g_button_capture_cancelled);
+    if (cancelled_button) reason = "cancelled";
+    else if (!atomic_load_explicit(&g_enabled, memory_order_acquire)) reason = "disabled";
     if (feedback_token) {
       portENTER_CRITICAL(&g_voice_meter_lock);
       g_voice_meter.ended = true;
@@ -1666,7 +1769,12 @@ static void audio_task(void *arg) {
       // Do not let the final receipt overtake queued frames, or let the next
       // capture borrow this session's transmitter.
       while (atomic_load(&g_usb_capture_tx_pending)) vTaskDelay(1);
-      send_audio_end(capture_owner, session_id, reason, chunks, total_bytes, stream_checksum);
+      /* Old JSON receivers accept any checksum-valid End, regardless of
+       * reason. Only the negotiated binary receiver rejects cancelled End. */
+      if (cancelled_button && !binary_ptt)
+        send_audio_error(capture_owner, session_id, "ptt_cancelled", "按键录音已取消");
+      else
+        send_audio_end(capture_owner, session_id, reason, chunks, total_bytes, stream_checksum, binary_ptt);
     }
     capture_worker_done();
     pet_p4_audio_send_status();
@@ -1806,22 +1914,36 @@ bool pet_p4_audio_playback_active(void) {
   return atomic_load_explicit(&g_playback_active, memory_order_acquire);
 }
 
-bool pet_p4_audio_master_idle(void) {
-  if (atomic_load(&g_capture_requested) || pet_p4_audio_active()
+static bool audio_activity_pending(void) {
+  return atomic_load(&g_capture_requested) || pet_p4_audio_active()
       || atomic_load(&g_conversation_starting) || pet_p4_audio_conversation_active()
       || atomic_load(&g_stream_active) || pet_p4_audio_stream_playing()
       || pet_p4_audio_music_active() || pet_p4_audio_playback_active()
       || atomic_load(&g_fruit_enabled) || atomic_load(&g_instrument_enabled)
       || atomic_load(&g_fruit_pending) || atomic_load(&g_instrument_pending)
       || atomic_load(&g_sfx_pending)
-      || (g_playback_queue && uxQueueMessagesWaiting(g_playback_queue))) return false;
-  /* Fruit keeps local voice position; armed fruit and continuously rendered
-   * instrument are conservatively busy. Other voice state uses the same mutex
-   * as its speaker worker, with zero wait and no I/O while inspecting it. */
-  if (!g_stream_lock || xSemaphoreTakeRecursive(g_stream_lock,0)!=pdTRUE) return false;
-  bool idle=!pet_sfx_active(&g_sfx_core) && !CEXT_PENDING() && g_instrument_core.gain<=0;
+      || (g_playback_queue && uxQueueMessagesWaiting(g_playback_queue));
+}
+
+static bool audio_idle_with_timeout(TickType_t wait_ticks) {
+  if (!g_stream_lock || audio_activity_pending()
+      || xSemaphoreTakeRecursive(g_stream_lock,wait_ticks)!=pdTRUE) return false;
+  /* A capture or playback request may have arrived while taking the lock.
+   * Inspect the voice tails under the speaker worker's lock, without I/O. */
+  bool idle=!audio_activity_pending() && !pet_sfx_active(&g_sfx_core)
+      && !CEXT_PENDING() && g_instrument_core.gain<=0;
   xSemaphoreGiveRecursive(g_stream_lock);
   return idle;
+}
+
+bool pet_p4_audio_master_idle(void) {
+  return audio_idle_with_timeout(0);
+}
+
+bool pet_p4_audio_install_idle(void) {
+  /* Even an idle speaker polls its queues under this mutex. Allow a short
+   * handoff across a tick boundary, but never admit on timeout. */
+  return audio_idle_with_timeout(2);
 }
 
 static bool completion_active(const char *state) {
@@ -2082,15 +2204,38 @@ esp_err_t pet_p4_audio_capture_start_owned(bool queue_empty, const char *owner) 
 
 esp_err_t pet_p4_audio_capture_start(bool session_queue_empty){return pet_p4_audio_capture_start_owned(session_queue_empty,"");}
 
-esp_err_t pet_p4_audio_capture_start_button(const pet_p4_runtime_state_t *state, uint32_t feedback_token) {
-  voice_selection_t selection = {0};
-  if (state) memcpy(selection.agent, state->current_session_agent, sizeof(selection.agent));
-  if (state && state->current_session_index && state->current_session_index <= state->session_queue_count &&
+esp_err_t pet_p4_audio_capture_start_button(const pet_p4_runtime_state_t *state, uint32_t feedback_token, uint32_t hold_id) {
+  if (!state || strcmp(state->screen_page, "main") || state->approval_active ||
+      state->asset_transfer_active) return ESP_ERR_INVALID_STATE;
+  voice_selection_t selection = {.hold_id = hold_id};
+  memcpy(selection.agent, state->current_session_agent, sizeof(selection.agent));
+  if (state->current_session_index && state->current_session_index <= state->session_queue_count &&
       state->current_session_index <= PET_P4_SESSION_QUEUE_MAX) {
     const pet_p4_session_queue_item_t *item = &state->session_queue[state->current_session_index - 1];
     memcpy(selection.id, item->id, sizeof(selection.id));
   }
-  return audio_capture_start_wired(state && !state->session_queue_count, "", feedback_token, &selection);
+  return audio_capture_start_wired(!state->session_queue_count, "", feedback_token, &selection);
+}
+
+static void cancel_button_hold(uint32_t hold_id) {
+  portENTER_CRITICAL(&g_capture_resource_lock);
+  if (g_button_capture_pending && (!hold_id || hold_id == g_capture_selection.hold_id) &&
+      atomic_load(&g_capture_requested)) {
+    /* A second button press can be pending while a normally released worker
+     * drains. Cancel only the current request, never that preceding worker. */
+    if (g_button_capture_running && !g_capture_pending.serial)
+      atomic_store(&g_button_capture_cancelled, true);
+    atomic_store_explicit(&g_capture_requested, false, memory_order_release);
+    g_capture_request_serial = 0;
+    pet_resources_device_realtime_end(&g_capture_pending);
+  }
+  portEXIT_CRITICAL(&g_capture_resource_lock);
+}
+void pet_p4_audio_capture_cancel_button(void) {
+  cancel_button_hold(0);
+}
+void pet_p4_audio_capture_drop_hold(uint32_t hold_id) {
+  if (hold_id) cancel_button_hold(hold_id);
 }
 esp_err_t pet_p4_audio_capture_stop_owned(const char *owner){
   if(!owner||!owner[0])return ESP_ERR_INVALID_ARG;
@@ -2141,6 +2286,10 @@ static esp_err_t audio_conversation_set(bool enabled, bool half_duplex, const ch
                                           const char *capture_owner) {
   if (!enabled) {
     if (g_stream_lock) xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
+    if (!conversation_claim_transition()) {
+      if (g_stream_lock) xSemaphoreGiveRecursive(g_stream_lock);
+      return ESP_ERR_INVALID_STATE;
+    }
     pet_p4_audio_diagnostic("conversation_stopped", "", 0, true);
     atomic_store_explicit(&g_conversation, false, memory_order_release);
     portENTER_CRITICAL(&g_conversation_lock);
@@ -2150,6 +2299,7 @@ static esp_err_t audio_conversation_set(bool enabled, bool half_duplex, const ch
     if (pet_p4_audio_ready()) capture_request_cancel();
     (void) conversation_mic_gain(false);
     pet_resources_device_realtime_end(&g_conversation_realtime);
+    atomic_store(&g_conversation_starting, false);
     if (g_stream_lock) xSemaphoreGiveRecursive(g_stream_lock);
     pet_p4_audio_send_status();
     return ESP_OK;
@@ -2166,25 +2316,29 @@ static esp_err_t audio_conversation_set(bool enabled, bool half_duplex, const ch
   PET_AUDIO_REALTIME_SCOPE(conversation_request);
   if (pet_resources_device_realtime_begin(&conversation_request) != PET_RESOURCE_OK) return ESP_ERR_INVALID_STATE;
   if (g_stream_lock) xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
+  if (!conversation_claim_transition()) {
+    if (g_stream_lock) xSemaphoreGiveRecursive(g_stream_lock);
+    return ESP_ERR_INVALID_STATE;
+  }
 #if PET_P4_SYSTEM_WIFI
-  // A wired PTT worker can be promoted into conversation mode. A note
-  // worker has a private recipient and must drain before a new owner starts.
+  // A note worker has a private recipient and must drain before a new owner starts.
   portENTER_CRITICAL(&g_capture_resource_lock);
   bool note_worker=!strncmp(g_capture_owner,PET_NOTE_PREFIX,sizeof(PET_NOTE_PREFIX)-1) &&
       (atomic_load(&g_capture_requested)||atomic_load(&g_capture_active));
   portEXIT_CRITICAL(&g_capture_resource_lock);
   if (note_worker) {
     capture_request_cancel();
+    atomic_store(&g_conversation_starting, false);
     if (g_stream_lock) xSemaphoreGiveRecursive(g_stream_lock);
     return ESP_ERR_INVALID_STATE;
   }
 #endif
   if (atomic_load(&g_music)) audio_stream_flush_locked();
   if (!conversation_mic_gain(!half_duplex)) {
+    atomic_store(&g_conversation_starting, false);
     if (g_stream_lock) xSemaphoreGiveRecursive(g_stream_lock);
     return ESP_FAIL;
   }
-  atomic_store(&g_conversation_starting, true);
   portENTER_CRITICAL(&g_conversation_lock);
   snprintf(g_conversation_session, sizeof(g_conversation_session), "%s", session_id ? session_id : "");
   portEXIT_CRITICAL(&g_conversation_lock);
@@ -2202,8 +2356,21 @@ static esp_err_t audio_conversation_set(bool enabled, bool half_duplex, const ch
   esp_err_t err = audio_set_enabled(true);
   if (err == ESP_OK) {
     err = audio_capture_start(true, capture_owner, true, 0, NULL);
+#if PET_P4_CONVERSATION_VIDEO && PET_P4_SYSTEM_WIFI && PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PREFETCH
+    /* Capture has been notified. While the conversation ticket still protects
+     * startup, reserve the ring once under the stream lock so the first reply
+     * can keep an in-flight decode. Leave 2 MiB for AFE and decoder setup.
+     * Only play_begin may publish playback or try the internal fallback. */
+    if (err == ESP_OK && !half_duplex && g_stream_lock && !g_stream_ring &&
+        g_conversation_session[0] && pet_p4_audio_playback_ready() && pet_p4_is_wifi6_hardware() &&
+        atomic_load(&g_capture_requested) &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) >=
+          2U * 1024U * 1024U + PET_P4_AUDIO_STREAM_RING_BYTES) {
+      g_stream_ring = heap_caps_calloc(1, PET_P4_AUDIO_STREAM_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+#endif
     if (!capture_owner[0] && err == ESP_ERR_INVALID_STATE && atomic_load_explicit(&g_capture_active, memory_order_acquire)) {
-      err = ESP_OK; /* PTT 采集已经在跑：直接转入对话模式 */
+      err = ESP_OK; /* Reuse the live wired capture only after excluding button owners. */
     }
   }
   if (err != ESP_OK) {
@@ -2235,10 +2402,25 @@ esp_err_t pet_p4_audio_conversation_set(bool enabled, bool half_duplex, const ch
 static esp_err_t audio_stream_begin(const char *session_id) {
   if (!pet_p4_audio_playback_ready()) return ESP_ERR_INVALID_STATE;
   PET_AUDIO_REALTIME_SCOPE(stream_request);
-  if (pet_resources_device_realtime_begin(&stream_request) != PET_RESOURCE_OK) return ESP_ERR_INVALID_STATE;
+  /* Both callers hold g_stream_lock, as do all writers of the conversation
+   * ID, reservation and ring. Only an already initialized turn can keep the
+   * one cached frame in flight. The broker independently checks all actors. */
+  const pet_resource_realtime_t *parent = NULL;
+#if PET_P4_CONVERSATION_VIDEO
+  size_t n = strlen(g_conversation_session);
+  if (g_stream_ring && n && session_id && strlen(session_id) < sizeof(g_stream_session)
+      && !strncmp(session_id, g_conversation_session, n)
+      && ((session_id[n] == '-' && session_id[n + 1])
+#if PET_P4_SYSTEM_WIFI
+          || (!session_id[n] && atomic_load(&g_wifi_audio_owner))
+#endif
+         )
+      && !atomic_load(&g_music) && atomic_load(&g_capture_requested)
+      && pet_p4_audio_conversation_video_ready()) parent = &g_conversation_realtime;
+#endif
+  if (pet_resources_device_playback_begin(&stream_request, parent) != PET_RESOURCE_OK) return ESP_ERR_INVALID_STATE;
   if (atomic_load(&g_music) && (!session_id || strncmp(session_id,"music-",6))) pet_p4_audio_stream_flush();
   if (!stream_ring_ensure()) return ESP_ERR_NO_MEM;
-  xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
 #if PET_P4_WASM_AUDIO
   wasm_speech_preempt_locked();
 #endif
@@ -2263,7 +2445,6 @@ static esp_err_t audio_stream_begin(const char *session_id) {
     (void)pet_resources_device_realtime_video_ready(g_stream_realtime,true);
 #endif
   pet_p4_audio_diagnostic("playback_begin", g_stream_session, 0, true);
-  xSemaphoreGiveRecursive(g_stream_lock);
   return ESP_OK;
 }
 
@@ -2381,13 +2562,14 @@ static void audio_stream_flush_locked(void) {
 }
 
 esp_err_t pet_p4_audio_stream_begin(const char *session_id) {
+  if (!g_stream_lock) return ESP_ERR_INVALID_STATE;
 #if PET_P4_SYSTEM_WIFI
   if (!audio_wired_lock()) return ESP_ERR_INVALID_STATE;
+#else
+  xSemaphoreTakeRecursive(g_stream_lock, portMAX_DELAY);
 #endif
   const esp_err_t result = audio_stream_begin(session_id);
-#if PET_P4_SYSTEM_WIFI
-  audio_wired_unlock();
-#endif
+  xSemaphoreGiveRecursive(g_stream_lock);
   return result;
 }
 
@@ -2538,6 +2720,8 @@ esp_err_t pet_p4_audio_wifi_stop(pet_p4_audio_wifi_session_t session) {
     /* The cancelled worker may still be inside a codec read. Keep the old
      * owner reserved until that read returns and the worker retires. */
     while (atomic_load(&g_capture_active)) vTaskDelay(1);
+    /* Retire even a failed PTT tap, but never certify its partial PCM. */
+    if (g_wifi_audio_ptt && atomic_load(&g_wifi_audio_fault)) result = ESP_FAIL;
     atomic_store(&g_wifi_audio_owner, 0);
   }
   return result;

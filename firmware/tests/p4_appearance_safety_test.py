@@ -72,7 +72,7 @@ int main(void){
 def native_harness():
     native=(ROOT/'main/pet_p4_usb_native.c').read_text();protocol=(ROOT/'main/pet_p4_protocol.c').read_text()
     helpers='\n'.join(function(native,n) for n in ('fnv1a64_update','fnv1a64_file','json_string','json_u64','parse_payload_json','native_route_context','pet_p4_native_usb_route_current'))
-    authority='\n'.join(function(protocol,n) for n in ('pet_p4_appearance_claim','pet_p4_appearance_owned','pet_p4_appearance_end','pet_p4_appearance_active','copy_text'))
+    authority='\n'.join(function(protocol,n) for n in ('pet_p4_appearance_claim','pet_p4_appearance_owned','pet_p4_appearance_end','pet_p4_appearance_active','copy_text','pet_p4_appearance_clear_staging_files'))
     commit='\n'.join(function(protocol,n) for n in (
         'pet_p4_protocol_source_valid','p4_asset_manifest_path_for_candidate','p4_asset_ready_marker_path',
         'read_slot_pack_id','read_ready_slot_pack_id','prepare_asset_snapshot','write_asset_activation_marker',
@@ -270,7 +270,9 @@ def test_actual_native_handlers_bound_owner_ready_raw_writer_and_faults(tmp_path
 
 def test_native_mount_callbacks_only_publish_bounded_work_not_block_usb_task(tmp_path):
     source=(ROOT/'main/pet_p4_usb_native.c').read_text()
-    funcs='\n'.join(function(source,n)for n in ('observation_changed','native_mount_changed','tud_mount_cb','tud_umount_cb','native_mount_poll'))
+    transport=(ROOT/'main/pet_p4_component_hid_transport.inc').read_text()
+    funcs=function(transport,'component_hid_invalidate')+'\n'
+    funcs+='\n'.join(function(source,n)for n in ('observation_changed','native_mount_changed','tud_mount_cb','tud_umount_cb','tud_suspend_cb','native_mount_poll'))
     run_c(tmp_path,r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -283,6 +285,7 @@ static state_t state={"review-board",false},*g_state=&state;
 static uint64_t g_keyboard_release_at;
 static atomic_uint g_voice_key_pending;
 static atomic_bool g_keyboard_online;
+static _Atomic uint32_t g_hid_epoch;
 #define VOICE_KEY_NONE 0
 static int g_state_mutex=1,g_rx_queue=1;static _Atomic int g_mount_pending;static _Atomic uint32_t g_observation_epoch,g_connection_generation;
 static bool in_callback,queue_full;static unsigned sends,locks,wakes;
@@ -297,10 +300,16 @@ static void pet_p4_send_hello_for_board(const char*b,void(*send)(const char*,voi
 '''+funcs+r'''
 int main(void){
  in_callback=true;tud_mount_cb();in_callback=false;assert(!sends&&!locks&&!state.mounted&&wakes==1);
+ assert(g_hid_epoch==1 && g_keyboard_online);
  assert(g_observation_epoch==1);native_mount_poll();assert(sends==1&&state.mounted&&!locks);native_mount_poll();assert(sends==1);
  queue_full=true;in_callback=true;tud_mount_cb();tud_umount_cb();in_callback=false;
+ assert(g_hid_epoch==3 && !g_keyboard_online);
  native_mount_poll();assert(!state.mounted&&sends==1&&!locks);
  in_callback=true;tud_mount_cb();in_callback=false;native_mount_poll();assert(state.mounted&&sends==2);
+ assert(g_hid_epoch==4 && g_keyboard_online);
+ g_voice_key_pending=1;
+ in_callback=true;tud_suspend_cb(false);in_callback=false;
+ assert(g_hid_epoch==5 && !g_keyboard_online && !g_voice_key_pending && !locks && sends==2);
  return 0;
 }''','mount')
     worker=function(source,'native_protocol_worker_task')

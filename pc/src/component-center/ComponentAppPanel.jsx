@@ -12,6 +12,7 @@ import {confirmFieldLink,linkStates,visibleFieldSnapshot} from "./field-links.js
 import "./component-app.css";
 
 const EMPTY_CITY={city:"",lat:0,lon:0};
+const sourceStatusLabels={...linkStates,authorization:"待授权，请在本页开启对应权限",preparing:"更新中",error:"暂不可用，已有记录保留",busy:"队列繁忙"};
 const LABELS={voice:"语音补充",details:"详情 / 隐藏",previous:"上一项",next:"下一项",random:"换一条 / 确认分类",category:"分类 / 返回",depart:"开始旅行",collection:"明信片",refresh:"更新预报",todo:"转为待办",tasks:"想法 / 待办",open:"查看 / 返回",filter:"未完成 / 已完成",row_a:"第一项",row_b:"第二项",row_c:"第三项",record:"开始 / 结束录音",save:"确认保存",delete:"删除笔记",speak:"朗读 / 停止",favorite:"收藏 / 取消",toggle:"播放 / 停止",timer:"切换定时",up:"音量 +",down:"音量 −"};
 export function permissionText(p={},notice="",service=""){
   const result=[];
@@ -163,7 +164,7 @@ export default function ComponentAppPanel({component,active=true,request=invoke,
             <button disabled={busy} onClick={()=>command("field-link-revoke",{alias:link.alias})}>撤销本次共享</button>}
           {link.state==="offline"&&<p>打开来源组件并刷新数据后，这里将显示最新值。</p>}
         </div>)}
-      {service==="composition"&&data?.sources&&<div aria-label="组合数据源诊断"><p role="status">{Object.entries(data.sources).map(([name,phase])=>`${name}：${({...linkStates,preparing:"更新中",error:"暂不可用，已有记录保留",busy:"队列繁忙"})[phase]||"不可用"}`).join("；")}</p>{data.bindingErrors?.length>0&&<p role="alert">部分字段暂不可用，已显示资源包声明的备用值：{data.bindingErrors.join("、")}</p>}</div>}
+      {service==="composition"&&data?.sources&&<div aria-label="组合数据源诊断"><p role="status">{Object.entries(data.sources).map(([name,phase])=>`${name}：${sourceStatusLabels[phase]||"不可用"}`).join("；")}</p>{data.bindingErrors?.length>0&&<p role="alert">部分字段暂不可用，已显示资源包声明的备用值：{data.bindingErrors.join("、")}</p>}</div>}
       {!["journey","todos","bridge"].includes(service)&&!(service==="notes"&&component.pcApplication.actions["host.tasks"])&&<div className="component-app__actions">{Object.entries(component.pcApplication.actions).filter(([,op])=>op!=="delete"&&!(service!=="news"&&component.pcApplication.autoRead&&["previous","next"].includes(op))).map(([action,op])=><button key={action} disabled={!enabled||busy||(Array.isArray(data?.ui?.actions)&&!data.ui.actions.includes(action))} onClick={()=>{const prompt=component.appRuntime.input?.confirm?.[action];if(prompt){const context=data?.ui?.context;if(window.confirm(prompt))command("action",{action,confirm:true,context});}else command("action",{action});}}>{component.defaultBindings?.find(b=>b.action===action)?.label||(service==="notes"&&op==="todo"?"转为待办":LABELS[op]||op)}</button>)}</div>}
       {service==="fetch"&&<form aria-label="网络来源白名单" onSubmit={e=>{e.preventDefault();saveHosts();}}>
         <p>显式启用服务并允许精确 HTTPS 主机后，PC 在组件隐藏时继续周期更新。停用服务或退出 PC 客户端后停止。空白名单不联网。</p>

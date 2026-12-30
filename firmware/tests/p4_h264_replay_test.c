@@ -31,7 +31,24 @@ static unsigned allocations;
 static bool fail_alloc, fail_new, fail_open;
 static unsigned current_priority = ESP_TASK_MAIN_PRIO, priority_changes;
 static bool native_worker;
-typedef struct {unsigned unused;} pet_p4_asset_cache_entry_t;
+typedef struct {
+  const uint8_t *bytes;
+  size_t size;
+  uint32_t stream_crc32;
+  bool h264, single_slice_valid;
+} pet_p4_asset_cache_entry_t;
+#if PET_P4_H264_PANIC_TRACE
+#include "pet_p4_native_panic.h"
+static unsigned crc_calls;
+static uint32_t esp_rom_crc32_le(uint32_t seed, const uint8_t *src, uint32_t n) {
+  assert(!seed && src && n);
+  ++crc_calls;
+  return 123;
+}
+static uint32_t last_trace;
+void pet_native_panic_h264_begin(const pet_native_panic_h264_t *d) { last_trace = d->stream_crc32; }
+void pet_native_panic_h264_end(void) {}
+#endif
 static bool asset_prepare_current(const pet_p4_asset_cache_entry_t *job){assert(job);return true;}
 static uint8_t output_pixels[6];
 static void *heap_caps_realloc(void *ptr, size_t size, int caps) {
@@ -94,6 +111,23 @@ int main(void) {
   pet_p4_render_trace_t original=g_render_trace,worker_trace={0};
   uint32_t main_decode=g_last_decode_us,worker_decode=0;unsigned changes=priority_changes;
   pet_p4_asset_cache_entry_t job={0};native_worker=true;
+#if PET_P4_H264_PANIC_TRACE
+  unsigned calls = crc_calls;
+  job = (pet_p4_asset_cache_entry_t){small,sizeof(small),0,true,true};
+  for (int i=0; i<3; ++i) {
+    job.stream_crc32 = i ? 0 : 42;
+    assert(start_h264_decoder_role("worker",small,sizeof(small),&worker_trace,&job));
+    assert(!memcmp(g_h264_work_stream,small,sizeof(small)));
+    assert(decode_next_h264_frame_role(2,2,false,&worker_decode,&job));
+    assert(last_trace == job.stream_crc32 && crc_calls == calls);
+  }
+  job.bytes=large;
+  assert(start_h264_decoder_role("worker",small,sizeof(small),&worker_trace,&job));
+  assert(crc_calls == calls+1 && g_h264_stream_crc32 == 123);
+  job.bytes=small; job.size=sizeof(large);
+  assert(start_h264_decoder_role("worker",small,sizeof(small),&worker_trace,&job));
+  assert(crc_calls == calls+2 && g_h264_stream_crc32 == 123);
+#endif
   assert(start_h264_decoder_role("worker",small,sizeof(small),&worker_trace,&job));
   assert(decode_next_h264_frame_role(2,2,false,&worker_decode,&job));
   assert(priority_changes==changes&&current_priority==ESP_TASK_MAIN_PRIO);

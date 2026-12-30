@@ -33,5 +33,22 @@ int main(void) {
   pet_lan_press_refresh(&q,14000,true); assert(!q.count);
   q.sequence=UINT32_MAX;assert(!pet_lan_press_push(&q,11001,11001,0));
   assert(!pet_lan_press_poll(&q,11002,(const uint8_t[16]){0},0));
+  pet_lan_press_t exits={0};
+  const uint8_t v2[16]={[6]=0x82,[7]=0x4b};
+  uint8_t reply[77]={0};
+  assert(pet_lan_press_poll(&exits,10,v2,0));
+  assert(pet_lan_press_push_scoped(&exits,20,20,0,"rtc-old"));
+  assert(pet_lan_press_push_scoped(&exits,21,21,0,"rtc-old"));
+  assert(pet_lan_press_reply(&exits,22,reply)==77 && reply[12]==2);
+  assert(pet_lan_press_poll(&exits,23,v2,1));
+  assert(pet_lan_press_reply(&exits,823,reply)==77 && reply[12]==2);
+  assert(reply[7]==2 && reply[11]==1 && !strcmp((char *)reply+13,"rtc-old"));
+  assert(pet_lan_press_poll(&exits,830,v2,2));
+  assert(pet_lan_press_push_scoped(&exits,840,840,0,NULL));
+  assert(pet_lan_press_reply(&exits,841,reply)==77 && reply[12]==1 && !reply[13]);
+  pet_lan_press_clear(&exits);
+  assert(pet_lan_press_poll(&exits,850,a,0));
+  assert(pet_lan_press_push_scoped(&exits,851,851,0,"rtc-old"));
+  assert(pet_lan_press_reply(&exits,852,reply)==12 && reply[1]!=0);
   return 0;
 }

@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""
+[Input] PlatformIO artifacts, factory-config.json, desktop-built Terrier P4 ready pack, and sprite-complete P4 components.
+[Output] A preloaded SPIFFS image and one flashable ESP32-P4 factory binary.
+[Pos] Factory provisioning tool for firmware.
+[Sync] If this file changes, update firmware/.folder.md and README.md.
+"""
 
 from __future__ import annotations
 
@@ -21,7 +27,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from build_builtin_bundle import read_component_wasm
+from build_builtin_bundle import read_component_audio, read_component_wasm
 from p4_component_sprites import compile_component_sprites, sprite_pack_checksum
 from p4_image_compat import image_application_version, image_revision_range, factory_revision_range
 
@@ -554,6 +560,7 @@ def build_builtin_component_tree(
     package_bytes = 0
     sprite_file_count = 0
     wasm_file_count = 0
+    audio_file_count = 0
     for slot, widget_id_value in enumerate(component_ids):
         widget_id = str(widget_id_value)
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,46}", widget_id):
@@ -600,6 +607,13 @@ def build_builtin_component_tree(
             write_spiffs_root_file(spiffs_tree, f"p4s{slot:02d}-0-254.bin", wasm)
             package_bytes += len(wasm)
             wasm_file_count += 1
+        audio = read_component_audio(package_dir, widget, wasm)
+        if audio is not None:
+            # Match speech_path(slot, generation=0) and the runtime's separate
+            # hachiAudioSha256 check. Audio is not part of spritesChecksum.
+            write_spiffs_root_file(spiffs_tree, f"p4m{slot:02d}-0-a0.bin", audio)
+            package_bytes += len(audio)
+            audio_file_count += 1
         catalog_items.append(
             {
                 "widgetId": widget_id,
@@ -632,9 +646,10 @@ def build_builtin_component_tree(
         "count": len(catalog_items),
         "ids": component_ids,
         "defaultActiveId": active_id,
-        "physicalFiles": len(catalog_items) * 2 + sprite_file_count + wasm_file_count + 1,
+        "physicalFiles": len(catalog_items) * 2 + sprite_file_count + wasm_file_count + audio_file_count + 1,
         "spriteFiles": sprite_file_count,
         "wasmFiles": wasm_file_count,
+        "audioFiles": audio_file_count,
         "payloadBytes": package_bytes,
     }
 

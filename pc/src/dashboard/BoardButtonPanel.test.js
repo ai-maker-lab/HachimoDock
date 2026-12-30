@@ -1,4 +1,11 @@
-
+/**
+ * [Input] Read BoardButtonPanel.jsx source.
+ * [Output] Static coverage for the image-first hardware workspace, all-visible
+ *          ten-gesture P4 groups, physical order, shared voice/prompt switches,
+ *          bounded prompts, PTT state, and USB apply wiring.
+ * [Pos] test node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -267,18 +274,18 @@ test("Rows with a single allowed action render as fixed values instead of select
 });
 
 test("Voice_ptt rows display a chip reflecting voice-enabled state", () => {
-  assert.match(source, /voiceConfig\.enabled \? "语音输入已开启"/);
-  assert.match(source, /未开启/);
+  assert.match(source, /voiceConfig\.enabled \? "已分配语音输入"/);
+  assert.match(source, /未分配语音输入/);
   // chip rendering must be conditional on the row's action being voice_ptt
   assert.match(source, /voice_ptt/);
 });
 
-test("Button configuration shows voice state while Voice Assistant owns enablement", () => {
+test("Button configuration edits the assignment while Voice Assistant reports runtime status", () => {
   const assistant = readFileSync(join(here, "VoiceAssistantPanel.jsx"), "utf8");
   assert.doesNotMatch(source, /board-button-panel__voice-toggle/);
   assert.match(source, /board-button-panel__voice-chip/);
-  assert.match(assistant, /onVoiceEnabledChange/);
-  assert.match(assistant, /ariaLabel="启用按键语音"/);
+  assert.doesNotMatch(assistant, /onVoiceEnabledChange/);
+  assert.match(assistant, /aria-label="按键语音状态"/);
 });
 
 test("USB OTA dispatch wiring stays — calls onApplyVoiceConfig and shows the button", () => {

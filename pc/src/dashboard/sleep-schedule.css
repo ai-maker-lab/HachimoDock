@@ -1,0 +1,47 @@
+#device-settings-sleep { container: sleep-panel / inline-size; }
+
+.sleep-schedule,
+.sleep-schedule__field {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sleep-schedule {
+  gap: 12px 16px;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sleep-schedule__field svg { color: var(--accent-action); }
+.sleep-schedule__arrow { color: var(--text-muted); }
+.sleep-schedule__field input.ui-control {
+  width: 124px;
+  padding: 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.sleep-schedule__mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.sleep-schedule__mode input {
+  margin: 0;
+  accent-color: var(--accent-action);
+}
+.sleep-schedule__hint {
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 400;
+}
+@container sleep-panel (max-width: 640px) {
+  .sleep-schedule--times { flex-direction: column; gap: 4px; }
+  .sleep-schedule__arrow { transform: rotate(90deg); }
+  .sleep-schedule__field { width: 100%; }
+  .sleep-schedule__field input { margin-left: auto; }
+}

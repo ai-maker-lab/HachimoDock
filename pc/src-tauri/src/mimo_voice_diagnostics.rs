@@ -44,7 +44,7 @@ mod startup_tests {
         let startup = source.split("fn continue_device_voice_context_start(").nth(1).unwrap().split("fn ").next().unwrap();
         assert!(startup.contains("pet-mimo-composer-startup"));
         assert!(startup.find(".spawn(move ||").unwrap() < startup.find("prepare_mimo_text_target(").unwrap());
-        assert!(startup.contains("else if context.target.agent_id != \"mimocode\""));
+        assert!(startup.contains(r#"else if !(cfg!(target_os = "macos") && context.target.agent_id == "mimocode")"#));
         assert!(startup.contains("StreamingSpeechRecognizer::start"));
         let finalize = source.split("fn finalize_device_voice_final(").nth(1).unwrap().split("fn ").next().unwrap();
         assert!(finalize.find("wait_timeout_while").unwrap() < finalize.find("insert_at_focused_text_target").unwrap());

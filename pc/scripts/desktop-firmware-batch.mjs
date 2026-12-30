@@ -48,6 +48,10 @@ function validateImage(directory, firmwareName, profile, expectedMin, expectedMa
   if (projectName !== "pet_manager_p4_runtime") {
     throw new Error(`PC 内置固件 projectName 异常：${projectName || "(empty)"}`);
   }
+  const board = profile.match(/^esp32_p4_(wifi6|pico)_/)?.[1];
+  if (!board || !version.endsWith("-" + board)) {
+    throw new Error(`PC 内置固件版本与目标板型不一致：${firmwareName} / ${version}`);
+  }
   if (!expectedVersion || version !== expectedVersion) {
     throw new Error(`PC 内置固件版本 ${version || "(empty)"} 与源码版本 ${expectedVersion || "(empty)"} 不一致`);
   }
@@ -62,7 +66,7 @@ function validateImage(directory, firmwareName, profile, expectedMin, expectedMa
       `PC 内置固件必须来自干净的 12 位 Git 提交，当前 buildId：${buildId || "(missing)"}`,
     );
   }
-  return { version, buildId, bytes: firmware.length, sha256: createHash("sha256").update(firmware).digest("hex") };
+  return { file: firmwareName, version, buildId, bytes: firmware.length, sha256: createHash("sha256").update(firmware).digest("hex") };
 }
 
 // A fresh public checkout carries its index. A managed checkout may be a

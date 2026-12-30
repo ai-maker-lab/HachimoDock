@@ -14,12 +14,16 @@ def test_factory_covers_match_desktop_packages_and_decode_independently():
     art = ROOT / 'assets/component-center'
     blob = (art / 'center_thumbs.deflate').read_bytes()
     header = (art / 'catalog.h').read_text()
+    titles = set(re.findall(r'\{"([^"]+)", 27, ', (art / 'text_masks.h').read_text()))
     rows = re.findall(r'\{"([^"]+)", "[^"]+", true, (\d+), (\d+)\}, /\* ([0-9a-f]{64}) \*/', header)
     assert [row[0] for row in rows] == config['ids']
     cursor = 0
     for ident, offset, size, source_hash in rows:
         directory = config['firmwareOnlyPackagesDir'] if ident in config.get('firmwareOnlyIds', ()) else config['packagesDir']
-        cover = (ROOT / directory / ident / 'pc/cover.png').read_bytes()
+        package = ROOT / directory / ident
+        title = json.loads((package / 'runtime/widget.json').read_text())['dashboard']['title']
+        assert title in titles, f'{ident} has no factory launcher title'
+        cover = (package / 'pc/cover.png').read_bytes()
         assert hashlib.sha256(cover).hexdigest() == source_hash, ident
         assert int(offset) == cursor and int(size) > 0
         cursor += int(size)

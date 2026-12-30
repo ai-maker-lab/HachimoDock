@@ -1,4 +1,11 @@
-
+/**
+ * [Input] CustomAvatarWizard generation-config source.
+ * [Output] Static Node regression coverage for reusable full-generation wizard steps,
+ *          shared provider-config-backed Volcano Ark credential readiness, 1.5-first defaults,
+ *          activation/manual MP4 upload guidance, early image preparation and motion repair pricing, inline progress support and fixed reference upload sizing.
+ * [Pos] test node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -41,6 +48,14 @@ test("both start screens expose the same optional paid motion repair only for au
   assert.match(wizard, /<AvatarWizardStep1\b[^]*?\{motionRepairControl\}[^]*?<\/AvatarWizardStep1>/);
   assert.match(wizard, /<AvatarWizardStep2\b[^]*?motionRepairControl=\{motionRepairControl\}/);
   assert.match(wizard, /export function AvatarWizardStep2\([^]*?motionRepairControl = null[^]*?\{motionRepairControl\}/);
+});
+
+test("early preparation is opt-in, discloses billable images and defers sibling videos", () => {
+  const wizard = readSource("CustomAvatarWizard.jsx");
+  assert.match(wizard, /\[prepareDuringTrial, setPrepareDuringTrial\] = useState\(false\)/);
+  assert.match(wizard, /prepareDuringTrial: motionReviewEnabled && prepareDuringTrial/);
+  assert.match(wizard, /checked=\{prepareDuringTrial\}[^]*?aria-describedby=\{prepareHintId\}/);
+  assert.match(wizard, /最多提前生成 2 张首帧[^]*?可能计费[^]*?其余视频仍在试片通过后提交/);
 });
 
 test("full avatar generation exposes reusable step UI for single-state modal regeneration", () => {

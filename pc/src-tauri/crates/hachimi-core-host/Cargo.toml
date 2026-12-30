@@ -1,0 +1,12 @@
+[package]
+name = "hachimi-core-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "hachimi-core"
+path = "src/main.rs"
+
+[dependencies]
+pet-manager-tauri = { path = "../..", features = ["embedded-ui"] }

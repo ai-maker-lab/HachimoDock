@@ -6,6 +6,8 @@
 #include <stdatomic.h>
 #include "cJSON.h"
 #include "pet_p4_appearance_session.h"
+#include "pet_p4_boot_target_wire.h"
+#include "pet_p4_sleep_schedule_wire.h"
 #include "pet_p4_resources.h"
 #include "pet_p4_assets.h"
 /* Speaker worker is an isolated SDK boundary in route tests. */
@@ -16,7 +18,7 @@ void pet_p4_audio_status_cues_defer(bool busy){(void)busy;}
 #define PET_APPEARANCE_SERIAL 1
 #define PET_APPEARANCE_NATIVE 2
 typedef void (*pet_p4_send_line_fn)(const char *,void *);
-typedef struct {char board_device_id[64];char screen_page[16];char asset_manifest_json[65536];pet_p4_asset_catalog_t asset_catalog;unsigned asset_family_count,asset_revision;bool asset_transfer_active;} pet_p4_runtime_state_t;
+typedef struct {char board_device_id[64];char screen_page[16],conversation_state[32];bool approval_active,session_voice_active;unsigned long long last_update_ms;char asset_manifest_json[65536];pet_p4_asset_catalog_t asset_catalog;unsigned asset_family_count,asset_revision;bool asset_transfer_active;} pet_p4_runtime_state_t;
 typedef struct {bool(*begin)(void*);void(*end)(void*);bool(*current)(void*);void*context;} pet_appearance_commit_io_t;
 typedef enum {PET_APPEARANCE_COMMIT_FAILED,PET_APPEARANCE_COMMIT_OK,PET_APPEARANCE_COMMIT_UNKNOWN} pet_appearance_commit_result_t;
 typedef struct {pet_resource_owner_t owner;pet_resource_lease_t lease;pet_appearance_commit_io_t io;pet_p4_send_line_fn sender;void*route;uint64_t generation;unsigned revision,kind;int active_slot,target_slot;char id[64];bool active;} pet_appearance_phase_t;
@@ -170,7 +172,10 @@ int main(int argc,char **argv){
  }else if(!strncmp(case_name,"queue-",6)){
   queue_probe(sender,route);CHECK(business_effects==(uart||connection==1?1:0));CHECK(queue_line_frees==(uart||connection==1?0:1));
  }else if(activate){
+  strcpy(state.screen_page,"app");
   cJSON *p=request();handle_asset_activate(&state,p,sender,route);cJSON_Delete(p);
+  CHECK(!strcmp(state.screen_page,state.asset_revision==10?"main":"app"));
+  CHECK(state.last_update_ms==(state.asset_revision==10?1U:0U));
   if(strstr(case_name,"retired")){CHECK(!opens&&!workspace&&!borrows&&!reads&&!raw_writes&&!ready_writes&&!marker_writes);CHECK(g_asset_active_slot==0&&state.asset_revision==9);}
   else if(!uart&&(strstr(case_name,"prepare")||strstr(case_name,"begin2"))){CHECK(!marker_writes&&disk_marker==0&&g_asset_active_slot==0&&state.asset_revision==9);CHECK(!g_appearance_session.active&&!g_appearance_session.recovery_blocked);}
   else if(!uart&&strstr(case_name,"marker")){CHECK(marker_writes==1&&disk_marker==1);CHECK(g_asset_active_slot==0&&state.asset_revision==9);quarantine();}

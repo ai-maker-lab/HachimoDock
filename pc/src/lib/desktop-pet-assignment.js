@@ -97,7 +97,11 @@ export const APPEARANCE_SYNC_STAGE_TEXT = {
   waiting_storage: "正在等待设备完成存储操作…",
   comparing_assets: "正在对比设备已有素材…",
   preparing_slot: "正在准备设备形象存储槽…",
-  preparing_storage: "设备正在擦除旧素材、准备存储空间…",
+  preparing_storage: "设备正在准备形象存储空间…",
+  clearing_slot: "正在清理旧形象文件…",
+  erasing_raw: "正在擦除旧视频素材…",
+  reclaiming_storage: "正在回收存储空间…",
+  verifying_assets: "素材已传完，正在校验并激活…",
   transferring: "正在等待设备确认素材分块…",
 };
 
@@ -115,6 +119,7 @@ export async function applyDesktopPetAssignment({
   currentAppearanceId = "",
   followIntentId = createDesktopPetIntentId(),
   expectedTarget,
+  onSubmit,
   onProgress,
   isCurrent = () => true,
 }) {
@@ -183,8 +188,15 @@ export async function applyDesktopPetAssignment({
         if (progress.stage) {
           // Pre-transfer steps have no byte progress; name the step instead
           // of showing a frozen 0%.
-          const text = APPEARANCE_SYNC_STAGE_TEXT[progress.stage];
-          if (text) onProgress?.({ type: "info", stage: progress.stage, text, percent: 0, indeterminate: true });
+          if (!Object.hasOwn(APPEARANCE_SYNC_STAGE_TEXT, progress.stage)) return;
+          let text = APPEARANCE_SYNC_STAGE_TEXT[progress.stage];
+          const erased = progress.erasePercent;
+          // This percentage refers to flash erasure only. Never count it as
+          // bytes transferred or use it for the upload's speed and ETA.
+          if (progress.stage === "erasing_raw" && Number.isInteger(erased) && erased >= 0 && erased <= 100) {
+            text = `正在擦除旧视频素材 · 已擦除 ${erased}%`;
+          }
+          onProgress?.({ type: "info", stage: progress.stage, text, indeterminate: true });
           return;
         }
         const currentFile = Number(progress.currentFile || 0);
@@ -208,6 +220,7 @@ export async function applyDesktopPetAssignment({
       : () => {};
     try {
       requireCurrent();
+      onSubmit?.();
       const result = await invoke("usb_sync_appearance", {
         appearanceId: appearance.id,
         boardDeviceId: targetBoardDeviceId,

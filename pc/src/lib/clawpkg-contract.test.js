@@ -1,4 +1,10 @@
-
+/**
+ * [Input] Frontend .clawpkg structure, dashboard-slot, and per-component button constraints.
+ * [Output] Node coverage for required package files, optional safe slots, binding count,
+ *          UTF-8 label size, vars object shape, allowed events, and overlapping input rejection.
+ * [Pos] contract test node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -649,4 +655,23 @@ test("v4 scene 接受有界精灵声明并拒绝 v3 或未知引用", () => {
   });
   assert.equal(missing.valid, false);
   assert.match(missing.errors.join(" "), /未知精灵/);
+});
+
+test("component USB actions agree with the firmware table and require physical short presses", () => {
+  const validate = (event, action) => validateClawpkgManifest({
+    "component.json": {id: "test", name: "Test", version: "1.0.0"},
+    "negative-screen.json": {dashboard: {title: "Test"}},
+    "buttons.json": [{event, action, control: "SW1", label: "翻页"}],
+    "runtime/": {}, "assets/": {}, "share.json": {title: "Test"},
+  });
+  const header = readFileSync(new URL("../../../firmware/main/pet_p4_component_hid.h", import.meta.url), "utf8");
+  const actions = [...header.matchAll(/\{"(usb-hid\.[a-z-]+)"/g)].map(match => match[1]);
+  assert.equal(actions.length, 12);
+  for (const action of actions) {
+    assert.equal(validate("button.sw1.short_press", action).valid, true, action);
+    assert.equal(validate("screen.region.tap", action).valid, false);
+  }
+  for (const action of ["usb-hid.enter", "usb-hid.click", "usb-hid.move", "usb-hid.right "]) {
+    assert.equal(validate("button.sw1.short_press", action).valid, false);
+  }
 });

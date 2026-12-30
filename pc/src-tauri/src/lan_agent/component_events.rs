@@ -29,7 +29,14 @@ pub(crate) fn pairing_revision() -> u64 {
     PAIR_REVISION.load(Ordering::Acquire)
 }
 pub(super) fn pairing_changed() {
-    PAIR_REVISION.fetch_add(1, Ordering::AcqRel);
+    // A concurrent read can repopulate the old negative entry in between
+    // invalidation and this revision change. Wake that waiter as well.
+    {
+        let _cache = super::PEER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        PAIR_REVISION.fetch_add(1, Ordering::AcqRel);
+        super::idle_poll::CACHE_CHANGED.notify_all();
+    }
+    crate::agent_session_feed::bridge_changes::binding_changed();
 }
 const MODE: u8 = 22;
 const IMAGE_MAX: usize = 3129; // 2732 Base64 bytes + 397 bytes of maximum-length reference metadata.

@@ -4,6 +4,7 @@
 // The harness simulates Windows ACL startup latency.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -49,6 +50,7 @@ test("Windows WorkBuddy installed budget survives valid slow ACL checks and reac
   const metricsTracker = new SessionMetricsTracker();
   const localStateDir = path.join(home, "snapshots");
   const publisher = new LocalStatePublisher({ enabledSources: ["workbuddy"], selectedSource: "workbuddy", localStateDir });
+  publisher._localSpeechDir = fs.mkdtempSync(path.join(home, "speech-"));
   let accepted = 0;
   const ingress = new HookHttpServer({ capability, onState(payload) {
     accepted++;
@@ -113,21 +115,48 @@ test("Windows WorkBuddy installed budget survives valid slow ACL checks and reac
   const repaired = await run("UserPromptSubmit", own.timeout * 1000, true);
   assert.equal(repaired.code, 0, "installed timeout must cover successful Windows authentication");
   assert.equal(repaired.stdout.trim(), "{}"); assert.equal(repaired.stderr, "");
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  const sessionFile = "workbuddy--session-" + hash("synthetic-session").slice(0, 24) + ".json";
+  function checkBubble(event, status, content) {
+    const read = (dir, file) => JSON.parse(fs.readFileSync(path.join(dir, file)));
+    const speech = read(publisher._localSpeechDir, "workbuddy.json");
+    const snapshot = read(localStateDir, "workbuddy.json");
+    assert.deepEqual(read(publisher._localSpeechDir, sessionFile), speech);
+    assert.deepEqual(read(localStateDir, sessionFile), snapshot);
+    assert.equal(speech.source, "workbuddy");
+    assert.equal(speech.sessionId, "synthetic-session");
+    assert.equal(speech.event, event);
+    assert.equal(speech.status, status);
+    assert.equal(speech.displayContent, content);
+    assert.equal(speech.displayTitle, snapshot.display.title);
+    assert.equal(speech.tsMs, snapshot.tsMs);
+    assert.ok(speech.expiresAtMs > speech.tsMs);
+    assert.equal(speech.taskCorrelation, undefined);
+    assert.doesNotMatch(JSON.stringify(speech), /NEVER_FORWARD_SENTINEL/);
+    assert.deepEqual(snapshot.taskCorrelation, {
+      turnId: hash("synthetic-turn"), userHash: hash("Synthetic task"), turnActive: status === "working",
+    });
+  }
+  checkBubble("UserPromptSubmit", "working", "Synthetic task");
   const auth = { headers: bus.authorizationHeaders("read") };
-  for (const event of ["PreToolUse", "PostToolUse"]) {
+  const progress = ["PreToolUse", "PostToolUseFailure", "PreToolUse", "PostToolUse"];
+  for (const event of progress) {
     assert.equal((await run(event, own.timeout * 1000)).code, 0);
+    checkBubble(event, "working", "Synthetic task");
     const active = await (await fetch(`http://127.0.0.1:${busPort}/agent/sessions?agentId=workbuddy`, auth)).json();
     assert.equal(active.sessions[0].state, "working");
     assert.ok(active.sessions[0].displayContent, "an executing task must have bubble content before Stop");
     const snapshot = JSON.parse(fs.readFileSync(path.join(localStateDir, "workbuddy.json")));
     assert.equal(snapshot.state, "working"); assert.ok(snapshot.display.content);
+    assert.equal(snapshot.rawState, "working");
   }
   assert.equal((await run("Stop", own.timeout * 1000)).code, 0);
-  assert.equal(accepted, 4);
+  checkBubble("Stop", "done", "Synthetic result");
+  assert.equal(accepted, progress.length + 2);
   const sessions = await (await fetch(`http://127.0.0.1:${busPort}/agent/sessions?agentId=workbuddy`, auth)).json();
   assert.equal(sessions.sessions[0].id, "synthetic-session");
   const events = await (await fetch(`http://127.0.0.1:${busPort}/agent/session-events?agentId=workbuddy&cursor=0`, auth)).json();
-  assert.deepEqual(events.events.map(e => e.event), ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]);
+  assert.deepEqual(events.events.map(e => e.event), ["UserPromptSubmit", ...progress, "Stop"]);
   const snapshot = JSON.parse(fs.readFileSync(path.join(localStateDir, "workbuddy.json")));
   assert.equal(snapshot.source, "workbuddy"); assert.equal(snapshot.state, "done");
   assert.equal(snapshot.display.content, "Synthetic result");
@@ -135,7 +164,7 @@ test("Windows WorkBuddy installed budget survives valid slow ACL checks and reac
   // Increasing the process budget must not make stale/revoked credentials work.
   store.writeDescriptor({ ...descriptor, tokens: { hook: "e".repeat(64) } }, descriptorFile);
   assert.equal((await run("PreToolUse", own.timeout * 1000)).code, 0);
-  assert.equal(accepted, 4);
+  assert.equal(accepted, progress.length + 2);
 });
 
 test("Windows budget migration also repairs unchanged hook commands and preserves user hooks", t => {

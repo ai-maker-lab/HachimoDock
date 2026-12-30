@@ -12,10 +12,39 @@ test('shared reader prefers authoritative values and never clears matching promp
   const read=between('function Get-ComposerText($element) {','function Get-NativeLegacyComposerSnapshot(');
   assert.ok(read.indexOf('ValuePattern]::Pattern')<read.indexOf('UIA_LegacyIAccessiblePatternId'));
   assert.ok(read.indexOf('UIA_LegacyIAccessiblePatternId')<read.indexOf('TextPattern]::Pattern'));
-  for(const forbidden of ['Current.Name','HelpText','CurrentComposerAgent','TrimStart','GetText(-1)','ask anything','type / for commands']){
+  for(const forbidden of ['Current.Name','HelpText','CurrentComposerAgent','MiCo','TrimStart','GetText(-1)','ask anything','type / for commands']){
     assert.ok(!read.includes(forbidden),forbidden);
   }
   assert.ok(read.includes('Read-ComposerTextPattern $element $pattern'));
+});
+test('MiCo alone normalizes a marked empty paragraph or a verified flattened TipTap hint',()=>{
+  const empty=between('function Test-MiCoEmptyEditor(', 'function Get-MiCoVoiceDraft(');
+  assert.ok(empty.includes('TreeScope]::Children'));
+  const paragraph=between('if ($nodes.Count -eq 1) {','if ($nodes.Count -ne 2)');
+  for(const marker of ['is-editor-empty','is-empty']){
+    assert.ok(paragraph.includes("$nodes[0].Current.ClassName -match '(^|\\s)"+marker+"(\\s|$)'"));
+  }
+  assert.doesNotMatch(paragraph,/Current\.Name|HelpText|Current\.Value|-or\b/);
+  for(const evidence of ['if ($nodes.Count -ne 2) { return $false }','ProseMirror-trailingBreak',
+    '$hint.Name + [char]10','Get-MiCoVoiceAction','!$action.Current.IsEnabled']){
+    assert.ok(empty.includes(evidence),evidence);
+  }
+  const draft=between('function Get-MiCoVoiceDraft(', 'function Test-MiCoVoiceAppend(');
+  assert.ok(draft.includes('Test-MiCoEmptyEditor $editor $draft[1]'));
+  const readback=between('function Read-NativeVoiceOwnedDraft(', 'function Assert-NativeVoiceOwnedDraft(');
+  assert.match(readback,/if \(\$state\.Agent -eq 'mico'\) \{[^}]+Get-MiCoVoiceDraft [^}]+Test-MiCoVoiceAppend/);
+  assert.match(readback,/elseif \(\$state\.Agent -eq 'orca'\) \{[^}]+Get-ComposerText [^}]+\$state\.BaseValue/);
+});
+test('Codex voice restores only an existing window and keeps the bound identity on write',()=>{
+  const select=between('function Get-CodexVoiceWindow(', 'function Get-WorkBuddyTarget(');
+  assert.doesNotMatch(select,/Request-TrayPage|Start-Process|Get-OrLaunch|SendInput|PressEnter/);
+  assert.ok(select.includes('VoiceMainWindows([int[]]$peers.Id)'));
+  assert.ok(select.includes('IsForeground($_)'));
+  for(const field of ['ProcessStartTicks','ProcessId','WindowHandle']){
+    assert.ok(select.includes('$bound.'+field));
+  }
+  const recheck=between('function Get-BoundComposerRoot(', 'function Reacquire-BoundComposer(');
+  assert.ok(recheck.includes("if ($state.Agent -eq 'codex' -and $state.CurrentVisible) { $null = Get-CodexVoiceWindow $false $state }"));
 });
 test('TextPattern requires editor ownership and fails closed on mixed/unknown ranges',()=>{
   const read=between('function Read-ComposerTextPattern(', 'function Get-ComposerText(');

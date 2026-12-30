@@ -55,12 +55,13 @@ static const uint8_t *read_name(const uint8_t **p, const uint8_t *end, uint32_t 
 }
 
 static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canvas,
-    bool *host_services, bool *audio, bool *network, bool *frame_continuation, bool *sprite_stack, bool *terrain, bool *world, bool *half_resolution_world, bool *scene, bool *credentials) {
+    bool *host_services, bool *audio, bool *network, bool *frame_continuation, bool *sprite_stack, bool *terrain, bool *world, bool *half_resolution_world, bool *scene, bool *credentials, uint8_t *desktop) {
     static const uint8_t header[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
     if (size < sizeof(header) || size > HACHI_MAX_MODULE ||
         memcmp(bytes, header, sizeof(header)) != 0) return false;
     const uint8_t *p = bytes + sizeof(header);
     const uint8_t *end = bytes + size;
+    uint8_t input = 0;
     bool has_memory = false, has_imports = false, continuation = false, stack = false, field = false, canvas = false;
     bool half_resolution = false, expanded_scene = false;
     unsigned imports_seen = 0;
@@ -85,6 +86,11 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
         if (id == 0) {
             const uint8_t *name = read_name(&p, section_end, &length);
             if (!name) return false;
+            if (length == sizeof("hachi-input-v1") - 1 &&
+                !memcmp(name, "hachi-input-v1", length)) {
+                if (input || section_end - p != 1 || !*p || *p > 3) return false;
+                input = *p;
+            }
             if (length == sizeof(HACHI_FRAME_CONTINUATION_PROFILE) - 1 &&
                 memcmp(name, HACHI_FRAME_CONTINUATION_PROFILE, length) == 0) {
                 if (continuation || p != section_end) return false;
@@ -148,6 +154,7 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
     if (host_services) *host_services = ((imports_seen >> 9) & 7u) != 0;
     if (audio) *audio = has_audio;
     if (network) *network = HACHI_NETWORK_ENABLED && ((imports_seen >> 16) & 15u) != 0;
+    if (desktop) *desktop = input;
     if (frame_continuation) *frame_continuation = continuation;
     if (sprite_stack) *sprite_stack = stack;
     if (terrain) *terrain = field;
@@ -157,13 +164,13 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
     return true;
 }
 
-bool hachi_module_host_profile(const uint8_t *bytes,size_t size,bool *native,bool *host,bool *audio){return module_profiles(bytes,size,native,host,audio,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);}
-bool hachi_module_network_profile(const uint8_t *bytes,size_t size,bool *network){return module_profiles(bytes,size,NULL,NULL,NULL,network,NULL,NULL,NULL,NULL,NULL,NULL,NULL);}
+bool hachi_module_host_profile(const uint8_t *bytes,size_t size,bool *native,bool *host,bool *audio){return module_profiles(bytes,size,native,host,audio,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL);}
+bool hachi_module_network_profile(const uint8_t *bytes,size_t size,bool *network){return module_profiles(bytes,size,NULL,NULL,NULL,network,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL);}
 bool hachi_module_credentials_profile(const uint8_t *module, size_t size, bool *uses) {
-    return module_profiles(module, size, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, uses);
+    return module_profiles(module, size, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, uses, NULL);
 }
 bool hachi_module_stack_profile(const uint8_t *bytes, size_t size, bool *stack, bool *terrain, bool *world, bool *scene) {
-    return module_profiles(bytes, size, NULL, NULL, NULL, NULL, NULL, stack, terrain, world, NULL, scene, NULL);
+    return module_profiles(bytes, size, NULL, NULL, NULL, NULL, NULL, stack, terrain, world, NULL, scene, NULL, NULL);
 }
 bool hachi_module_profile(const uint8_t *bytes, size_t size, bool *native_canvas) {
     return hachi_module_host_profile(bytes, size, native_canvas, NULL, NULL);
@@ -796,7 +803,7 @@ bool hachi_open_bound(hachi_runtime_t *rt, uint8_t *wasm, uint32_t size, uint16_
                       char *error, size_t error_size) {
     *rt = (hachi_runtime_t){.credential=credential,.credential_context=credential_context,.service=service,.service_context=context,.host_read = read, .host_random = random, .screen = screen, .saves = saves};
     if (!module_profiles(wasm, size, NULL, NULL, NULL, NULL, &rt->frame_continuation, NULL, NULL, NULL,
-                         NULL, NULL, NULL)) {
+                         NULL, NULL, NULL, &rt->desktop_input)) {
         snprintf(error, error_size, "invalid module profile");
         return false;
     }
@@ -839,7 +846,7 @@ bool hachi_event_run(hachi_runtime_t *rt, int type, int a, int b) {
     uint32_t args[] = {(uint32_t)type, (uint32_t)a, (uint32_t)b};
     /* Only completed gestures or explicit presses may request a clip. */
     rt->inbox_callback = type == 7 || type == 8;
-    rt->sample_event = type == 1 || type == 3 || type == 4;
+    rt->sample_event = type == 1 || type == 3 || type == 4 || (type == 9 && a > 0);
     bool ok = run(rt, rt->event, 3, args);
     rt->sample_event = false;
     rt->inbox_callback = false;

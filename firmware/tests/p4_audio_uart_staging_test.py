@@ -10,6 +10,7 @@ def test_actual_audio_uart_stage_partial_suffix_and_bounds(tmp_path):
  actual=source[start:end]
  code=r'''#include <assert.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 #define DRAM_ATTR
@@ -17,7 +18,7 @@ def test_actual_audio_uart_stage_partial_suffix_and_bounds(tmp_path):
 static unsigned char output[70000];static size_t used,calls,limit,fail_at;static int failure;
 static int uart_write_bytes(int port,const void*data,size_t n){
  assert(port==0&&n>0&&n<=256&&((uintptr_t)data%64)==0);calls++;
- if(calls==fail_at)return failure==-2?(int)n+1:failure;
+ if(fail_at==999||calls==fail_at)return failure==-2?(int)n+1:failure;
  size_t count=limit&&limit<n?limit:n;assert(used+count<=sizeof(output));
  memcpy(output+used,data,count);used+=count;return (int)count;
 }
@@ -30,8 +31,17 @@ int main(void){unsigned cases=0;unsigned char storage[65539];for(size_t i=0;i<si
  }
  int failures[]={0,-1,-2};for(size_t i=0;i<3;i++){
   used=calls=0;fail_at=2;limit=17;failure=failures[i];uart_audio_queue_all(source,1200);
-  assert(calls==2&&used==17&&!memcmp(output,source,used));cases++;
+  if(failure==0)assert(used==1200);
+  else assert(calls==2&&used==17);
+  assert(!memcmp(output,source,used));cases++;
  }
+ assert(pet_p4_audio_uart_failures()==2);
+ failure=0;fail_at=1;used=calls=0;uart_audio_queue_all("\n",1);
+ assert(used==1&&calls==2&&output[0]=='\n'&&pet_p4_audio_uart_failures()==2);
+ used=calls=0;fail_at=999;uart_audio_queue_all(source,1200);
+ assert(calls==2&&!used&&pet_p4_audio_uart_failures()==3);
+ unsigned partial=0;calls=0;
+ assert(!uart_audio_write(source,1200,&partial)&&calls==1&&!partial);
  return cases==47?0:1;
 }
 '''

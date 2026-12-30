@@ -467,7 +467,7 @@ fn production_full_upload_commit_once(){
         let outcome=s.usb.sync_appearance_p4_with_stages(&plan.pack_directory,&plan.app_data_directory,&plan.board,None,false,
             move|files,total,bytes,all|{assert!(!alarm.load(Ordering::Acquire),"unexpected device activity; no replay");
                 let mut t=tx.lock().unwrap();assert!(t.progress.len()<4096);t.progress.push(json!({"files":files,"totalFiles":total,"bytes":bytes,"totalBytes":all}));},
-            move|name|{assert!(!stage_alarm.load(Ordering::Acquire),"unexpected device activity; stop before next phase");let mut t=stages.lock().unwrap();assert!(t.stages.len()<64);t.stages.push(json!({"stage":name}));})?;
+            move|name,_|{assert!(!stage_alarm.load(Ordering::Acquire),"unexpected device activity; stop before next phase");let mut t=stages.lock().unwrap();assert!(t.stages.len()<64);t.stages.push(json!({"stage":name}));})?;
         need(outcome==(2,plan.expected_bytes,false),"production outcome differs/full upload was reused")?;
         let observed=Instant::now();let after_commit=s.snapshot()?;advance(&before,&after_commit)?;
         save(&plan.output_directory.join("after-commit.json"),&after_commit)?;let mut previous=after_commit;

@@ -1,10 +1,13 @@
+/**
+ * [Input] Action prompt, reference image and Kling API Key / video settings.
+ * [Output] Checkpointable task ID, adaptive read-only polling with normalized progress and media downloads.
+ * [Pos] provider node in pc/src/lib/avatar-pipeline/providers
+ * [Sync] Update this header if the provider contract changes.
+ */
 
-
-import { pipelineFetch, readJsonOrThrow, sleep } from "../http.js";
-import { downloadTaskVideo, pendingResult, queryVideoTask, videoUrlOrEmpty } from "./provider-transport.js";
+import { pipelineFetch, readJsonOrThrow } from "../http.js";
+import { createVideoPoller, downloadTaskVideo, pendingResult, videoUrlOrEmpty } from "./provider-transport.js";
 import { KLING_BASE_URL, requireKlingVideoModel, klingVideoParameters } from "../kling-models.js";
-
-const POLL_TIMEOUT_MS = 20 * 60 * 1000;
 
 function buildPayload({ model, settings, prompt, imageBase64 }) {
   const contents = [
@@ -30,7 +33,7 @@ function checkResponse(json, apiKey) {
   }
 }
 
-export async function runKlingFamily({ config, prompt, imageBase64, signal, onStage, resumeTaskId, onSubmitted }) {
+export async function runKlingFamily({ config, prompt, imageBase64, signal, onStage, resumeTaskId, onSubmitted, timing }) {
   const model = requireKlingVideoModel(config);
   const apiKey = config.apiKey.trim();
   const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
@@ -57,13 +60,15 @@ export async function runKlingFamily({ config, prompt, imageBase64, signal, onSt
   taskId = taskId.trim();
   if (submitted) await onSubmitted?.(taskId);
 
-  const started = Date.now();
-  let attempt = 0;
-  const query = () => queryVideoTask({
+  const poll = createVideoPoller({
+    timing: submitted ? timing : undefined,
+    taskId, onStage, timeoutMessage: "可灵 AI 任务查询超时，请稍后继续查询。",
     url: `${KLING_BASE_URL}/tasks?task_ids=${encodeURIComponent(taskId)}`,
     headers, signal, label: "可灵 AI",
     parse(json) {
-      checkResponse(json, apiKey);
+      if (json.code != null && String(json.code) !== "0") {
+        throw new Error("可灵 AI 查询失败，请在服务控制台核对任务状态。");
+      }
       const task = Array.isArray(json.data) && json.data.find(
         item => item?.id === taskId || (Number.isSafeInteger(item?.id) && String(item.id) === taskId),
       );
@@ -78,22 +83,10 @@ export async function runKlingFamily({ config, prompt, imageBase64, signal, onSt
         if (!output) throw pendingResult("可灵 AI 任务成功，暂未返回所选视频的下载地址。");
         return { videoUrl: output[field], raw: json };
       }
-      if (["submitted", "processing", "queued", "pending", "running"].includes(status)) return null;
-      throw new Error(`可灵 AI 任务 ${taskId} 状态 ${status}：${String(task.message || "").replaceAll(apiKey, "[已隐藏]").slice(0, 200)}`);
+      if (["submitted", "processing", "queued", "pending", "running", "waiting"].includes(status)) return { status };
+      throw new Error("可灵 AI 未返回可用视频，请在服务控制台核对任务状态。");
     },
   });
-  async function poll() {
-    while (true) {
-      if (signal?.aborted) throw new DOMException("aborted", "AbortError");
-      const elapsedMs = Date.now() - started;
-      if (elapsedMs > POLL_TIMEOUT_MS) throw pendingResult("可灵 AI 任务查询超时，请稍后继续查询。");
-      onStage?.({ stage: "polling", detail: { taskId, attempt, elapsedMs } });
-      const result = await query();
-      if (result) return result;
-      await sleep(elapsedMs < 30000 ? 5000 : 10000, signal);
-      attempt++;
-    }
-  }
   const { videoBytes, videoUrl, raw } = await downloadTaskVideo({
     taskId, result: await poll(), refresh: poll, signal, onStage,
   });

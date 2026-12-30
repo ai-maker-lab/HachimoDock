@@ -1,4 +1,14 @@
-
+/*
+ * [Input] Doubao Seed TTS 2.0 credentials (API key, resource id), a speaker id, optional speech-rate
+ *         hint, and UTF-8 text sentences.
+ * [Output] Streaming 16 kHz mono PCM through the Volcengine v3 bidirectional WebSocket protocol
+ *          or HTTP unidirectional streaming for catalog-marked Context voices,
+ *          (binary frames: 4-byte header, event, session id, payload), with connection reuse across
+ *          sentences and a clean reset on provider errors.
+ * [Pos] Tauri-side text-to-speech client for realtime persona chat and 人设与声音 preview.
+ * [Sync] If the wire protocol or config surface changes, update `ref/.folder.md` and
+ *        `pc/docs/realtime-chat.md`.
+ */
 
 use crate::model_issue::{self, TTS};
 
@@ -14,7 +24,7 @@ use uuid::Uuid;
 #[path = "doubao_tts_http.rs"]
 mod http_stream;
 
-fn voice_catalog() -> &'static serde_json::Value {
+pub(crate) fn voice_catalog() -> &'static serde_json::Value {
     static CATALOG: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
     CATALOG.get_or_init(|| serde_json::from_str(include_str!("../../src/lib/tts-voices.json")).expect("bundled voice catalog"))
 }

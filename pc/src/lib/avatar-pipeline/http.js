@@ -1,4 +1,9 @@
-
+/**
+ * [Input] HTTP request descriptors from provider scripts.
+ * [Output] desktop-first HTTP bridge + retry helpers and actionable errors preserving model-specific request labels.
+ * [Pos] lib node in pc/src/lib/avatar-pipeline
+ * [Sync] If this file changes, update this header and the Tauri runtime command list that depends on these helpers.
+ */
 
 import { recordDiagnostic, parseNativeDiagnostic, formatDiagnostic, transportHint, safeRequestId } from "./diagnostics.js";
 import { generationRequestTimeoutMs, waitForNativeGeneration } from "./request-policy.js";

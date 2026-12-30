@@ -3,6 +3,10 @@
 
 Generates quiet test tones in memory, checks then discards microphone PCM,
 and persists bounded sanitized diagnostics only. Not an echo-quality or real PC test.
+
+Add --conversation-video to the normal --allow-audio invocation on an idle pet
+home screen for a fixed 32 s run. HUD playback starts at 15 s. Compare confirmed
+LCD frames in the 2–14 s and 18–30 s windows in report.videoWindows.
 """
 import argparse
 import base64
@@ -22,12 +26,14 @@ import uuid
 from preserving_ota import Link as OtaLink
 from runtime_memory_probe import sanitize
 
+FNV_OFFSET = 0xcbf29ce484222325
+
 
 FIELDS = ('active', 'conversation', 'audioAec', 'audioAecPreparing', 'playbackActive',
           'dspFrames', 'dspLastUs', 'dspMaxUs', 'dspP95Us', 'dspP99Us',
           'dspWindowSamples', 'dspOver20msFrames', 'dspAecUs', 'dspNsUs', 'dspVadUs',
           'internalFreeBytes', 'internalLargestBytes', 'captureTxLastUs',
-          'captureTxMaxUs', 'captureStackMinBytes', 'streamUnderruns', 'streamBufferedMs')
+          'captureTxMaxUs', 'uartAudioFailures', 'captureStackMinBytes', 'streamUnderruns', 'streamBufferedMs')
 
 
 def write_known_progress(raw, write, stats, clock=time.monotonic, sleep=time.sleep):
@@ -91,22 +97,109 @@ class ProbeFault(RuntimeError):
     """Only caller-defined constant codes; never device text or PCM."""
 
 
+def video_snapshot(runtime):
+    """Project counters only. Never copy captions, request IDs or arbitrary subtrees."""
+    def counters(obj, *keys):
+        if not isinstance(obj, dict):
+            return {}
+        return {k: obj[k] for k in keys if type(obj.get(k)) is int and 0 <= obj[k] < 2**63}
+
+    perf = counters(runtime, 'uptimeMs', 'renderSubmittedFrames', 'renderUnchangedFrames',
+                    'renderLastUs', 'renderP95Us', 'renderDecodeUs')
+    # Existing memory evidence also records these top-level rendering counters.
+    # Reject invalid types before sanitize() can retain text inside numeric fields.
+    if any(type(v) is not int for k, v in runtime.items() if k.startswith('render')
+           and k in ('renderTargetIntervalMs', 'renderLastUs', 'renderP95Us', 'renderDecodeUs',
+                     'renderWindowSamples', 'renderMaxUs', 'renderSubmittedFrames', 'renderUnchangedFrames')):
+        raise ProbeFault('invalid_render_counter')
+    if runtime.get('screenPage') != 'main' or type(runtime.get('audioPlaybackActive')) is not bool:
+        raise ProbeFault('invalid_video_context')
+    video = runtime.get('conversationVideo')
+    if not isinstance(video, dict) or type(video.get('active')) is not bool:
+        raise ProbeFault('missing_conversation_video')
+    perf['conversationVideo'] = dict(counters(video, 'frames', 'elapsedMs', 'fpsX10', 'peakGapMs',
+        'firstFrameMs', 'stallsOver100Ms', 'intervalMs', 'throttledMs', 'dspOver20msFrames', 'streamUnderruns'),
+        active=video['active'])
+    perf['nativePrefetch'] = counters(runtime.get('nativePrefetch'), 'decodedFrames', 'presentedFrames',
+        'completedClips', 'lastClipDurationMs', 'lastClipExpectedMs', 'lastClipSourceFrames',
+        'lastClipPresentedFrames', 'lastLoopGapMs', 'lastWorkerUs', 'lastDecodeUs', 'lastOfferUs',
+        'lastDecodeCore', 'lastSourceBytes', 'lastQueueUs', 'lastTakeUs', 'lastReadyWaitUs', 'lastRestartUs')
+    life = runtime.get('renderLifetime')
+    if isinstance(life, dict):
+        # The lifetime peak may predate this session. Retain timestamps for attribution.
+        peak = counters(life, 'peakFrame', 'peakStartUs', 'peakEndUs', 'maxUs')
+        peak['workerPack'] = counters(life.get('workerPack'), 'lastUs', 'frames', 'fallbacks')
+        peak['sameFramePhases'] = counters(life.get('sameFramePhases'), 'assetUs', 'decodeUs',
+            'packUs', 'convertUs', 'overlayUs', 'rotateUs', 'lcdUs', 'contentUs', 'commonUs',
+            'resolveUs', 'cacheUs', 'scaleUs', 'appDrawUs')
+        perf['renderLifetime'] = peak
+    return perf
+
+
+def verify_video(report):
+    """Run after stop so the final HUD receipt and all audio frames have drained."""
+    hud = report['hud']
+    if (len(hud) != 4 or not 0 <= hud[1] - hud[0] <= 1000
+            or not 14500 <= hud[2] - hud[1] <= 15500
+            or not 31500 <= hud[3] - hud[1] <= 33500):
+        raise ProbeFault('invalid_hud_timeline')
+    samples = {}
+    previous = None
+    # Ignore the startup sample. A panel can still show the frozen prior session.
+    for entry in report['memory']:
+        t = round(entry['hostElapsed'])
+        if t == 0:
+            continue
+        runtime, perf = entry['runtime'], entry['perf']
+        rtc = perf['conversationVideo']
+        now = perf.get('uptimeMs')
+        if (t in samples or t not in range(2, 31, 2) or now is None or not hud[1] < now < hud[3]
+                or (now >= hud[2]) != (t >= 16) or runtime.get('screenPage') != 'main'
+                or runtime.get('audioPlaybackActive') is not (t >= 16) or not rtc['active']):
+            raise ProbeFault('unexpected_conversation_phase')
+        if (rtc.get('dspOver20msFrames') != 0 or rtc.get('streamUnderruns') != 0
+                or 'stallsOver100Ms' not in rtc or 'peakGapMs' not in rtc):
+            raise ProbeFault('missing_video_counters_or_audio_deadline')
+        current = (now, rtc.get('elapsedMs'), rtc.get('frames'))
+        if (None in current or min(current) <= 0 or abs(now - hud[1] - current[1]) > 1500
+                or (previous and any(a <= b for a, b in zip(current, previous)))):
+            raise ProbeFault('lcd_not_advancing')
+        samples[t] = current
+        previous = current
+    if len(samples) != 15:
+        raise ProbeFault('missing_video_samples')
+    windows = {}
+    for phase, start, end in [('listening', 2, 14), ('speaking', 18, 30)]:
+        elapsed = samples[end][0] - samples[start][0]
+        frames = samples[end][2] - samples[start][2]
+        windows[phase] = dict(elapsedMs=elapsed, lcdFrames=frames, lcdFps=round(frames * 1000 / elapsed, 3))
+    return windows
+
+
 class Evidence:
-    def __init__(self, board, session, before, seconds):
+    def __init__(self, board, session, before, seconds, conversation_video=False):
         self.board, self.session, self.before = board, session, before
         self.sequence = None
+        self.capture_id = None
+        self.stream_hash = FNV_OFFSET
         self.ready_seen = False
         self.origin = time.monotonic()
         self.lock = threading.RLock()
         self.report = dict(complete=False, durationSeconds=seconds, cloudUsed=False,
                            pcmSaved=False, frames=0, sequenceGaps=0, rawFrames=0,
                            integrityChecked=0, integrityFailures=0,
+                           integrityFailureCounts={}, integrityDetails=[],
+                           captureStream=dict(beginSeen=False, endSeen=False, firstSeq=None,
+                               lastSeq=None, decodedBytes=0, declaredChunks=None, declaredBytes=None,
+                               checksumMatches=None, issues={}, verified=False),
                            playChunks=0, audio=[], memory=[], stopped=False,
                            before=before, acousticQualityTested=False,
                            normalPcLoadTested=False,
                            gapDetails=[], receive=dict(bytes=0, lines=0, nonJsonLines=0,
                                malformedJsonLines=0, malformedAudioLines=0,
                                maxReadBytes=0, maxPartialBytes=0, malformedDetails=[]))
+        if conversation_video:
+            self.report['hud'] = []
 
     def observe_read(self, count, partial):
         with self.lock:
@@ -148,17 +241,136 @@ class Evidence:
                 and payload.get('audioAecPreparing') is not True
                 and payload.get('aecReason') not in (None, 'none'))
 
+    def _issue(self, code):
+        # Only fixed local names. Never expose a session, wire value, PCM or checksum.
+        counts = self.report['captureStream']['issues']
+        counts[code] = counts.get(code, 0) + 1
+
+    def _capture_packet(self, topic, p):
+        """Bind the control session at Begin. End only echoes the capture ID."""
+        stream = self.report['captureStream']
+        capture = p.get('sessionId')
+        current = self.capture_id is not None and capture == self.capture_id
+        if p.get('conversationSessionId') != self.session:
+            if not current:
+                return False  # A retired or unrelated recording.
+            if topic != 'audio/end' or 'conversationSessionId' in p:
+                self._issue('conversation_mismatch')
+                return False
+        legacy_chunk = topic == 'audio/chunk' and self.capture_id is None and 'boardDeviceId' not in p
+        if not legacy_chunk and p.get('boardDeviceId') != self.board:
+            self._issue('board_mismatch')
+            return False
+        if topic == 'audio/begin':
+            if self.capture_id is not None:
+                self._issue('duplicate_begin')
+            elif not isinstance(capture, str) or not 0 < len(capture) < 64:
+                self._issue('capture_id_invalid')
+            else:
+                self.capture_id = capture
+                stream['beginSeen'] = True
+            return False
+        if self.capture_id is None:
+            self._issue('before_begin')
+            # Retain legacy per-frame diagnostics when the opening receipt was lost.
+            # This cannot satisfy the final end-to-end check.
+            return topic == 'audio/chunk'
+        if not current:
+            self._issue('capture_mismatch')
+            return False
+        if stream['endSeen']:
+            self._issue('duplicate_end' if topic == 'audio/end' else 'frame_after_end')
+            return False
+        if topic == 'audio/chunk':
+            return True
+        stream['endSeen'] = True
+        if 'reason' in p and p['reason'] not in ('released', 'disabled'):
+            self._issue('end_reason')
+        for key, output in [('chunks', 'declaredChunks'), ('bytes', 'declaredBytes')]:
+            value = p.get(key)
+            if type(value) is int and 0 <= value < 2**32:
+                stream[output] = value
+        checksum = p.get('checksum')
+        if not _checksum_format(checksum):
+            self._issue('end_checksum_format')
+        elif self.stream_hash is not None:
+            stream['checksumMatches'] = checksum == f'{self.stream_hash:016x}'
+            if not stream['checksumMatches']:
+                self._issue('end_checksum_mismatch')
+        if stream['declaredChunks'] != self.report['frames']:
+            self._issue('end_chunks_mismatch')
+        if stream['declaredBytes'] != stream['decodedBytes']:
+            self._issue('end_bytes_mismatch')
+        if self.sequence is None or stream['declaredChunks'] != self.sequence + 1:
+            self._issue('end_sequence_mismatch')
+        return False
+
+    def finish_capture(self):
+        """Call once, after draining the receiver, even on a failed probe."""
+        with self.lock:
+            r = self.report
+            stream = r['captureStream']
+            if not stream['beginSeen']:
+                self._issue('missing_begin')
+            if not stream['endSeen']:
+                self._issue('missing_end')
+            stream['verified'] = (stream['checksumMatches'] is True and not stream['issues']
+                and not r['integrityFailures'] and not r['sequenceGaps']
+                and r['integrityChecked'] == r['frames'] and not r['rawFrames']
+                and not r['receive']['malformedAudioLines'] and stream['firstSeq'] == 0)
+            return stream['verified']
+
+    def _check_frame(self, p, seq):
+        r = self.report
+        reason, pcm = _inspect_pcm(p)
+        r['integrityChecked'] += 1
+        if pcm is None:
+            self.stream_hash = None  # A partial digest can never prove the full stream.
+        else:
+            r['captureStream']['decodedBytes'] += len(pcm)
+            if self.stream_hash is not None:
+                self.stream_hash = _fnv_update(self.stream_hash, pcm)
+        if not reason:
+            return
+        r['integrityFailures'] += 1
+        counts = r['integrityFailureCounts']
+        counts[reason] = counts.get(reason, 0) + 1
+        if len(r['integrityDetails']) < 32:
+            declared, encoded = p.get('bytes'), p.get('data')
+            r['integrityDetails'].append(dict(seq=seq, reason=reason,
+                elapsedMs=round((time.monotonic()-self.origin)*1000),
+                playChunks=r['playChunks'], declaredBytes=declared if type(declared) is int
+                and 0 <= declared < 2**32 else None,
+                encodedChars=len(encoded) if isinstance(encoded, str) else None,
+                decodedBytes=len(pcm) if pcm is not None else None))
+
     def _consume(self, message):
         if not isinstance(message, dict) or not isinstance(message.get('payload'), dict):
             return
         p, topic = message['payload'], message.get('topic')
-        if topic == 'audio/chunk' and p.get('conversationSessionId') == self.session:
+        if ('hud' in self.report and topic == 'audio/diagnostic'
+                and p.get('event') == 'conversation_state' and p.get('sessionId') == self.session):
+            stamp = p.get('uptimeMs')
+            if (p.get('ok') is not True or type(stamp) is not int or not 0 <= stamp < 2**63
+                    or len(self.report['hud']) >= 4):
+                raise ProbeFault('invalid_hud_receipt')
+            self.report['hud'].append(stamp)
+        if topic in ('audio/begin', 'audio/chunk', 'audio/end'):
+            if not self._capture_packet(topic, p):
+                return
+            if 'hud' in self.report and not self.report['frames']:
+                self.report['firstAudioMs'] = round(1000 * (time.monotonic() - self.origin))
             seq = p.get('seq')
-            if type(seq) is not int or seq < 0:
+            if type(seq) is not int or not 0 <= seq < 2**32:
+                self._issue('sequence_invalid')
                 raise RuntimeError('Invalid microphone frame sequence')
+            if self.sequence is None:
+                self.report['captureStream']['firstSeq'] = seq
+                if seq:
+                    self._issue('first_sequence_nonzero')
+            self.report['captureStream']['lastSeq'] = seq
             self.report['frames'] += 1
-            self.report['integrityChecked'] += 1
-            self.report['integrityFailures'] += int(not valid_pcm_checksum(p))
+            self._check_frame(p, seq)
             self.report['rawFrames'] += int(p.get('aec') is not True)
             if self.sequence is not None and seq != self.sequence + 1:
                 self.report['sequenceGaps'] += 1
@@ -193,6 +405,9 @@ class Evidence:
                 raise RuntimeError('Device identity or boot changed during test')
             if len(self.report['memory']) >= 1024:
                 raise RuntimeError('Memory status budget exceeded')
+            if 'hud' in self.report:
+                value.update(perf=video_snapshot(p['runtime']), capture=self.report['frames'],
+                             hostElapsed=round(time.monotonic() - self.origin, 3))
             self.report['memory'].append(value)
         elif topic in ('audio/error', 'protocol/error'):
             raise ProbeFault('device_' + topic.replace('/', '_'))
@@ -246,23 +461,44 @@ class Evidence:
                     raise RuntimeError('Protocol counter changed or missing')
 
 
-def valid_pcm_checksum(payload):
-    """Validate the existing wire checksum without saving or returning PCM."""
+def _fnv_update(value, pcm):
+    for byte in pcm:
+        value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return value
+
+
+def _checksum_format(checksum):
+    return isinstance(checksum, str) and re.fullmatch('[0-9a-f]{16}', checksum) is not None
+
+
+def _inspect_pcm(payload):
+    """Decode once. The caller consumes PCM immediately for the session digest."""
     encoded, checksum = payload.get('data'), payload.get('checksum')
-    if (type(payload.get('bytes')) is not int or payload['bytes'] != 640
-            or not isinstance(encoded, str) or len(encoded) != 856
-            or not isinstance(checksum, str) or not re.fullmatch('[0-9a-f]{16}', checksum)):
-        return False
+    if not isinstance(encoded, str):
+        return 'data_type', None
+    if len(encoded) != 856:
+        return 'encoded_length', None
     try:
         pcm = base64.b64decode(encoded, validate=True)
     except ValueError:
-        return False
+        return 'base64_decode', None
     if len(pcm) != 640:
-        return False
-    value = 0xcbf29ce484222325
-    for byte in pcm:
-        value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
-    return f'{value:016x}' == checksum
+        return 'pcm_length', pcm
+    # Python accepts non-zero padding bits even with validate=True. Match Rust.
+    if base64.b64encode(pcm).decode('ascii') != encoded:
+        return 'base64_noncanonical', pcm
+    if type(payload.get('bytes')) is not int or payload['bytes'] != 640:
+        return 'declared_bytes', pcm
+    if not _checksum_format(checksum):
+        return 'checksum_format', pcm
+    if f'{_fnv_update(FNV_OFFSET, pcm):016x}' != checksum:
+        return 'checksum_mismatch', pcm
+    return None, pcm
+
+
+def valid_pcm_checksum(payload):
+    """Keep the legacy boolean API without returning or retaining PCM."""
+    return _inspect_pcm(payload)[0] is None
 
 
 def damaged_structure(line, error):
@@ -392,6 +628,7 @@ class DuplexReceiver:
 
 
 def run(opts):
+    video = getattr(opts, 'conversation_video', False)
     report = dict(complete=False, cloudUsed=False, pcmSaved=False, stopped=False)
     link, started, evidence, receiver, origin = None, False, None, None, None
     session = 'duplex-probe-' + uuid.uuid4().hex
@@ -409,7 +646,10 @@ def run(opts):
                 or before['runtime'].get('audioPlaybackActive') is not False
                 or before['runtime'].get('screenPage') != 'main'):
             raise RuntimeError('Unexpected device/version or device not idle')
-        evidence = Evidence(opts.board, session, sanitize(before), opts.seconds)
+        if video and (before['runtime'].get('approvalActive')
+                      or video_snapshot(before['runtime'])['conversationVideo']['active']):
+            raise RuntimeError('Approval or conversation already active')
+        evidence = Evidence(opts.board, session, sanitize(before), opts.seconds, video)
         report = evidence.report
         report['writeBackend'] = getattr(link, 'write_backend',
             'macos-nonblocking-known-progress' if getattr(link, 'known_progress', False) else 'pyserial-timed')
@@ -428,8 +668,13 @@ def run(opts):
         pattern = tones()
         started = True  # Always stop even if the start reply is lost.
         report['stopped'] = False
+        if video:
+            link.send('ui/conversation', dict(sessionId=session, state='preparing', name='本地测试', text=''))
         link.send('audio/conversation', dict(enabled=True, halfDuplex=False, sessionId=session))
         origin = time.monotonic()
+        if video:
+            evidence.origin = origin
+            link.send('ui/conversation', dict(sessionId=session, state='listening', name='本地测试', text='我在听'))
         next_status = next_diag = next_progress = origin
         next_play = None
         while time.monotonic() - origin < opts.seconds:
@@ -437,14 +682,19 @@ def run(opts):
             now = time.monotonic()
             if now >= next_status:
                 link.send('audio/query', {})
+                if video:
+                    link.send('system/heartbeat', {})
                 next_status = now + 2
             if now >= next_diag:
                 link.send('diagnostics/query', dict(requestId=session + '-query-' + uuid.uuid4().hex))
-                next_diag = now + 5
-            if next_play is None and now - origin >= 5:
+                next_diag = now + (2 if video else 5)
+            if next_play is None and now - origin >= (15 if video else 5):
                 if not any(s.get('active') and s.get('audioAec')
                            and not s.get('audioAecPreparing') for s in report['audio']):
                     raise RuntimeError('AEC capture did not become ready')
+                if video:
+                    link.send('ui/conversation', dict(sessionId=session, state='speaking', name='本地测试',
+                                                       text='这是本地实时对话画面和声音同步测试。'))
                 link.send('audio/play_begin', dict(sessionId=play_session))
                 next_play = now - .2
             if next_play is not None and now >= next_play:
@@ -481,16 +731,23 @@ def run(opts):
                     except Exception:
                         report['stopResyncFailure'] = True
                 # Independently attempt both stop commands if one write fails.
-                for topic, payload in (
+                cleanup = [
                     ('audio/play_flush', dict(sessionId=play_session)),
                     ('audio/conversation', dict(enabled=False, sessionId=session)),
-                    ('audio/query', {})):
+                ]
+                if video:
+                    cleanup.append(('ui/conversation', dict(sessionId=session, state='ended', name='', text='')))
+                for topic, payload in cleanup + [('audio/query', {})]:
                     try:
                         link.send(topic, payload)
                     except Exception:
                         report['stopWriteFailure'] = True
                 deadline = time.monotonic() + 5
-                while not report['stopped'] and time.monotonic() < deadline:
+                while time.monotonic() < deadline:
+                    capture = report['captureStream']
+                    audio_done = not capture['beginSeen'] or capture['endSeen']
+                    if report['stopped'] and audio_done and (not video or not report['complete'] or len(report['hud']) == 4):
+                        break
                     time.sleep(.01)  # Reader keeps draining even after faults.
         finally:
             if receiver:
@@ -507,6 +764,20 @@ def run(opts):
                     report['hostWrite'] = dict(link.write_totals)
             if started and not report['stopped']:
                 report['complete'] = False
+            if started and not evidence.finish_capture():
+                report['captureFailure'] = 'stream_integrity_failed'
+                report['complete'] = False
+            if report['complete']:
+                try:
+                    # Include any audio frames still in flight during cleanup.
+                    evidence.verify()
+                    if report.get('stopWriteFailure'):
+                        raise ProbeFault('video_stop_write_failed' if video else 'audio_stop_write_failed')
+                    if video:
+                        report['videoWindows'] = verify_video(report)
+                except RuntimeError as exc:
+                    report['videoFailure' if video else 'captureFailure'] = str(exc) if isinstance(exc, ProbeFault) else 'late_audio_fault'
+                    report['complete'] = False
             # Preserve sanitized evidence before a potentially blocked driver
             # close. The main report is only written after release succeeds.
             checkpoint = opts.output.with_suffix('.preclose.json')
@@ -519,6 +790,10 @@ def run(opts):
             with opts.output.open('x') as file:
                 json.dump(report, file, indent=2, allow_nan=False)
                 file.write('\n')
+    if report.get('captureFailure'):
+        raise ProbeFault(report['captureFailure'])
+    if report.get('videoFailure'):
+        raise ProbeFault(report['videoFailure'])
     if not report['complete']:
         raise RuntimeError('Stop not confirmed; inspect device before continuing')
     print('Duplex test complete; stop confirmed and port released', flush=True)
@@ -530,13 +805,19 @@ def main():
     parser.add_argument('--board', required=True)
     parser.add_argument('--version', required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--seconds', type=int, default=120)
+    parser.add_argument('--seconds', type=int, help='Default 120 s, fixed at 32 s with --conversation-video')
+    parser.add_argument('--conversation-video', action='store_true',
+                        help='Require RTC diagnostics and verify HUD transitions and confirmed LCD frames')
     parser.add_argument('--reader-backend', choices=('available', 'block'), default='available',
                         help='Explicit comparison only; block reading has NOT fixed WCH frame damage')
     parser.add_argument('--allow-audio', action='store_true')
     parser.add_argument('--rust-transport-library', type=Path,
                         help='Opt-in in-tree serial-probe dylib; not the complete PC UI/service stack')
     opts = parser.parse_args()
+    if opts.seconds is None:
+        opts.seconds = 32 if opts.conversation_video else 120
+    if opts.conversation_video and opts.seconds != 32:
+        parser.error('--conversation-video requires exactly 32 seconds')
     if opts.rust_transport_library and (sys.platform != 'darwin'
             or opts.reader_backend != 'available' or not opts.rust_transport_library.is_file()):
         parser.error('Rust comparison requires macOS, existing library and available reader')

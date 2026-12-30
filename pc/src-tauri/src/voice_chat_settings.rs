@@ -1,4 +1,14 @@
-
+/*
+ * [Input] 对话大模型（DeepSeek / 豆包 / MiMo 预设或自定义 OpenAI 兼容端点）与豆包 Seed TTS 2.0
+ *         的凭据；合并保存时在同一加密记录中提交 ASR/TTS，导入旧语音配置并按服务地址隔离凭据。
+ * [Output] One authenticated encrypted JSON file under the app data dir (`voice-chat-settings.json`,
+ *          local private key on macOS / OS vault on Windows, 0600 on unix), masked status for the UI, and resolved LLM/TTS configs for the realtime chat
+ *          pipeline. LLM keys are saved per provider (custom keys also per endpoint),
+ *          with only masks exposed to the UI. Separate global realtime volume persistence migrates legacy per-pet gain once.
+ *          Service credentials are configured locally by the user.
+ * [Pos] Tauri-side credential store for realtime persona chat (mirrors volcengine_asr's file mode).
+ * [Sync] If fields change, update `ApiSettings.jsx`, `pc/.folder.md`, and `pc/docs/realtime-chat.md`.
+ */
 
 pub(crate) mod custom_speech;
 

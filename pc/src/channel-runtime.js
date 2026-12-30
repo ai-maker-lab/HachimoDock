@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Consume Tauri channel commands plus `pc/src/agent-discovery-contract.js`[Pos].
+ * [Output] Provide a local-first runtime adapter for persisted channel config, agent-derived channel generation, and terminal-backed path verification.
+ * [Pos] runtime node in pc/src
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -49,6 +54,8 @@ function buildChannelSummary(agent) {
       return "已发现本机安装，但当前还缺少 hook，暂时不能启用。";
     case AGENT_STATUS.manualSetup:
       return "已发现本机安装，但当前仍需要手动配置 hook。";
+    case AGENT_STATUS.runtimeUnavailable:
+      return agent.detail || "已安装 · 后台未就绪";
     default:
       return "当前没有发现可用的本机配置。";
   }

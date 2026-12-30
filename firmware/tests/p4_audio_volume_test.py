@@ -100,16 +100,18 @@ endfunction()
 
 def test_actual_audio_idle_gate_covers_armed_tail_pending_and_existing_lock(tmp_path):
     source = (ROOT / "main/pet_p4_audio.c").read_text()
-    gate = "bool pet_p4_audio_master_idle(void)" + source.split("bool pet_p4_audio_master_idle(void)", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+    gate = source[source.index("static bool audio_activity_pending(void)"):source.index("static bool completion_active(")]
     unit = tmp_path / "idle.c"
     unit.write_text(r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+typedef unsigned TickType_t;
 static atomic_bool g_capture_requested,g_conversation_starting,g_stream_active;
 static atomic_bool g_fruit_enabled,g_instrument_enabled;
 static atomic_uint g_fruit_pending,g_instrument_pending,g_sfx_pending;
 static bool capture,conversation,stream,music,playback,queue,busy,voices,sequence;
+static unsigned release_after, expected_ticks, during_handoff;
 static int lock_depth;
 static void *g_playback_queue=(void *)1,*g_stream_lock=(void *)1;
 static int g_sfx_core;
@@ -121,7 +123,14 @@ static bool pet_p4_audio_stream_playing(void){return stream;}
 static bool pet_p4_audio_music_active(void){return music;}
 static bool pet_p4_audio_playback_active(void){return playback;}
 static unsigned uxQueueMessagesWaiting(void *q){assert(q);return queue;}
-static int xSemaphoreTakeRecursive(void *m,unsigned ticks){assert(m && !ticks);if(busy)return 0;lock_depth++;return 1;}
+static int xSemaphoreTakeRecursive(void *m,unsigned ticks){
+  assert(m && !lock_depth && ticks==expected_ticks);
+  if(busy || release_after>ticks)return 0;
+  if(during_handoff==1)atomic_store(&g_capture_requested,true);
+  if(during_handoff==2)atomic_store(&g_conversation_starting,true);
+  if(during_handoff==3)queue=true;
+  lock_depth++;return 1;
+}
 static void xSemaphoreGiveRecursive(void *m){assert(m && lock_depth==1);lock_depth--;}
 static bool pet_sfx_active(const int *p){(void)p;assert(lock_depth==1);return voices;}
 static bool cext_pending(void){assert(lock_depth==1);return sequence;}
@@ -143,7 +152,21 @@ int main(void){
   }
   g_instrument_core.gain=0.001f;assert(!pet_p4_audio_master_idle() && !lock_depth);
   g_instrument_core.gain=0;assert(pet_p4_audio_master_idle() && !lock_depth);
-  g_stream_lock=0;assert(!pet_p4_audio_master_idle());
+  /* The same short idle speaker poll must defer a volume change but cannot
+     spuriously abort begin, chunk renewals or commit. */
+  release_after=1;assert(!pet_p4_audio_master_idle() && !lock_depth);
+  expected_ticks=2;
+  for(unsigned i=0;i<512;i++)assert(pet_p4_audio_install_idle() && !lock_depth);
+  release_after=3;assert(!pet_p4_audio_install_idle() && !lock_depth);
+  release_after=1;
+  for(during_handoff=1;during_handoff<=3;during_handoff++){
+    assert(!pet_p4_audio_install_idle() && !lock_depth);
+    atomic_store(&g_capture_requested,false);atomic_store(&g_conversation_starting,false);queue=false;
+  }
+  during_handoff=0;
+  voices=true;assert(!pet_p4_audio_install_idle() && !lock_depth);voices=false;
+  assert(pet_p4_audio_install_idle() && !lock_depth);
+  g_stream_lock=0;assert(!pet_p4_audio_master_idle() && !pet_p4_audio_install_idle());
 }
 ''')
     exe = tmp_path / "idle"

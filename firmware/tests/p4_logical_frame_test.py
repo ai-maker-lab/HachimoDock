@@ -79,6 +79,21 @@ static esp_err_t pet_p4_lcd_draw_rgb565_observed(int x,int y,int w,int h,const v
  assert(!x&&!y&&w==4&&h==4&&p==g_native_framebuffer);lcd_calls++;
  *out=(pet_lcd_observation_t){.valid=true,.submitted=!lcd_error,.refresh_waited=!lcd_error};return lcd_error;
 }
+/* Use the 4x4 fixture geometry for the keyboard overlay as well. */
+#define PET_DISPLAY_EFFECT_HEIGHT BSP_LCD_H_RES
+#define PET_DISPLAY_EFFECT_WIDTH BSP_LCD_V_RES
+static unsigned g_wasm_keyboard_view_revision;
+static bool g_wasm_keyboard_view_tracks,g_last_keyboard_view,card_visible,voice_notice_visible;
+static struct {bool approval_active,asset_transfer_active;} fixture,*state=&fixture;
+static const uint8_t *font5x7(char ch){(void)ch;return NULL;}
+static bool pet_p4_wasm_keyboard_view_active(unsigned revision,bool tracks){
+ return revision==1&&tracks;
+}
+static void pet_p4_wasm_keyboard_view_draw(unsigned revision,bool tracks,uint16_t *panel,
+                                          const uint8_t *(*glyph)(char)){
+ assert(revision==1&&tracks&&panel==g_native_framebuffer&&glyph==font5x7);
+ panel[0]^=0x1234;
+}
 static esp_err_t draw(bool hint){
 '''+prelude+r'''
  g_app_logical_same=hint;int64_t common_overlay_started_us=esp_timer_get_time(),overlay_started_us=common_overlay_started_us;
@@ -99,6 +114,14 @@ int main(void){
  g_last_native_valid=false;g_native_framebuffer_index=(g_native_framebuffer_index+1)%2;g_native_framebuffer=g_native_framebuffers[g_native_framebuffer_index];
  memset(g_native_framebuffer,0x7f,32);r=rotations;l=lcd_calls;
  assert(draw(true)==0&&rotations==r+1&&lcd_calls==l+1);assert(g_lcd_skipped==8&&g_lcd_submitted==lcd_calls-1);
+ /* Showing or hiding the keyboard invalidates the logical-frame shortcut. */
+ g_wasm_keyboard_view_revision=1;g_wasm_keyboard_view_tracks=true;
+ uint16_t baseline=g_native_framebuffer[0];l=lcd_calls;
+ assert(draw(true)==0&&g_last_keyboard_view&&lcd_calls==l+1);
+ assert(g_native_framebuffer[0]==(baseline^0x1234));
+ card_visible=true;
+ assert(draw(true)==0&&!g_last_keyboard_view&&lcd_calls==l+2);
+ assert(g_native_framebuffer[0]==baseline);
  return 0;
 }
 '''

@@ -1,0 +1,177 @@
+/*
+ * [Input] Shared desktop layout and theme-specific selection colors.
+ * [Output] Library, gallery, editor and community controls, including dialogs.
+ * [Pos] Keep theme rules outside device screens, media and authored artwork.
+ * [Sync] pc/src/.folder.md
+ */
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"], [data-desktop-theme="classic"]) {
+  & .community-web-loading button, & .community-error > button:not(.button) {
+    text-decoration: underline;
+  }
+  & :is(.pet-field input:not([type="file"]), .pet-preview-controls select) {
+    border-width: 1px;
+    border-style: solid;
+    border-radius: var(--radius-sm);
+  }
+  & :is(.candidate-card, .pet-community-card, .appearance-card, .detail-media,
+      .detail-control-panel, .detail-context-drawer, .detail-state-rail-section) {
+    border-radius: var(--radius-xl);
+  }
+  & :is(.ca-wizard h1, .detail-page-header h1) { letter-spacing: .015em; }
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) {
+  /* The two libraries share navigation, including the sticky component bar. */
+  & .app-shell .community-tabs > button[role="tab"][aria-selected="true"] {
+    color: var(--accent-strong);
+    background: var(--surface);
+    box-shadow: 0 0 0 1px var(--line);
+  }
+  & .running-task-card__bar { background: var(--surface-sunken); }
+  & .community-web iframe { background-color: var(--surface); }
+  & .community-web-loading {
+    background: var(--surface-muted);
+    color: var(--text-soft);
+  }
+  & .community-web-loading button, & .community-error > button:not(.button) {
+    color: var(--accent-strong);
+  }
+  & :is(.pet-community-page[aria-current="page"], .music-library__list .is-current) {
+    color: var(--accent-strong);
+    background: var(--accent-soft);
+  }
+  & :is(.pet-field input:not([type="file"]), .pet-preview-controls select) {
+    background: var(--surface);
+    color: var(--text);
+    border-color: var(--line-strong);
+  }
+
+  /* Card-sized actions opt out of the global button hover. */
+  & :is(.creation-source-card, .community-source, .candidate-card--create,
+      .ca-wizard .dropzone, .video-upload-modal__drop):is(:hover, :focus-visible) {
+    background-color: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  & :is(.creation-source-card__icon, .ca-wizard .dropzone__icon, .candidate-card__preview--create) {
+    background-color: var(--accent-soft);
+    color: var(--accent-strong);
+  }
+  & :is(.candidate-card:not(.candidate-card--installed), .appearance-card:not(.is-active)):focus-within {
+    border-color: var(--accent);
+  }
+  & .detail-audio-sync-btn:not(:disabled, :focus-visible),
+  & .detail-state-regenerate-entry__cta:not(:disabled, :focus-visible) {
+    box-shadow: 0 4px 12px rgb(var(--hd-shadow-rgb) / 10%);
+  }
+  & .detail-state-regenerate-entry__cta { border-color: var(--accent-ring); }
+  & .detail-state-regenerate-entry__cta:hover:not(:disabled) { border-color: var(--accent); }
+  & .ca-inline-progress.is-complete, & .community-result-head {
+    border-color: color-mix(in srgb, var(--success) 32%, var(--line));
+  }
+  & .ca-inline-progress.is-complete .ca-inline-progress__bar {
+    background: color-mix(in srgb, var(--success) 18%, transparent);
+  }
+  & .ota-modal__dot.is-off { background: var(--text-faint); }
+  & .ota-modal__dot.is-on {
+    background: var(--success);
+    box-shadow: 0 0 0 4px var(--success-soft);
+  }
+
+  /* Component detail has independent stylesheets for each settings form.
+     Target the host controls, not the SVG or player beside them. */
+  & :is(.component-app, .component-app .component-app__article-text) { color: var(--text); }
+  & :is(.component-app__reading, .component-app__notes, .component-app__collection,
+      .component-media form, .music-library__search) { border-color: var(--line); }
+  & :is(.component-app p, .component-app__notes small, .component-media p,
+      .component-media__row small, .component-media__disable, .local-data-panel header span,
+      .local-data-panel p, .local-todo-form label, .local-todo-content small, .local-metrics span,
+      .local-metrics small, .music-library__intro p, .music-library__settings p,
+      .music-library__search > svg, .music-library__list h4 span, .music-library__list > div > svg,
+      .music-library__list small, .music-library__list > p, .service-bridge-controls label,
+      .stock-watchlist th, .stock-watchlist td small, .stock-watchlist__result span,
+      .codex-accounts__login small) { color: var(--text-muted); }
+  & :is(.component-app__controls a, .component-app__reading a, .component-media a,
+      .music-library__settings output, .music-library__credit a, .stock-watchlist__result small,
+      .service-bridge-controls__eyebrow) { color: var(--accent-strong); }
+  & :is(.component-app__heading > span, .component-media__setup, .component-media__permission,
+      .local-metrics > div, .service-bridge-controls__import, .stock-watchlist__result,
+      .codex-accounts__login) {
+    background: var(--surface-muted);
+    border-color: var(--line);
+  }
+  & .component-media__setup strong { color: var(--text); }
+  & :is(.component-app__permissions, .stock-watchlist__notice) {
+    background: var(--warning-soft);
+    border-color: color-mix(in srgb, var(--warning) 32%, var(--line));
+  }
+  & :is(.stock-watchlist__notice, .codex-accounts .codex-accounts__warning) { color: var(--warning); }
+  & :is(.service-bridge-controls__badge, .codex-accounts__plan:not(.codex-accounts__plan--pro)) {
+    color: var(--success);
+    background: var(--success-soft);
+    border-color: var(--line);
+  }
+  & :is(.local-metrics strong, .local-todo-content .is-pending) { color: var(--info); }
+  & .local-todo-content .is-done { color: var(--success); }
+  & .local-todo-check input { accent-color: var(--success); }
+  & :is(.music-library__settings input, .codex-accounts input[type="checkbox"]) { accent-color: var(--accent); }
+  & :is(.local-data-panel :focus-visible, .music-library__credit a:focus-visible,
+      .service-bridge-controls :focus-visible) { outline-color: var(--accent); }
+  & :is(.music-library__search, .component-media form):focus-within { border-color: var(--accent); }
+
+  & :is(.service-bridge-controls, .stock-watchlist, .local-data-panel,
+      .component-app__controls :is(input, select, button), .local-data-panel :is(input, select, button),
+      .stock-watchlist__add :is(input, select), .music-library select, .music-library__search input,
+      :is(.music-library__intro, .music-library__settings, .music-library__list) button,
+      .component-media :where(form, aside, .component-media__row, .component-media__history) button,
+      .component-media select) {
+    color: var(--text);
+    background: var(--surface);
+    border-color: var(--line);
+  }
+  & .service-bridge-controls { box-shadow: none; }
+  & .component-media form input { color: var(--text); }
+  & :is(.component-app__controls, .local-data-panel, .music-library__list,
+      .music-library__intro, .music-library__settings) button:hover:not(:disabled),
+  & .stock-watchlist__result:hover:not(:disabled) {
+    color: var(--accent-strong);
+    background: var(--accent-soft);
+    border-color: var(--accent-ring);
+  }
+  & :is(.component-app__permissions button, .component-media button.component-media__primary,
+      .local-data-panel button[type="submit"], .music-library__search button,
+      .service-bridge-controls__import button) {
+    color: var(--text-on-accent);
+    background: var(--accent);
+    border-color: var(--accent);
+    &:hover:not(:disabled) {
+      color: var(--text-on-accent);
+      background: var(--accent-strong);
+      border-color: var(--accent-strong);
+    }
+    &:disabled {
+      background: var(--surface-muted);
+      border-color: var(--line);
+      color: var(--text-faint);
+      opacity: 1;
+    }
+  }
+
+  /* Retain warning and destructive semantics when shared hover styles apply. */
+  & :is(.local-data-panel .local-data-error, .music-library__intro .music-library__source-error,
+      .component-action-confirm .danger, .local-pet-actions .danger, .candidate-card__delete,
+      .detail-page-header__actions .danger, .detail-audio-sync-btn.button--danger,
+      .component-preview-modal__action--delete) { color: var(--danger); }
+  & :is(.component-action-confirm .danger, .local-pet-actions .danger, .candidate-card__delete,
+      .detail-page-header__actions .danger, .detail-audio-sync-btn.button--danger,
+      .component-preview-modal__action--delete, .service-bridge-controls__destructive):hover:not(:disabled),
+  & :is(.ota-modal .ota-modal__error, .state-card .state-card__thumb--failed,
+      .service-bridge-controls .service-bridge-controls__destructive, .component-media .component-media__error,
+      .music-library__error, .component-tool-error, .component-app__error) {
+    background: var(--danger-soft);
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 30%, var(--line));
+  }
+  /* Match the original component-app error's explicit priority. */
+  & .component-app__error { color: var(--danger) !important; }
+}

@@ -16,6 +16,36 @@
       "bindings":{"count":{"source":"counter","pointer":"/value","fallback":0},"remaining":{"source":"timer","pointer":"/seconds","fallback":60},"caption":{"source":"labels","pointer":"/title","fallback":"Unavailable"}}
     }]
   },
+  "desktopActivity": {
+    "valid": [
+      {"kind":"local-telemetry","source":"desktop.activity"},
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":"smart"},
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":"foreground"},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":["keys"]},
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":"foreground","metrics":["heatmap","movement"]},
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":"smart","metrics":["keys","clicks","movement","heatmap","shortcuts"]}
+    ],
+    "invalid": [
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":null},
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":true},
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":"always"},
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":"off"},
+      {"kind":"local-telemetry","source":"desktop.activity","lifecycle":"SMART"},
+      {"kind":"local-telemetry","source":"desktop.activity","idleDays":7},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":null},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":[]},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":"keys"},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":["keys","keys"]},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":["keys","copy"]},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":[null]},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":[["keys"]]},
+      {"kind":"local-telemetry","source":"desktop.activity","metrics":["keys","clicks","movement","heatmap","shortcuts","keys"]},
+      {"kind":"local-telemetry","source":"agent.usage","lifecycle":"smart"},
+      {"kind":"local-telemetry","source":"codex.accounts","metrics":["keys"]},
+      {"kind":"local-telemetry","source":"codex.history","lifecycle":null,"metrics":null},
+      {"kind":"clock","metrics":["movement"]}
+    ]
+  },
   "rejections": [
     {"pointer":"/service","value":"notes"},
     {"pointer":"/content/0/sources/timer/seconds","value":0},

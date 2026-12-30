@@ -34,10 +34,17 @@ export function readCenterPreference(key, fallback) {
   try{
     const value=JSON.parse(localStorage.getItem(`pet-manager:center:${key}`));
     if(value===null||typeof value!==typeof fallback)return fallback;
-    const choices={kind:['all','game','tool'],status:['all','installed','update','pc','offline','network','mixed'],tab:['discover','local','favorites','created']};
+    const choices={kind:['all','game','tool'],status:['all','installed','community','update','pc','offline','network','mixed'],tab:['discover','local','favorites','created']};
     return choices[key]&&!choices[key].includes(value)?fallback:value;
   }catch{return fallback;}
 }
 export function saveCenterPreference(key,value) {
   try{localStorage.setItem(`pet-manager:center:${key}`,JSON.stringify(value));}catch{/* noncritical view preference */}
+}
+
+export function resolveComponentKind(kind, gameType) {
+  const explicitKind = String(kind || "").trim().toLowerCase();
+  if (["game", "mini-game", "minigame", "小游戏"].includes(explicitKind)) return "game";
+  if (["tool", "utility", "widget", "工具", "工具组件"].includes(explicitKind)) return "tool";
+  return gameType ? "game" : "tool";
 }

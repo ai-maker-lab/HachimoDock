@@ -75,6 +75,7 @@ static bool pet_h264_packed_view_init(pet_h264_packed_view_t*v,const uint8_t*p,u
 static uint16_t pet_h264_packed_pixel(const pet_h264_packed_view_t*v,int x,int y){assert(v->data==new_pixels&&x==1&&y>=0&&y<2);pixel_reads++;return 0x5a5a;}
 '''
     code += function(prefetch, "h264_prefetch_cancel_locked")
+    code += function(prefetch, "h264_prefetch_reset_for")
     code += function(prefetch, "h264_prefetch_reset")
     # Production descriptor definitions and all four real adapter functions.
     start = ext.index("static struct { pet_cext_clip_state_t")

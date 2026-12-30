@@ -39,7 +39,7 @@ typedef void (*pet_p4_send_line_fn)(const char *,void *);
 static pet_p4_runtime_state_t state={.screen_page="app"};
 static pet_p4_input_binding_t hold={"voice_ptt"}, short_binding={"disabled"}, long_binding={"disabled"}, double_binding={"disabled"};
 static bool conversation, motion=true, press, accept=true;
-static int starts, releases, cancels, dispatched, voice_events;
+static int starts, releases, cancels, dispatched, voice_events, realtime_events;
 static unsigned long long now;
 static unsigned int g_input_config_epoch;
 static unsigned doubles;
@@ -69,6 +69,7 @@ static void dispatch_binding_event(pet_p4_runtime_state_t *s,pet_p4_send_line_fn
   if(!strcmp(g,"double_press"))doubles++;
   const pet_p4_input_binding_t *b=active_binding(n);
   if(b&&!strcmp(b->action,"voice_ptt"))voice_events++;
+  if(b&&!strcmp(b->action,"realtime_chat"))realtime_events++;
 }
 ''' + priority + process + r'''
 static unsigned replies;
@@ -85,7 +86,7 @@ static bool envelope_consumes(pet_p4_runtime_state_t *state,pet_p4_input_event_t
   return true;
 }
 static void queue_event(pet_p4_input_control_t c,pet_p4_input_gesture_t g,int d){
-  pet_p4_input_event_t e={c,g,d,now};
+  pet_p4_input_event_t e={.control=c,.gesture=g,.delta=d,.ts_ms=now};
   if(envelope_consumes(&state,e))return;
   if(g==PET_P4_INPUT_GESTURE_LONG_PRESS)g_pending_clicks[c].waiting=false;
   finish_pending_clicks(&state,NULL,NULL,now);
@@ -99,7 +100,7 @@ static void stroke(int ms){
   pet_p4_button_decoder_t d;pet_p4_button_decoder_init(&d,false,25,700);
   samples(&d,true,ms);samples(&d,false,50);
 }
-static void reset(void){starts=releases=cancels=dispatched=voice_events=0;}
+static void reset(void){starts=releases=cancels=dispatched=voice_events=realtime_events=0;}
 int main(void){
   // Enter through the debounce sampler while an independent envelope is visible.
   strcpy(state.screen_page,"main");
@@ -119,17 +120,22 @@ int main(void){
   reset();pet_p4_button_decoder_t d;pet_p4_button_decoder_init(&d,false,25,700);
   samples(&d,true,500);strcpy(state.screen_page,"main");samples(&d,false,50);
   assert(starts==1&&cancels==1&&releases==0);strcpy(state.screen_page,"app");
-  // Explicit global exit/realtime overrides continue to win.
+  // Only Back overrides component input. Realtime is a home action.
   reset();strcpy(short_binding.action,"page_back");stroke(500);assert(starts==0&&dispatched==1);strcpy(short_binding.action,"disabled");
-  reset();strcpy(long_binding.action,"realtime_chat");stroke(900);assert(starts==0&&dispatched>0);strcpy(long_binding.action,"disabled");
-  reset();strcpy(hold.action,"realtime_chat");stroke(900);assert(starts==0&&dispatched>0);
+  reset();strcpy(long_binding.action,"realtime_chat");stroke(900);assert(starts==1&&releases==1&&!dispatched);strcpy(long_binding.action,"disabled");
+  reset();strcpy(hold.action,"realtime_chat");stroke(900);assert(starts==1&&releases==1&&!dispatched);
+  // Legacy hold mapping toggles once, even when also bound to long_press.
+  strcpy(state.screen_page,"main");reset();stroke(900);assert(realtime_events==1);
+  strcpy(long_binding.action,"realtime_chat");reset();stroke(900);assert(realtime_events==1);
+  strcpy(state.screen_page,"app");strcpy(long_binding.action,"disabled");
   // Other explicit hold bindings are not silently stolen.
   reset();strcpy(hold.action,"custom_action");stroke(900);assert(starts==0&&dispatched>0);
   // The legacy PTT still works on the pet page and during conversations.
   strcpy(hold.action,"voice_ptt");strcpy(state.screen_page,"main");reset();stroke(900);assert(starts==0&&voice_events==2);
   strcpy(state.screen_page,"app");conversation=true;reset();stroke(900);assert(starts==0&&voice_events==2);conversation=false;
-  // Existing immediate-press policy must still respect hold bindings.
+  // Immediate gameplay actions own the press with the default home PTT, too.
   motion=false;press=true;reset();stroke(500);assert(starts==0&&dispatched==1);
+  reset();stroke(950);assert(starts==0&&dispatched==1&&!voice_events);
   strcpy(hold.action,"disabled");reset();stroke(500);assert(dispatched==1&&starts==0);
   motion=true;press=false;reset();stroke(500);assert(starts==1&&releases==1&&dispatched==0);
 

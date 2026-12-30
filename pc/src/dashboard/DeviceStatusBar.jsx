@@ -1,4 +1,9 @@
-
+/**
+ * [Input] useDeviceContext for binding/usb/rescanUsbDevices; useToast for manual scan result notices.
+ * [Output] Dashboard card showing the bound board, its verified desktop connection, and a manual USB serial rescan button.
+ * [Pos] component node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import React, { useEffect, useState } from "react";
 import { Bluetooth, Monitor, RefreshCw, Usb, Wifi, WifiOff } from "lucide-react";
@@ -8,7 +13,7 @@ import { useToast } from "../shell/ToastStack.jsx";
 import { useFirmwareChannel } from "../lib/firmware-progress.js";
 
 export default function DeviceStatusBar({ onOpenDeviceSettings }) {
-  const { binding, usb, wifi, activeBoardDeviceId, rescanUsbDevices, recoverAppearanceSerial, getAppearanceSerialResetRequired } = useDeviceContext();
+  const { binding, usb, wifi, activeBoardDeviceId: connectedBoardId, rescanUsbDevices, recoverAppearanceSerial, getAppearanceSerialResetRequired } = useDeviceContext();
   const recoveryBoardDeviceId = binding?.boardDeviceId;
   const { push } = useToast();
   const [scanningUsb, setScanningUsb] = useState(false);
@@ -91,6 +96,7 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
   };
 
   const scanLabel = {
+    sleeping: "可在其它设置的定时休眠中临时唤醒设备或修改计划",
     missing: "未发现 USB 串口",
     probing: "已发现 USB 串口，正在核对设备身份",
     openFailed: "已发现 USB 串口，但暂时无法打开，正在重扫",
@@ -99,13 +105,12 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
     scanFailed: "USB 串口扫描失败，正在重试",
   }[usb.scanState] || "正在扫描 USB 串口";
 
-  const legacyTransportLabel = String(binding && binding.boardDeviceId === activeBoardDeviceId ? binding.wifiSsid || "" : "").trim();
-  const usbOnlyBindingMatch = legacyTransportLabel.match(/^USB\((.+)\)$/);
-  const savedUsbPortName = usbOnlyBindingMatch?.[1] || "";
   const isBle = usb.connected && usb.transport === "ble";
-  const usbPortLabel = usb.connected ? usb.portName || savedUsbPortName || "已连接" : "未连接";
+  const asleep = !usb.connected && usb.scanState === "sleeping" && usb.sleepWake;
+  const activeBoardDeviceId = asleep?.boardDeviceId || connectedBoardId;
+  const deviceHint = asleep ? (asleep.canWake ? scanLabel : "等待设备定时开启") : isBle ? "蓝牙无线连接" : usb.connected ? null : wifi ? "当前 Wi-Fi 配对设备" : scanLabel;
   const baseConnectionLabel = usb.connected ? "USB 已连接" : wifi ? "Wi-Fi 已连接" : "设备离线";
-  const connectionLabel = isBle ? "蓝牙已连接" : baseConnectionLabel;
+  const connectionLabel = asleep ? "定时休眠中" : isBle ? "蓝牙已连接" : baseConnectionLabel;
   const ConnectionIcon = isBle ? Bluetooth : usb.connected ? Usb : wifi ? Wifi : WifiOff;
   return (
     <>
@@ -115,11 +120,9 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
         </span>
         <div className="dashboard-status-bar__copy">
           <strong className="dashboard-status-bar__board-id" title={activeBoardDeviceId}>{activeBoardDeviceId ? deviceDisplayId(activeBoardDeviceId) : "连接设备"}</strong>
-          <span className="dashboard-status-bar__sub">
-            {isBle ? "蓝牙无线连接" : usb.connected ? `USB: ${usbPortLabel}` : wifi ? "当前 Wi-Fi 配对设备" : scanLabel}
-          </span>
+          {deviceHint && <span className="dashboard-status-bar__sub">{deviceHint}</span>}
         </div>
-        {!usb.connected && onOpenDeviceSettings && (
+        {!usb.connected && !asleep && onOpenDeviceSettings && (
           <button type="button" className="dashboard-status-bar__scan-btn" onClick={onOpenDeviceSettings}>
             <Wifi size={14} />Wi-Fi 设备配对
           </button>
@@ -134,14 +137,14 @@ export default function DeviceStatusBar({ onOpenDeviceSettings }) {
           type="button"
           className="dashboard-status-bar__scan-btn"
           onClick={handleRescanUsb}
-          disabled={scanningUsb || recovering || Boolean(firmwareChannel)}
+          disabled={!!asleep || scanningUsb || recovering || Boolean(firmwareChannel)}
           title={firmwareChannel ? `请保持 ${firmwareChannel} 连接，升级结束后可重新扫描串口` : "重新扫描 USB 串口设备"}
         >
           <RefreshCw size={14} className={scanningUsb ? "spin" : undefined} />
           {firmwareChannel ? `${firmwareChannel} 升级中` : scanningUsb ? "扫描中..." : "重新扫描串口"}
         </button>
       </div>
-      {needsRecovery && !usb.connected && !firmwareChannel && (
+      {needsRecovery && !usb.connected && !asleep && !firmwareChannel && (
         <div className="dashboard-status-bar" role="status">
           <div className="dashboard-status-bar__copy">
             <strong>上次形象同步中断，USB 连接需要恢复</strong>

@@ -1,5 +1,9 @@
 "use strict";
-
+/**
+ * [Input] Environment variables (`CLAWD_BRIDGE_PORT`, `CLAWD_HOST_PREFIX`) and local capability descriptor `hook.json`.
+ * [Output] Thin wrapper over audited `./server-config.js` adding remote Linux SSH-tunnel port and host-prefix resolution without altering upstream MIT bytes.
+ * [Pos] Bridge hook helper in pc/src-tauri/bridge/hooks.
+ */
 
 const { descriptorPath, readDescriptor } = require("../packages/agent-session-bus/src/local-capability");
 const serverConfig = require("./server-config");

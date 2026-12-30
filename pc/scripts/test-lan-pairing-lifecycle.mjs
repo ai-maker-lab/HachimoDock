@@ -1,3 +1,4 @@
+import { installDesktopFixture } from "./desktop-ipc-fixture.mjs";
 // Mount the production settings and provider with synthetic native IPC, entirely in memory.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -32,6 +33,7 @@ try {
   await page.goto("http://fixture.test/");
   await page.clock.install({ time: new Date("2025-01-01T00:00:00Z") });
   await page.clock.pauseAt(new Date("2025-01-01T00:00:01Z"));
+  await page.evaluate(installDesktopFixture);
   await page.evaluate(() => {
     const a="p4-111111111111", b="p4-222222222222", boot="0123456789abcdef";
     const fixture = window.fixture = {
@@ -51,6 +53,10 @@ try {
           return new Promise((resolve,reject)=>{fixture.replies[cmd]={resolve,reject};});
         }
         switch(cmd) {
+          case "device_connection_snapshot": {
+            const lan = args.refreshWifi ? await window.__TAURI_INTERNALS__.invoke("lan_connection_snapshot") : undefined;
+            return window.fixtureDeviceSnapshot(fixture.usb, lan, fixture.status);
+          }
           case "usb_get_status": return fixture.usb;
           case "lan_connection_snapshot": return {address:fixture.ip,status:fixture.status,error:fixture.readError};
           case "lan_agent_discover": return fixture.devices;
@@ -102,7 +108,7 @@ try {
   await reboot.waitFor({state:"detached"});
   await page.evaluate(()=>fixture.replies["plugin:dialog|open"].resolve("/fixture/package.hachiapp"));
   assert.equal(await calls("lan_component_preview"),0);
-  assert.equal(await calls("lan_component_install"),0);
+  assert.equal(await calls("device_install_component"),0);
   await page.evaluate(()=>{fixture.status={...fixture.status,controlTrusted:true};});
   await focus();
   await reboot.waitFor();

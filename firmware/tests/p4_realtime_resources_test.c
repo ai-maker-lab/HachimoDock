@@ -43,8 +43,54 @@ static void core_boundaries(void) {
   for (unsigned i = 0; i < PET_RESOURCE_REALTIME_SLOTS; i++)
     assert(pet_resources_realtime_finish(&broker, tickets[i]));
 }
+/* Exercise both orders of a second start and publication. The first turn
+ * remains unready until publication, so another start must revoke even on
+ * the same parent. Finishing an old slot must never authorize its reuse. */
+static void cached_video_interleavings(void) {
+  pet_resource_broker_t broker = {0};
+  pet_resource_realtime_t voice = {0}, capture = {0};
+  assert(pet_resources_realtime_begin(&broker, &voice) == PET_RESOURCE_OK);
+  pet_resource_realtime_t stale = voice;
+  assert(pet_resources_realtime_finish(&broker, voice));
+  voice = (pet_resource_realtime_t){0};
+  assert(pet_resources_realtime_begin(&broker, &voice) == PET_RESOURCE_OK);
+  assert(voice.slot == stale.slot && voice.serial != stale.serial);
+  assert(pet_resources_realtime_begin(&broker, &capture) == PET_RESOURCE_OK);
+  assert(pet_resources_realtime_video_ready(&broker, voice, true));
+  assert(pet_resources_realtime_video_ready(&broker, capture, true));
+  enum { OLD_SLOT, OVERLAP, ORDINARY_START, PUBLISHED };
+  for (unsigned order = OLD_SLOT; order <= PUBLISHED; order++) {
+    pet_resource_owner_t decoder = {0};
+    pet_resource_lease_t video = {0};
+    pet_resource_realtime_t first = {0}, next = {0};
+    assert(pet_resources_owner_open(&broker, PET_RESOURCE_MASK(PET_RESOURCE_CACHED_VIDEO), &decoder) == PET_RESOURCE_OK);
+    assert(pet_resources_try_acquire(&broker, decoder, PET_RESOURCE_CACHED_VIDEO, 1, &video) == PET_RESOURCE_OK);
+    assert(pet_resources_playback_begin(&broker, &first, order == OLD_SLOT ? &stale : &voice) == PET_RESOURCE_OK);
+    assert(pet_resources_current(&broker, video) == (order != OLD_SLOT));
+    if (order == PUBLISHED) assert(pet_resources_realtime_video_ready(&broker, first, true));
+    if (order == ORDINARY_START) {
+      assert(pet_resources_realtime_begin(&broker, &next) == PET_RESOURCE_OK);
+    } else {
+      assert(pet_resources_playback_begin(&broker, &next, &voice) == PET_RESOURCE_OK);
+    }
+    assert(pet_resources_current(&broker, video) == (order == PUBLISHED));
+    assert(pet_resources_realtime_video_ready(&broker, first, true));
+    assert(pet_resources_realtime_video_ready(&broker, next, true));
+    if (order == PUBLISHED)
+      assert(pet_resources_realtime_video_ready(&broker, capture, false));
+    assert(!pet_resources_current(&broker, video));
+    assert(pet_resources_realtime_video_ready(&broker, capture, true));
+    assert(pet_resources_finish(&broker, video) == PET_RESOURCE_FINISH_REVOKED);
+    assert(pet_resources_realtime_finish(&broker, first));
+    assert(pet_resources_realtime_finish(&broker, next));
+  }
+  assert(pet_resources_realtime_finish(&broker, capture));
+  assert(pet_resources_realtime_finish(&broker, voice));
+}
+
 int main(void) {
   core_boundaries();
+  cached_video_interleavings();
   for (unsigned round = 0; round < 200; round++) {
     owner = (pet_resource_owner_t){0}; storage = (pet_resource_lease_t){0}; realtime = (pet_resource_realtime_t){0};
     assert(pet_resources_device_owner_open(PET_RESOURCE_MASK(PET_RESOURCE_STORAGE_WORK), &owner) == PET_RESOURCE_OK);

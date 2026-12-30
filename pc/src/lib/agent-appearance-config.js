@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Detected local coding agents, persisted appearance records, and localStorage bridge assignment state.
+ * [Output] Fixed Agent display ordering including Cursor Agent and read-only Antigravity, explicit first-run selection, shared per-channel appearance mapping, and single active desktop-channel helpers used by setup, dashboard, and gallery.
+ * [Pos] lib node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md` and consumers that persist agent assignments.
+ */
 
 import linuxExclusions from "./linux-agent-exclusions.json" with { type: "json" };
 import { BUILTIN_TERRIER_APPEARANCE_ID } from "./builtin-appearances.js";
@@ -41,6 +46,7 @@ const AGENT_OPTIONS = [
   },
   { id: "doubao-work", label: "豆包工作", detail: "跟随当前工作会话，长按 1 键向对话输入语音" },
   { id: "qianwen-work", label: "千问办公", detail: "跟随当前工作会话，长按 1 键向对话输入语音" },
+  { id: "minimax", label: "MiniMax Code", detail: "跟随 MiniMax Code / MiniMax Agent 的本地任务，长按 1 键向当前对话追加语音草稿" },
   { id: "trae", label: "TRAE", detail: "跟随 TRAE 会话与工具状态，长按 1 键向聊天框输入语音" },
   { id: "qoder", label: "Qoder", detail: "跟随 Qoder 会话与工具状态，长按 1 键向聊天框输入语音" },
   {
@@ -76,7 +82,17 @@ const AGENT_OPTIONS = [
   {
     id: "mico",
     label: "MiCO",
-    detail: "跟随 MiCO Desktop 任务状态及可用的标题，暂不支持语音输入",
+    detail: "跟随 MiCO 会话状态与气泡，Windows 版可向当前对话追加语音草稿",
+  },
+  {
+    id: "pi",
+    label: "Pi",
+    detail: "只读跟随 Pi 编码会话，今日 Token 计入组件的 Agent 用量，暂不支持语音输入",
+  },
+  {
+    id: "orca",
+    label: "Orca",
+    detail: "跟随 Orca Chat 会话和回复，macOS 和 Windows 可长按 1 键向当前聊天框追加语音草稿",
   },
 ];
 
@@ -96,6 +112,17 @@ export function loadEnabledAgents() {
 
 export function saveEnabledAgents(set) {
   localStorage.setItem(ENABLED_AGENTS_STORAGE_KEY, JSON.stringify([...set]));
+}
+
+// Keep onboarding, saved focus, and the hardware follow queue independent of the home grid.
+export function dashboardAgents(options) {
+  const agents = options.filter(agent => agent?.id);
+  const anchor = "qianwen-work";
+  if (!agents.some(agent => agent.id === anchor)) return agents;
+  const promoted = ["orca", "mico"].map(id => agents.find(agent => agent.id === id)).filter(Boolean);
+  const result = agents.filter(agent => !promoted.includes(agent));
+  result.splice(result.findIndex(agent => agent.id === anchor) + 1, 0, ...promoted);
+  return result;
 }
 
 export function normalizeDetectedAgents(agents = []) {
@@ -126,14 +153,22 @@ export function toMultiAgentSet(value) {
   return new Set(values.map((id) => String(id || "").trim()).filter(id => id && agentAvailableOnPlatform(id)));
 }
 
+export function micoRuntimePending(agent) {
+  return agent?.id === "mico" && agent.detected === true && agent.ready === false
+    && agent.status === "runtime_unavailable";
+}
+
 export function pickFirstDetectedAgentId(agents = [], preferredAgentId = "") {
+  // Only the initial automatic choice skips a waiting MiCO. Explicit follows
+  // and saved queues can start watching before the first task log exists.
+  const selectable = agent => agent.detected && !micoRuntimePending(agent) && agentAvailableOnPlatform(agent.id);
   if (preferredAgentId) {
     const preferred = agents.find(
-      (agent) => agent.id === preferredAgentId && agent.detected && agentAvailableOnPlatform(agent.id),
+      (agent) => agent.id === preferredAgentId && selectable(agent),
     );
     if (preferred) return preferred.id;
   }
-  return agents.find((agent) => agent.detected && agentAvailableOnPlatform(agent.id))?.id || "";
+  return agents.find(selectable)?.id || "";
 }
 
 export function defaultAgentAppearanceMap(records = []) {

@@ -19,6 +19,20 @@ pub struct Record {
     pub status: Option<u16>,
     pub request_id: Option<String>,
     pub outcome: String,
+    // A media type category and byte counts distinguish an HTTP 200 error page,
+    // a download limit and a short read. Never store raw response headers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download: Option<Download>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Download {
+    pub media: &'static str,
+    pub expected_bytes: Option<u64>,
+    pub received_bytes: u64,
+    pub limit_bytes: Option<u64>,
+    pub over_limit: bool,
 }
 
 pub fn stage(value: &str) -> &str {
@@ -41,12 +55,29 @@ impl Record {
             local_id: uuid::Uuid::new_v4().to_string(),
             timestamp_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
             stage: stage(label).into(), phase: "prepare".into(), elapsed_ms: 0,
-            timeout_ms, status: None, request_id: None, outcome: "pending".into(),
+            timeout_ms, status: None, request_id: None, outcome: "pending".into(), download: None,
         }
     }
     pub fn headers(&mut self, response: &reqwest::Response) {
         self.status = Some(response.status().as_u16());
         self.phase = "response_body".into();
+        if self.stage == "download" {
+            let mime = response.headers().get(reqwest::header::CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok()).and_then(|s| s.split(';').next())
+                .unwrap_or_default().trim().to_ascii_lowercase();
+            let media = match mime.as_str() {
+                "video/mp4" => "mp4",
+                "video/webm" => "webm",
+                "application/json" | "application/problem+json" => "json",
+                "text/html" => "html",
+                "application/octet-stream" => "binary",
+                s if s.starts_with("image/") => "image",
+                s if s.starts_with("video/") => "video",
+                _ => "unknown",
+            };
+            self.download = Some(Download { media, expected_bytes: response.content_length(),
+                received_bytes: 0, limit_bytes: None, over_limit: false });
+        }
         self.request_id = ["x-request-id", "x-tt-logid", "request-id"].iter()
             .find_map(|key| response.headers().get(*key).and_then(|v| v.to_str().ok()).and_then(safe_request_id));
     }

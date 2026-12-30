@@ -17,6 +17,7 @@ const WAIT: Duration = Duration::from_millis(40);
 struct Pending {
     bytes: VecDeque<u8>,
     end: Option<io::Result<()>>,
+    stats: RxStats,
 }
 
 #[derive(Default)]
@@ -31,16 +32,61 @@ pub(super) struct ReceiveBuffer {
     worker: Option<JoinHandle<()>>,
 }
 
+// Counts cover all physical reads between parser observations. Serial
+// read-ahead and unrelated messages mean these are not PCM byte counts.
+#[derive(Default)]
+pub(super) struct RxStats {
+    pub reads: usize,
+    pub bytes: usize,
+    pub largest: usize,
+    pub peak: usize,
+}
+
+pub(super) struct RxMonitor(Arc<Shared>);
+impl RxMonitor {
+    pub(super) fn take(&self) -> RxStats {
+        let mut pending = self.0.pending.lock().unwrap();
+        std::mem::take(&mut pending.stats)
+    }
+}
+
 impl ReceiveBuffer {
+    pub(super) fn monitor(&self) -> RxMonitor {
+        RxMonitor(self.shared.clone())
+    }
+
     pub(super) fn start(
         mut source: impl Read + Send + 'static,
         cancel: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let shared = Arc::new(Shared::default());
+        // Allocate once before accepting the link. A full tty burst should not
+        // trigger a resize under the lock shared with the protocol reader.
+        let shared = Arc::new(Shared {
+            pending: Mutex::new(Pending {
+                bytes: VecDeque::with_capacity(MAX_PENDING_BYTES),
+                end: None,
+                stats: RxStats::default(),
+            }),
+            ..Shared::default()
+        });
         let input = shared.clone();
         let worker = thread::Builder::new()
             .name("p4-serial-physical-rx".into())
             .spawn(move || {
+                // An auto-connection can originate from a background worker.
+                // A 4 Mbaud bridge has no backpressure while this thread is
+                // descheduled. Only the physical drain gets interactive-work
+                // QoS, never callbacks, JSON parsing, or the rest of the app.
+                #[cfg(target_os = "macos")]
+                {
+                    // SAFETY: sets a public QoS class on this worker only.
+                    // A rejected scheduling hint leaves normal I/O intact.
+                    let _ = unsafe {
+                        libc::pthread_set_qos_class_self_np(
+                            libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0,
+                        )
+                    };
+                }
                 let mut block = [0; 8192];
                 let end = loop {
                     if input.closed.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
@@ -57,8 +103,15 @@ impl ReceiveBuffer {
                                 ));
                             }
                             pending.bytes.extend(&block[..n]);
+                            pending.stats.reads = pending.stats.reads.saturating_add(1);
+                            pending.stats.bytes = pending.stats.bytes.saturating_add(n);
+                            pending.stats.largest = pending.stats.largest.max(n);
+                            pending.stats.peak = pending.stats.peak.max(pending.bytes.len());
                             input.ready.notify_one();
                         }
+                        // EINTR consumed no bytes. Retry a transient signal
+                        // immediately instead of sleeping through a USB burst.
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => match super::serial_read_recovery_delay(&e) {
                             Some(delay) => {
                                 if !delay.is_zero() {
@@ -135,6 +188,10 @@ mod tests {
         let mut actual = Vec::new();
         rx.read_to_end(&mut actual).unwrap();
         assert_eq!(actual, data);
+        let monitor = rx.monitor();
+        let counts = monitor.take();
+        assert_eq!((counts.reads, counts.bytes, counts.largest, counts.peak), (12, 96_000, 8192, 96_000));
+        assert_eq!(monitor.take().bytes, 0);
     }
 
     #[test]

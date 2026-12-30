@@ -177,7 +177,7 @@ def test_navigation_and_invalid_catalog_never_trigger_destructive_reseed():
     assert 'pet_selection_write(sequence,item.widget_id)' in activate
     assert 'write_file_atomic(' not in activate
     assert 'read_file(MINIAPP_LAST_ID_PATH,last_opened,sizeof(last_opened))' in function(code,'catalog_restore_navigation')
-    init=code.split('esp_err_t pet_p4_miniapp_init(void)',1)[1].split('size_t pet_p4_miniapp_catalog_count(',1)[0]
+    init=code.split('esp_err_t pet_p4_miniapp_init(bool open_boot_target)',1)[1].split('size_t pet_p4_miniapp_catalog_count(',1)[0]
     assert init.index('if (catalog_files_present)') < init.index('load_legacy_catalog(legacy)')
     assert 'selected=catalog_latest_snapshot(snapshot0,snapshot1,&highest_seen_sequence);' in init
     latest=function(code,'catalog_latest_snapshot')
@@ -228,7 +228,7 @@ def test_boot_yield_boundary_is_normal_task_code_after_both_snapshot_loads():
     assert 'IRAM_ATTR' not in validate
     assert 'cache lease cleanup' in validate.split('vTaskDelay(1)')[0]
     # These production call sites have no enclosing model/storage/state lock.
-    init = code[code.index('esp_err_t pet_p4_miniapp_init(void)'):]
+    init = code[code.index('esp_err_t pet_p4_miniapp_init(bool open_boot_target)'):]
     prefix = init[:init.index('selected=catalog_latest_snapshot(')]
     assert prefix.count('load_catalog_snapshot(0, snapshot0)') == 1
     assert prefix.count('load_catalog_snapshot(1, snapshot1)') == 1

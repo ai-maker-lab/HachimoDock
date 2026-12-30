@@ -4,7 +4,12 @@ import subprocess
 import sys
 
 
-def test_wasm_speech_sidecar_owns_storage_and_live_generation(tmp_path):
+import pytest
+from p4_render_trace_test import function
+
+
+@pytest.mark.parametrize("reuse", (0, 1))
+def test_wasm_speech_sidecar_owns_storage_and_live_generation(tmp_path, reuse):
     firmware = Path(__file__).resolve().parents[1]
     (tmp_path / "freertos").mkdir()
     (tmp_path / "mbedtls").mkdir()
@@ -37,10 +42,14 @@ def test_wasm_speech_sidecar_owns_storage_and_live_generation(tmp_path):
         crypto = []
     else:
         crypto = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libcrypto"], text=True).split()
+    source = (firmware / "main/pet_p4_miniapp.c").read_text()
+    (tmp_path / "speech_spare.inc").write_text(function(source, "pet_p4_miniapp_compare_spare_speech"))
     executable = tmp_path / "speech-store"
     subprocess.run(
         ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations",
          "-Wno-unused-variable", "-fsanitize=address,undefined", "-DPET_P4_WASM_AUDIO=1",
+         f"-DPET_P4_SPARE_EXACT_REUSE={reuse}", f"-DPET_P4_STORAGE_PRESERVE_UNCHANGED={reuse}",
+         f"-DPET_P4_STORAGE_IO_TRACE_ENABLE={reuse}", str(firmware/"main/pet_p4_storage_lane.c"),
          "-I", str(tmp_path), "-I", str(firmware / "main"), "-I", str(firmware / "tests/vendor/cjson"),
          str(firmware / "tests/petui_wasm_speech_store_test.c"),
          *[str(firmware / "main" / name) for name in

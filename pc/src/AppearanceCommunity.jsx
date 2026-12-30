@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { appearanceRequest, coverBytes, readPreviewFile, getAppearanceDownloads, subscribeAppearanceDownloads, installAppearance, mediaUrl, publishAppearance } from "./lib/community-appearance.js";
-import { loadAppearanceList } from "./lib/appearance-list.js";
+import { appearanceBrowsePageNumbers, loadAppearanceList } from "./lib/appearance-list.js";
 import { communityPreviewManager } from "./lib/community-preview-cache.js";
 import { readSubmissionPreview } from "./lib/submission-preview.js";
 import { shareVoice, importVoice } from "./lib/community-appearance-voice.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
 import { Bookmark, Check, Film, ImagePlus, Loader, Plus, Play, X } from "lucide-react";
 import { useDialogFocus } from "./component-center/use-dialog-focus.js";
+import { setExitReason, useExitProtection } from "./lib/exit-protection.js";
 
 const statusLabels = {pending:"待审核", published:"已上架", rejected:"已驳回", unlisted:"已下架", superseded:"历史版本"};
 const message = error => error?.message || String(error);
@@ -60,8 +61,10 @@ export function PublishAppearance({ row, settings, onClose, onSubmitted }) {
   const [author,setAuthor] = useState(() => {
     try { return localStorage.getItem("appearance-community-author") || ""; } catch { return ""; }
   });
+  const initialAuthor = useRef(author).current;
   const [cover,setCover] = useState(null);
   const [busy,setBusy] = useState("");
+  useExitProtection(!busy && (cover || author.trim() !== initialAuthor.trim()) ? "形象发布信息尚未提交" : "");
   const [error,setError] = useState("");
   const ref = useDialogFocus(onClose, Boolean(busy));
   const [preparedCover,setPreparedCover] = useState(null);
@@ -85,13 +88,16 @@ export function PublishAppearance({ row, settings, onClose, onSubmitted }) {
     event.preventDefault();
     if (busy || !preparedCover) return;
     if (!author.trim()) { setError("请填写公开作者名"); return; }
+    // Keep the transfer protected even if navigating away unmounts the form.
+    const task = Symbol();
+    setExitReason(task, "形象正在发布");
     setBusy("正在准备素材"); setError("");
     try {
       const submission = await publishAppearance(row,author.trim(),preparedCover.bytes,settings,setBusy);
       try { localStorage.setItem("appearance-community-author",author.trim()); }
       catch { /* Remembering the author is optional. The submission already succeeded. */ }
       onSubmitted(submission);
-    } catch (e) { setError(message(e)); } finally { setBusy(""); }
+    } catch (e) { setError(message(e)); } finally { setExitReason(task, ""); setBusy(""); }
   }
   const [showClip, setShowClip] = useState(false);
   const voiceName = voice.mode === "local" ? "跟随下载者本机声音" : voice.voice;
@@ -432,6 +438,7 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
   const [notice,setNotice] = useState("");
   const [busy,setBusy] = useState("");
   const [preview,setPreview] = useState(null);
+  const sectionRef = useRef(null);
   useEffect(() => {
     setList(null); setListError(""); setActionError(""); setPreview(null);
     return loadAppearanceList(tab, page, {
@@ -468,20 +475,30 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
   }, [list]);
   async function addToGallery(item) {
     if (busy) return;
+    const task = Symbol();
+    setExitReason(task, "社区形象正在添加到本机");
     setBusy(item.id); setNotice(""); setActionError("");
     try {
       const record = await installAppearance(item, settings);
       setAdded(current => [...current, record.id]);
       await refreshLocal();
       setNotice("已添加到「我的形象」");
-    } catch (e) { setNotice(""); setActionError(message(e)); } finally { setBusy(""); }
+    } catch (e) { setNotice(""); setActionError(message(e)); } finally { setExitReason(task, ""); setBusy(""); }
   }
   async function favorite(item) {
     setBusy(item.id); setActionError("");
     try { await appearanceRequest("appearanceFavorite",{id:item.id,active:!item.favorite}); setRevision(r=>r+1); }
     catch(e){setActionError(message(e));} finally{setBusy("");}
   }
-  return <section className="appearance-community" aria-label="形象社区">
+  function navigateBrowse(nextPage) {
+    if (nextPage === page || busy) return;
+    setList(null);
+    setPreview(null);
+    setPage(nextPage);
+    sectionRef.current?.scrollIntoView({ block: "start" });
+  }
+  const hasNextPage = list?.nextOffset != null;
+  return <section ref={sectionRef} className="appearance-community" aria-label="形象社区">
     {downloads.map(task => <DownloadProgress key={task.id} task={task}/>)}
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert">{error} <button onClick={()=>setRevision(r=>r+1)}>刷新</button></p>}
@@ -561,6 +578,15 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
         </div>
       </article>;
     })}</div>
-    {list && (page>0 || list.nextOffset!=null) && <nav aria-label="社区分页"><button disabled={!page||!!busy} onClick={()=>setPage(p=>p-1)}>上一页</button> 第 {page+1} 页 <button disabled={list.nextOffset==null||!!busy} onClick={()=>setPage(p=>p+1)}>下一页</button></nav>}
+    {list && tab === "browse" && <nav className="pet-community-pagination" aria-label="社区广场分页">
+      <button type="button" className="btn-secondary btn-sm" disabled={!page || !!busy} onClick={() => navigateBrowse(page - 1)}>上一页</button>
+      {appearanceBrowsePageNumbers(page, hasNextPage).map(number => number === "ellipsis"
+        ? <span aria-hidden="true" key={number}>…</span>
+        : <button type="button" className="btn-secondary btn-sm pet-community-page" key={number}
+          aria-current={number === page ? "page" : undefined} aria-label={`第 ${number + 1} 页`}
+          disabled={!!busy} onClick={() => navigateBrowse(number)}>{number + 1}</button>)}
+      <button type="button" className="btn-secondary btn-sm" disabled={!hasNextPage || !!busy} onClick={() => navigateBrowse(page + 1)}>下一页</button>
+    </nav>}
+    {list && tab !== "browse" && (page>0 || hasNextPage) && <nav aria-label="社区分页"><button disabled={!page||!!busy} onClick={()=>setPage(p=>p-1)}>上一页</button> 第 {page+1} 页 <button disabled={!hasNextPage||!!busy} onClick={()=>setPage(p=>p+1)}>下一页</button></nav>}
   </section>;
 }

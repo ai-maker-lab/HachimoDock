@@ -133,10 +133,12 @@ impl DeviceVoiceLifecycle {
     /// a stop: it may still need the already admitted composer startup.
     pub fn stop_once(&self, reason: StopReason) -> Result<bool, String> {
         let mut state = self.state.lock().map_err(|_| lock_error())?;
-        state.admission_open = false;
-        if state.first_stop.is_some() {
+        // Completion and silent supersession both close admission. A delayed
+        // cancellation must not replace the result already shown to the user.
+        if state.first_stop.is_some() || (!state.admission_open && matches!(reason, StopReason::Cancelled(_))) {
             return Ok(false);
         }
+        state.admission_open = false;
         state.first_stop = Some(reason);
         self.changed.notify_all();
         Ok(true)
@@ -342,4 +344,18 @@ impl ReleaseWaiter {
 
 fn lock_error() -> String {
     "voice lifecycle state unavailable; writer release unconfirmed".into()
+}
+
+#[test]
+fn retired_capture_ignores_late_cancel_and_live_capture_still_cancels_once() {
+    let retired = DeviceVoiceLifecycle::new();
+    retired.close_admission().unwrap();
+    let cancel = StopReason::Cancelled("physical cancel".into());
+    assert!(!retired.stop_once(cancel.clone()).unwrap());
+    assert_eq!(retired.stop_reason().unwrap(), None);
+
+    let live = DeviceVoiceLifecycle::new();
+    assert!(live.stop_once(cancel.clone()).unwrap());
+    assert!(!live.stop_once(cancel.clone()).unwrap());
+    assert_eq!(live.stop_reason().unwrap(), Some(cancel));
 }

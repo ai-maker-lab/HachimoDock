@@ -12,9 +12,9 @@ import { pairedWifiTarget } from "./DeviceContext.pure.js";
 const { code } = transformSync(readFileSync(new URL("./FirmwareUpdateNavItem.jsx", import.meta.url), "utf8"),
   { loader: "jsx", format: "cjs" });
 const boardDeviceId = "p4-010203040506", bootId = "0000000000000001";
-const firmware = "0.7.148-p4-r354-wifi6";
+const firmware = "0.7.154-p4-r354-wifi6";
 const wifi = (patch = {}) => pairedWifiTarget({
-  boardDeviceId, bootId, firmware, bundledFirmwareVersion: firmware,
+  boardDeviceId, bootId, firmware, bundledFirmwareVersion: firmware, firmwareDisposition: "latest", needsFontCheck: true,
   wifiConnected: true, wirelessOta: true, controlTrusted: true, panelControl: true, rtcKey: 253, ...patch,
 });
 const flush = () => new Promise(setImmediate);
@@ -48,7 +48,7 @@ function fixture(ensure = () => {}) {
         Download: "svg", LoaderCircle: "svg", useToast: () => ({}), useExitProtection() {},
         useFirmwareProgress: () => progress, isFirmwareUpdating: () => Boolean(progress),
         async invoke(command, args) {
-          if (command === "usb_get_bundled_firmware_info") return { currentVersion: firmware, version: firmware };
+          if (command === "usb_get_bundled_firmware_info") return { currentVersion: firmware, version: firmware, firmwareDisposition: "latest" };
           assert.equal(command, "ensure_device_bubble_font");
           calls.push({ ...args });
           return ensure(calls.length);
@@ -75,14 +75,26 @@ function fixture(ensure = () => {}) {
   };
 }
 
+test("a valid sleep notice shows asleep instead of disconnected and does not probe another board", () => {
+  const f = fixture();
+  const sleeping = { connected: false, scanState: "sleeping", sleepWake: { wakeUtcMs: Date.now() + 90_000 } };
+  for (const peer of [null, wifi()]) {
+    const html = f.render(peer, sleeping);
+    assert.match(html, /已休眠/);
+    assert.doesNotMatch(html, /未连接|核对字库|已最新|<button/);
+  }
+  assert.deepEqual(f.calls, []);
+  assert.match(f.render(null, { ...sleeping, sleepWake: { wakeUtcMs: Date.now() - 1 } }), /未连接/);
+});
+
 test("Wi-Fi preserves versions but yields control to USB until the same boot is free", async () => {
   const f = fixture();
   const busy = f.render(wifi({ rtcKey: 255 }));
   assert.match(busy, /已最新/);
   assert.doesNotMatch(busy, /USB 占用|USB 控制|重试字库|字库待核对/);
   assert.match(busy, /r354-wifi6/);
-  const older = { firmware: "0.7.148-p4-r353-wifi6" };
-  assert.match(f.render(wifi({ ...older, rtcKey: 255 })), /<button[^>]*disabled[^>]*>更新/);
+  const older = { firmware: "0.7.154-p4-r353-wifi6", firmwareDisposition: "update" };
+  assert.match(f.render(wifi({ ...older, rtcKey: 255, firmwareDisposition: "usbBusy" })), /<button[^>]*disabled[^>]*>更新/);
   assert.equal(f.calls.length, 0);
   assert.match(f.render(wifi(older)), />更新</);
   await flush();
@@ -157,11 +169,21 @@ test("OTA cancels a scheduled check and a late Wi-Fi result cannot override a US
   f.render(wifi(), {}, true);
   assert.equal(f.timers.size, 0);
   f.render();
-  const usb = { connected: true, boardDeviceId, connectionId: "17", firmware, runtime: "esp-p4" };
+  const usb = { connected: true, boardDeviceId, connectionId: "17", firmware, needsFontCheck: true, runtime: "esp-p4" };
   f.render(null, usb);
   reject({ code: "font_probe_unavailable" });
   await flush();
   assert.equal(f.timers.size, 0);
   assert.doesNotMatch(f.render(null, usb), /字库/);
   assert.deepEqual(f.calls[2], { board: boardDeviceId, connection: "17", boot: null });
+});
+
+
+test("sidebar trusts the native offer rather than inferring an update from labels", () => {
+  const f = fixture();
+  for (const disposition of [undefined, "unknown", "needsUsb", "blocked", "latest"]) {
+    const html = f.render(wifi({ firmware: "0.1.1", needsFontCheck: false, firmwareDisposition: disposition }));
+    assert.doesNotMatch(html, />更新</);
+  }
+  assert.match(f.render(wifi({ firmwareDisposition: "update", needsFontCheck: false })), />更新</);
 });

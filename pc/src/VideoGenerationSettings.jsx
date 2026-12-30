@@ -1,4 +1,5 @@
-
+/** [Input] API configuration and video overrides. [Output] Refreshable catalog, latest Fast default for empty selection, and editable generation parameters.
+ * [Sync] Keep pc/src/.folder.md and catalog regression tests aligned. */
 import { formatModelIssue } from "./lib/model-issue.js";
 import { useModelCatalog } from "./lib/use-model-catalog.js";
 import React, { useEffect, useRef, useState } from "react";

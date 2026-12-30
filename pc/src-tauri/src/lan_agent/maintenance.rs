@@ -238,7 +238,12 @@ fn quiet(usb: &UsbSerialManager) -> bool {
         && !crate::component_audio::active_for_exit()
 }
 
-// Trigger on the ordinary authenticated status observation. A failed read may be
+pub(super) fn due(board: &str, boot: &str) -> bool {
+    REPAIRS.lock().is_ok_and(|r| !r.running && (r.owner.as_ref().is_none_or(|o| o.1 != board || o.2 != boot)
+        || (!r.scanned && r.next_read.is_none_or(|at| at <= std::time::Instant::now()))))
+}
+
+// Only the independent maintenance worker can start this job. A failed read may be
 // tried later. An attempted write is never repeated on another association of this boot.
 pub(super) fn observe(app: &tauri::AppHandle, peer: &Peer, status: &LanDeviceStatus) {
     let Some(t) = &status.component_target else {
@@ -270,12 +275,12 @@ pub(super) fn observe(app: &tauri::AppHandle, peer: &Peer, status: &LanDeviceSta
         if r.running {
             return;
         }
-        if r.owner.as_ref() != Some(&owner) {
-            *r = Repairs {
-                owner: Some(owner.clone()),
-                ..Default::default()
-            };
+        // A DHCP move changes the pairing revision, not the physical boot.
+        // Never repeat a write whose outcome is unknown on this boot.
+        if r.owner.as_ref().is_none_or(|o| o.1 != owner.1 || o.2 != owner.2) {
+            *r = Repairs::default();
         }
+        r.owner = Some(owner.clone());
         if r.scanned
             || r.next_read
                 .is_some_and(|when| when > std::time::Instant::now())

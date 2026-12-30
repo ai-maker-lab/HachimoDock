@@ -1,4 +1,12 @@
-
+/**
+ * [Input] Read ComponentPreviewModal.jsx source.
+ * [Output] Static Node coverage: default export, explicit game/tool type, button editor,
+ *          component-scope/conflict guidance, single-slot replacement warning, consolidated deletion,
+ *          dynamic global-return guidance, mapping-aware game instructions,
+ *          and install-button disabled states.
+ * [Pos] test node in pc/src/component-center
+ * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -88,6 +96,7 @@ test("ComponentPreviewModal renders a per-component button editor", () => {
   assert.match(source, /SW1、SW2、SW3 当前映射/);
   assert.match(source, /component-preview-modal__switch-strip/);
   assert.match(source, /动作逻辑不变/);
+  assert.match(source, /全局退出优先。R373 起，按键语音和实时对话都只在宠物主页启动/);
 });
 
 test("ComponentPreviewModal becomes a save-and-downlink editor for the running component", () => {

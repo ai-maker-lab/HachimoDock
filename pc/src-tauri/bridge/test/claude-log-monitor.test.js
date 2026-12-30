@@ -1,6 +1,11 @@
 "use strict";
 
-
+/*
+ * [Input] Synthetic Claude transcript JSONL files with lifecycle, tool, and usage records.
+ * [Output] Regression coverage for Claude session cards, per-Session/current-day token accounting, deduplication, and non-blocking process probes.
+ * [Pos] Unit tests for the managed bridge's Claude transcript monitor.
+ * [Sync] If Claude transcript monitor behavior changes, update `pc/.folder.md`.
+ */
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

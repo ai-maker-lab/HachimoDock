@@ -141,6 +141,25 @@ fn normalize(result: &Value, expected: &str) -> Result<Value, String> {
     }
     Ok(out)
 }
+/// The usage panel accepts only a host-resolved executable. Share serialization
+/// with the account manager so a managed login cannot be replaced mid-query.
+/// Current-environment queries let the CLI select its own credential store.
+pub(crate) fn quota_for_panel(
+    binary: &Path,
+    managed: Option<&Path>,
+    selected: impl FnOnce() -> bool,
+) -> Result<Value, String> {
+    let _lock = if managed.is_some() {
+        Some(AUTH_WRITE.try_lock().map_err(|_| "账号正在更新")?)
+    } else {
+        None
+    };
+    if !selected() {
+        return Err("账号已变更，请重新查询".into());
+    }
+    app_server::query_panel(binary, managed)
+}
+
 fn fetch(home: &Path, expected: &str) -> Result<(Value, String), String> {
     let _write = AUTH_WRITE.lock().map_err(|_| "登录状态暂不可用")?;
     settings::protected_directory(home)?;

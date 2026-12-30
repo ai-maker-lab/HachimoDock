@@ -73,6 +73,9 @@ typedef struct {
   int join_error;
   unsigned transport_failures;
   uint16_t scan_found, scan_sampled, scan_listed;
+  bool scan_active;
+  uint32_t scan_elapsed_ms;
+  int scan_error;
   int last_error;
 } pet_wifi_link_status_t;
 

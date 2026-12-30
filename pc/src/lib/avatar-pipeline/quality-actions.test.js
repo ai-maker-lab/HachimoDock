@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ACTION_REVIEW_VERSION, QUALITY_REVIEW_VERSION, checkpointedReview, parseQualityVerdict, reviewVisual,
+  ACTION_REVIEW_VERSION, ACTION_VIDEO_REVIEW_VERSION, QUALITY_REVIEW_VERSION, checkpointedReview, parseQualityVerdict, reviewVisual,
 } from './quality.js';
 
 const images = ['AQ==', 'Ag==', 'Aw==', 'BA=='].map(bytes => 'data:image/png;base64,' + bytes);
@@ -11,6 +11,11 @@ const frame = {
 const video = {...frame, kind:'action_video', images};
 const rejected = {pass:false, issues:['首帧和原姿态相似']};
 const motion = {...rejected, motionOnly:true};
+const greeting = {
+  first_frame:'角色站立', middle_frame:'角色向观众轻轻点头', last_frame:'角色抬头',
+  endpoint_comparison:'角色一致，点头致意的动作清晰，未逐一做出转向、前倾再舒展',
+  pass:true, issues:[], motionOnly:false, motionAssessment:'minor',
+};
 const response = verdict => ({output_text:JSON.stringify(verdict)});
 
 function mockReview(t, verdict) {
@@ -34,6 +39,37 @@ test('motion-only classification requires an explicit, consistent rejection and 
   }
 });
 
+test('only consistent graded approvals can carry a motion advisory', () => {
+  const minor = parseQualityVerdict(response(greeting));
+  assert.match(minor.motionAdvisory, /幅度、姿势或节奏/);
+  assert.equal(minor.pass, true);
+  assert.deepEqual(minor.issues, []);
+  assert.deepEqual(parseQualityVerdict(response({...greeting, motionAssessment:'clear'})),
+    {pass:true, issues:[], motionOnly:false, motionAssessment:'clear'});
+  for (const bad of [
+    {motionAssessment:null}, {motionAssessment:['minor']}, {motionAssessment:'constructor'},
+    {motionAssessment:'uncertain'}, {motionAssessment:'defect'}, {motionAssessment:'missing'},
+    {pass:false, issues:['仅幅度略小']}, {issues:['出框']}, {motionOnly:true}, {motionOnly:undefined},
+    {first_frame:' '}, {middle_frame:undefined}, {last_frame:2}, {endpoint_comparison:''}, {localFailure:true},
+    {motionAssessment:'missing', pass:false, issues:['存在其他问题']},
+    {motionAssessment:'defect', pass:false, motionOnly:true, issues:['裁切']},
+    {motionAssessment:'uncertain', pass:false, motionOnly:true, issues:['证据不足']},
+  ]) {
+    assert.throws(() => parseQualityVerdict(response({...greeting, ...bad})), {code:'QUALITY_OUTPUT_INVALID'});
+  }
+  assert.throws(() => parseQualityVerdict(response(greeting), 'action_reference'), {code:'QUALITY_OUTPUT_INVALID'});
+});
+
+test('interrupted graded approvals recover the local advisory without another paid review', async t => {
+  const requests = mockReview(t, greeting);
+  const owner = {motionQualityIntent:true, motionQualityResponse:response(greeting)};
+  const options = {...video, owner, key:'motionQuality', commit:async () => {}};
+  const verdict = await checkpointedReview(options);
+  assert.match(verdict.motionAdvisory, /已保留原片/);
+  assert.deepEqual(await checkpointedReview({...options, retryReview:true}), verdict);
+  assert.equal(requests.length, 0);
+});
+
 test('action prompts keep single-frame evidence separate from final motion and ordinary reviews', async t => {
   const requests = mockReview(t, {pass:true, issues:[]});
   for (const options of [frame, video, {...frame, kind:'reference'}, {...video, kind:'trial'}]) {
@@ -44,6 +80,17 @@ test('action prompts keep single-frame evidence separate from final motion and o
     assert.equal(store, false);
     assert.equal(format.strict, true);
     assert.equal(format.schema.additionalProperties, false);
+    if (options === video) {
+      assert.deepEqual(format.schema.properties.motionAssessment,
+        {type:'string', enum:['clear', 'minor', 'missing', 'defect', 'uncertain']});
+      assert.ok(format.schema.required.includes('motionAssessment'));
+      assert.match(prompt, /身份漂移.*defect.*证据不足.*uncertain.*静止.*missing/);
+      assert.match(prompt, /动作清晰表达目标.*minor/);
+      assert.match(prompt, /友好致意.*组合.*minor.*呼吸起伏不能代替迎接/);
+    } else {
+      assert.equal(format.schema.properties.motionAssessment, undefined);
+      assert.doesNotMatch(prompt, /motionAssessment/);
+    }
     if (options.kind === 'action_video' || options.kind === 'trial') {
       assert.match(prompt, /各采样帧必须是纯黑背景/);
       assert.doesNotMatch(prompt, /不得出现[^。]*纯黑背景/);
@@ -83,7 +130,7 @@ test('video review requires target and three frames, and motion insufficiency ne
   const owner = {videoBytes:new Uint8Array([8])};
   const opts = {...video, owner, key:'motionQuality', commit:async () => {}};
   assert.deepEqual(await checkpointedReview(opts), insufficient);
-  assert.equal(owner.motionQualityVersion, ACTION_REVIEW_VERSION);
+  assert.equal(owner.motionQualityVersion, ACTION_VIDEO_REVIEW_VERSION);
   delete owner.motionQuality;
   assert.deepEqual(await checkpointedReview({...opts, retryReview:true}), insufficient);
   assert.equal(requests.length, 1);

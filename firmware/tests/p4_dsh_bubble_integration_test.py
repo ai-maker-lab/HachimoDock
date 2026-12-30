@@ -177,7 +177,8 @@ static bool dispatch(pet_p4_runtime_state_t *state,const char *line) {
 def test_approval_invalidates_actual_private_final_frame_retention(tmp_path):
     source = (ROOT / "main/pet_p4_renderer.c").read_text()
     begin = source.index("  const bool approval_visible =")
-    end = source.index('  if (strcmp(page, "components") == 0)', begin)
+    # Extract the retention gate only, before any page dispatch (including boot).
+    end = source.index('#if PET_P4_EVENTS\n  if (!strcmp(page,PET_ALARM_PAGE))', begin)
     gate = source[begin:end]
     begin = source.index("  pet_logical_retention_finish(", end)
     finish = source[begin:source.index(");", begin) + 2]
@@ -273,6 +274,17 @@ int main(void) {
   strcpy(s.current_speech,"休息中");
   send(&s,"state/active","{\"source\":\"codex\",\"state\":\"working\"}");
   assert(!strcmp(s.current_speech,"休息中"));
+  /* MiniMax and MiMo share neither state nor late active mirrors. */
+  send(&s,"state/minimax","{\"state\":\"working\"}");
+  send(&s,"state/active","{\"source\":\"mimocode\",\"state\":\"done\"}");
+  assert(!strcmp(s.active_agent,"minimax") && !strcmp(s.current_state,"working"));
+  send(&s,"state/minimax","{\"state\":\"speaking\"}");
+  assert(!strcmp(s.active_agent,"minimax") && !strcmp(s.current_state,"speaking"));
+  send(&s,"state/minimax","{\"state\":\"done\"}");
+  assert(!strcmp(s.active_agent,"minimax") && !strcmp(s.current_state,"done"));
+  send(&s,"state/mimocode","{\"state\":\"working\"}");
+  send(&s,"state/active","{\"source\":\"minimax\",\"state\":\"done\"}");
+  assert(!strcmp(s.active_agent,"mimocode") && !strcmp(s.current_state,"working"));
 }
 '''
     names = ["copy_text", "runtime_lifecycle", "lifecycle_is", "json_string", "json_u64", "handle_state_topic"]

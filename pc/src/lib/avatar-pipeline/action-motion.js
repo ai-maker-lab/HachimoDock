@@ -1,7 +1,8 @@
 import { KEEP_CHIBI_STYLE_EN } from "./character-style.js";
 import { SUBJECT_MOTION_POLICY_EN } from "./motion-semantics.js";
 
-// Relative beats guide both the first attempt and the review of the finished clip.
+// Relative beats guide generation. Review the intent below, since three sample
+// frames cannot establish the exact timing or order of every beat.
 const MOTION_BEATS = {
   welcome: ["转向观众", "友好地向前一倾再舒展开，清楚地迎接一次", "自然放松停稳"],
   "idle.playing": ["向一侧轻摆蓄势", "俏皮地向另一侧横移，急停反弹", "减速回摆"],
@@ -16,12 +17,25 @@ const MOTION_BEATS = {
   "idle.jumping": ["重心下沉蓄势", "原地竖直小跳，整个主体离开原高度到达最高点", "轻落并缓冲回稳"],
 };
 
+const MOTION_GOALS = {
+  welcome: "向观众做一次清楚、友好的迎接或致意，仅有待机起伏不够",
+  "idle.playing": "俏皮玩耍，有活泼的移动或反弹",
+  "idle.wandering": "悠闲地走动或移动探看",
+  working: "有节奏地专注工作",
+  waiting_user: "向用户示意、期待回应",
+  done: "轻快地庆祝完成",
+  error: "遇到问题后迟疑、回缩或轻晃",
+  "touch.lick": "亲昵地靠近并轻触或蹭向屏幕",
+  "touch.what": "好奇地靠近或侧倾探看触点",
+  "idle.default": "原地缓慢起伏，细微但可辨认的变化即可",
+  "idle.jumping": "可辨认地向上跳起再落下",
+};
+
 // Visual reviews are untrusted model output. Only select local cues here.
 // Eligibility for using an approved reference is decided by the caller.
 export function actionMotionGoal(family) {
-  if (!Object.hasOwn(MOTION_BEATS, family)) throw Error("未知动作类型");
-  return family + "，" + MOTION_BEATS[family].join("，") +
-    "。允许按主体实际形态用等效动作表达，按动作含义判断，不要求逐字复刻。";
+  if (!Object.hasOwn(MOTION_GOALS, family)) throw Error("未知动作类型");
+  return family + "，" + MOTION_GOALS[family] + "。允许按主体实际形态用等效动作表达。";
 }
 
 export function continueActionPose({family, prompt}) {

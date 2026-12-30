@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::{rngs::OsRng, RngCore};
 #[path = "miot_public_rsa.rs"]
 mod public_rsa;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::Duration;
 
 pub const CLIENT_ID: &str = "2882303761520431603";
@@ -188,37 +188,53 @@ pub(crate) const UNSUPPORTED_RECEIPT: &str = "米家报告设备不支持这项�
 pub(crate) const DEVICE_STATE_RECEIPT: &str = "米家报告设备在当前状态下不能执行这项操作。";
 pub(crate) const INVALID_ARGS_RECEIPT: &str = "设备没有接受这次操作的参数。";
 
-pub fn check_result(result: &Value) -> Result<(), String> {
-    let rows = result
-        .as_array()
-        .cloned()
-        .unwrap_or_else(|| vec![result.clone()]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteReceipt {
+    Acknowledged,
+    Pending,
+}
+
+// Only a device's set/action response may acknowledge an asynchronous write.
+// The enclosing cloud response, reads and conditions still require code zero.
+pub(crate) fn check_write_result(result: &Value) -> Result<WriteReceipt, String> {
+    let rows = result.as_array().map_or(std::slice::from_ref(result), Vec::as_slice);
     if rows.is_empty() {
         return Err("设备未返回结果，状态尚未确认".into());
     }
+    let mut receipt = WriteReceipt::Acknowledged;
     for row in rows {
         let reason = match row["code"].as_i64() {
-            Some(-704042011) => Some(OFFLINE_RECEIPT),
-            Some(-704053036 | -704083036) => Some(TIMEOUT_RECEIPT),
-            Some(-704040005 | -704030023) => Some(UNSUPPORTED_RECEIPT),
-            Some(-704053100) => Some(DEVICE_STATE_RECEIPT),
-            Some(-704220025 | -704220035 | -704220043) => Some(INVALID_ARGS_RECEIPT),
-            _ => None,
-        };
-        if let Some(reason) = reason { return Err(reason.into()); }
-        if row["code"] != json!(0) {
-            return Err(format!(
+            Some(0) => continue,
+            Some(1) => {
+                receipt = WriteReceipt::Pending;
+                continue; // A later failure in the same result must still win.
+            }
+            Some(-704042011) => OFFLINE_RECEIPT,
+            Some(-704053036 | -704083036) => TIMEOUT_RECEIPT,
+            Some(-704040005 | -704030023) => UNSUPPORTED_RECEIPT,
+            Some(-704053100) => DEVICE_STATE_RECEIPT,
+            Some(-704220025 | -704220035 | -704220043) => INVALID_ARGS_RECEIPT,
+            code => return Err(format!(
                 "设备未完成操作（代码 {}），请在米家确认状态",
-                row["code"].as_i64().unwrap_or(-1)
-            ));
-        }
+                code.unwrap_or(-1)
+            )),
+        };
+        return Err(reason.into());
     }
-    Ok(())
+    Ok(receipt)
+}
+
+pub fn check_result(result: &Value) -> Result<(), String> {
+    match check_write_result(result)? {
+        WriteReceipt::Acknowledged => Ok(()),
+        WriteReceipt::Pending => Err("设备尚未返回当前状态，请稍后重试".into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn protocol_key_is_public_and_valid() {
         assert!(public_rsa::parse_public_key(PUBLIC_KEY).is_ok());
@@ -229,6 +245,18 @@ mod tests {
         assert_eq!(check_result(&json!({"code":-704042011})).unwrap_err(), OFFLINE_RECEIPT);
         for value in [json!([]), json!({}), json!([{"code":-704042011}])] {
             assert!(check_result(&value).is_err());
+        }
+    }
+    #[test]
+    fn async_acknowledgement_is_write_only_and_does_not_hide_failures() {
+        assert_eq!(check_write_result(&json!({"code":0})), Ok(WriteReceipt::Acknowledged));
+        for value in [json!({"code":1}), json!([{"code":0},{"code":1},{"code":0}])] {
+            assert_eq!(check_write_result(&value), Ok(WriteReceipt::Pending));
+            assert!(check_result(&value).is_err());
+        }
+        assert_eq!(check_write_result(&json!([{"code":1},{"code":-704042011}])).unwrap_err(), OFFLINE_RECEIPT);
+        for value in [json!([]), json!(null), json!({"code":"1"}), json!({"code":2}), json!([{"code":1},{}])] {
+            assert!(check_write_result(&value).is_err());
         }
     }
 }

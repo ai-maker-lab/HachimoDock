@@ -1,4 +1,10 @@
-
+/**
+ * [Input] Appearance persistence adapter source.
+ * [Output] Static Node coverage that keeps manifest listing behind an explicit force-refreshable cache with synchronous cached reads,
+ *          persists direct uploaded-video appearances, and persists built-in/custom per-family WAV cue configuration.
+ * [Pos] test node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -73,4 +79,37 @@ test("legacy audio entry points save global cues without preparing a video pack"
  const edits=source.slice(source.indexOf('export async function replaceFamilyAudioCue'),source.indexOf('/**',source.indexOf('export async function removeFamilyAudioCue')));
  assert.match(edits,/saveGlobalAudioCue/);assert.match(edits,/removeGlobalAudioCue/);
  assert.doesNotMatch(edits,/prepareP4Appearance|manifest|writeFile|videos/);
+});
+
+test("bad MP4 retries stage an unpublished manifest and only delete the directory reserved by this attempt", async t => {
+  const { saveUploadedVideoAppearance } = await import("./appearance-store.js");
+  const previous = globalThis.window;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  const removed = [], staged = [], reserved = [];
+  let collision = false;
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, payload, options) => {
+    switch (cmd) {
+      case "plugin:fs|exists": return payload.path === "custom-appearances";
+      case "plugin:fs|mkdir":
+        if (collision) throw Error("existing directory");
+        if (!payload.path.endsWith("/videos")) reserved.push(payload.path);
+        return;
+      case "plugin:fs|write_file": return;
+      case "plugin:fs|write_text_file": staged.push(decodeURIComponent(options.headers.path)); return;
+      case "prepare_p4_appearance": throw Error("cannot decode");
+      case "plugin:fs|remove": removed.push(payload.path); return;
+      default: throw Error(cmd);
+    }
+  } } };
+  const upload = () => saveUploadedVideoAppearance({ videoBytes: new Uint8Array([1, 2]) });
+  await assert.rejects(upload(), /cannot decode/);
+  await assert.rejects(upload(), /cannot decode/);
+  collision = true;
+  await assert.rejects(upload(), /existing directory/);
+  assert.equal(new Set(reserved).size, 2);
+  assert.deepEqual(removed, reserved);
+  assert.deepEqual(staged, reserved.map(dir => dir + "/pending-upload.json"));
 });

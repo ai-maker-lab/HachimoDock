@@ -1,5 +1,6 @@
 /* Private route-scoped downstream integrity negotiation, NOT authentication.
- * Only the single protocol worker negotiates/snapshots. Other trusted senders
+ * Only the single protocol worker negotiates under the state mutex. The
+ * terminal sleep notification also snapshots under that mutex. Other senders
  * may atomically read the framing bit. Route tokens are boot-owned addresses,
  * never dereferenced or supplied by a component. Audio/raw paths bypass this.
  */

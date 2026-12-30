@@ -83,20 +83,8 @@ pub(crate) fn agent_usage() -> DataSnapshot {
     data
 }
 
-pub(crate) fn agent_usage_counts() -> Option<(u64, u64)> {
-    use std::io::Read;
-    let path = std::env::temp_dir().join("pet-manager-bridge-state/component-usage/snapshot.json");
-    let Ok(file) = std::fs::File::open(path) else { return None };
-    let Ok(record) = serde_json::from_reader::<_, serde_json::Value>(file.take(4096)) else { return None };
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    if record["day"].as_str() != Some(&date) { return None; }
-    let Some(total) = record["today"].as_u64() else { return None };
-    let now = chrono::Local::now().timestamp();
-    let recent = record["windows"].as_object().into_iter().flatten()
-        .filter(|(ts, _)| ts.parse::<i64>().is_ok_and(|s| s > now - 60 && s <= now))
-        .filter_map(|(_, v)| v.as_u64()).fold(0u64, u64::saturating_add);
-    Some((total, recent))
-}
+mod agent_usage;
+pub(crate) use agent_usage::agent_usage_counts;
 
 fn rate(bytes: u64, seconds: f64) -> String {
     if seconds <= 0.0 || !seconds.is_finite() {

@@ -1,0 +1,38 @@
+[
+  {
+    "action": "lab.a",
+    "control": "按键1",
+    "event": "button.sw1.short_press",
+    "label": "切换动物画风"
+  },
+  {
+    "action": "lab.b",
+    "control": "按键2",
+    "event": "button.sw2.short_press",
+    "label": "轮流摸摸动物"
+  },
+  {
+    "action": "lab.left",
+    "control": "前方摇杆",
+    "event": "knob.rotate_ccw",
+    "label": "上一张背景"
+  },
+  {
+    "action": "lab.right",
+    "control": "前方摇杆",
+    "event": "knob.rotate_cw",
+    "label": "下一张背景"
+  },
+  {
+    "action": "lab.up",
+    "control": "前方摇杆",
+    "event": "joystick.up",
+    "label": "上一张背景"
+  },
+  {
+    "action": "lab.down",
+    "control": "前方摇杆",
+    "event": "joystick.down",
+    "label": "下一张背景"
+  }
+]

@@ -42,10 +42,12 @@ export function createVoiceRuntimePoller({target, invoke, publish, isCurrent}) {
       try {
         const result = target.kind === 'p4' || target.kind === 'wifi'
           ? await invoke('ensure_device_voice_runtime', {input:{interactive:false}})
-          : await invoke('ensure_voice_runtime');
+          : await invoke('ensure_voice_runtime', {input:{statusOnly:true}});
         if (!current()) return;
         publish({mode:result?.mode || null,message:result?.message || '',running:!!result?.running,
-          agentId:result?.selectedAgentId || result?.profile?.selectedAgentId || '',targetKey:target.key});
+          agentId:result?.selectedAgentId || result?.profile?.selectedAgentId || '',targetKey:target.key,
+          armed:result?.armed,voiceButton:result?.voiceButton || '',unmapped:result?.unmapped,
+          deferred:result?.deferred,voiceMessage:result?.voiceMessage || ''});
       } catch (error) {
         if (current()) publish({mode:'error',running:false,message:String(error),agentId:'',targetKey:target.key});
       } finally { inFlight = false; }

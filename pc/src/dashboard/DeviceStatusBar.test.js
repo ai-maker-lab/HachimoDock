@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Read DeviceStatusBar.jsx source.
+ * [Output] Static Node coverage for the P4 status bar's USB and Wi-Fi states and manual serial rescan.
+ * [Pos] test node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -33,10 +38,11 @@ test("DeviceStatusBar renders USB, paired Wi-Fi, and offline states in priority 
   assert.match(source, /dashboard-status-bar__chips/);
 });
 
-test("DeviceStatusBar reads the board id and tolerates the legacy USB port field", () => {
+test("the USB header keeps the board id without a serial path or empty subtitle", () => {
   assert.match(source, /\{activeBoardDeviceId\}/);
-  assert.match(source, /binding\.wifiSsid/);
-  assert.match(source, /legacyTransportLabel/);
+  assert.doesNotMatch(source, /binding\.wifiSsid|usb\.portName|usbPortLabel/);
+  assert.match(source, /isBle \? "蓝牙无线连接" : usb\.connected \? null : wifi/);
+  assert.match(source, /deviceHint && <span className="dashboard-status-bar__sub">/);
 });
 
 test("DeviceStatusBar uses the documented class names", () => {

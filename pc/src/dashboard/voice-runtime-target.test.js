@@ -15,6 +15,7 @@ test('confirmed P4 calls only noninteractive native ensure; known legacy stays e
   await createVoiceRuntimePoller({target:target(runtime),invoke:async(...args)=>{calls.push(args);return {running:true};},publish:r=>rows.push(r),isCurrent:()=>true}).poll();
   assert.equal(calls.length,1);assert.equal(calls[0][0],method);assert.equal(rows[0].running,true);
   if(runtime==='esp-p4')assert.deepEqual(calls[0][1],{input:{interactive:false}});
+  else assert.deepEqual(calls[0][1],{input:{statusOnly:true}});
  }
 });
 test('old legacy success AND rejection cannot replace a newly confirmed P4 target',async()=>{

@@ -84,33 +84,35 @@ def test_release_prompt_and_sw1_owner_follow_actual_draft(tmp_path):
 #define PET_P4_SESSION_CARD_BOTTOM 435
 #define PET_P4_SESSION_CARD_WIDTH 570
 #define PET_P4_SESSION_CARD_RADIUS 16
-#define bubble_dark_glass_style() false
+static bool dark;
+#define bubble_dark_glass_style() dark
 #define draw_session_card_panel(...) ((void)0)
 #define draw_bubble_accent_bar(...) ((void)0)
 #define draw_voice_input_row(...) ((void)0)
 #define esp_timer_get_time() 0
-#define rgb565(...) 0
+#define rgb565(r,g,b) ((g) > (r) ? 1 : 0)
 #define fill_round_rect(a,b,c,h,...) ((void)(h))
-#define draw_text_line_medium_vcenter(...) ((void)0)
+#define draw_text_line_medium_vcenter(value,...) (second=(value))
 #define pet_p4_render_trace_add(...) ((void)content_started)
 static bool g_voice_bar_drawn, g_voice_draft_drawn;
-static const char *title, *hint;
+static const char *title, *hint, *second;
+static bool green;
 static void draw_text_line_vcenter(const char *text, int x, int y, int h, int w,
                                    uint16_t color, int size, bool bold) {
   (void)x;(void)y;(void)h;(void)w;(void)color;(void)size;(void)bold;
-  if (!title) title = text; else hint = text;
+  if (!title) { title = text; green = color == 1; } else hint = text;
 }
 static bool pet_p4_conversation_active(const pet_p4_runtime_state_t *s) {(void)s;return false;}
 static bool pet_p4_ota_transfer_active(void) {return false;}
 ''' + function(source, 'draw_standalone_voice_overlay') + '\n' +
                        function(source, 'pet_p4_envelope_allowed') + r'''
 static void check(pet_p4_runtime_state_t *s, const char *label, const char *prompt, bool draft) {
-  title=hint=NULL;
+  title=hint=second=NULL;
   g_voice_draft_drawn=g_voice_bar_drawn=false;
   draw_standalone_voice_overlay(&s->voice_feedback);
   assert(g_voice_bar_drawn && g_voice_draft_drawn == draft && title && !strcmp(title,label));
   assert(prompt ? hint && !strcmp(hint,prompt) : !hint);
-  assert(!pet_p4_envelope_allowed(s,500));
+  assert(pet_p4_envelope_allowed(s,500) == (s->voice_feedback.phase >= PET_VOICE_SUBMITTED));
 }
 int main(void) {
   pet_p4_runtime_state_t state={.screen_page="main"};
@@ -130,6 +132,37 @@ int main(void) {
   check(&state,"发送中",NULL,false);
   assert(pet_voice_feedback_update(v,token,"test",2,"submitted","完整",true,520));
   assert(pet_p4_envelope_allowed(&state,550));
+
+  for (int style=0;style<2;style++) {
+    dark = style != 0;
+    token=pet_voice_feedback_begin(v,600);
+    pet_voice_feedback_release(v,700,0);
+    m.token=token;
+    assert(pet_voice_feedback_sync(v,&m,720));
+    assert(pet_voice_feedback_update(v,token,"test",1,"draft_ready","识别内容",true,740));
+    check(&state,"已写入草稿","按 1 发送",true);
+    assert(green && !strcmp(second,"识别内容"));
+    assert(pet_voice_feedback_update(v,token,"test",2,"draft_ready","新内容",false,750));
+    check(&state,"待发送","按 1 发送",true);
+    assert(!strcmp(second,"新内容"));
+
+    const struct { const char *outcome, *label, *body; bool written; } results[] = {
+      {"inserted","已写入草稿","未发送",true},
+      {"retained","草稿已保留","未发送",true},
+      {"posted","已尝试粘贴","请查看电脑，未发送",false},
+      {"unconfirmed","请核对电脑草稿","未发送",false},
+    };
+    for (unsigned i=0; i<sizeof(results)/sizeof(*results); ++i) {
+      pet_p4_runtime_state_t result=state;
+      assert(pet_voice_feedback_update_outcome(&result.voice_feedback,token,"test",3,
+        "submit_unknown","无关文本",results[i].written,results[i].outcome,780));
+      check(&result,results[i].label,NULL,false);
+      assert(green == results[i].written && !strcmp(second,results[i].body));
+    }
+    assert(pet_voice_feedback_update(v,token,"test",3,"cancelled","",false,790));
+    check(&state,"已取消",NULL,false);
+    assert(!green);
+  }
 }
 ''')
     binary = tmp_path / "voice-overlay"

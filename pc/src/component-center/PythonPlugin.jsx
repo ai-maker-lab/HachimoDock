@@ -2,11 +2,6 @@ import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./stock-watchlist.css";
 
-export function hasPythonPlugin(component) {
-  const sources = component.pcApplication?.content?.[0]?.sources;
-  return Object.values(sources ?? {}).some(source => source?.kind === "python");
-}
-
 export default function PythonPlugin({ component }) {
   const { id, versionHash } = component;
   const [status, setStatus] = useState(null);

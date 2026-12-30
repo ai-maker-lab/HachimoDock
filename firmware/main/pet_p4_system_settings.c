@@ -154,8 +154,8 @@ const char *pet_settings_wifi_status(const pet_settings_view_t *settings) {
   if (wifi->status == PET_WIFI_CONNECTING) return "正在连接";
   if (wifi->request_pending) return "正在处理";
   if (wifi->status == PET_WIFI_REBOOT_REQUIRED) return "无线初始化中断，请重启设备";
-  if (wifi->status == PET_WIFI_INIT_RETRY) return "无线未就绪，将自动重试";
-  if (wifi->status == PET_WIFI_UNAVAILABLE) return "无线未就绪，请重新扫描";
+  if (wifi->status == PET_WIFI_INIT_RETRY || wifi->status == PET_WIFI_UNAVAILABLE)
+    return "无线未就绪，将自动重试";
   if (settings->request_busy) return "设备忙，请重试";
   if (wifi->saved_update_failed) return "保存设置失败";
   if (wifi->status == PET_WIFI_LIST_FULL) return "已满，请先忘记一个网络";

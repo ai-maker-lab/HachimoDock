@@ -1,5 +1,9 @@
 "use strict";
-
+/**
+ * [Input] Local Hermes install markers (`~/.hermes`, `~/.hermes/state.db`, `hermes` CLI).
+ * [Output] A state-only `hermes` adapter: availability for the agent bus, live sessions from the status tracker, and an explicit "voice input unsupported" reply.
+ * [Pos] Hermes channel adapter; status arrives through agents/hermes-monitor.js or POST /state.
+ */
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");

@@ -42,6 +42,7 @@ def actual_serial_tx_source():
     source=r'''
 #include <assert.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

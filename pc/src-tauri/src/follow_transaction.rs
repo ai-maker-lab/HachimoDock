@@ -2,8 +2,8 @@
 //! Keep the old preference until the new route is established. A recovery may
 //! read the device and replace the local file, but can never resend a command.
 use super::{
-    agent_available_on_host, bridge_profile_write_gate, current_timestamp_ms, device_bindings,
-    follow_connection_generation, get_bridge_profile_path, normalize_agent_id,
+    bridge_profile_write_gate, current_timestamp_ms, device_bindings,
+    follow_connection_generation, get_bridge_profile_path,
     normalize_bridge_profile, p4_session_update_gate, read_bridge_profile,
     require_idle_agent_switch, usb_serial::UsbSerialManager, BridgeProfileFile,
 };
@@ -49,12 +49,7 @@ impl Intent {
     fn valid(&self) -> bool {
         !self.board.is_empty()
             && uuid::Uuid::parse_str(&self.request_id).is_ok()
-            && self.enabled.len() <= 3
-            && self.enabled.contains(&self.agent)
-            && self
-                .enabled
-                .iter()
-                .all(|s| normalize_agent_id(s).as_ref() == Some(s) && agent_available_on_host(s))
+            && super::follow_selection::valid_queue(&self.enabled, &self.agent)
     }
 
     pub fn begin(
@@ -113,7 +108,10 @@ impl Intent {
             profile.pending_follow = None;
             *profile = normalize_bridge_profile(std::mem::take(profile));
             Ok(())
-        })
+        })?;
+        #[cfg(not(test))]
+        crate::follow_monitors::refresh();
+        Ok(())
     }
 
     // Legacy desktops could only observe that all frames had been written.
@@ -195,7 +193,7 @@ pub(super) fn reconcile(usb: &UsbSerialManager) -> Result<(), String> {
         }
         intent.transition(&path, Phase::Confirmed)?;
     }
-    require_idle_agent_switch(None)?;
+    let _switch = require_idle_agent_switch(None)?;
     intent.commit_at(&path, false)
 }
 

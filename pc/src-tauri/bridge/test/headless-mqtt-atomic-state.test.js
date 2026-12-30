@@ -1,4 +1,8 @@
-
+/*
+ * [Input] Headless Bridge atomic snapshot helper and local state publishers.
+ * [Output] Regression coverage for durable same-directory replace semantics and complete JSON snapshots.
+ * [Pos] Bridge host-side regression test.
+ */
 
 "use strict";
 

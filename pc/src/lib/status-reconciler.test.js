@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createStatusReconciler, mergeStatus } from "./status-reconciler.js";
+import { createStatusReconciler, mergeStatus, mergeStopResult } from "./status-reconciler.js";
 
 test("slow polling is single-flight and cannot replace a newer push", async () => {
   const gate = createStatusReconciler();
@@ -47,4 +47,13 @@ test("a replacement pairing can finish before the stale read without losing its 
   assert.equal(await old, null);
   assert.equal(await current, "new");
   assert.deepEqual(applied, ["new"]);
+});
+
+test("an unconfirmed stop result cannot release a new owner or undo a late stop ACK", () => {
+  const old = { sessionId: "old", active: true, state: "stop_unconfirmed" };
+  const ended = { ...old, active: false, state: "ended", deviceStopState: "acknowledged_idle_observed" };
+  const successor = { sessionId: "new", active: true, state: "listening" };
+  assert.equal(mergeStopResult(successor, ended, "old"), successor);
+  assert.equal(mergeStopResult(ended, old, "old"), ended);
+  assert.deepEqual(mergeStopResult(old, ended, "old"), ended);
 });

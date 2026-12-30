@@ -1,4 +1,9 @@
-
+/*
+ * [Input] Prepared appearance assets, remote stats/slots, and asset OTA errors.
+ * [Output] Integrity digests, sync plans, slot fallback, ACK policy, and stable pack IDs.
+ * [Pos] Pure appearance transaction contract beneath usb_serial.rs.
+ * [Sync] If this file changes, update `pc/.folder.md`.
+ */
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -17,6 +22,109 @@ pub(super) struct AppearanceAssetEntry {
     pub(super) kind: &'static str,
     pub(super) source_path: PathBuf,
     pub(super) device_path: String,
+}
+
+// Keep the device's raw cursor in wire order. Only video starts are padded.
+// Audio, the manifest, hashes, transfer totals and progress count real bytes.
+pub(crate) fn p4_raw_end(cursor: u64, path: &str, length: u64) -> Option<u64> {
+    if path.ends_with(".h264") || path.ends_with(".mjpg") {
+        (cursor.checked_add(3)? & !3).checked_add(length)
+    } else {
+        Some(cursor)
+    }
+}
+
+pub(super) fn p4_upload_sizes(assets: &[AppearanceAssetEntry]) -> Result<(u64, u64), String> {
+    let mut total = 0u64;
+    let mut raw = 0u64;
+    for asset in assets {
+        let info = std::fs::metadata(&asset.source_path).map_err(|_| "形象素材缺失，请重新保存或导入。")?;
+        if !info.is_file() || info.len() == 0 {
+            return Err("形象素材不完整，请重新保存或导入。".into());
+        }
+        total = total.checked_add(info.len()).ok_or("形象素材大小超出范围。")?;
+        raw = p4_raw_end(raw, &asset.device_path, info.len()).ok_or("形象视频大小超出范围。")?;
+    }
+    if total > u64::from(u32::MAX) || raw > u64::from(u32::MAX) {
+        return Err("形象素材大小超出设备支持的范围。".into());
+    }
+    Ok((total, raw))
+}
+
+// Acquire the exact bytes before changing the active slot or erasing flash.
+// A concurrent edit, missing source or partial read must not leave an upload
+// half-written. Cache hits skip this extra snapshot.
+pub(super) fn p4_upload_snapshot(
+    assets: &[AppearanceAssetEntry],
+    total: u64,
+    raw: u64,
+    pack_id: &str,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    const CHANGED: &str = "形象素材已变化或读取失败，请重新切换。";
+    let mut payloads = Vec::with_capacity(assets.len());
+    let mut remaining = total;
+    let mut cursor = 0;
+    for asset in assets {
+        let file = std::fs::File::open(&asset.source_path).map_err(|_| CHANGED)?;
+        let mut data = Vec::new();
+        file.take(remaining.saturating_add(1)).read_to_end(&mut data).map_err(|_| CHANGED)?;
+        let length = data.len() as u64;
+        remaining = remaining.checked_sub(length).ok_or(CHANGED)?;
+        cursor = p4_raw_end(cursor, &asset.device_path, length).ok_or(CHANGED)?;
+        payloads.push((asset.device_path.clone(), data));
+    }
+    if remaining != 0 || cursor != raw || !verified_p4_payload_snapshot(&payloads, pack_id) {
+        return Err(CHANGED.into());
+    }
+    Ok(payloads)
+}
+
+#[test]
+fn p4_raw_layout_aligns_only_before_actual_video_starts() {
+    let mut end = 0;
+    for (path, length) in [
+        ("p4/manifest.json", 2766), ("p4/a.h264", 4093),
+        ("p4/b.wav", 4096), ("p4/c.mjpg", 3),
+    ] {
+        end = p4_raw_end(end, path, length).unwrap();
+    }
+    assert_eq!(end, 4099);
+    assert_eq!(p4_raw_end(4096, "video.h264", 1), Some(4097));
+    assert_eq!(p4_raw_end(0, "sound.wav", 4096), Some(0));
+    assert!(p4_raw_end(u64::MAX - 1, "video.h264", 1).is_none());
+    assert!(p4_raw_end(u64::MAX - 3, "video.h264", 4).is_none());
+}
+
+#[test]
+fn p4_upload_snapshot_pins_verified_wire_order_and_rejects_changed_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, data: &[u8]| {
+        let file = dir.path().join(path);
+        std::fs::write(&file, data).unwrap();
+        AppearanceAssetEntry {
+            family_name: "fixture".into(), kind: "fixture",
+            device_path: format!("p4/{path}"), source_path: file,
+        }
+    };
+    let first = write("z.h264", &[1; 4093]);
+    let second = write("a.h264", &[2; 3]);
+    let mut manifest = serde_json::json!({"packId":""});
+    let identity = crate::json_canonical::canonical_vec(&manifest).unwrap();
+    let pack = compute_p4_pack_id(&[first.clone(), second.clone()], &identity).unwrap();
+    manifest["packId"] = Value::String(pack.clone());
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    let assets = [write("manifest.json", &manifest), first, second];
+    let (total, raw) = p4_upload_sizes(&assets).unwrap();
+    assert_eq!(total, 4096 + manifest.len() as u64);
+    assert_eq!(raw, 4099);
+    assert!(p4_upload_snapshot(&assets, total, raw - 3, &pack).is_err());
+    let snapshot = p4_upload_snapshot(&assets, total, raw, &pack).unwrap();
+    write("z.h264", &[7; 4093]);
+    assert!(p4_upload_snapshot(&assets, total, raw, &pack).is_err());
+    assert_eq!(snapshot[1].0, "p4/z.h264");
+    assert_eq!(snapshot[1].1, vec![1; 4093]);
+    write("z.h264", &[]);
+    assert!(p4_upload_sizes(&assets).is_err());
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

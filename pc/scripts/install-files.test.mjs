@@ -17,6 +17,12 @@ test('Windows installers must not recursively remove the selected folder or forc
   const stop=readFileSync(join(dir,'stop-owned-runtimes.ps1'),'utf8');
   assert.doesNotMatch(stop,/taskkill|Stop-Process/i);
   assert.equal(stop.match(/Get-CimInstance/g).length,1);
+  assert.match(cross,/MUI_FINISHPAGE_RUN_FUNCTION HachiLaunch/);
+  const launch=cross.match(/Function HachiLaunch[\s\S]*?FunctionEnd/)[0];
+  assert.match(launch,/-Installing -DesktopOnly[\s\S]*?HachiAppOpen[\s\S]*?InstallLocation[\s\S]*?DisplayVersion[\s\S]*?Exec '/);
+  assert.doesNotMatch(launch,/\bAbort\b|\bSetErrorLevel\b/);
+  assert.match(stop,/Local\\com\.petmanager\.desktop\.show\./);
+  assert.doesNotMatch(stop,/\.Set\(|\.WaitOne\(|\.Reset\(/);
 });
 // Use the real helpers and file locking. Only the process snapshots and time
 // are synthetic, even on Windows. A child script's exit sets LASTEXITCODE.
@@ -63,6 +69,7 @@ const processFixture=String.raw`
         if ($env:TEST_FALLBACK) { $options.FallbackDir = $env:TEST_FALLBACK }
         if ($env:TEST_DIGEST) { $options.PayloadDigest = $env:TEST_DIGEST }
         if ($env:TEST_RECEIPT) { $options.Registered = $env:TEST_INSTALL }
+        if ($env:TEST_REQUESTED) { $options.InstallDir = $env:TEST_REQUESTED }
         if ($env:TEST_RECEIPT -and $env:TEST_RECEIPT -ne 'legacy') { $options.Receipt = $env:TEST_RECEIPT }
       }
       & $env:TEST_HELPER @options
@@ -76,6 +83,7 @@ function invokeRuntime(app,scenario,transaction){
   const result=spawnSync(ps,['-NoLogo','-NoProfile','-NonInteractive','-Command',processFixture],{
     encoding:'utf8',timeout:15000,
     env:{...process.env,TEST_HELPER:join(dir,'stop-owned-runtimes.ps1'),TEST_INSTALL:app,TEST_SCENARIO:scenario,
+      USERPROFILE:join(app,'用户 Fixture'),TEST_REQUESTED:'',
       TEST_OPERATION:'',TEST_RECEIPT:'',TEST_FALLBACK:'',TEST_DIGEST:'',...transaction},
   });
   if(result.error)throw result.error;
@@ -284,7 +292,20 @@ test('fallback installs a complete independent copy and never overwrites a block
     assert.deepEqual(snapshot(target),old,name);
     assert.equal(existsSync(join(fallback,'user.txt')),false);
   };
-  for(const scenario of ['desktop','bridge','locked','query-error'])redirect(app,scenario,scenario,receipt);
+  // A second executable activates the existing tray owner and immediately exits.
+  // Even with -FallbackDir enabled this must be Retry/Cancel, never success.
+  stage('v3');
+  const whileOpen=snapshot(app),chosen=join(root,'chosen separately');
+  for(const [scenario,target] of [['desktop',''],['both',''],['legacy',''],['desktop',chosen]]){
+    assert.equal(checkRuntime(app,scenario,10,{
+      TEST_HELPER:helper,TEST_OPERATION:'Install',TEST_PAYLOAD:payload,
+      TEST_RECEIPT:receipt,TEST_FALLBACK:unused,TEST_REQUESTED:target,
+    }),'');
+    assert.deepEqual(snapshot(app),whileOpen);
+    assert.equal(existsSync(unused),false);
+    assert.equal(existsSync(chosen),false);
+  }
+  for(const scenario of ['bridge','locked','query-error'])redirect(app,scenario,scenario,receipt);
   // Fail after moving the originals. A retry needs every extracted byte,
   // including those already copied before the directory conflict.
   const blocked=join(app,'blocked');
@@ -319,15 +340,43 @@ test('fallback installs a complete independent copy and never overwrites a block
   const untouched=snapshot(occupied);
   for(const invalid of [existing,occupied,join(app,'nested'),linked,join(linked,'new')]){
     stage('v4');
-    const rejected=run(app,invalid,'desktop',receipt);
+    const rejected=run(app,invalid,'query-error',receipt);
     assert.notEqual(rejected.status,0,invalid);
     assert.deepEqual(snapshot(app),original);
     assert.deepEqual(snapshot(occupied),untouched);
     assert.deepEqual(readdirSync(existing),[]);
   }
   writeFileSync(join(app,marker),'damaged install record');
+  const blockedUpdate=run(app,unused,'desktop',receipt);
+  assert.equal(blockedUpdate.status,10);
+  assert.equal(existsSync(unused),false);
   redirect(app,'damaged','foreign',receipt);
   redirect(occupied,'unknown','foreign','');
+});
+test('a tray owner from another installation blocks an empty destination until it exits',t=>{
+  if(spawnSync(ps,['-NoProfile','-Command','exit 0']).error?.code==='ENOENT')return t.skip('PowerShell unavailable');
+  const root=mkdtempSync(join(realpathSync(tmpdir()),'hachi tray '));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const app=join(root,'app'),payload=join(root,'payload'),fallback=join(root,'fallback');
+  const helper=join(root,'install-files.ps1');
+  copyFileSync(join(dir,'install-files.ps1'),helper);
+  mkdirSync(join(payload,'bridge/runtime'),{recursive:true});
+  for(const name of ['Hachimodock.exe','Uninstall.exe','bridge/runtime/node.exe'])writeFileSync(join(payload,name),'new');
+  // Only substitute the Windows API on this host. Check the same event name
+  // as the Rust single-instance code, without waking a real user session.
+  const profile=join(app,'用户 Fixture').toLowerCase();
+  const id=createHash('sha256').update(profile).digest('hex');
+  const stop=readFileSync(join(dir,'stop-owned-runtimes.ps1'),'utf8')
+    .replace('[Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or ','')
+    .replace('[Threading.EventWaitHandle]::TryOpenExisting($name,[ref]$signal)',
+      "($name -ceq 'Local\\com.petmanager.desktop.show."+id+"' -and $env:TEST_SCENARIO -eq 'tray')");
+  writeFileSync(join(root,'pet-manager-stop-owned-runtimes.ps1'),stop);
+  const transaction={TEST_HELPER:helper,TEST_OPERATION:'Install',TEST_PAYLOAD:payload,TEST_FALLBACK:fallback};
+  checkRuntime(app,'tray',10,transaction);
+  assert.equal(existsSync(app),false);
+  assert.equal(existsSync(fallback),false);
+  checkRuntime(app,'foreign',0,transaction);
+  assert.equal(readFileSync(join(app,'Hachimodock.exe'),'utf8'),'new');
 });
 test('side-by-side installs only retarget owned login commands and preserve the Windows Startup filename',t=>{
   if(spawnSync(ps,['-NoProfile','-Command','exit 0']).error?.code==='ENOENT')return t.skip('PowerShell unavailable');

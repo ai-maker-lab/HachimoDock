@@ -1,0 +1,7 @@
+敲敲猫 · MiSans notice
+
+The title and the large numbers in this component are images rendered from
+Xiaomi MiSans (Bold / Demibold). Other on-screen text uses the device's built-in
+MiSans Medium glyphs. MiSans is provided by Xiaomi Inc. under the MiSans Font
+Intellectual Property License Agreement; no font file is included.
+Official source and license: https://hyperos.mi.com/font/zh/

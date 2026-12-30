@@ -1,4 +1,13 @@
+/*
+ * [Input] Serial port names/baud rates plus verified connection metadata.
+ * [Output] Paired reader/writer handles (overlapped on Windows), retry-safe opens, and owned live connection state.
+ * [Pos] OS handle and connection-ownership boundary beneath usb_serial.rs.
+ * [Sync] If this file changes, update `pc/.folder.md`.
+ */
 
+#[path = "probe_lifetime.rs"]
+mod probe_lifetime;
+pub(super) use probe_lifetime::port_key;
 
 use super::SerialMessage;
 use serde_json::Value;
@@ -26,6 +35,8 @@ impl<W, R: Read> ProbedSerialPort<W, R> {
 type SerialPortHandle = Box<dyn serialport::SerialPort>;
 pub(super) type SerialPortPair = (SerialPortHandle, SerialPortHandle);
 pub(super) type SerialPortPairResult = Result<SerialPortPair, String>;
+pub(super) type ProbeHandles = probe_lifetime::Pending<(SerialPortHandle, BufReader<SerialPortHandle>)>;
+pub(super) type ProbeResult = Result<ProbeHandles, String>;
 
 #[cfg(windows)]
 const SERIAL_IO_TIMEOUT: Duration = Duration::from_millis(20);
@@ -56,8 +67,43 @@ pub(super) fn serial_open_error_is_transient(error: &str) -> bool {
     error.contains("Access is denied")
         || error.contains("Unable to acquire exclusive lock")
         || error.contains("Resource busy")
+        || error.contains("Device or resource busy")
         || error.contains("Device busy")
         || error.contains("拒绝访问")
+}
+
+// A newly enumerated macOS WCH port can reject even the baseline termios
+// setup with EDEVERR/EINVAL. Only retry the open, before any bind or data.
+// Never turn an unsupported high baud, driver timeout, or OTA deadline into
+// another open. A persistent error returns to the normal discovery backoff.
+fn open_retry_delay(port: &str, baud: u32, error: &str, attempt: usize, mac_discovery: bool) -> Option<Duration> {
+    // Same-port recovery can arrive before the old reader's 100 ms timeout.
+    // Recheck its claim once, under the existing cancellation and OTA deadline.
+    if error == probe_lifetime::HANDLE_BUSY {
+        return (attempt == 0).then_some(Duration::from_millis(150));
+    }
+    if attempt >= 5 || error.contains("timed out after") {
+        return None;
+    }
+    if serial_open_error_is_transient(error) {
+        return Some(Duration::from_millis(220));
+    }
+    if !mac_discovery || baud != 115_200 || attempt >= 2 {
+        return None;
+    }
+    let name = port.strip_prefix("/dev/cu.").or_else(|| port.strip_prefix("/dev/tty."))?;
+    let name = name.to_ascii_lowercase();
+    if !(name.starts_with("wchusbserial") || name.starts_with("usb-enhanced-serial")) {
+        return None;
+    }
+    let error = error.to_ascii_lowercase();
+    (error.starts_with("device error") || error.starts_with("invalid argument")
+        || error.starts_with("input/output error"))
+        .then_some(Duration::from_millis([180, 420][attempt]))
+}
+
+fn retry_fits_deadline(now: Instant, delay: Duration, deadline: Option<Instant>) -> bool {
+    deadline.is_none_or(|end| delay < end.saturating_duration_since(now))
 }
 
 #[cfg(windows)]
@@ -83,7 +129,7 @@ fn clear_serial_handle_inheritance(port: &impl std::os::windows::io::AsRawHandle
 }
 
 #[cfg(windows)]
-fn open_serial_pair(port_name: &str, baud: u32, _timeout: Duration) -> SerialPortPairResult {
+fn open_serial_pair(port_name: &str, baud: u32, _timeout: Duration) -> ProbeResult {
     let port = super::windows_serial::WindowsSerialPort::open(port_name, baud, SERIAL_IO_TIMEOUT)
         .map_err(|error| error.to_string())?;
     clear_serial_handle_inheritance(&port)?;
@@ -92,76 +138,107 @@ fn open_serial_pair(port_name: &str, baud: u32, _timeout: Duration) -> SerialPor
     // the flag on both handles before any Bridge/voice child can be spawned.
     let reader = port.try_clone_native().map_err(|error| error.to_string())?;
     clear_serial_handle_inheritance(&reader)?;
-    Ok((Box::new(port), Box::new(reader)))
+    Ok(ProbeHandles::direct((Box::new(port), BufReader::new(Box::new(reader)))))
 }
 
 const SERIAL_OPEN_DEADLINE: Duration = Duration::from_secs(5);
 
+// Keep the exact serialport API for baud probing, explicit reset, and the
+// one-shot RTS wake. Only destruction of the underlying handle is deferred.
+#[cfg(target_os = "macos")]
+mod managed_port {
+    use super::{probe_lifetime::Pending, SerialPortHandle};
+    use serialport::{ClearBuffer, DataBits, FlowControl, Parity, Result, SerialPort, StopBits};
+    use std::{io::{self, Read, Write}, ops::Deref, time::Duration};
+
+    impl Read for Pending<SerialPortHandle> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            self.handles().read(output)
+        }
+    }
+
+    impl Write for Pending<SerialPortHandle> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.handles().write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.handles().flush()
+        }
+    }
+
+    impl SerialPort for Pending<SerialPortHandle> {
+        fn name(&self) -> Option<String> { self.deref().name() }
+        fn baud_rate(&self) -> Result<u32> { self.deref().baud_rate() }
+        fn data_bits(&self) -> Result<DataBits> { self.deref().data_bits() }
+        fn flow_control(&self) -> Result<FlowControl> { self.deref().flow_control() }
+        fn parity(&self) -> Result<Parity> { self.deref().parity() }
+        fn stop_bits(&self) -> Result<StopBits> { self.deref().stop_bits() }
+        fn timeout(&self) -> Duration { self.deref().timeout() }
+        fn set_baud_rate(&mut self, value: u32) -> Result<()> { self.handles().set_baud_rate(value) }
+        fn set_data_bits(&mut self, value: DataBits) -> Result<()> { self.handles().set_data_bits(value) }
+        fn set_flow_control(&mut self, value: FlowControl) -> Result<()> { self.handles().set_flow_control(value) }
+        fn set_parity(&mut self, value: Parity) -> Result<()> { self.handles().set_parity(value) }
+        fn set_stop_bits(&mut self, value: StopBits) -> Result<()> { self.handles().set_stop_bits(value) }
+        fn set_timeout(&mut self, value: Duration) -> Result<()> { self.handles().set_timeout(value) }
+        fn write_request_to_send(&mut self, value: bool) -> Result<()> { self.handles().write_request_to_send(value) }
+        fn write_data_terminal_ready(&mut self, value: bool) -> Result<()> { self.handles().write_data_terminal_ready(value) }
+        fn read_clear_to_send(&mut self) -> Result<bool> { self.handles().read_clear_to_send() }
+        fn read_data_set_ready(&mut self) -> Result<bool> { self.handles().read_data_set_ready() }
+        fn read_ring_indicator(&mut self) -> Result<bool> { self.handles().read_ring_indicator() }
+        fn read_carrier_detect(&mut self) -> Result<bool> { self.handles().read_carrier_detect() }
+        fn bytes_to_read(&self) -> Result<u32> { self.deref().bytes_to_read() }
+        fn bytes_to_write(&self) -> Result<u32> { self.deref().bytes_to_write() }
+        fn clear(&self, value: ClearBuffer) -> Result<()> { self.deref().clear(value) }
+        fn try_clone(&self) -> Result<SerialPortHandle> {
+            Ok(Box::new(self.sibling(self.deref().try_clone()?)))
+        }
+        fn set_break(&self) -> Result<()> { self.deref().set_break() }
+        fn clear_break(&self) -> Result<()> { self.deref().clear_break() }
+    }
+}
+
 #[cfg(not(windows))]
-fn open_serial_pair(port_name: &str, baud: u32, timeout: Duration) -> SerialPortPairResult {
-    // A wedged USB-serial adapter (e.g. a CH340 hung inside the driver) can
-    // block open(2) indefinitely, pinning the caller in kernel U state. Run
-    // the blocking open on a helper thread with a bounded deadline so the
-    // connection path always returns. If we time out we abandon the helper;
-    // as soon as the kernel unblocks it (device re-plug) it closes its fd,
-    // so no port is held open by a zombie thread.
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    static OPENING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let openings = OPENING.get_or_init(|| Mutex::new(HashSet::new()));
-    let port_name = port_name.to_string();
-    if !openings.lock().map_err(|_| "serial open guard unavailable")?.insert(port_name.clone()) {
-        return Err("serial open timed out after earlier attempt, still waiting for driver".into());
-    }
-    struct Opening(String);
-    impl Drop for Opening {
-        fn drop(&mut self) {
-            if let Some(openings) = OPENING.get() {
-                if let Ok(mut ports) = openings.lock() { ports.remove(&self.0); }
-            }
-        }
-    }
-    let opening = Opening(port_name.clone());
-    let port_name_for_msg = port_name.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    thread::Builder::new().name("pet-serial-open".into()).spawn(move || {
-        let _opening = opening;
-        let result: Result<(SerialPortHandle, SerialPortHandle), String> = (|| {
-            let mut port = serialport::new(&port_name, baud)
-                .timeout(SERIAL_IO_TIMEOUT)
-                .dtr_on_open(true)
-                .open()
-                .map_err(|error| error.to_string())?;
-            // Runtime discovery is not a flashing/reset operation. Best
-            // effort keeps CDC drivers without modem-line ioctls compatible.
-            let _ = port.write_request_to_send(true);
-            let _ = port.write_data_terminal_ready(true);
-            let reader = port.try_clone().map_err(|error| error.to_string())?;
-            Ok((port, reader))
-        })();
-        // If the caller already timed out this send fails and the port is
-        // dropped here, releasing the fd.
-        let _ = tx.send(result);
-    }).map_err(|_| "could not start serial open helper")?;
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "open of {port_name_for_msg} timed out after {}s (device may be wedged, re-plug USB)",
-            timeout.as_secs()
-        )),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("serial open helper failed".to_string())
-        }
-    }
+fn open_serial_pair(port_name: &str, baud: u32, timeout: Duration) -> ProbeResult {
+    let name = port_name.to_owned();
+    let pair = probe_lifetime::open(port_name, timeout, cfg!(target_os = "macos"), move || {
+        let mut port = serialport::new(&name, baud)
+            .timeout(SERIAL_IO_TIMEOUT)
+            .dtr_on_open(true)
+            .open()
+            .map_err(|error| error.to_string())?;
+        // Runtime discovery is not a flashing/reset operation. Best
+        // effort keeps CDC drivers without modem-line ioctls compatible.
+        let _ = port.write_request_to_send(true);
+        let _ = port.write_data_terminal_ready(true);
+        let reader = port.try_clone().map_err(|error| error.to_string())?;
+        Ok((port, reader))
+    })?;
+    #[cfg(target_os = "macos")]
+    let (writer, reader) = {
+        let (writer, reader) = pair.split();
+        (Box::new(writer) as SerialPortHandle, Box::new(reader) as SerialPortHandle)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (writer, reader) = pair.accept();
+    Ok(ProbeHandles::direct((writer, BufReader::new(reader))))
 }
 
 pub(super) fn open_serial_pair_with_retry(port_name: &str, baud: u32) -> SerialPortPairResult {
-    open_serial_pair_until(port_name, baud, None)
+    // Explicit reset and the standalone probe take immediate ownership.
+    // Nothing has read from the new buffer here.
+    let (writer, reader) = open_serial_pair_until(port_name, baud, None, None)?.accept();
+    Ok((writer, reader.into_inner()))
 }
 
-pub(super) fn open_serial_pair_until(port_name: &str, baud: u32, deadline: Option<Instant>) -> SerialPortPairResult {
+pub(super) fn open_serial_pair_until(
+    port_name: &str, baud: u32, deadline: Option<Instant>, closing: Option<&AtomicBool>,
+) -> ProbeResult {
     let mut last_open_error = String::new();
+    let mac_discovery = cfg!(target_os = "macos") && deadline.is_none() && closing.is_some();
     for attempt in 0..6 {
+        if closing.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("USB shutdown in progress".into());
+        }
         let timeout = deadline.map_or(SERIAL_OPEN_DEADLINE, |end|
             SERIAL_OPEN_DEADLINE.min(end.saturating_duration_since(Instant::now())));
         if timeout.is_zero() { return Err("serial open deadline expired".into()); }
@@ -172,10 +249,10 @@ pub(super) fn open_serial_pair_until(port_name: &str, baud: u32, deadline: Optio
                 // A wedged-device open timeout will not heal within one probe
                 // cycle; return it to the caller immediately instead of
                 // burning the full retry budget on repeated 5s deadlines.
-                let wedged = last_open_error.contains("timed out after");
-                if !wedged && serial_open_error_is_transient(&last_open_error) && attempt < 5 {
-                    let retry = Duration::from_millis(220);
-                    if deadline.is_some_and(|end| Instant::now() + retry >= end) { break; }
+                if let Some(retry) = open_retry_delay(
+                    port_name, baud, &last_open_error, attempt, mac_discovery,
+                ) {
+                    if !retry_fits_deadline(Instant::now(), retry, deadline) { break; }
                     thread::sleep(retry);
                     continue;
                 }
@@ -186,4 +263,44 @@ pub(super) fn open_serial_pair_until(port_name: &str, baud: u32, deadline: Optio
     Err(format!(
         "failed to open {port_name} at {baud} baud: {last_open_error}"
     ))
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn closing_handles_allow_only_one_short_same_port_recheck() {
+        let port = "/dev/cu.probe-closing";
+        let busy = probe_lifetime::HANDLE_BUSY;
+        let delay = open_retry_delay(port, 115200, busy, 0, true).unwrap();
+        assert_eq!(delay, Duration::from_millis(150));
+        assert_eq!(open_retry_delay(port, 115200, busy, 1, true), None);
+        assert_eq!(open_retry_delay(port, 115200, "open timed out after 5s", 0, true), None);
+        let now = Instant::now();
+        assert!(!retry_fits_deadline(now, delay, Some(now + delay)));
+        assert!(!retry_fits_deadline(now, delay, Some(now)));
+        assert!(retry_fits_deadline(now, delay, Some(now + Duration::from_secs(1))));
+    }
+
+    #[test]
+    fn wch_baseline_retry_is_local_bounded_and_never_reopens_a_timed_out_driver() {
+        let port = "/dev/cu.wchusbserial-1";
+        let fault = "Device error, e.g. paper out";
+        assert_eq!(open_retry_delay(port, 115200, fault, 0, true), Some(Duration::from_millis(180)));
+        assert_eq!(open_retry_delay(port, 115200, "Invalid argument", 1, true), Some(Duration::from_millis(420)));
+        assert_eq!(open_retry_delay(port, 115200, fault, 2, true), None);
+        assert_eq!(open_retry_delay(port, 4000000, fault, 0, true), None);
+        assert_eq!(open_retry_delay(port, 115200, fault, 0, false), None);
+        assert_eq!(open_retry_delay("COM5", 115200, fault, 0, true), None);
+        assert_eq!(open_retry_delay(port, 115200, "open timed out after 5s", 0, true), None);
+        assert_eq!(open_retry_delay(port, 115200, "permission denied", 0, true), None);
+        assert_eq!(open_retry_delay("COM5", 115200, "Resource busy", 4, false), Some(Duration::from_millis(220)));
+        assert_eq!(open_retry_delay("COM5", 115200, "Resource busy", 5, false), None);
+        // serialport 4.9 returns this spelling for macOS WCH exclusivity.
+        let busy = "Device or resource busy";
+        assert_eq!(open_retry_delay(port, 115200, busy, 0, true), Some(Duration::from_millis(220)));
+        assert_eq!(open_retry_delay(port, 4_000_000, busy, 4, false), Some(Duration::from_millis(220)));
+        assert_eq!(open_retry_delay(port, 115200, busy, 5, true), None);
+    }
 }

@@ -57,13 +57,17 @@ for label,mp in [('macos',a.mac_metadata),('windows',a.windows_metadata)]:
   nid=todo.pop()
   if nid in seen:continue
   seen.add(nid);pkg=pkgs[nid];macro=any('proc-macro' in t['kind'] for t in pkg['targets'])
-  if nid!=m['resolve']['root']:
+  # Traverse first-party workspace crates to cover their registry dependencies.
+  first_party = (nid in m['workspace_members'] and pkg['source'] is None
+                 and pkg['name'] in {'hachimi-agent', 'hachimi-core', 'hachimi-core-host'}
+                 and Path(pkg['manifest_path']).resolve() == root/'pc/src-tauri/crates'/pkg['name']/'Cargo.toml')
+  if nid!=m['resolve']['root'] and not first_party:
    assert pkg['source'] and pkg['source'].startswith('registry+'),'non-registry dependency needs separate licensing review'
    base=Path(pkg['manifest_path']).parent
    if (base/'.cargo-checksum.json').exists(): checks=json.loads((base/'.cargo-checksum.json').read_text())
    else:
     archive=base.parent.parent.parent/'cache'/base.parent.name/(base.name+'.crate')
-    locked=tomllib.loads((root/'pc/src-tauri/Cargo.lock').read_text())['package']
+    locked=locked_packages
     pin=next(p['checksum'] for p in locked if p['name']==pkg['name'] and p['version']==pkg['version'])
     assert digest(archive.read_bytes())==pin, 'cached crate archive mismatch'
     with tarfile.open(archive,'r:gz') as tar:
@@ -92,7 +96,7 @@ for ident,item in sorted(records.items()):
   manifest.append({'package':ident,'licenseExpression':item['licenseExpression'],'scopes':sorted(item['scopes']),'sourceFile':text['file'],'sourceSHA256':text['sha256'],'bytes':text['bytes'],'bundleOffset':offset+len(header.encode())})
   offset+=len(payload.encode())
 body=''.join(texts).encode();meta={'schema':1,'purpose':'Unchanged upstream license/notice texts, not first-party relicensing','selection':'Cargo normal dependency graph excluding build/dev, with direct proc-macro grants labeled separately; npm production-declaration superset (not a claim all packages enter frontend bundle). Original alternative grants are retained; recipients retain upstream rights.','lockfiles':{n:digest((root/n).read_bytes()) for n in ['pc/package-lock.json','pc/src-tauri/Cargo.lock','pc/src-tauri/bridge/packages/clawd-backend-service/package-lock.json']},'packages':len(records),'requiredPackages':sorted(required),'reviewedSupplementalProvenance':supplemental_provenance,'coverageComplete':not missing,'unresolvedLicensePackages':sorted(set(missing)),'texts':manifest,'bundleSHA256':digest(body),'unreviewed':'Assets/fonts/firmware/optional legacy voice and future dependency versions need separate ownership/license review. No automatic whole-project license conclusion.'}
-locked=tomllib.loads((root/'pc/src-tauri/Cargo.lock').read_text())['package']
+locked=locked_packages
 pins={(x['name'],x['version']):x.get('checksum') for x in locked}
 ids=sorted(set(x['package'] for x in manifest)|set(meta['unresolvedLicensePackages']))
 meta['correspondingCargoSource']={}

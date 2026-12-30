@@ -9,6 +9,7 @@ ENGINE = 'pc-app-composition-v1'
 ENGINE_V2 = 'pc-app-composition-v2'
 ENGINE_V3 = 'pc-app-composition-v3'
 LOCAL_TELEMETRY = json.loads(Path(__file__).with_name('local_telemetry_sources.json').read_text(encoding='utf-8'))
+ACTIVITY_METRICS = frozenset(('keys', 'clicks', 'movement', 'heatmap', 'shortcuts'))
 OPERATIONS = {'shared-field': set(), 'constant': set(), 'clock': set(), 'counter': {'increment', 'decrement', 'reset'},
               'timer': {'start', 'pause', 'reset'}, 'json-get': {'refresh'}, 'local-telemetry': set(), 'python': {'refresh'},
               'ledger': {'append','remove_latest','previous','next'},'computed':set(),'document':{'set','append','remove'},
@@ -34,6 +35,19 @@ def operations(source):
     if source['kind'] == 'local-telemetry':
         return LOCAL_TELEMETRY[source['source']]['actions']
     return OPERATIONS[source['kind']]
+
+
+def desktop_activity_errors(source):
+    # Missing options preserve old declarations. An explicit JSON null is invalid.
+    if source.get('lifecycle', 'smart') not in ('smart', 'foreground'):
+        return ['desktop.activity 的 lifecycle 只能是 smart 或 foreground']
+    if 'metrics' in source:
+        metrics = source['metrics']
+        if not (isinstance(metrics, list) and 1 <= len(metrics) <= len(ACTIVITY_METRICS)
+                and all(isinstance(m, str) and m in ACTIVITY_METRICS for m in metrics)
+                and len(set(metrics)) == len(metrics)):
+            return ['desktop.activity 的 metrics 须为非空、不重复的指标数组，可选 ' + '、'.join(sorted(ACTIVITY_METRICS))]
+    return []
 
 
 def name(value, limit):
@@ -165,6 +179,7 @@ def composition_errors(value, runtime):
             c = config(runtime['surface']['collection_view'], runtime['surface'], runtime)
             _require(v2 and sources.get(c['source'], {}).get('kind') == 'collection' and sources[c['source']]['view']['page_size'] == c['visible'])
             _require(all(value['actions'].get(action) == f"{c['source']}:row_{slot}" for slot, action in enumerate(c['actions'])))
+        activity_declared = False
         for alias, source in sources.items():
             _require(name(alias, 16) and isinstance(source, dict))
             _require(v2 or any(b.get('source') == alias for b in bindings.values()) or any(isinstance(a, str) and a.split(':')[0] == alias for a in value['actions'].values()))
@@ -178,6 +193,14 @@ def composition_errors(value, runtime):
                                  'timer': {'seconds'}, 'json-get': {'endpoint', 'hosts', 'refresh_sec'}, 'local-telemetry': {'source'},
                                  'python': {'entry', 'input', 'refresh_sec'},
                                  'ledger': {'unit', 'target', 'capacity', 'label'}, 'computed': {'expression'}, 'document': {'initial'}, 'workflow': {'workflow'}, 'collection': {'expression', 'view'}}[kind]
+            if kind == 'local-telemetry' and source.get('source') == 'desktop.activity':
+                if activity_declared:
+                    return ['一个组合应用只能声明一个 desktop.activity 来源，请复用同一来源绑定多个字段']
+                activity_declared = True
+                errors = desktop_activity_errors(source)
+                if errors:
+                    return errors
+                fields |= source.keys() & {'lifecycle', 'metrics'}
             _require(set(source) == fields)
             if kind == 'shared-field':
                 _require(v2 and not exports and not async_workflows and not workflows)

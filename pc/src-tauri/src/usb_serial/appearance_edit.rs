@@ -7,6 +7,35 @@ use tauri::Manager;
 
 const PENDING: &str = ".family-edit-pending";
 
+// Direct imports use a newly reserved directory, invisible to the gallery
+// and migration until the encoder succeeds. Existing generation checkpoints
+// always use their published manifest and are never rolled back here.
+pub(super) fn prepare_source<T>(
+    dir: &Path,
+    prepare: impl FnOnce(&Value) -> Result<T, String>,
+) -> Result<T, String> {
+    let published = dir.join("manifest.json");
+    let pending = dir.join("pending-upload.json");
+    let importing = !published.try_exists().map_err(|e| e.to_string())? && pending.is_file();
+    let source = if importing { &pending } else { &published };
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(source).map_err(|e| format!("read appearance manifest failed: {e}"))?,
+    ).map_err(|e| format!("parse appearance manifest failed: {e}"))?;
+    if importing && (manifest["provider"] != "local-upload"
+        || manifest["id"].as_str() != dir.file_name().and_then(|s| s.to_str())) {
+        return Err("上传视频的形象标识不一致。".into());
+    }
+    let result = prepare(&manifest)?;
+    clear_pending(dir)?;
+    if importing {
+        tempfile::TempPath::try_from_path(pending)
+            .map_err(|e| e.to_string())?
+            .persist_noclobber(published)
+            .map_err(|e| format!("发布本地形象失败：{e}"))?;
+    }
+    Ok(result)
+}
+
 pub(super) fn require_ready(dir: &Path) -> Result<(), String> {
     if dir.join(PENDING).try_exists().map_err(|e| e.to_string())? {
         return Err("形象设备素材尚未准备完成，请重新准备后再同步。".into());
@@ -35,7 +64,7 @@ pub(crate) struct FamilyEdit {
     task_id: Option<String>,
     video_url: Option<String>,
     defer_preparation: bool,
-    // Missing for older clients and incremental whole-appearance writes.
+    // Older whole-appearance tasks without a baseline may only fill empty actions.
     // The empty string explicitly expects an action with no video.
     expected_video_path: Option<String>,
 }
@@ -95,7 +124,8 @@ fn edit_source(
     if previous_clip.as_deref() == Some(&relative) {
         return Ok(manifest);
     }
-    if let Some(expected) = edit.expected_video_path.as_deref() {
+    let expected = edit.expected_video_path.as_deref().or_else(|| edit.defer_preparation.then_some(""));
+    if let Some(expected) = expected {
         if previous_clip.as_deref().unwrap_or("") != expected {
             return Err("此动作已被其他操作更新，保留现有视频。请刷新查看，勿重复提交生成。".into());
         }
@@ -216,6 +246,41 @@ mod tests {
     }
 
     #[test]
+    fn direct_upload_is_only_published_after_conversion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pet");
+        fs::create_dir(&dir).unwrap();
+        let published = dir.join("manifest.json");
+        let pending = dir.join("pending-upload.json");
+        fs::write(&pending, br#"{"id":"pet","provider":"local-upload"}"#).unwrap();
+        assert!(prepare_source::<()>(&dir, |_| Err("decode failed".into())).is_err());
+        assert!(!published.exists());
+        prepare_source(&dir, |_| {
+            assert!(!published.exists());
+            Ok(())
+        }).unwrap();
+        assert!(published.exists() && !pending.exists());
+        let before = fs::read(&published).unwrap();
+        fs::write(&pending, b"invalid").unwrap();
+        prepare_source(&dir, |_| Ok(())).unwrap();
+        assert_eq!(fs::read(published).unwrap(), before);
+    }
+
+    #[test]
+    fn legacy_whole_generation_only_fills_empty_actions() {
+        let temp = setup();
+        let home = temp.path();
+        let manual = upload(home, "idle", b"manual", false);
+        let saved = edit_source(home, manual, |_, _| Ok(())).unwrap();
+        let late = upload(home, "idle", b"late", true);
+        assert!(edit_source(home, late, |_, _| unreachable!()).unwrap_err().contains("已被其他操作更新"));
+        let path = saved["families"][1]["videoPath"].as_str().unwrap();
+        assert_eq!(fs::read(home.join(path)).unwrap(), b"manual");
+        let empty = upload(home, "new", b"first", true);
+        edit_source(home, empty, |_, _| unreachable!()).unwrap();
+    }
+
+    #[test]
     fn stale_generation_cannot_replace_a_newer_video() {
         let temp = setup();
         let home = temp.path();
@@ -304,7 +369,10 @@ mod tests {
         std::thread::scope(|scope| {
             for family in ["done", "welcome"] {
                 scope.spawn(move || {
-                    let edit = upload(home, family, family.as_bytes(), true);
+                    let mut edit = upload(home, family, family.as_bytes(), true);
+                    if family == "done" {
+                        edit.expected_video_path = Some("custom-appearances/pet/videos/done.mp4".into());
+                    }
                     edit_source(home, edit, |_, _| panic!("deferred edit started encoder"))
                         .unwrap();
                 });

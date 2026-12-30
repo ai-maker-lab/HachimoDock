@@ -34,7 +34,8 @@ def test_frame_handoff(tmp_path, enabled):
     helper = function(render, "static void app_frame_copy_ppa(void *to,const void *from,size_t bytes){")
     policy = render[render.index('#if PET_P4_APP_PPA_COPY\n#include "pet_p4_wasm_copy.h"'):
                     render.index("static __attribute__((noinline)) bool render_wasm_trial(")]
-    assert "g_framebuffer, draw_wasm_text, wasm_frame_copy)" in render
+    assert "g_framebuffer, draw_wasm_text, wasm_frame_copy," in render
+    assert "&g_wasm_keyboard_view_tracks)" in render
     draw = function(worker, "pet_wasm_draw_state_t pet_p4_wasm_trial_draw(")
     cache = function((MAIN / "pet_p4_app_cache.h").read_text(), "static inline void pet_app_frame_copy(")
     counter = function((MAIN / "pet_p4_render_lifetime.h").read_text(),
@@ -56,6 +57,7 @@ static uint16_t *shown;
 static atomic_uint requested = 1, requested_revision = 9, failed_session;
 static atomic_bool worker_failed;
 static unsigned shown_session = 1, shown_revision = 9;
+static bool shown_tracks = true;
 enum { frame_lock = 17, portMAX_DELAY = -1 };
 static bool locked, denied;
 static int ntext, mode, attempts;
@@ -120,7 +122,10 @@ static int ppa_trace_srm(int kind, ppa_srm_oper_config_t *p) {
 }
 ''' + cache + counter + helper + '\n#endif\n' + policy + draw + r'''
 static int paint(unsigned revision) {
-    return pet_p4_wasm_trial_draw("probe",revision,frame,text,wasm_frame_copy);
+    bool tracks = true;
+    const int result = pet_p4_wasm_trial_draw("probe",revision,frame,text,wasm_frame_copy,&tracks);
+    assert(tracks == (result == PET_WASM_DRAW_READY && shown_tracks));
+    return result;
 }
 int main(int argc, char **argv) {
     assert(argc == 2);

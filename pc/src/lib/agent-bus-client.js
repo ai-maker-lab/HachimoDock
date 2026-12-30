@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Local Agent Bus HTTP endpoints plus an optional caller AbortSignal.
+ * [Output] Bounded status, Session snapshot, and ordered Session-event requests.
+ * [Pos] Transport-only Agent Bus client shared by dashboard orchestration hooks.
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import { invoke } from "@tauri-apps/api/core";
 
@@ -30,14 +35,17 @@ export async function fetchAgentBusJson(url, signal) {
   }
 }
 
-export async function fetchAgentBusStatus(signal) {
-  const body = await fetchAgentBusJson(`${AGENT_BUS_URL}/agent/status`, signal);
+export async function fetchAgentBusStatus(signal, agentId = "") {
+  const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : "";
+  const body = await fetchAgentBusJson(`${AGENT_BUS_URL}/agent/status${query}`, signal);
   const agents = Array.isArray(body?.adapters)
     ? body.adapters
     : Array.isArray(body?.agents)
       ? body.agents
       : [];
-  return { ok: body?.ok !== false, agents };
+  const followHealth = body?.followHealth;
+  return { ok: body?.ok !== false, agents,
+    ...(Array.isArray(followHealth?.entries) ? { followHealth } : {}) };
 }
 
 export async function fetchAgentSessions(agentId, signal) {

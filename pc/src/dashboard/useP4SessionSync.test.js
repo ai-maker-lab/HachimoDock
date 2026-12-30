@@ -1,4 +1,9 @@
-
+/**
+ * [Input] P4 Session-selection and presentation helpers.
+ * [Output] Behavioral coverage for dismissal, routing, encoder cycling, unique targeting, and bounded card copy.
+ * [Pos] Test node for dashboard-to-device Session synchronization.
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -12,6 +17,7 @@ import {
   formatDeviceSessionContent,
   formatDeviceSessionTitle,
   isDeviceSessionTargetUnique,
+  restoredSession,
   useP4SessionSync,
 } from "./useP4SessionSync.js";
 
@@ -67,6 +73,31 @@ function renderSelection(options) {
   renderToString(createElement(Probe));
   return selection;
 }
+
+test("native selection follows only its original Agent, board, boot, connection and remaining manual time", () => {
+  const scope = { boardDeviceId: "board", agentId: "codex", bootId: "one", connectionId: "3" };
+  const resume = { ...scope, selectedAt: 100, sessionId: "exact", clearedAt: 90 };
+  assert.deepEqual(restoredSession(resume, scope, 105), { selectedAt: 100, sessionId: "exact", clearedAt: 90 });
+  for (const key of Object.keys(scope)) {
+    assert.equal(restoredSession(resume, { ...scope, [key]: "other" }, 105), null);
+  }
+  assert.equal(restoredSession(resume, scope, 99).sessionId, "auto");
+  assert.equal(restoredSession(resume, scope, 300100).sessionId, "auto");
+  assert.equal(restoredSession({ ...resume, clearedAt: 101 }, scope, 105).sessionId, "auto");
+});
+
+test("a restored encoder choice uses the current live card and excludes cleared history", () => {
+  const now = Date.now();
+  const old = { id: "old", statusUpdatedAt: now - 1000, state: "working" };
+  const current = { id: "current", statusUpdatedAt: now, state: "working" };
+  const chosen = { id: "chosen", statusUpdatedAt: now - 10, state: "working" };
+  const resume = { agentId: "workbuddy", boardDeviceId: "board", bootId: "one", connectionId: "9",
+    selectedAt: now, sessionId: "chosen", clearedAt: now - 500 };
+  const selection = renderSelection({ sessions: [old, current, chosen], routingSessions: [current, chosen],
+    usbConnected: true, usbConnectionId: "9", usbBootId: "one", sessionHealth: { resume } });
+  assert.deepEqual(selection.selectableSessions, [current, chosen]);
+  assert.equal(selection.selectedRoutingSession, chosen);
+});
 
 test("auto routing skips dismissed cards in both fallback lists", () => {
   const closed = { id: "closed", name: "Old task", state: "done", statusUpdatedAt: 100 };
@@ -180,4 +211,19 @@ test("stopped sessions render an explicit stopped body", () => {
     formatDeviceSessionContent({ state: "stopped", displayContent: "old reply" }, "Build"),
     "已停止",
   );
+});
+
+test("a late manual resume takes back its slot from a newer visual duplicate", () => {
+  const now = Date.now();
+  const chosen = { id: "chosen", cwd: "/a", name: "任务", state: "working", statusUpdatedAt: now - 10 };
+  const other = { ...chosen, id: "other", cwd: "/b", statusUpdatedAt: now };
+  const resume = { agentId: "workbuddy", boardDeviceId: "board", bootId: "one", connectionId: "9",
+    selectedAt: now, sessionId: "chosen", clearedAt: 0 };
+  const opts = { sessions: [other], usbConnected: true, usbConnectionId: "9", usbBootId: "one",
+    sessionHealth: { resume } };
+  const selection = renderSelection({ ...opts, routingSessions: [other, chosen] });
+  assert.deepEqual(selection.selectableSessions.map(row => row.id), ["chosen"]);
+  assert.equal(selection.selectedRoutingSession, chosen);
+  const closed = renderSelection({ ...opts, routingSessions: [other, { ...chosen, sessionClosed: true }] });
+  assert.deepEqual(closed.selectableSessions, [other]);
 });

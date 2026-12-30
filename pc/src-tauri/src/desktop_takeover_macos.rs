@@ -16,6 +16,19 @@ fn bundle_version(bundle: &NSBundle) -> Option<Version> {
 }
 
 pub(crate) fn prepare_launch() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--after-desktop-update")) {
+        if let Some(pid) = args
+            .next()
+            .and_then(|s| s.to_str()?.parse::<libc::pid_t>().ok())
+            .filter(|&pid| pid > 1 && pid as u32 != std::process::id())
+        {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while process_exists(pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
     let bundle = NSBundle::mainBundle();
     let Some(identifier) = bundle.bundleIdentifier() else {
         return true;

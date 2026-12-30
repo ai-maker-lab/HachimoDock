@@ -115,6 +115,7 @@ def test_lan_control_audio_idle_separation_and_semaphore_wakeup(tmp_path):
     from p4_render_trace_test import function
     comp = (ROOT / "main/pet_p4_lan_component.inc").read_text()
     panel = (ROOT / "main/pet_p4_lan_panel.inc").read_text()
+    protocol = (ROOT / "main/pet_p4_protocol.c").read_text()
     lan_h = (ROOT / "main/pet_p4_lan.h").read_text()
     enums = lan_h[lan_h.index("typedef enum {"):lan_h.index("#include \"pet_p4_font_delivery.h\"")]
     unit = tmp_path / "control_audio_gate.c"
@@ -130,6 +131,7 @@ def test_lan_control_audio_idle_separation_and_semaphore_wakeup(tmp_path):
 #include <string.h>
 
 #define PET_P4_INPUT_MAX_BINDINGS 16
+#include "pet_p4_sleep_schedule_wire.h"
 #define PET_P4_MINIAPP_WIDGET_ID_MAX 48
 #define PET_P4_WIDGET_TRANSFER_PROTOCOL "fixture"
 #define PET_P4_WIDGET_CHUNK_BYTES 1024
@@ -206,7 +208,8 @@ static bool pet_p4_lan_appearance_current(void *r) { (void)r; return true; }
 static void pet_p4_handle_lan_appearance(pet_p4_runtime_state_t *s, unsigned a, const cJSON *p, void *r) {
   (void)s;(void)a;(void)p;(void)r; appearance_calls++;
 }
-static bool pet_p4_miniapp_lan_install_idle(void) { return true; }
+static bool install_idle = true;
+static bool pet_p4_miniapp_lan_install_idle(void) { return install_idle; }
 static bool pet_p4_miniapp_lan_new_id(const char *id) { (void)id; return true; }
 static size_t pet_p4_miniapp_catalog_count(void) { return 0; }
 static size_t pet_p4_miniapp_catalog_capacity(void) { return 4; }
@@ -240,9 +243,33 @@ static esp_err_t pet_p4_input_reset_config(void) { input_resets++; return ESP_OK
 static esp_err_t pet_p4_audio_wifi_ptt_enable(bool en) { if (en) mic_enables++; else mic_disables++; return ESP_OK; }
 static void pet_p4_lan_voice_cancel(void) {}
 static esp_err_t pet_audio_volume_get(pet_audio_volume_status_t *v) { *v = (pet_audio_volume_status_t){50, true, true, false}; return ESP_OK; }
-static cJSON *pet_p4_diagnostics_lan_snapshot(const pet_p4_runtime_state_t *s) { (void)s; cJSON *r = cJSON_CreateObject(); cJSON_AddBoolToObject(r, "ok", true); return r; }
+static cJSON *pet_p4_diagnostics_lan_snapshot(const pet_p4_runtime_state_t *s) { (void)s; cJSON *r = cJSON_CreateObject(); cJSON_AddBoolToObject(r, "ok", true); cJSON_AddObjectToObject(r, "runtime"); return r; }
 static bool pet_p4_bubble_opacity_set(pet_p4_runtime_state_t *s, uint8_t op) { (void)s;(void)op; opacity_writes++; return true; }
 static uint8_t pet_p4_bubble_opacity_get(void) { return 80; }
+static int schedule_writes;
+static pet_setting_gate_t audio_gate, diagnostic_gate, write_gate;
+pet_setting_gate_t pet_setting_audio_gate(void) { return audio_gate; }
+void pet_sleep_schedule_add_readiness(cJSON *runtime, const char *board, const char *boot, pet_setting_gate_t gate) {
+  assert(runtime && !strcmp(board,"p4-010203040506") && !strcmp(boot,"0123456789abcdef"));
+  diagnostic_gate = gate;
+}
+cJSON *pet_sleep_schedule_reply(const cJSON *request, const char *board, const char *boot, bool usb, pet_setting_gate_t gate) {
+  assert(request && !usb && !strcmp(board, "p4-010203040506") && !strcmp(boot, "0123456789abcdef"));
+  write_gate = gate;
+  bool writable = gate == PET_SETTING_READY;
+  if (writable) schedule_writes++;
+  cJSON *reply = cJSON_CreateObject();
+  cJSON_AddBoolToObject(reply, "ok", writable);
+  return reply;
+}
+static int boot_target_writes;
+static cJSON *pet_boot_target_reply(const cJSON *request, const char *board, const char *boot, bool usb, bool writable) {
+  assert(request && !usb && !strcmp(board, "p4-010203040506") && !strcmp(boot, "0123456789abcdef"));
+  if (writable) boot_target_writes++;
+  cJSON *reply = cJSON_CreateObject();
+  cJSON_AddBoolToObject(reply, "ok", writable);
+  return reply;
+}
 static bool pet_p4_miniapp_remove(const char *id, char *e, size_t n) { (void)id;(void)e;(void)n; removes++; return true; }
 static bool pet_p4_miniapp_remove_preserving_save(const char *id, char *e, size_t n) { (void)id;(void)e;(void)n; removes++; return true; }
 static size_t runtime_event_exchange(pet_p4_runtime_state_t *s, const uint8_t *p, const cJSON *q, uint8_t *out, uint64_t now) {
@@ -252,6 +279,10 @@ static bool app_exchange(const uint8_t *p, const cJSON *q, uint8_t *reply, const
   (void)p;(void)q;(void)b;(void)now; app_calls++; reply[0] = 1; return true;
 }
 static bool pet_p4_widget_data_apply_lan(const cJSON *q, uint64_t now) { (void)q;(void)now; wd_calls++; return true; }
+static unsigned desktop_calls;
+static cJSON *pet_p4_desktop_input_reply(const pet_p4_runtime_state_t *s, const cJSON *q) {
+  (void)s; assert(q); desktop_calls++; return cJSON_CreateObject();
+}
 static bool pet_p4_diagnostics_schedule_reboot(const pet_p4_runtime_state_t *s) { (void)s; reboot_calls++; return true; }
 static bool component_chunk(const char *t, const char *p, const uint8_t *d, size_t s, uint32_t fi, uint32_t o, uint32_t fb, uint32_t sq, char *sc, size_t cap, char *e, size_t es) {
   (void)t;(void)p;(void)d;(void)s;(void)fi;(void)o;(void)fb;(void)sq;(void)sc;(void)cap;(void)e;(void)es; return true;
@@ -275,7 +306,7 @@ static const char *const component_paths[] = {"buttons.json", "runtime/widget.js
 static pet_p4_runtime_state_t g_state = {.board_device_id = "p4-010203040506", .screen_page = "app"};
 static uint32_t scheduled_token;
 static bool pet_p4_lan_schedule_control(uint32_t token) { scheduled_token = token; return true; }
-''' + function(comp, "bundle_u32") + "\n" + function(comp, "maintenance_pin") + "\n" + function(comp, "maintenance_unpin") + "\n" + function(comp, "maintenance_start") + "\n" + function(panel, "lan_panel_run") + "\n" + function(comp, "pet_p4_lan_control_run") + "\n" + function(comp, "queue_delivery") + r'''
+''' + function(protocol, "pet_setting_asset_gate") + "\n" + function(comp, "bundle_u32") + "\n" + function(comp, "maintenance_pin") + "\n" + function(comp, "maintenance_unpin") + "\n" + function(comp, "maintenance_start") + "\n" + function(panel, "lan_panel_run") + "\n" + function(comp, "pet_p4_lan_control_run") + "\n" + function(comp, "queue_delivery") + r'''
 static uint8_t run_op(uint8_t op, unsigned action, const cJSON *req, cJSON **reply, char *app_reply, const uint8_t *prefix, bundle_job_t *bundle, bool admitted, bool audio_idle) {
   delivery = (delivery_t){
     .phase = COMPONENT_QUEUED, .operation = op, .token = ++next_component_token,
@@ -283,13 +314,13 @@ static uint8_t run_op(uint8_t op, unsigned action, const cJSON *req, cJSON **rep
     .paired_generation = generation, .appearance_reply = app_reply,
     .target_prefix = prefix, .bundle = bundle
   };
-  pet_p4_lan_control_run(&g_state, delivery.token, admitted, audio_idle);
+  pet_p4_lan_control_run(&g_state, delivery.token, admitted ? PET_SETTING_READY : PET_SETTING_STORAGE, audio_idle);
   assert(delivery.phase == COMPONENT_DONE);
   delivery.phase = COMPONENT_EMPTY;
   return delivery.result;
 }
 static void complete_scheduled_op(void) {
-  pet_p4_lan_control_run(&g_state, scheduled_token, true, false);
+  pet_p4_lan_control_run(&g_state, scheduled_token, PET_SETTING_READY, false);
 }
 int main(void) {
   uint8_t prefix[36] = {0};
@@ -303,6 +334,16 @@ int main(void) {
   assert(run_op(PET_LAN_CONTROL_APP_HOST, APP_POLL, NULL, NULL, buf, prefix, NULL, true, false) == 1 && app_calls == 1);
   assert(run_op(PET_LAN_CONTROL_WIDGET_DATA, 0, empty, NULL, NULL, prefix, NULL, true, false) == 1 && wd_calls == 1);
   assert(run_op(LAN_RUNTIME_EVENTS_MODE, 0, NULL, NULL, buf, prefix, NULL, true, false) == 1 && rt_calls == 1);
+  assert(run_op(PET_LAN_CONTROL_DESKTOP_INPUT, 0, empty, &reply, NULL, prefix, NULL, true, false) == 1);
+  cJSON_Delete(reply); reply = NULL;
+  assert(run_op(PET_LAN_CONTROL_DESKTOP_INPUT, 0, empty, &reply, NULL, prefix, NULL, false, true) == 0);
+  prefix[30] ^= 1;
+  assert(run_op(PET_LAN_CONTROL_DESKTOP_INPUT, 0, empty, &reply, NULL, prefix, NULL, true, false) == 0);
+  prefix[30] ^= 1;
+  atomic_store(&usb_client_active, true);
+  assert(run_op(PET_LAN_CONTROL_DESKTOP_INPUT, 0, empty, &reply, NULL, prefix, NULL, true, false) == 0);
+  atomic_store(&usb_client_active, false);
+  assert(!reply && desktop_calls == 1);
   for (unsigned op = 0; op < 5; op++) {
     prefix[35] = op;
     reply = NULL;
@@ -347,6 +388,52 @@ int main(void) {
   assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_BUBBLE_OPACITY, op_write, &reply, NULL, NULL, NULL, true, true) == 1);
   assert(cJSON_IsTrue(cJSON_GetObjectItem(reply, "ok")) && opacity_writes == 1);
   cJSON_Delete(reply); cJSON_Delete(op_write);
+  assert(PET_LAN_PANEL_SLEEP_SCHEDULE == 15);
+  reply = NULL;
+  atomic_store(&control_trusted, false);
+  assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_SLEEP_SCHEDULE, empty, &reply, NULL, NULL, NULL, true, true) == 0);
+  assert(!reply && schedule_writes == 0);
+  atomic_store(&control_trusted, true);
+  assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_SLEEP_SCHEDULE, empty, &reply, NULL, NULL, NULL, true, false) == 1);
+  assert(cJSON_IsFalse(cJSON_GetObjectItem(reply, "ok")) && schedule_writes == 0);
+  assert(write_gate == PET_SETTING_AUDIO_BUSY);
+  cJSON_Delete(reply); reply = NULL;
+  for (int i=0; i<4; ++i) {
+    bool admitted = i!=0, audio_idle = i==3;
+    g_state.asset_transfer_active = i==1;
+    audio_gate = PET_SETTING_MUSIC;
+    const pet_setting_gate_t expect[] = {PET_SETTING_STORAGE, PET_SETTING_ASSET_TRANSFER,
+                                         PET_SETTING_MUSIC, PET_SETTING_READY};
+    assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_READ_DIAGNOSTICS, NULL, &reply, NULL, NULL, NULL, admitted, audio_idle) == 1);
+    assert(diagnostic_gate == expect[i] && !schedule_writes);
+    cJSON_Delete(reply); reply = NULL;
+    if (!audio_idle) {
+      assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_SLEEP_SCHEDULE, empty, &reply, NULL, NULL, NULL, admitted, audio_idle) == 1);
+      assert(write_gate == diagnostic_gate && !schedule_writes);
+      cJSON_Delete(reply); reply = NULL;
+    }
+  }
+  assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_SLEEP_SCHEDULE, empty, &reply, NULL, NULL, NULL, true, true) == 1);
+  assert(cJSON_IsTrue(cJSON_GetObjectItem(reply, "ok")) && schedule_writes == 1);
+  cJSON_Delete(reply);
+  assert(PET_LAN_PANEL_BOOT_TARGET == 16);
+  cJSON *target = cJSON_Parse("{\"componentId\":\"focus_timer\"}");
+  reply = NULL;
+  atomic_store(&control_trusted, false);
+  assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_BOOT_TARGET, target, &reply, NULL, NULL, NULL, true, true) == 0);
+  assert(!reply && boot_target_writes == 0);
+  atomic_store(&control_trusted, true);
+  assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_BOOT_TARGET, target, &reply, NULL, NULL, NULL, true, false) == 1);
+  assert(cJSON_IsFalse(cJSON_GetObjectItem(reply, "ok")) && boot_target_writes == 0);
+  cJSON_Delete(reply); reply = NULL;
+  install_idle = false;
+  assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_BOOT_TARGET, target, &reply, NULL, NULL, NULL, true, true) == 1);
+  assert(cJSON_IsFalse(cJSON_GetObjectItem(reply, "ok")) && boot_target_writes == 0);
+  cJSON_Delete(reply); reply = NULL;
+  install_idle = true;
+  assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_BOOT_TARGET, target, &reply, NULL, NULL, NULL, true, true) == 1);
+  assert(cJSON_IsTrue(cJSON_GetObjectItem(reply, "ok")) && boot_target_writes == 1);
+  cJSON_Delete(reply); cJSON_Delete(target);
   reply = NULL;
   assert(run_op(PET_LAN_CONTROL_PANEL, PET_LAN_PANEL_WRITE_INPUT, empty, &reply, NULL, NULL, NULL, true, false) == 1);
   assert(cJSON_IsFalse(cJSON_GetObjectItem(reply, "ok")) && input_writes == 0);
@@ -383,7 +470,7 @@ int main(void) {
     vendor = ROOT / 'tests/vendor/cjson'
     exe = tmp_path / 'control_audio_gate'
     subprocess.run(['cc', '-std=c11', '-fsanitize=address,undefined', '-Wall', '-Wextra', '-Werror',
-                    '-Wno-unused-function', '-Wno-deprecated-declarations', '-I', str(vendor),
+                    '-Wno-unused-function', '-Wno-deprecated-declarations', '-I', str(vendor), '-I', str(ROOT / "main"),
                     str(unit), str(vendor / 'cJSON.c'), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
 

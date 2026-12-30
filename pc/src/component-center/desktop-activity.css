@@ -1,0 +1,69 @@
+.desktop-activity {
+  display: grid;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-lg);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.desktop-activity__header,
+.desktop-activity__header h4 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.desktop-activity__header h4 {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+}
+.desktop-activity__header button { margin-left: auto; }
+.desktop-activity__header .is-running {
+  color: color-mix(in srgb, var(--success) 60%, var(--text));
+}
+.desktop-activity__settings,
+.desktop-activity__settings label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.desktop-activity__settings { column-gap: var(--space-4); }
+.desktop-activity__settings select {
+  width: auto;
+  color: var(--text);
+  background-color: var(--surface);
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  font: inherit;
+}
+.desktop-activity__settings select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+.desktop-activity dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(94px, 1fr));
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--surface);
+  border-radius: var(--radius-md);
+}
+.desktop-activity dd {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.desktop-activity p { margin: 0; line-height: 1.6; }
+.desktop-activity summary { color: var(--text-soft); cursor: pointer; }
+.desktop-activity details p { margin-top: var(--space-2); }
+.desktop-activity [role="alert"] { color: var(--danger); }

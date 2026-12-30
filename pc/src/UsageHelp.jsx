@@ -11,7 +11,9 @@ export default function UsageHelp({ mode = "chat", help: override, onOpenApiSett
       <p>用设备麦克风给 Agent 输入文字，不会自动发送。没说完可以继续按住说，内容会接在后面。</p>
       <p>{help.voice} {help.confirm}</p>
     </> : <p>{help.chat} 首次使用，请先配置语音服务和对话大模型。</p>}
-    {help.pending && <p className="usage-help__notice">按键配置有修改，以上提示在同步到设备后生效。</p>}
+    {help.pending && <p className="usage-help__notice">{mode === "voice"
+      ? "电脑与设备的按键配置尚未同步，语音键以设备为准。"
+      : "按键配置有修改，以上提示在同步到设备后生效。"}</p>}
     <DisclosurePanel summary="如何使用">
       <p>请保持设备连接电脑，并让 Pet Manager 持续运行。</p>
       {mode === "voice" ? <>

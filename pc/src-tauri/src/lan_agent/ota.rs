@@ -321,6 +321,7 @@ fn install_firmware(
     update_id: Option<&str>,
 ) -> Result<WirelessUpdateResult, String> {
     let _update = firmware_rollback::start_update()?;
+    if crate::desktop_update::busy() { return Err("正在更新客户端，请稍后再升级固件".into()); }
     let _foreground = super::widget_data::foreground()?;
     let progress = |stage, percent| {
         let _ = app.emit(

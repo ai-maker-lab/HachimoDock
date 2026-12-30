@@ -1,4 +1,10 @@
-
+/**
+ * [Input] Appearance records produced by `appearance-store.js`.
+ * [Output] Pure media-selection helpers for gallery cards and family thumbnails with full static source previews
+ *          for appearance cards, generated-video descriptors for family previews, and a deduplicated fallback chain through other clips, preview and source.
+ * [Pos] lib node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 const PREFERRED_PREVIEW_FAMILIES = [
   "idle.default",
@@ -33,7 +39,7 @@ export function mediaFromFamily(family, record) {
     path: family.videoPath || "",
     mime: "video/mp4",
     label: family.family || "Video preview",
-    fallback: mediaFromSourcePreview(record) || mediaFromSourceImage(record),
+    fallback: staticFallback(record),
   };
 }
 
@@ -59,16 +65,28 @@ export function mediaFromSourcePreview(record) {
   };
 }
 
+function staticFallback(record) {
+  const preview = mediaFromSourcePreview(record);
+  const image = mediaFromSourceImage(record);
+  if (!preview) return image;
+  if (image && (preview.path || preview.src) !== (image.path || image.src)) preview.fallback = image;
+  return preview;
+}
+
 export function resolveGalleryPreviewMedia(record) {
-  return mediaFromFamily(pickPreviewFamily(record?.families), record) ||
-    mediaFromSourcePreview(record) ||
-    mediaFromSourceImage(record) ||
-    {
-      kind: "empty",
-      src: "",
-      path: "",
-      mime: "",
-      label: record?.name || "Preview",
+  const first = pickPreviewFamily(record?.families);
+  const seen = new Set();
+  const clips = [];
+  for (const family of [first, ...(record?.families || [])]) {
+    if (!hasUsableVideo(family)) continue;
+    const key = family.videoPath || family.videoSrc;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    clips.push(family);
+  }
+  return clips.reduceRight((fallback, family) => ({ ...mediaFromFamily(family), fallback }),
+    staticFallback(record)) || {
+      kind: "empty", src: "", path: "", mime: "", label: record?.name || "Preview",
     };
 }
 

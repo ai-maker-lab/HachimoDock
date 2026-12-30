@@ -9,6 +9,7 @@
 #include "pet_p4_render_trace.h"
 #include "pet_p4_render_lifetime.h"
 #include "pet_p4_task_policy.h"
+#define xPortGetCoreID() 1
 #include "pet_p4_resources.h"
 #include <assert.h>
 #include <stdatomic.h>
@@ -56,7 +57,7 @@ static size_t g_jpeg_output_capacity=sizeof(rgb_cache);
 static bool g_h264_rgb_cached;
 static pet_p4_render_trace_t g_render_trace;static uint32_t g_last_h264_pack_us;
 static int g_metrics_lock;
-static struct {struct {uint32_t jobs,completed,cancelled,decoded_frames,presented_frames,last_worker_us,max_worker_us,last_decode_us,max_decode_us,max_ready_latency_us,min_worker_free_bytes,last_offer_us,max_offer_us;}prefetch;}g_metrics;
+static struct {struct {uint32_t jobs,completed,cancelled,decoded_frames,presented_frames,last_decode_core,last_source_bytes,last_queue_us,last_take_us,last_ready_wait_us,last_restart_us,last_worker_us,max_worker_us,last_decode_us,max_decode_us,max_ready_latency_us,min_worker_free_bytes,last_offer_us,max_offer_us;}prefetch;}g_metrics;
 static uint32_t g_worker_packs,g_worker_pack_fallbacks,g_worker_pack_max_us,g_worker_pack_last_us;
 static TaskHandle_t g_h264_pack_task;static SemaphoreHandle_t g_h264_pack_done;static pet_p4_h264_pack_job_t g_h264_pack_job;
 static uint8_t fill_of[2];

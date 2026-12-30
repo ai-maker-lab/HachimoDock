@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
+import { reserveAppearance, assertNoActiveAction } from "./appearance-jobs.js";
 import { canAutoResume, summarizeGenerationSession, unknownStartFrames } from "./avatar-pipeline/session.js";
 import { loadGenerationTaskFixture } from "../../tests/generation-task-fixture.js";
 
@@ -17,10 +18,12 @@ function harness(overrides = {}) {
     loadGenerationSession: async () => ({ id: "old", config: { provider: "volcengine" } }),
     saveGenerationSession: async () => {}, beginGenerationSession: () => new Promise(() => {}),
     publicGenerationConfig: () => ({}), canAutoResume, summarizeGenerationSession, unknownStartFrames, ...overrides });
-  loadGenerationTaskFixture(context, "\nglobalThis.api={startGenerationTask,dismissGenerationSession,resumeGenerationTask,getGenerationTask};");
+  loadGenerationTaskFixture(context, "\nglobalThis.api={abortGenerationTask,startGenerationTask,dismissGenerationSession,resumeGenerationTask,getGenerationTask};");
   return context.api;
 }
 const image = new Uint8Array([1]);
+const credentialVersion = crypto.randomUUID();
+const account = JSON.stringify(["volcengine", credentialVersion, credentialVersion]);
 const input = { imageFile: new File([image], "fixture.png"), appearanceName: "new", providerConfig: { provider: "volcengine" } };
 
 test("new generation cannot overtake a pending dismissal read", async () => {
@@ -62,16 +65,16 @@ test("dismissal cannot race a resume loading its checkpoint", async () => {
 });
 
 test("resume releases its reservation before starting the restored task", async () => {
-  const api = harness({loadGenerationSession: async () => ({id: "old", original: { bytes: image }, config: {provider: "volcengine"}, skipProcessing:true}),
+  const api = harness({loadGenerationSession: async () => ({id: "old", account: JSON.stringify(["volcengine", credentialVersion, ""]), original: { bytes: image }, config: {provider: "volcengine"}, skipProcessing:true}),
     saveGenerationSession: () => new Promise(() => {}),
-    loadProviderConfig: () => ({}), loadArkImageConfig: () => ({}), resumeGenerationImageEdit: () => ({})});
+    loadProviderConfig: () => ({credentialVersion}), loadArkImageConfig: () => ({}), resumeGenerationImageEdit: () => ({})});
   await api.resumeGenerationTask();
   assert.equal(api.getGenerationTask().status, "running");
 });
 
 test("a partial task with an unknown first frame only resumes after explicit consent", async () => {
   const session = {
-    id: "existing", phase: "partial", appearanceId: "saved", distinctStartFrames: true, automatic: true,
+    id: "existing", account, phase: "partial", appearanceId: "saved", distinctStartFrames: true, automatic: true,
     original: { bytes: image },
     config: { provider: "volcengine" },
     actions: { welcome: { videoBytes: new Uint8Array([1]) }, done: { failed: true, startFrameIntent: true } },
@@ -81,7 +84,7 @@ test("a partial task with an unknown first frame only resumes after explicit con
   const prompts = [];
   const api = harness({
     loadGenerationSession: async () => session,
-    loadProviderConfig: () => ({}), loadArkImageConfig: () => ({}), resumeGenerationImageEdit: () => ({}),
+    loadProviderConfig: () => ({credentialVersion}), loadArkImageConfig: () => ({}), resumeGenerationImageEdit: () => ({}),
     saveGenerationSession: () => new Promise(() => {}),
   });
   await api.resumeGenerationTask("current", { automaticResume: true, confirmUnknownFrames: () => assert.fail("automatic prompt") });
@@ -97,7 +100,7 @@ test("a partial task with an unknown first frame only resumes after explicit con
 
 test("paid clip repair requires the confirmed job and exact families, then reserves only those clips", async () => {
   const session = {
-    id:"current-job", phase:"partial", appearanceId:"saved", automatic:true, trialApproved:true, distinctStartFrames:true,
+    id:"current-job", account, phase:"partial", appearanceId:"saved-repair", automatic:true, trialApproved:true, distinctStartFrames:true,
     config:{provider:"volcengine"}, original:{bytes:image}, referenceApproved:true,
     reference:{bytes:image,dataUrl:"approved"}, manifest:{entries:[{family:"welcome"},{family:"working"},{family:"done"}]},
     actions:{welcome:{videoBytes:image,validated:true},working:{videoBytes:image,taskId:"known",reviewMotion:true,
@@ -105,7 +108,7 @@ test("paid clip repair requires the confirmed job and exact families, then reser
   };
   const reserved=deferred();
   const api=harness({
-    loadGenerationSession:async()=>session,loadProviderConfig:()=>({}),loadArkImageConfig:()=>({}),
+    loadGenerationSession:async()=>session,loadProviderConfig:()=>({credentialVersion}),loadArkImageConfig:()=>({}),
     resumeGenerationImageEdit:()=>({}),saveGenerationSession:async s=>{reserved.resolve(s);await new Promise(()=>{});},
   });
   const before=structuredClone(session);
@@ -123,4 +126,38 @@ test("paid clip repair requires the confirmed job and exact families, then reser
   assert.equal(snap.actions.working.motionAttempt,1);
   assert.deepEqual(snap.actions.welcome,before.actions.welcome);
   assert.deepEqual(snap.actions.done,before.actions.done);
+});
+
+test("partial appearance stays protected across navigation and cancellation until the writer settles", async () => {
+  const first = deferred(), writer = deferred();
+  const api = harness({
+    beginGenerationSession: async () => {},
+    resolveThinkingModelName: () => "",
+    saveAppearance: async ({ appearanceId }) => ({ id: appearanceId }),
+    runAvatarPipeline: async ({ session, onFamilyDone, signal }) => {
+      const family = { family: "welcome", videoBytes: image };
+      await onFamilyDone({ family, manifest: { entries: [family] } });
+      first.resolve(session.appearanceId);
+      await writer.promise;
+      signal.throwIfAborted();
+    },
+  });
+  api.startGenerationTask(input);
+  const id = await first.promise;
+  assert.ok(id);
+  assert.equal(api.getGenerationTask().appearanceId, id);
+  assert.throws(() => assertNoActiveAction(id), /整套/);
+  api.abortGenerationTask();
+  assert.throws(() => reserveAppearance(id, "delete"), /整套/);
+  writer.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assertNoActiveAction(id);
+});
+
+test("resume cannot write during a delete even if the session ID differs from the appearance", () => {
+  const api = harness();
+  const lease = reserveAppearance("on-disk", "delete");
+  assert.throws(() => api.startGenerationTask({ ...input, session: { id: "job", appearanceId: "on-disk" } }), /删除/);
+  assert.equal(api.getGenerationTask().status, "idle");
+  lease.release();
 });

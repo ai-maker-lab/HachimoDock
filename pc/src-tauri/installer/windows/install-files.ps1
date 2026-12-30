@@ -240,13 +240,22 @@ function Invoke-FileTransaction([string]$root, [bool]$separate) {
         if ($name -match $runtime -and !$reuse.ContainsKey($name)) { $keepRuntime = $false }
     }
 
-    # A new empty destination cannot contain active files. A missing process
-    # service must not block fresh installs or the independent destination.
+    # A second executable signals the original tray owner and exits, even
+    # when installed in a new directory. Never redirect around an active app.
+    # Keep file/Node blockers separate so an independent copy is still safe.
     if ($UseRegistration -or $CheckRuntime) {
-        if (!$allowFallback -or $exists) {
-            $guard = Join-Path $PSScriptRoot 'pet-manager-stop-owned-runtimes.ps1'
-            & $guard -InstallDir $root -KeepRuntime:$keepRuntime
+        $guard = Join-Path $PSScriptRoot 'pet-manager-stop-owned-runtimes.ps1'
+        if ($allowFallback -and !$exists) {
+            # A different folder may have been selected, or the registered
+            # copy may have an unreadable receipt. Check its desktop, not its
+            # files. As before, missing CIM alone cannot block an empty target.
+            $watch = if ($Registered) { $Registered } else { $root }
+            & $guard -InstallDir $watch -Installing -DesktopOnly
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        } else {
+            & $guard -InstallDir $root -KeepRuntime:$keepRuntime -Installing:$install
             if ($LASTEXITCODE -ne 0) {
+                if ($LASTEXITCODE -eq 10) { exit 10 }
                 if ($allowFallback) { throw 'Active or inaccessible installation.' }
                 exit $LASTEXITCODE
             }

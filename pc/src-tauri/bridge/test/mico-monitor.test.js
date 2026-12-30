@@ -255,6 +255,50 @@ test("MiCO is state-only and appears once in the default adapter registry", asyn
   assert.equal((await matches[0].inject({}).next()).value.code, "AGENT_INPUT_UNSUPPORTED");
 });
 
+test("macOS MiCo follows the default local daemon without enabling Windows chat", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  const { MicoAdapter } = require("../packages/agent-session-bus/src/adapters/mico");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "mico-mac-"));
+  const oldRoot = process.env.MICO_HOME;
+  process.env.MICO_HOME = home;
+  t.after(() => {
+    if (oldRoot === undefined) delete process.env.MICO_HOME;
+    else process.env.MICO_HOME = oldRoot;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const adapter = new MicoAdapter();
+  assert.equal((await adapter.isAvailable()).ready, false);
+  const log = path.join(home, "profiles", "desk", "daemon.log");
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  const now = Date.now();
+  fs.writeFileSync(log, line(now, attempt("task.attempt.running", 8, "draft:private")));
+  const availability = await adapter.isAvailable();
+  assert.equal(availability.ready, true);
+  assert.doesNotMatch(availability.reason, /Windows|按键语音/);
+  const states = [];
+  let visitedWindows = false;
+  const monitor = startMicoMonitor({
+    onState: state => states.push(state),
+    canDisplayReply: () => { visitedWindows = true; return true; },
+    titles: { get: () => "" },
+  });
+  try {
+    assert.equal(states.at(-1).state, "working");
+    fs.appendFileSync(log, line(now + 1, attempt("task.attempt.execution_settled", 8, "outcome:succeeded")));
+    monitor.poll();
+    monitor.poll();
+    assert.equal(states.at(-1).event, "mico_done");
+    assert.equal(states.filter(s => s.event === "mico_done").length, 1);
+    assert.equal(new Set(states.map(s => s.session_id)).size, 1);
+    assert.equal(visitedWindows, false);
+    assert.doesNotMatch(JSON.stringify(states), /private/);
+    const { value } = await adapter.inject({}).next();
+    assert.equal(value.code, "AGENT_INPUT_UNSUPPORTED");
+    assert.doesNotMatch(value.message, /Windows/);
+  } finally { monitor.stop(); }
+});
+
 test("MiCO publishes one finished card and removes it from real bridge snapshots at expiration", () => {
   const { SessionMetricsTracker } = require("../packages/clawd-backend-service/src/status-metrics");
   const { publishClawdState } = require("../packages/clawd-backend-service/src/headless-mqtt");
@@ -271,4 +315,184 @@ test("MiCO publishes one finished card and removes it from real bridge snapshots
   publish("mico_idle", "idle");
   assert.equal(updates.at(-1).state, "idle");
   assert.deepEqual(metricsTracker.sessionStatuses("mico"), []);
+});
+
+test("MiCo GUI updates one bubble with sanitized current prose, lingers and retires", () => {
+  const { createChatTracker } = require("../agents/mico-chat-monitor");
+  const { SessionMetricsTracker } = require("../packages/clawd-backend-service/src/status-metrics");
+  const { publishClawdState } = require("../packages/clawd-backend-service/src/headless-mqtt");
+  const metricsTracker = new SessionMetricsTracker();
+  const updates = [];
+  const config = { metricsTracker, publisher: { publishSource: row => updates.push(row) } };
+  let now = T0;
+  const tracker = createChatTracker(row => publishClawdState(config, row), () => now);
+  const sample = (phase, reply) => {
+    now += 500;
+    tracker.observe({ phase, title: "主对话", reply, key: "a".repeat(24), anchor: "1".repeat(24) });
+  };
+  sample("done", "old answer");
+  assert.equal(updates.length, 0);
+  sample("working");
+  assert.equal(updates.at(-1).display.content, "正在思考");
+  sample("working", "开头<think>hidden</think> api_key=private");
+  assert.equal(updates.at(-1).state, "speaking");
+  assert.equal(updates.at(-1).display.content, "开头 api_key=[已隐藏]");
+  sample("working", "开头<think>hidden</think> api_key=private");
+  assert.equal(updates.length, 2);
+  const prose = "长回复".repeat(72) + "🌱结尾";
+  sample("working", prose);
+  const current = metricsTracker.sessionStatuses("mico");
+  assert.equal(current.length, 1);
+  assert.equal(current[0].state, "speaking");
+  assert.ok(current[0].displayContent.startsWith("…"));
+  assert.ok(current[0].displayContent.endsWith("🌱结尾"));
+  sample("done");
+  sample("done", "最终回复");
+  sample("done", "最终回复");
+  sample("done", "最终回复");
+  sample("done", "ignored");
+  assert.equal(updates.at(-1).state, "done");
+  assert.equal(updates.at(-1).display.content, "最终回复");
+  assert.equal(new Set(updates.map(row => row.sessionId)).size, 1);
+  assert.equal(updates.filter(row => row.state === "done").length, 1);
+  assert.equal(JSON.stringify(updates).includes("private"), false);
+  assert.equal(JSON.stringify(updates).includes("hidden"), false);
+  tracker.tick(now + 59_499);
+  assert.equal(metricsTracker.sessionStatuses("mico")[0].state, "done");
+  tracker.tick(now + 59_500);
+  assert.deepEqual(metricsTracker.sessionStatuses("mico"), []);
+});
+
+test("MiCo GUI never carries prose across reply boundaries, waits, cancellations or errors", () => {
+  const { createChatTracker } = require("../agents/mico-chat-monitor");
+  const rows = [];
+  let now = T0;
+  const tracker = createChatTracker(row => rows.push(row), () => now);
+  function sample(phase, reply, title = "主对话") {
+    now += 600;
+    tracker.observe({ phase, title, reply, key: (title === "主对话" ? "a" : "b").repeat(24),
+      anchor: (title === "主对话" ? "1" : "2").repeat(24) });
+  }
+  sample("working", "第一轮");
+  sample("done");
+  sample("done");
+  sample("done");
+  assert.equal(rows.at(-1).display_content, "第一轮");
+  sample("working");
+  assert.equal(rows.at(-1).event, "mico_task_started");
+  assert.equal(rows.at(-1).display_content, undefined);
+  sample("working", "第二轮");
+  sample("attention");
+  for (let i = 0; i < 110; i++) sample("attention");
+  assert.equal(rows.at(-1).state, "waiting_user");
+  sample("working");
+  assert.equal(rows.at(-1).state, "working");
+  sample("error", "bad");
+  assert.equal(rows.at(-1).state, "error");
+  sample("working", "第三轮");
+  sample("cancelled", "bad");
+  assert.equal(rows.at(-1).event, "mico_cancelled");
+  sample("working", "第四轮");
+  sample("working", undefined, "新对话");
+  assert.equal(rows.at(-2).state, "speaking");
+  assert.notEqual(rows.at(-2).session_id, rows.at(-1).session_id);
+  assert.equal(rows.at(-1).session_title, "新对话");
+  for (let i = 0; i < 4; i++) sample("ready", undefined, "新对话");
+  assert.equal(rows.at(-1).state, "done");
+  assert.ok(rows.every(row => !row.display_content || row.state === "speaking" || row.display_content === "第一轮"));
+  tracker.stop();
+});
+
+test("MiCo GUI tracks interleaved chats by link and scopes every reply to its user message", () => {
+  const { createChatTracker } = require("../agents/mico-chat-monitor");
+  let now = T0;
+  const events = [];
+  const tracker = createChatTracker(row => events.push(row), () => now);
+  const main = "1".repeat(24), travel = "2".repeat(24);
+  const first = "a".repeat(24), second = "b".repeat(24);
+  const sample = (key, anchor, title, reply, phase = "working", background = {}) => {
+    now += 500;
+    tracker.observe({ key, anchor, title, reply, phase, background });
+  };
+  sample(main, first, "主对话", "第一段");
+  sample(travel, second, "旅行", "行程", "working", { [main]: "working" });
+  sample(main, second, "主对话", "串位");
+  sample(main, undefined, "主对话", "无归属");
+  sample(travel, first, "旅行", "串位");
+  sample(travel, second, "旅行计划", "第二天");
+  sample(main, first, "主对话", "第三段", "working", { [travel]: "done" });
+  sample(main, first, "主对话", "第三段", "working", { [travel]: "done" });
+  sample(main, first, "主对话", "第三段", "working", { [travel]: "done" });
+  assert.deepEqual(events.filter(e => e.state === "working").map(e => e.session_id), ["gui-" + main, "gui-" + travel]);
+  assert.deepEqual(events.filter(e => e.state === "speaking").map(e => [e.session_title, e.display_content]),
+    [["主对话", "第一段"], ["旅行", "行程"], ["旅行计划", "第二天"], ["主对话", "第三段"]]);
+  assert.equal(events.at(-1).session_id, "gui-" + travel);
+  assert.equal(events.at(-1).state, "done");
+  assert.equal(events.at(-1).display_content, "第二天");
+  assert.ok(!events.some(e => e.state === "idle"));
+  tracker.stop();
+});
+
+test("MiCo GUI streams after an early sidebar completion, then finishes once prose stops changing", () => {
+  const { createChatTracker } = require("../agents/mico-chat-monitor");
+  const rows = [];
+  let now = T0;
+  const tracker = createChatTracker(row => rows.push(row), () => now);
+  const sample = (phase, reply) => {
+    now += 500;
+    tracker.observe({ phase, title: "主对话", reply, key: "1".repeat(24), anchor: "2".repeat(24) });
+  };
+  sample("working");
+  for (let i = 1; i <= 30; i++) sample(i < 4 ? "ready" : "done", "回答" + i);
+  assert.equal(rows.filter(r => r.state === "speaking").length, 30);
+  assert.equal(rows.at(-1).display_content, "回答30");
+  sample("done", "回答30");
+  sample("done", "回答30");
+  sample("done", "回答30");
+  assert.equal(rows.filter(r => r.state === "done").length, 1);
+  assert.equal(rows.at(-1).display_content, "回答30");
+});
+
+test("Windows MiCo streams nested article text without the timer, reasoning, input, or progress ticker",
+  { skip: process.platform !== "win32" }, t => {
+  const { spawnSync } = require("node:child_process");
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "mico-uia-"));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const source = fs.readFileSync(path.join(__dirname, "../agents/mico-chat-windows.ps1"), "utf8");
+  const start = source.indexOf("$owner = if");
+  assert.ok(start > 0);
+  const file = path.join(folder, "fixture.ps1");
+  // Load definitions only. Exercise the same PowerShell extractor against the
+  // two UIA shapes, without opening a window or consulting real conversations.
+  fs.writeFileSync(file, source.slice(0, start) + String.raw`
+function Node($type, $cls, $text, $kids=@(), $id='') {
+  $node = [pscustomobject]@{Current=[pscustomobject]@{
+    ControlType=[Windows.Automation.ControlType]::$type;Name=$text;ClassName=$cls;AutomationId=$id
+  }; Kids=$kids}
+  $node | Add-Member ScriptMethod FindAll {param($scope,$condition)
+    if ($condition -eq $group) {return ,@($this.Kids|Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Group})}
+    return ,$this.Kids
+  }
+  return $node
+}
+$hidden=Node 'Group' 'tool' '' @((Node 'Text' '' 'private'))
+$trigger=Node 'Button' 'mico-task-execution-process-trigger' 'Execution process'
+$textNode=Node 'Text' '' 'public text'
+$region=Node 'Group' 'mico-ask-conversation' '' @($trigger,$hidden,$textNode) 'mico-task-execution-history-abc'
+$progress=Node 'Group' 'mico-conversation-progress-slot' '' @((Node 'Text' '' 'progress'))
+$timer=Node 'Group' 'mico-task-execution-elapsed' '' @((Node 'Text' '' '10s'))
+$header=Node 'Button' 'mico-task-execution-live-header-trigger' 'Collapse'
+$live=Node 'Group' 'mico-task-thread' '' @($timer,$header,(Node 'Group' '' '' @($region,$progress)))
+if ((Get-MiCoReply (Get-ReplyParts $live)) -cne 'public text') {throw 'live reply unavailable'}
+$trigger.Current.Name='Collapse'
+if (Get-MiCoReply (Get-ReplyParts $live)) {throw 'expanded process exposed'}
+$final=Node 'Group' 'mico-task-thread' '' @((Node 'Button' 'mico-task-execution-record-trigger' 'Expand'),$hidden,$textNode)
+if ((Get-MiCoReply (Get-ReplyParts $final)) -cne 'public text') {throw 'final reply unavailable'}
+$user=Node 'Group' 'mico-task-thread' '' @($textNode,(Node 'Button' 'mico-ui-button' 'Edit'))
+if (Get-MiCoReply (Get-ReplyParts $user)) {throw 'user text exposed'}
+`);
+  const exe = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const result = spawnSync(exe, ["-NoProfile", "-NonInteractive", "-File", file],
+    { windowsHide: true, encoding: "utf8", timeout: 12000 });
+  assert.equal(result.status, 0, result.stderr);
 });

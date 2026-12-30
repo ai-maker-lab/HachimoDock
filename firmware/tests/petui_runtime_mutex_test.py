@@ -80,6 +80,20 @@ def test_runtime_task_mutex_contended_snapshots_and_fail_closed_guards(tmp_path)
     assert 'revision && g_runtime.active && revision == g_image_revision + 1' in locked
     assert 'cJSON_Parse(g_runtime.wasm_network)' in locked
     census = census.replace(policy, '', 1)
+    # Boot selection takes one catalog/runtime snapshot. Release the model
+    # lock on every path before either returning or loading the package.
+    boot = function(code, 'pet_p4_miniapp_boot_component')
+    assert boot.count('miniapp_runtime_lock();') == boot.count('miniapp_runtime_unlock();') == 1
+    before, tail = boot.split('miniapp_runtime_lock();', 1)
+    locked, released = tail.split('miniapp_runtime_unlock();', 1)
+    assert 'pet_p4_miniapp_storage_busy()' in before
+    assert all(read in locked for read in ('catalog_find(', 'catalog_entry_visible(',
+                                          'g_catalog[index].resource_state', 'g_runtime.active',
+                                          'g_runtime.widget_id'))
+    assert all(op not in locked for op in ('return', 'goto ', 'activate_catalog_index_in_memory(',
+                                          'fopen(', 'malloc('))
+    assert released.index('return installed;') < released.index('activate_catalog_index_in_memory(')
+    census = census.replace(boot, '', 1)
     # Dispatch now keeps the original lock for ordinary actions and releases it
     # before routing media actions to code that acquires its own lock.
     dispatch = function(code, 'dispatch_action_observed')
@@ -100,7 +114,7 @@ def test_runtime_task_mutex_contended_snapshots_and_fail_closed_guards(tmp_path)
     assert frame.count('miniapp_runtime_lock();')==1 and frame.count('miniapp_runtime_unlock();')==1
     assert frame.index('surface_images_locked(')<frame.index('miniapp_runtime_unlock();')<frame.index('pet_p4_widget_data_view(')
     assert 'portENTER_CRITICAL(&g_clock_lock)' in code
-    init = code[code.index('esp_err_t pet_p4_miniapp_init(void)'):]
+    init = code[code.index('esp_err_t pet_p4_miniapp_init(bool open_boot_target)'):]
     assert init.index('miniapp_runtime_lock_init()') < init.index('pet_p4_media_init()')
     source = r'''
 #define _POSIX_C_SOURCE 200809L

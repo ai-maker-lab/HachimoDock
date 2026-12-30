@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { loadAppearanceList } from "./appearance-list.js";
+import { appearanceBrowsePageNumbers, loadAppearanceList } from "./appearance-list.js";
 
 const temporary = { message: "temporary", retryable: true };
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -21,7 +21,7 @@ function fixture() {
     browser, calls, results, failures,
     start(request, tab = "browse", page = 0) {
       return loadAppearanceList(tab, page, {
-        request(action, args) { calls.push([action, args]); return request(); },
+        request(action, args) { calls.push([action, args]); return request(action, args); },
         onResult(value) { results.push(value); },
         onError(error, retrying) { failures.push([error, retrying]); },
       }, browser);
@@ -45,17 +45,68 @@ function fixture() {
 test("retry only the same list page, stop on recovery and preserve the result", async () => {
   for (const [tab, action] of [["browse", "appearanceBrowse"], ["mine", "appearanceMine"], ["favorites", "appearanceFavorites"]]) {
     const f = fixture();
-    const result = { items: [{ id: "new" }] };
+    const result = { items: [{ id: "new" }], nextOffset: null };
     f.start(() => f.calls.length === 1 ? Promise.reject(temporary) : result, tab, 2);
     await flush();
     assert.deepEqual(f.failures, [[temporary, true]]);
     await f.advance(4_999);
     assert.equal(f.calls.length, 1);
     await f.advance(1);
-    assert.deepEqual(f.calls, Array(2).fill([action, { offset: 48 }]));
+    assert.deepEqual(f.calls, Array(2).fill([action, { offset: tab === "browse" ? 200 : 48 }]));
     assert.deepEqual(f.results, [result]);
     f.idle();
   }
+});
+
+function browsePayload(items, offset) {
+  return { items: items.slice(offset, offset + 24), nextOffset: offset + 24 < items.length ? offset + 24 : null };
+}
+
+test("public gallery preserves server ordering across exactly 100 records per client page", async () => {
+  const ordered = Array.from({ length: 217 }, (_, index) => ({ id: `server-ranked-${217 - index}` }));
+  for (const [page, offsets, nextOffset] of [
+    [0, [0, 24, 48, 72, 96], 100],
+    [1, [100, 124, 148, 172, 196], 200],
+    [2, [200], null],
+  ]) {
+    const f = fixture();
+    f.start((_, { offset }) => browsePayload(ordered, offset), "browse", page);
+    await flush();
+    assert.deepEqual(f.calls, offsets.map(offset => ["appearanceBrowse", { offset }]));
+    assert.deepEqual(f.results, [{ items: ordered.slice(page * 100, (page + 1) * 100), nextOffset }]);
+    f.idle();
+  }
+});
+
+test("a gallery with zero, a few, or exactly 100 appearances has no next page", async () => {
+  for (const count of [0, 17, 96, 100]) {
+    const f = fixture();
+    const items = Array.from({ length: count }, (_, id) => ({ id }));
+    f.start((_, { offset }) => browsePayload(items, offset));
+    await flush();
+    assert.deepEqual(f.results, [{ items, nextOffset: null }]);
+    assert.equal(f.calls.length, Math.max(1, Math.ceil(count / 24)));
+  }
+});
+
+test("changing columns or refreshing drops the previous gallery request and issues only the new query", async () => {
+  const f = fixture();
+  let complete;
+  const stop = f.start(() => new Promise(resolve => { complete = resolve; }), "browse", 2);
+  stop();
+  const items = Array.from({ length: 25 }, (_, id) => ({ id }));
+  f.start((_, { offset }) => browsePayload(items, offset), "favorites", 0);
+  complete({ items: items.slice(0, 24), nextOffset: 224 });
+  await flush();
+  assert.deepEqual(f.calls, [["appearanceBrowse", { offset: 200 }], ["appearanceFavorites", { offset: 0 }]]);
+  assert.deepEqual(f.results, [browsePayload(items, 0)]);
+});
+
+test("public gallery numbers include verified neighbors and keep a bounded navigation strip", () => {
+  assert.deepEqual(appearanceBrowsePageNumbers(0, false), [0]);
+  assert.deepEqual(appearanceBrowsePageNumbers(0, true), [0, 1]);
+  assert.deepEqual(appearanceBrowsePageNumbers(2, false), [0, 1, 2]);
+  assert.deepEqual(appearanceBrowsePageNumbers(15, true), [0, "ellipsis", 14, 15, 16]);
 });
 
 test("a persistent outage is bounded and focus cannot restart exhausted retries", async () => {

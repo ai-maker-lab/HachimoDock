@@ -1,6 +1,11 @@
 "use strict";
 
-
+/*
+ * [Input] Codex session directory trees, metadata-bearing JSONL rows, and legacy flat session files.
+ * [Output] Bounded, incrementally cached active-session candidates that skip metadata-less rollout files before resume selection.
+ * [Pos] Codex session discovery helper for agent-session-bus.
+ * [Sync] If Codex session filtering changes, update `pc/.folder.md`.
+ */
 
 const fs = require("fs");
 const os = require("os");
@@ -711,7 +716,7 @@ function classifyModelSupport(model, availableModels) {
 }
 
 /**
- * Heuristic: pull a UUID out of `rollout-2026-04-03T18-38-50-019d52ec-97bd-78e2-a696-5893573eb93b.jsonl`.
+ * Heuristic: pull a UUID out of `rollout-2026-04-03T18-38-50-00000000-0000-7000-8000-000000000002.jsonl`.
  * Falls back to the bare basename for older flat layouts.
  *
  * @param {string} basename

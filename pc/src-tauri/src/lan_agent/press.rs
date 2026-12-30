@@ -1,18 +1,10 @@
-//! Authenticated, frontend-accepted realtime-key delivery. Never log peer secrets or payloads.
+//! Authenticated, natively accepted realtime-key delivery. Never log peer secrets or payloads.
 use super::{exchange_response, load_peer, query_status, Peer};
 use super::press_state::{self, Action, Admission, Token};
 use super::realtime::AudioTarget;
 use crate::{realtime_chat::{RealtimeChatStartInput, RealtimeChatStatus}, usb_serial::UsbSerialManager};
-use serde::{Deserialize, Serialize};
 use std::{sync::{Mutex, OnceLock}, time::{Duration, Instant}};
-use tauri::Emitter;
 const MODE: u8 = 16;
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all="camelCase")]
-pub(crate) struct PressToken { board_device_id: String, boot_id: String, seq: u32 }
-impl PressToken {
-    fn token(&self)->Token {Token{board:self.board_device_id.clone(),boot:self.boot_id.clone(),seq:self.seq}}
-}
 #[derive(Clone)]
 struct Binding { peer: Peer, board: String, boot: String, owner: [u8;16] }
 impl Binding {
@@ -21,13 +13,13 @@ impl Binding {
         let mut body=self.boot.as_bytes().to_vec();body.extend_from_slice(&self.owner);body.extend_from_slice(&ack.to_be_bytes());body
     }
     fn exchange(&self, ack:u32)->Result<Option<press_state::Reply>,String> {
-        let bytes=exchange_response(&self.peer,MODE,&self.request(ack),Some(12)).map_err(|_|"Wi-Fi 按键确认暂不可用，请重试".to_string())?;
+        let bytes=exchange_response(&self.peer,MODE,&self.request(ack),Some(press_state::REPLY_MAX)).map_err(|_|"Wi-Fi 按键确认暂不可用，请重试".to_string())?;
         press_state::decode(&bytes).map_err(|_|"Wi-Fi 按键响应无效".into())
     }
 }
 fn same_peer(a:&Peer,b:&Peer)->bool {a.address==b.address && a.key.as_ref()==b.key.as_ref()}
 #[derive(Default)]
-struct Inbox { binding:Option<Binding>, admission:Admission, action:Option<(Token,Action<AudioTarget>)> }
+struct Inbox { resolving:Option<Token>, binding:Option<Binding>, admission:Admission }
 fn inbox()->&'static Mutex<Inbox> {static INBOX:OnceLock<Mutex<Inbox>>=OnceLock::new();INBOX.get_or_init(Default::default)}
 fn current(i:&Inbox,b:&Binding)->bool {i.binding.as_ref().is_some_and(|old|old.same(b))}
 fn invalidate() {if let Ok(mut i)=inbox().lock(){*i=Inbox::default();}}
@@ -52,7 +44,11 @@ impl Poller {
             if let Ok(mut i)=inbox().lock() {
                 let same=i.binding.as_ref().is_some_and(|b|b.boot==status.boot_id && b.board==status.board_device_id && same_peer(&b.peer,peer));
                 if !same {
-                    *i=Inbox{binding:Some(Binding{peer:peer.clone(),boot:status.boot_id,board:status.board_device_id,owner:*uuid::Uuid::new_v4().as_bytes()}),..Inbox::default()};
+                    // An opaque UUIDv8 owner asks for the optional scoped key
+                    // reply. Older boards keep using the same 36-byte request.
+                    let mut owner = *uuid::Uuid::new_v4().as_bytes();
+                    owner[6..8].copy_from_slice(&[0x82, 0x4b]);
+                    *i=Inbox{binding:Some(Binding{peer:peer.clone(),boot:status.boot_id,board:status.board_device_id,owner}),..Inbox::default()};
                 }
             }
         }
@@ -65,95 +61,142 @@ impl Poller {
             Err(_)=>return false, // Peek failed: no ACK, no device dequeue.
         };
         if super::usb_preempts_board(usb, Some(binding.board.as_str())) {self.reset();return false;}
+        let session=crate::realtime_chat::status();
+        let active=session.active.then_some((session.board_device_id.as_str(),session.session_id.as_str()));
         let event={
             let Ok(mut i)=inbox().lock() else{return false;};
             if !current(&i,&binding){return false;}
-            i.admission.observe(Token{board:binding.board.clone(),boot:binding.boot.clone(),seq:reply.seq},reply,began);
-            i.admission.offer.as_ref().and_then(|(token,_,_)|i.admission.ready(token,Instant::now()).then(||
-                PressToken{board_device_id:token.board.clone(),boot_id:token.boot.clone(),seq:token.seq}))
+            i.admission.observe(Token{board:binding.board.clone(),boot:binding.boot.clone(),seq:reply.seq},reply,began,active);
+            let offer=i.admission.offer.as_ref().map(|(token,_,action)|(token.clone(),matches!(action,Action::Discard)));
+            offer.filter(|(key,_)|i.admission.ready(key,Instant::now()) && i.resolving.as_ref()!=Some(key))
+                .inspect(|(key,_)|i.resolving=Some(key.clone()))
         };
-        // Repeated offers are intentional: emit is not frontend acceptance.
-        if let Some(event)=event {let _=app.emit("lan-realtime-press",event);}
+        // Do not block the LAN poller on local IO, a device slot query or
+        // cloud model configuration. Retry unconfirmed ACKs within original TTL.
+        if let Some((key,discard))=event {
+            let app=app.clone(); let usb=usb.clone();
+            tauri::async_runtime::spawn(async move {
+                let result=accept(&app,&usb,&key,&binding).await;
+                let valid=if let Ok(mut i)=inbox().lock(){
+                    let valid=current(&i,&binding)&&i.resolving.as_ref()==Some(&key);
+                    if valid { i.resolving=None; }
+                    valid
+                }else{false};
+                if let Err(error)=result {
+                    if valid && !discard {crate::realtime_chat::hardware::failure(&app,&key.board,error);}
+                }
+            });
+        }
         true
     }
 }
 
-fn toggle(app:&tauri::AppHandle,usb:&UsbSerialManager,token:PressToken,input:Option<RealtimeChatStartInput>)->Result<Option<RealtimeChatStatus>,String>{
-    let key=token.token();
+async fn accept(app:&tauri::AppHandle,usb:&UsbSerialManager,key:&Token,binding:&Binding)->Result<(),String>{
+    let run=|input:Option<RealtimeChatStartInput>,failed:bool|{
+        let app=app.clone();let usb=usb.clone();let key=key.clone();let binding=binding.clone();
+        tauri::async_runtime::spawn_blocking(move||{
+            if failed {configuration_failed(&usb,&key,&binding)?;Ok(None)}
+            else {toggle(&app,&usb,key,&binding,input)}
+        })
+    };
+    if run(None,false).await.map_err(|_|"按键处理异常")??.is_some(){return Ok(());}
+    let route=super::widget_data::Route::Wifi{board:key.board.clone(),boot:key.boot.clone()};
+    let input=match crate::realtime_chat::hardware::resolve(app,&route).await {
+        Ok(input)=>input,
+        Err(e)=>{let _=run(None,true).await;return Err(e);}
+    };
+    run(Some(input),false).await.map_err(|_|"按键处理异常")??;
+    Ok(())
+}
+
+fn toggle(app:&tauri::AppHandle,usb:&UsbSerialManager,key:Token,origin:&Binding,input:Option<RealtimeChatStartInput>)->Result<Option<RealtimeChatStatus>,String>{
     if super::usb_preempts_board(usb, Some(key.board.as_str())) {return Err("USB 已接管，已忽略旧 Wi-Fi 按键".into());}
     let (binding,pinned)={let i=inbox().lock().map_err(|_|"Wi-Fi 按键状态不可用")?;
-        if !i.admission.ready(&key,Instant::now()){return Err("Wi-Fi 按键已过期或已处理".into());}
-        (i.binding.clone().ok_or("Wi-Fi 按键连接已变化")?,i.action.as_ref().filter(|(token,_)|token==&key).map(|(_,action)|action.clone()))};
+        if !current(&i,origin)||!i.admission.ready(&key,Instant::now()){return Err("Wi-Fi 按键已过期或已处理".into());}
+        let action=i.admission.offer.as_ref().ok_or("Wi-Fi 按键已过期")?.2.clone();
+        (i.binding.clone().ok_or("Wi-Fi 按键连接已变化")?,action)};
     if !load_peer().is_some_and(|p|same_peer(&p,&binding.peer)){return Err("Wi-Fi 配对已变化".into());}
     let status=query_status(&binding.peer).map_err(|_|"无法核验 Wi-Fi 设备身份")?;
     if (status.rtc_key & 3)!=1 || !status.control_trusted || !status.wifi_connected || status.boot_id!=key.boot || status.board_device_id!=key.board {
         return Err("Wi-Fi 设备已重启或由 USB 接管".into());
     }
-    let action=if let Some(action)=pinned {action} else {
-        let active=crate::realtime_chat::status();
-        if active.active {
-            if active.board_device_id!=key.board{return Err("另一台设备正在实时对话".into());}
-            Action::Stop(active.session_id)
-        } else {
+    let action=match pinned {
+        Action::Discard=>Action::Discard,
+        Action::Stop(session_id)=>Action::Stop(session_id),
+        Action::Start(())=>{
             if status.wireless_realtime_busy!=Some(false){return Err("设备音频已被其他会话使用".into());}
             Action::Start(AudioTarget::from_bound(binding.peer.clone(),status,&key.board,&key.boot)?)
         }
     };
     if input.as_ref().is_some_and(|i|i.board_device_id!=key.board){return Err("按键与形象目标设备不一致".into());}
-    let action={let mut i=inbox().lock().map_err(|_|"Wi-Fi 按键状态不可用")?;
+    {let mut i=inbox().lock().map_err(|_|"Wi-Fi 按键状态不可用")?;
         if !current(&i,&binding)||!i.admission.ready(&key,Instant::now()){return Err("Wi-Fi 按键已过期或已处理".into());}
-        // Preserve intent across persona loading and lost-ACK retries as well.
-        if !i.action.as_ref().is_some_and(|(token,_)|token==&key) {i.action=Some((key.clone(),action));}
-        let action=i.action.as_ref().unwrap().1.clone();
         if matches!(&action,Action::Start(_)) && input.is_none(){return Ok(None);}
         if !i.admission.claim(&key,Instant::now()){return Err("Wi-Fi 按键已过期或已处理".into());}
-        action};
-    // Acceptance is a real frontend command, not event emission. ACK loss is
+    }
+    // The native admission owns exactly one token. ACK loss is
     // retryable with the same seq; firmware remembers the ACK within the lease.
     let ack=binding.exchange(key.seq);
     let confirmed=matches!(ack,Ok(Some(reply)) if reply.ack==key.seq);
-    let valid={let mut i=inbox().lock().map_err(|_|"Wi-Fi 按键状态不可用")?;
-        let valid=current(&i,&binding)&&i.admission.offer.as_ref().is_some_and(|(old,until,_)|old==&key&&Instant::now()<*until);
-        i.admission.finish(&key,confirmed);valid};
+    let expiry={let mut i=inbox().lock().map_err(|_|"Wi-Fi 按键状态不可用")?;
+        if !current(&i,&binding){return Err("连接已变化，未执行旧 Wi-Fi 按键".into());}
+        let expiry=i.admission.offer.as_ref().filter(|(old,_,_)|old==&key).map(|(_,until,_)|*until);
+        i.admission.finish(&key,confirmed);expiry.ok_or("Wi-Fi 按键已过期")?};
     if !confirmed{return Err("Wi-Fi 按键确认未完成，请重试".into());}
-    if !valid || super::usb_preempts_board(usb, Some(key.board.as_str())) || !load_peer().is_some_and(|p|same_peer(&p,&binding.peer)) {
+    if Instant::now()>=expiry || super::usb_preempts_board(usb, Some(key.board.as_str())) || !load_peer().is_some_and(|p|same_peer(&p,&binding.peer)) {
         return Err("连接已变化，未执行旧 Wi-Fi 按键".into());
     }
     let current=crate::realtime_chat::status();
-    if !action.accepts_session(current.active.then_some(current.session_id.as_str())) {
-        return Err("对话已变化，未执行旧 Wi-Fi 按键".into());
-    }
+    // The ACK reply's context belongs to the *next* head, never this key.
     match action {
+        Action::Discard=>Ok(Some(current)),
+        _ if !action.accepts_session(current.active.then_some(current.session_id.as_str())) =>
+            Err("对话已变化，未执行旧 Wi-Fi 按键".into()),
         Action::Stop(session_id)=>crate::realtime_chat::stop_wifi_bound(&key.board,&key.boot,&session_id).map(Some),
         Action::Start(target)=>{
             let started=crate::realtime_chat::start_wifi_bound(app,input.ok_or("请重新长按开始")?,target);
+            if started.as_ref().is_err_and(|e| e == crate::realtime_chat::HOME_REQUIRED) {
+                return Ok(Some(crate::realtime_chat::status()));
+            }
             if started.is_err() && !crate::realtime_chat::status().active {
-                let _=super::runtime_events::failed_press(usb,&binding.peer,&key.board,&key.boot,key.seq,&binding.owner);
+                let _=failed_press(usb,&key,&binding,expiry,false);
             }
             started.map(Some)
         },
     }
 }
 
-#[tauri::command]
-pub(crate) async fn lan_realtime_toggle(app_handle:tauri::AppHandle,usb_manager:tauri::State<'_,UsbSerialManager>,token:PressToken,input:Option<RealtimeChatStartInput>,configuration_failed:Option<bool>)->Result<Option<RealtimeChatStatus>,String>{
-    let usb=usb_manager.inner().clone();
-    tauri::async_runtime::spawn_blocking(move||{
-        if configuration_failed!=Some(true){return toggle(&app_handle,&usb,token,input);}
-        let key=token.token();
-        if input.is_some() || crate::realtime_chat::status().active {return Err("本次按键无法显示启动提示".into());}
-        let binding={
-            let mut i=inbox().lock().map_err(|_|"Wi-Fi 按键状态不可用")?;
-            if !i.action.as_ref().is_some_and(|(t,a)|t==&key && matches!(a,Action::Start(_))) ||
-                !i.admission.claim(&key,Instant::now()){return Err("本次按键已过期".into());}
-            let binding=i.binding.clone().ok_or("无线配对已变化")?;
-            // Final disposition of this exact offer. An uncertain hint is never replayed.
-            i.admission.finish(&key,true);
-            binding
-        };
-        super::runtime_events::failed_press(&usb,&binding.peer,&key.board,&key.boot,key.seq,&binding.owner)?;
-        Ok(None)
-    }).await.map_err(|_|"Wi-Fi 按键任务异常".to_string())?
+fn configuration_failed(usb:&UsbSerialManager,key:&Token,origin:&Binding)->Result<(),String>{
+    if crate::realtime_chat::status().active || super::usb_preempts_board(usb,Some(&key.board))
+        || !load_peer().is_some_and(|peer|same_peer(&peer,&origin.peer)) {
+        return Err("本次按键无法显示启动提示".into());
+    }
+    let expiry = {
+        let mut i=inbox().lock().map_err(|_|"Wi-Fi 按键状态不可用")?;
+        if !current(&i,origin) || !i.admission.offer.as_ref().is_some_and(|(t,_,a)|t==key && matches!(a,Action::Start(_))) ||
+            !i.admission.claim(key,Instant::now()){return Err("本次按键已过期".into());}
+        // Final disposition of this exact offer. An uncertain hint is never replayed.
+        let expiry = i.admission.offer.as_ref().ok_or("本次按键已过期")?.1;
+        i.admission.finish(key,true);
+        expiry
+    };
+    failed_press(usb,key,origin,expiry,true)
+}
+
+// R374's legacy failure operation writes Agent speech. Confirm the same
+// owner and physical key via the normal ACK channel before showing a card.
+fn failed_press(usb: &UsbSerialManager, key: &Token, binding: &Binding, expiry: Instant, needs_ack: bool) -> Result<(), String> {
+    let live = || Instant::now() < expiry && !crate::realtime_chat::status().active
+        && inbox().lock().is_ok_and(|i| current(&i, binding)
+            && i.resolving.as_ref() == Some(key) && i.admission.settled == key.seq
+            && i.admission.offer.is_none());
+    super::runtime_events::failed_press(usb, &binding.peer, &key.board, &key.boot, live, || {
+        let reply = binding.exchange(if needs_ack { key.seq } else { 0 })?;
+        if !matches!(reply, Some(r) if r.ack == key.seq && r.seq == 0) {
+            return Err("Wi-Fi 按键已变化".into());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

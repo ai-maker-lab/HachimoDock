@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Raw provider and per-family generation errors.
+ * [Output] Regression coverage for durable reference images, model-specific failures, manual MP4 guidance and skipped-action summaries.
+ * [Pos] test node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -259,5 +264,191 @@ test("Seedream output copyright rejection stays at image editing, including trun
     assert.match(message, /req-output-test/);
     assert.doesNotMatch(message, /请求参数不被|图生视频失败|输入参考图可能|可重试处理|关闭背景处理/);
     assert.equal(normalizeGenerationErrorMessage(message), message);
+  }
+});
+
+function pendingClipFixture({ replace, pipeline, convert } = {}) {
+  let stored, timer;
+  const context = vm.createContext({
+    AbortController, recordDiagnostic, publicGenerationConfig, generationSessionNeedsProtection,
+    summarizeGenerationSession, canAutoResume, getAppearance: async () => ({
+      families: [{ family: "working", videoPath: "videos/manual.mp4" },
+        { family: "welcome", videoPath: "videos/hello.mp4" }],
+    }),
+    clearTimeout: () => { timer = null; },
+    setTimeout: (callback, delay) => { timer = { callback, delay }; return timer; },
+    loadGenerationSession: async () => structuredClone(stored),
+    saveGenerationSession: async s => { stored = structuredClone(s); },
+    replaceFamilyVideo: replace ?? (() => assert.fail("unexpected clip write")),
+    prepareSavedAppearance: convert ?? (() => {}),
+    runAvatarPipeline: pipeline ?? (() => assert.fail("local recovery called a provider")),
+  });
+  const api = loadGenerationTaskFixture(context, `
+    globalThis.api = { getGenerationTask, resumeGenerationTask,
+      run: async session => { activeController = new AbortController(); return runTask({ session }); } };
+  `);
+  const session = { id: "job", appearanceId: "pet", config: { provider: "volcengine" }, automatic: true,
+    referenceApproved: true, trialApproved: true, reference: { bytes: new Uint8Array([1]) },
+    manifest: { entries: [{ family: "welcome" }, { family: "working" }] },
+    phase: "converting", allVideosReady: false, actions: {
+      welcome: { savedToAppearance: true, validated: true, videoBytes: new Uint8Array([1]) },
+      working: { deferred: true, taskId: "queued" },
+    } };
+  return { api, session, stored: () => stored, timer: () => timer };
+}
+
+test("conversion recovery preserves outstanding jobs through repeated local failures and respects the retry limit", async () => {
+  let attempts = 0;
+  const f = pendingClipFixture({ convert() { if (++attempts <= 2) throw Error("Disk full"); } });
+  for (let i = 0; i < 2; i++) {
+    await f.api.run(f.stored() ?? f.session);
+    assert.equal(f.stored().phase, "conversion_failed");
+    assert.equal(f.api.getGenerationTask().status, "failed");
+    assert.match(f.api.getGenerationTask().error, /Disk full|空间/);
+    assert.equal(f.timer(), null);
+  }
+  await f.api.run(f.stored());
+  assert.equal(f.stored().phase, "waiting_network");
+  assert.equal(f.stored().actions.working.taskId, "queued");
+  assert.equal(f.timer().delay, 30000);
+  await f.api.run({ ...f.stored(), autoResumes: 3, phase: "conversion_failed" });
+  assert.equal(f.timer(), null);
+  assert.match(f.api.getGenerationTask().progress.message, /手动恢复/);
+});
+
+for (const useGenerated of [false, true]) {
+  test("late result preserves manual edit until a local-only choice, useGenerated=" + useGenerated, async () => {
+    const writes = [];
+    const f = pendingClipFixture({
+      replace(input) {
+        writes.push(input);
+        if (input.expectedVideoPath !== "videos/manual.mp4") {
+          throw Object.assign(Error("stale"), { code: "APPEARANCE_EDIT_CONFLICT" });
+        }
+        return { families: [{ family: "working", videoPath: "videos/new.mp4" }] };
+      },
+      async pipeline({ session, onFamilyDone }) {
+        const action = { taskId: "queued", videoBytes: new Uint8Array([2]), validated: true };
+        session.actions.working = action;
+        await onFamilyDone({ family: { ...action, family: "working" } });
+        assert.fail("stale generation was accepted");
+      },
+    });
+    await f.api.run({ ...f.session, phase: "waiting_network" });
+    assert.equal(writes[0].expectedVideoPath, "");
+    assert.equal(f.stored().conflictFamily, "working");
+    assert.equal(f.stored().actions.working.videoBytes[0], 2);
+    assert.equal(f.stored().actions.working.savedToAppearance, false);
+    assert.equal(f.timer(), null);
+    await f.api.resumeGenerationTask("current", {
+      expectedId: "job", conflictChoice: { family: "working", useGenerated, confirm: () => true },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.stored().phase, "completed");
+    assert.equal(f.stored().conflictFamily, undefined);
+    assert.equal(writes.length, useGenerated ? 2 : 1);
+    assert.equal(f.stored().videoVersions.working, useGenerated ? "videos/new.mp4" : "videos/manual.mp4");
+  });
+}
+
+test("local conversion recovery works for every saved provider and only resumable jobs schedule polling", async () => {
+  for (const provider of ["volcengine", "kling", "custom", "unknown", undefined]) {
+    let attempts = 0;
+    const f = pendingClipFixture({ convert() { if (++attempts === 1) throw Error("Disk full"); } });
+    const session = { ...f.session, config: { provider } };
+    assert.equal(canAutoResume(session), true);
+    await f.api.run(session);
+    assert.equal(f.stored().phase, "conversion_failed");
+    await f.api.resumeGenerationTask("current", { expectedId: "job" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 2);
+    assert.equal(f.stored().phase, "waiting_network");
+    const supported = ["volcengine", "kling"].includes(provider);
+    assert.equal(Boolean(f.timer()), supported);
+    if (!supported) {
+      const progress = f.api.getGenerationTask().progress;
+      assert.match(progress.message, /原服务核对/);
+      assert.doesNotMatch(progress.message, /自动查询|手动恢复/);
+      assert.equal(summarizeGenerationSession(f.stored()).providerNotice, progress.message);
+    }
+  }
+});
+
+test("two late actions stay protected until both local choices have been made", async () => {
+  let conversions = 0;
+  const f = pendingClipFixture({
+    convert: () => { conversions++; },
+    replace() { throw Object.assign(Error("stale"), {code:"APPEARANCE_EDIT_CONFLICT"}); },
+    async pipeline({ session, onFamilyDone }) {
+      const results = await Promise.allSettled(["working","welcome"].map(family => {
+        const action = {videoBytes:new Uint8Array([3]), validated:true};
+        session.actions[family] = action;
+        return onFamilyDone({family:{...action,family}});
+      }));
+      throw results[0].reason;
+    },
+  });
+  await f.api.run({...f.session,phase:"waiting_network"});
+  for (const family of ["working","welcome"]) {
+    assert.equal(f.stored().conflictFamily, family);
+    assert.equal(f.api.getGenerationTask().progress.conflictFamily, family);
+    assert.equal(conversions, 0);
+    await f.api.resumeGenerationTask("current", {
+      expectedId:"job", conflictChoice:{family,useGenerated:false},
+    });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(conversions, 1);
+  assert.equal(f.stored().phase, "completed");
+  assert.equal(f.stored().conflictFamily, undefined);
+  assert.equal(f.stored().remainingConflicts, undefined);
+});
+
+test("startup recovers once from a persisted receipt without opening the gallery or buying new work", async () => {
+  const app = readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.match(app, /enterBestAvailableDeviceSurface\(bindings\);[\s\S]*?if \(!configError\) void initializeGenerationRecovery\(\);/);
+  const credentialVersion = crypto.randomUUID();
+  const stored = { id: "receipt", account: JSON.stringify(["volcengine", credentialVersion, ""]), phase: "generating", automatic: true, skipProcessing: true,
+    referenceApproved: true, reference: { bytes: new Uint8Array([1]) }, config: { provider: "volcengine" },
+    manifest: { entries: [{ family: "welcome" }, { family: "working" }] },
+    actions: { welcome: { intent: true, taskId: "already-paid" } } };
+  const timers = [], runs = [];
+  const context = vm.createContext({ AbortController, recordDiagnostic, summarizeGenerationSession, canAutoResume,
+    clearTimeout: () => {}, setTimeout: fn => timers.push(fn),
+    loadGenerationSession: async () => structuredClone(stored),
+    saveGenerationSession: async session => Object.assign(stored, structuredClone(session)), generationSessionNeedsProtection,
+    loadProviderConfig: () => ({credentialVersion}), loadArkImageConfig: () => ({}), resumeGenerationImageEdit: () => ({}),
+    runAvatarPipeline: async opts => {
+      runs.push([opts.session.actions.welcome.taskId, opts.pollPendingOnly]);
+      opts.session.actions.welcome.deferred = runs.length === 1;
+      throw Error("offline");
+    },
+  });
+  const api = loadGenerationTaskFixture(context, "globalThis.api = { initializeGenerationRecovery };");
+  await Promise.all([api.initializeGenerationRecovery(), api.initializeGenerationRecovery()]);
+  assert.equal(timers.length, 1);
+  await timers[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(runs, [["already-paid", true]]);
+  assert.equal(timers.length, 2);
+  await timers[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(runs, [["already-paid", true], ["already-paid", true]]);
+  assert.equal(timers.length, 2);
+});
+
+test("startup leaves paused, unsubmitted and uncertain jobs alone, but schedules local conversion", async () => {
+  for (const patch of [{}, { pausedByUser: true }, { dismissed: true }, { automatic: false },
+      { actions: { welcome: { intent: true } } }, { actions: {} },
+      { phase: "converting", appearanceId: "local", actions: {} }]) {
+    const session = { id: "pending", automatic: true, referenceApproved: true, config: { provider: "volcengine" },
+      reference: { bytes: new Uint8Array([1]) }, manifest: { entries: [{ family: "welcome" }] },
+      actions: { welcome: { taskId: "id" } }, ...patch };
+    let scheduled = 0;
+    const context = vm.createContext({ recordDiagnostic, summarizeGenerationSession, canAutoResume, clearTimeout,
+      setTimeout: () => ++scheduled, loadGenerationSession: async () => session });
+    const api = loadGenerationTaskFixture(context, "globalThis.api = { initializeGenerationRecovery };");
+    await api.initializeGenerationRecovery();
+    assert.equal(scheduled, +(!Object.keys(patch).length || patch.phase === "converting"));
   }
 });

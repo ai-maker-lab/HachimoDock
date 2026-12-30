@@ -1,5 +1,15 @@
 "use strict";
-
+/**
+ * [Input] MiCO daemon lifecycle and the followed Windows chat's public reply.
+ * [Output] `onState` payloads with `agent_id: "mico"` for the headless bridge.
+ * [Pos] Read-only status monitor started by clawd-backend-service/headless-mqtt.js when MiCO is followed.
+ *
+ * MiCO does not expose a status API or hooks for its managed agents, so this
+ * follows the task lifecycle lines its daemon already writes. The log format is
+ * not a public contract: only the event names below are recognised, every
+ * other line is ignored, and nothing from the log body is forwarded except the
+ * lifecycle event, the attempt id and (optionally) the issue title.
+ */
 const { execFile } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
@@ -262,8 +272,11 @@ function startMicoMonitor({
   titles = createTitleResolver(),
   onUnavailable = () => {},
   now: clock = Date.now,
+  watchChat = process.platform === "win32" && findLog === findDaemonLog,
+  canDisplayReply = () => false,
 } = {}) {
   const tracker = createTracker();
+  const chat = watchChat ? require("./mico-chat-monitor").startWindowsChat({ onState, onUnavailable, canDisplayReply }) : null;
   let file = "";
   let identity = "";
   let offset = 0;
@@ -390,6 +403,7 @@ function startMicoMonitor({
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
+      chat?.stop();
       titles.stop?.();
       tracker.reset();
       report();

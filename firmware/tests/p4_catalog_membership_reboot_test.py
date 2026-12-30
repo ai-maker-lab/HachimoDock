@@ -116,6 +116,7 @@ static size_t g_catalog_count,g_catalog_selected;
 static int g_catalog_file_generation=-1;static uint32_t g_catalog_sequence;
 static bool g_catalog_seed_pending,g_catalog_recovery_blocked,g_builtin_sync_in_progress;
 static char g_builtin_sync_version[48];
+static char g_boot_last_opened[PET_P4_MINIAPP_WIDGET_ID_MAX];
 static bool simulate_native = !TEST_EMBEDDED_WASM;
 static const uint8_t fake_wasm_blob[]={0x78,0x9c};
 static const uint8_t *pet_p4_builtin_wasm(const char *id,size_t *size,size_t *decoded){
@@ -209,13 +210,16 @@ static bool catalog_intent_prepare(unsigned kind,const void *item,uint64_t remov
 }
 static void catalog_intent_abort(void){}
 static bool catalog_intent_clear(void){return true;}
-static bool retire_services(unsigned slot,const char *id,const miniapp_catalog_item_t *replacement){
- return local_alarm_retire(slot,id,replacement);
+static bool boot_target=true;
+static bool pet_boot_target_removed(const char *id){
+ if(!strcmp(id,"extra-default"))boot_target=false;
+ return true;
 }
 static void miniapp_ext_forget_events(const char *id){
  assert(catalog_find(g_catalog,g_catalog_count,id)>=0 && retire_calls>forgotten);forgotten++;
 }
 '''
+    body += function((ROOT / 'main/pet_p4_catalog_retire.inc').read_text(), 'retire_services')
     body += (ROOT / 'main/pet_p4_catalog_admin.inc').read_text()
     body += r'''
 typedef struct {char board_device_id[64];unsigned last_update_ms;} pet_p4_runtime_state_t;
@@ -326,6 +330,7 @@ int main(int argc,char **argv){
   miniapp_catalog_item_t hidden=g_catalog[1];
   cJSON *p=plan("[\"extra-default\"]","[\"keep-b\",\"keep-a\"]");
   assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"committed"));cJSON_Delete(p);
+  assert(!boot_target);
   assert(g_catalog_sequence==41&&g_catalog_count==3&&g_catalog_selected==0&&!strcmp(g_runtime.widget_id,"keep-a"));
   assert(!memcmp(&g_catalog[1],&hidden,sizeof(hidden)));assert(!strcmp(g_catalog[2].widget_id,"keep-a"));
   miniapp_catalog_snapshot_t s;readback(&s);assert(!s.seed_pending&&s.count==3&&s.sequence==41);
@@ -345,7 +350,7 @@ int main(int argc,char **argv){
   const char *removes[]={"[\"music-player\"]","[\"keep-a\"]","[\"keep-b\"]","[\"unknown\"]","[\"extra-default\",\"extra-default\"]","[]","[]"};
   const char *orders[]={"[\"keep-a\",\"keep-b\",\"extra-default\"]","[\"keep-b\",\"extra-default\"]","[\"keep-a\",\"extra-default\"]","[\"keep-a\",\"keep-b\",\"extra-default\"]","[\"keep-a\",\"keep-b\"]","[\"keep-a\",\"keep-a\",\"extra-default\"]","[\"keep-a\",\"keep-b\"]"};
   for(size_t i=0;i<sizeof(removes)/sizeof(removes[0]);i++){cJSON *p=plan(removes[i],orders[i]);assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"not_committed"));cJSON_Delete(p);}
-  assert(writes==0&&g_catalog_count==4&&g_catalog_sequence==40);
+  assert(boot_target && writes==0&&g_catalog_count==4&&g_catalog_sequence==40);
  }else if(!strcmp(test,"background-protect")){
   cJSON *p=plan("[\"extra-default\"]","[\"keep-b\",\"keep-a\"]");
   strcpy(registered_program,"extra-default");assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"not_committed")&&!writes);
@@ -367,7 +372,7 @@ int main(int argc,char **argv){
   assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"not_committed"));cJSON_Delete(p);assert(!writes);
  }else if(!strcmp(test,"unknown")){
   cJSON *p=plan("[\"extra-default\"]","[\"keep-b\",\"keep-a\"]");io_fail=true;
-  assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"unknown"));assert(g_catalog_recovery_blocked&&g_catalog_count==4&&g_catalog_sequence==40);
+  assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"unknown"));assert(boot_target&&g_catalog_recovery_blocked&&g_catalog_count==4&&g_catalog_sequence==40);
   unsigned before=writes;io_fail=false;assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"not_committed"));assert(writes==before);cJSON_Delete(p);
  }else if(!strcmp(test,"noop")){
   cJSON *p=plan("[]","[\"keep-a\",\"keep-b\",\"extra-default\"]");assert(!strcmp(pet_p4_miniapp_catalog_reconcile(p,err,sizeof(err)),"unchanged"));assert(!writes&&g_catalog_sequence==40);cJSON_Delete(p);
@@ -485,6 +490,18 @@ int main(int argc,char **argv){
   assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&inflations==2);
   assert(write_bytes(MINIAPP_BUILTIN_MARKER_PATH,"legacy:12345678",15));
   assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&inflations==3);
+ }else if(!strcmp(test,"boot-target-migration")){
+  /* Runtime B is the boot target, A was last opened, and a third package
+   * requires a repair. Restoring B must not replace A in the new epoch. */
+  strcpy(g_boot_last_opened,"keep-a");
+  strcpy(g_runtime.widget_id,"keep-b");
+  strcpy(g_catalog[3].widget_id,"seed-two");g_catalog[3].resource_state=3;
+  assert(persist_catalog_snapshot(g_catalog,g_catalog_count,"keep-a"));
+  assert(pet_p4_miniapp_sync_builtins()==ESP_OK&&materialized==1);
+  assert(!g_boot_last_opened[0] && !strcmp(g_runtime.widget_id,"keep-a"));
+  char last[48];bool exists=false;
+  assert(pet_selection_read(g_catalog_sequence,last,&exists)&&exists&&!strcmp(last,"keep-a"));
+  assert(!strcmp(g_catalog[g_catalog_selected].widget_id,"keep-b"));
  }else if(!strcmp(test,"repair-damaged-wasm")){
   g_catalog_count=2;g_catalog_selected=0;g_catalog_seed_pending=false;g_runtime.active=false;
   copy_utf8(g_catalog[0].widget_id,48,"seed-one");g_catalog[0].slot=0;g_catalog[0].resource_state=3;
@@ -539,7 +556,7 @@ int main(int argc,char **argv){
     subprocess.run(['cc','-std=c11', "-include", "pet_p4_text_copy.h",'-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-error=deprecated-declarations','-fsanitize=address,undefined','-I',str(vendor),'-I',str(ROOT/'main'),str(src),str(vendor/'cJSON.c'),str(ROOT/'main/pet_p4_storage_lane.c'),'-lz','-o',str(exe)],check=True,capture_output=True,text=True)
     return exe
 
-@pytest.mark.parametrize('scenario',['atomic','invalid','stale','unknown','noop','inspect','cursor','old-schema','empty','fresh','repair-damaged-wasm','navigation','wire','sequence-upgrade','seventeen-ab','twentyeight-ab','seed-interrupted','dispatcher-unlocked','background-protect'])
+@pytest.mark.parametrize('scenario',['atomic','invalid','stale','unknown','noop','inspect','cursor','old-schema','empty','fresh','boot-target-migration','repair-damaged-wasm','navigation','wire','sequence-upgrade','seventeen-ab','twentyeight-ab','seed-interrupted','dispatcher-unlocked','background-protect'])
 def test_production_catalog_persistence_and_reconcile(binary,tmp_path,scenario):
     subprocess.run([str(binary),scenario],cwd=tmp_path,check=True,capture_output=True,text=True)
 

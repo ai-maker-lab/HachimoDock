@@ -11,21 +11,22 @@ const rows = [
 ];
 test("instructions follow current keys, including unbound actions and multiple bindings", () => {
   const defaults = buildUsageHelp(rows);
-  assert.match(defaults.voice, /按住 1 键说话/);
+  assert.match(defaults.voice, /仅在设备宠物主页.*按住 1 键说话/);
   assert.match(defaults.confirm, /短按 1 键确认发送/);
-  assert.match(defaults.chat, /长按 2 键开始聊天/);
+  assert.match(defaults.chat, /仅在设备宠物主页.*长按 2 键开始聊天.*短按 3 键结束/);
   assert.match(defaults.back, /短按 3 键/);
   const swapped = buildUsageHelp(rows, { one: "realtime_chat", two: "voice_ptt", confirm: "page_back", back: "page_enter" }, true, true);
-  assert.match(swapped.voice, /按住 2 键/);
+  assert.match(swapped.voice, /仅在设备宠物主页.*按住 2 键/);
   assert.match(swapped.confirm, /短按 3 键/);
-  assert.match(swapped.chat, /长按 1 键/);
+  assert.match(swapped.chat, /仅在设备宠物主页.*长按 1 键.*短按 1 键结束/);
+  assert.match(buildUsageHelp(rows, { back: "disabled" }).chat, /再次执行相同操作结束/);
   assert.equal(swapped.pending, true);
   assert.match(buildUsageHelp(rows, { two: "disabled" }).chat, /尚未设置快捷键/);
-  assert.match(buildUsageHelp(rows, {}, false).voice, /尚未启用/);
+  assert.match(buildUsageHelp(rows, {}, false).voice, /键盘配置 → 按钮配置/);
   assert.match(buildUsageHelp(rows, { confirm: "disabled" }).confirm, /手动发送/);
   assert.match(buildUsageHelp(rows, { one: "realtime_chat" }).chat, /长按 1 键或长按 2 键/);
   assert.match(buildUsageHelp().voice, /连接设备后.*键盘配置 → 按钮配置/);
-  assert.match(buildUsageHelp(rows, {}, false).voice, /Agent交互 → 语音输入/);
+  assert.doesNotMatch(buildUsageHelp(rows, {}, false).voice, /开启|启用/);
   assert.equal(friendlyControlLabel("摇杆中按短按"), "按下摇杆");
 });
 

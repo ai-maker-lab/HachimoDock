@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { defaultAgentAppearanceMap, normalizeDetectedAgents, sanitizeAgentAppearanceMap } from "./lib/agent-appearance-config.js";
@@ -33,25 +34,43 @@ test("WorkBuddy has an independent appearance binding without changing existing 
 });
 test("WorkBuddy stays isolated through native USB routing and Bridge startup", () => {
   const rust = read("../src-tauri/src/lib.rs");
-  assert.match(rust, /KNOWN_USB_STATE_SOURCES[^;]+"workbuddy"/);
+  assert.match(rust, /const KNOWN_USB_STATE_SOURCES:[^=]+=\s*\[[^\]]*"workbuddy"/);
   assert.match(rust, /"workbuddy" => "workbuddy"\.to_string\(\)/);
   assert.match(rust, /detect_workbuddy\(\),/);
   const bridge = read("../src-tauri/bridge/packages/clawd-backend-service/src/headless-mqtt.js");
   assert.match(bridge, /syncWorkBuddy: config.workbuddy.enabled/);
+  assert.match(bridge, /syncWorkBuddy: ids.has\("workbuddy"\)/);
   assert.match(bridge, /syncWorkBuddy: options.syncWorkBuddy === true/);
   assert.match(bridge, /parseCsvEnv\("CLAWD_ENABLED_AGENTS", \[\]\).includes\("workbuddy"\)/);
-  assert.match(bridge, /new WorkBuddyAdapter/);
+  assert.match(bridge, /createDefaultAdapters\(\{ log: busLog, lazy: true \}\)/);
+  const require = createRequire(import.meta.url);
+  const { createDefaultAdapters } = require("../src-tauri/bridge/packages/agent-session-bus/src/index.js");
+  const file = require.resolve("../src-tauri/bridge/packages/agent-session-bus/src/adapters/workbuddy.js");
+  const adapters = createDefaultAdapters({ lazy: true });
+  const adapter = adapters.find(item => item.agentId === "workbuddy");
+  assert.ok(adapter);
+  assert.equal(require.cache[file], undefined);
+  assert.equal(adapter.supportsDirectInject, false);
+  assert.ok(require.cache[file]);
+  adapter.dispose();
 });
 test("WorkBuddy voice uses its own current desktop composer and never falls back to Codex", () => {
   const source = read("../src-tauri/src/lib.rs").split("fn continue_device_voice_context_start(")[1].split("fn ")[0];
   assert.doesNotMatch(source, /暂不支持按键语音输入/);
-  assert.match(source, /matches!\(startup_context.target.agent_id.as_str\(\), "workbuddy" \| "devin" \| "deepseek-harness"(?: \| "[^"]+")*\) \{\s*Err\(/);
+  const visibleOnly = read("../src-tauri/src/lib.rs").split("fn agent_uses_current_composer_only(")[1].split("\n}")[0];
+  assert.match(visibleOnly, /matches!\(\s*agent_id,\s*"workbuddy"/);
+  assert.match(source, /agent_uses_current_composer_only\(&startup_context.target.agent_id\) \{\s*Err\(/);
   const composer = read("../src-tauri/src/codex_composer.rs");
   assert.match(composer, /"workbuddy" => macos::MacosAgent::WorkBuddy/);
-  assert.match(composer, /"workbuddy" => &\["workbuddy.exe"\]/);
+  assert.match(composer, /"workbuddy" => crate::workbuddy_paths::WINDOWS_IMAGES/);
+  const voice = composer.split("function Get-WorkBuddyTarget(")[1].split("\nfunction ")[0];
+  const aliases = voice.match(/'workbuddy' \{ ([^}]+) \}/)[1].split("; ").map(s => s.slice(1, -1));
+  assert.deepEqual(aliases, ["WorkBuddy", "WorkBuddy-app"]);
+  assert.match(voice, /Get-Process -Name \$processNames[\s\S]*MainWindowHandle -ne 0/);
+  assert.match(voice, /\$_.SessionId -eq \$currentSession[\s\S]*\$windows.Count -ne 1/);
   // Every WorkBuddy write re-verifies the bound composer identity, ownership,
   // writability and exact last text without repeating the full window lookup.
-  assert.match(composer, /\$state.CurrentVisible -and \(Test-CurrentElectronAgent \$state.Agent\)\) \{\s*Assert-WorkBuddyComposerCurrent \$state/);
+  assert.match(composer, /\$state.CurrentVisible -and \(Test-CurrentElectronAgent \$state.Agent\)\) \{\s*if \(\$state.Agent -eq 'minimax'\) \{ \[void\]\(Get-BoundComposerRoot \$state\) \}\s*Assert-WorkBuddyComposerCurrent \$state/);
   const recheck = composer.split("function Assert-WorkBuddyComposerCurrent(")[1].split("\nfunction ")[0];
   assert.match(recheck, /\$runtimeId -ne \$state.ComposerRuntimeId/);
   assert.match(recheck, /Test-WorkBuddyElementOwner/);
@@ -153,14 +172,16 @@ test("Windows WorkBuddy reads Chromium only through the native UIA COM client", 
   const workbuddyPaths = [
     between("function Test-WorkBuddyElementOwner(", "\nfunction "),
     between("function Find-WorkBuddyFocusedComposer(", "function Initialize-WorkBuddyAccessibility("),
-    between("function Get-WorkBuddyTarget(", "function Get-CurrentVisibleTarget("),
+    // MiCo has its own managed UIA helpers between this function and the dispatcher.
+    between("function Get-WorkBuddyTarget(", "\nfunction "),
     between("function Invoke-SendButton(", "} else {"),
   ];
   for (const path of workbuddyPaths) {
     assert.doesNotMatch(path, /Automation\.AutomationElement|Automation\.TreeWalker|Find-BoundedComposerElements|Find-PointComposerElements/);
   }
+  assert.match(workbuddyPaths[2], /\[WorkBuddyUia\]::FromHandle\(\$handle\)/);
   assert.match(workbuddyPaths[3], /Test-CurrentElectronAgent \$state.Agent[\s\S]*\[WorkBuddyUia\]::FindBounded/);
-  assert.match(source, /return @\('workbuddy','devin','deepseek-harness','doubao-work','qianwen-work','trae','qoder','antigravity','mimocode'\) -contains \$agent/);
+  assert.match(source, /return @\('workbuddy','devin','deepseek-harness','doubao-work','qianwen-work','minimax','trae','qoder','antigravity','mimocode'\) -contains \$agent/);
   const native = between("public static class WorkBuddyUia {", '"@');
   assert.match(native, /e22ad333-b25f-460c-83d0-0581107395c9/);
   assert.match(native, /GetRawViewWalker\(\)/);

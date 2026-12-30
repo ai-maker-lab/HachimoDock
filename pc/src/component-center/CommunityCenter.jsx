@@ -1,4 +1,6 @@
-
+/** [Input] Formal local library, real device inventory and existing configuration actions.
+ * [Output] Community discovery, local/favorite/creator tabs, moderated publication and verified download.
+ * [Sync] Update component-center/.folder.md and server API tests for behavior changes. */
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useExitProtection } from "../lib/exit-protection.js";
@@ -36,6 +38,7 @@ import {
 import "./community.css";
 import WorkflowConfirm from './WorkflowConfirm.jsx';
 import CommunityWeb from "./CommunityWeb.jsx";
+import CommunityUpgrades from "./CommunityUpgrades.jsx";
 
 const request = (action, fields = {}) =>
   invoke("community_request", { input: { action, ...fields } });
@@ -526,6 +529,9 @@ export default function CommunityCenter({
   tab: controlledTab,
   capabilityTarget,
   onTabChange,
+  libraryReady,
+  libraryError,
+  onShowUpgrades,
   localItems,
   inventory,
   onOpenLocal,
@@ -545,44 +551,45 @@ export default function CommunityCenter({
     [unlistError, setUnlistError] = useState("");
   const [leaveTab,setLeaveTab] = useState(null);
   const [downloading,setDownloading] = useState(false);
-  const activity = useRef({dirty:false,busy:false});
-  const onActivity = useCallback(value=>{activity.current=value;},[]);
-  const current = useRef(null),download = useRef(null);
+  const draft = useRef(null);
+  const current = useRef(null),download = useRef(false);
   current.current={tab,onImported,active,publish};
+  const onDraftChange = useCallback((owner, view, dirty) => {
+    if (dirty && current.current.tab === view) draft.current = { owner, view };
+    if (!dirty && draft.current?.owner === owner) draft.current = null;
+  }, []);
   useExitProtection(downloading ? "正在下载社区组件" : "");
   function openTab(next) {
-    activity.current={dirty:false,busy:false};
+    draft.current = null;
     setLeaveTab(null);
     selectTab(next);
   }
   function setTab(next) {
-    if(next===tab)return;
-    if(activity.current.busy && (!download.current || download.current.tab !== tab)){
-      setNotice({ tone: "info", message: "正在处理社区操作，请完成后再切换栏目。" });
-      return;
-    }
-    if(activity.current.dirty){setLeaveTab(next);return;}
+    if (next === tab) return;
+    if (draft.current?.view === tab) {setLeaveTab(next);return;}
     openTab(next);
   }
   // A confirmed transfer belongs to the workspace. Replacing the frame must
   // neither lose its receipt nor auto-navigate over another editing session.
-  async function onDownload(fields, targetKey) {
+  async function onDownload(fields, targetKey, isCurrentFrame, intent = "download") {
     if (download.current) throw Error("上一次下载尚未完成");
-    download.current={tab};
+    download.current=true;
     setNotice(null);
     setDownloading(true);
     try {
       const result=await request("download",fields);
       const latest=current.current;
       await latest.onImported(result.entry,targetKey,{
-        preserveView:latest.tab!==tab || activity.current.dirty || !latest.active || Boolean(latest.publish),
+        intent,
+        preserveView:!isCurrentFrame() || latest.tab!==tab || draft.current?.view===latest.tab ||
+          !latest.active || Boolean(latest.publish),
       });
       changed();
     } catch (error) {
       setNotice({ tone: "error", message: "下载未完成，" + errorText(error) });
       throw error;
     } finally {
-      download.current=null;
+      download.current=false;
       setDownloading(false);
     }
   }
@@ -665,7 +672,7 @@ export default function CommunityCenter({
       </div>
       {downloading && <p role="status">正在下载并校验组件，可切换栏目…</p>}
       {leaveTab && <WorkflowConfirm title="放弃未保存的社区内容？"
-        description="未发送的评论和未保存的昵称将会丢失。" confirmLabel="放弃并切换"
+        description="未发送的评论和未保存的昵称将会丢失。已提交的操作会继续处理。" confirmLabel="放弃并切换"
         onCancel={()=>setLeaveTab(null)} onConfirm={()=>openTab(leaveTab)}/>}
       {notice && (
         <div className={`community-notice community-notice--${notice.tone}`}
@@ -682,26 +689,18 @@ export default function CommunityCenter({
           </Button>
         </div>
       )}
-      {["discover","favorites"].includes(tab) && <div className="region-card"><CommunityWeb capabilityTarget={capabilityTarget} key={tab} view={tab} localItems={localItems} inventory={inventory} deviceInstallTargetKey={deviceInstallTargetKey} onDownload={onDownload} onActivity={onActivity} refreshKey={refreshKey} onOpenLocal={onOpenLocal}/></div>}
+      {["discover","favorites"].includes(tab) && <div className="region-card"><CommunityWeb capabilityTarget={capabilityTarget} key={tab} view={tab} localItems={localItems} inventory={inventory} deviceInstallTargetKey={deviceInstallTargetKey} onDownload={onDownload} onDraftChange={onDraftChange} refreshKey={refreshKey} onOpenLocal={onOpenLocal}/></div>}
       {tab === "local" && (
-        <section role="tabpanel" aria-label="我的组件">
-          <div className="community-section-title">
-            <div>
-              <h2>我的组件</h2>
-              <p>本机内容与设备同步状态，按你的习惯配置。</p>
-            </div>
-            <span>{localItems.length} 个可用组件</span>
-          </div>
+        <CommunityUpgrades active={active} ready={libraryReady} libraryError={libraryError} request={request} refreshKey={refreshKey}
+          provenance={provenance} localItems={localItems} targetKey={deviceInstallTargetKey}
+          downloading={downloading} onDownload={onDownload} onShowUpgrades={onShowUpgrades}>
           {children}
-        </section>
+        </CommunityUpgrades>
       )}
       {tab === "created" && (
         <section role="tabpanel" aria-label="我的创作">
           <div className="community-section-title">
-            <div>
-              <h2>我的创作</h2>
-              <p>在本地打磨，在社区分享。更新需使用更高版本号。</p>
-            </div>
+            <p>在本地打磨，在社区分享。更新需使用更高版本号。</p>
             <Button variant="primary" onClick={onCreate}>
               <Sparkles size={15} />
               创建新玩法

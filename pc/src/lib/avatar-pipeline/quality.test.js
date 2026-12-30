@@ -123,7 +123,7 @@ test('visual review sends a single billed request, no automatic POST replay',asy
   finally{globalThis.fetch=old;}
 });
 test('automatic resume requires original automatic consent and never repeats unknown paid submissions',()=>{
-  const base={automatic:true,actions:{welcome:{taskId:'known',intent:true,deferred:true}},phase:'waiting_network'};
+  const base={automatic:true,config:{provider:'volcengine'},actions:{welcome:{taskId:'known',intent:true,deferred:true}},phase:'waiting_network'};
   assert.equal(canAutoResume(base),true);
   for(const patch of [{automatic:false},{pausedByUser:true},{finished:true},{dismissed:true},{autoResumes:3},{phase:'failed'},
     {imageIntent:true},{thinkingIntent:true},{referenceQualityIntent:true},{referenceQuality:{pass:false}},
@@ -151,8 +151,10 @@ async function videoFixture(options, run) {
   style={};duration=options.duration??5;videoWidth=options.width??256;videoHeight=options.height??256;
   callbacks=new Map();next=0;src='';_time=0;seeking=false;
   setAttribute(){}removeAttribute(){this.src='';}pause(){stats.paused=true;}
-  remove(){stats.removed++;stats.attached--;}
-  requestVideoFrameCallback(cb){trace.push('request');const id=++this.next;this.callbacks.set(id,cb);return id;}
+  remove(){stats.removed++;stats.attached--;this.error=null;this.readyState=0;this.networkState=0;}
+  requestVideoFrameCallback(cb){
+   if(options.callbackThrows || options.rearmThrows && this.seeking)throw Error('private callback error');
+   trace.push('request');const id=++this.next;this.callbacks.set(id,cb);return id;}
   cancelVideoFrameCallback(id){
    if(options.deliverOldFrame && this===video && this.callbacks.has(id))lateFrame=this.callbacks.get(id);
    stats.cancelled++;this.callbacks.delete(id);
@@ -168,10 +170,14 @@ async function videoFixture(options, run) {
    else{this.dispatchEvent(new Event(event));if(!missing)this.present();}
   });}
   load(){if(this.src){trace.push('load');
+   if(options.loadThrows)throw Error('private load error');
    if(this===video && options.firstTimeout==='event')return;
    if(options.loadError)queueMicrotask(()=>this.dispatchEvent(new Event('error')));else this.transition('loadeddata');}}
   set currentTime(value){
    const previous=this.presentedTime??0;this._time=value;trace.push('seek');options.onSeek?.();
+   if(options.seekThrows)throw Error('private seek error');
+   if(options.seekError)return queueMicrotask(()=>this.dispatchEvent(new Event('error')));
+   if(options.rearmThrows){this.seeking=true;queueMicrotask(()=>this.present(previous));return;}
    if(options.freshWhileSeeking){
     this.seeking=true;
     queueMicrotask(()=>{
@@ -413,4 +419,43 @@ test('queued cancellation rejects immediately without allocating a decoder or bl
     await Promise.all([first, third]);
     assert.equal(stats.removed, 3);
   });
+});
+
+test('failure diagnostics distinguish DOM errors from synchronous exceptions and retain only numeric evidence', async () => {
+  const data = new Uint8Array([0,0,0,16,102,116,121,112]);
+  for (const [options, stage, source] of [
+    [{loadError:true}, 'load', 'media_error'],
+    [{seekError:true}, 'seek', 'media_error'],
+    [{loadThrows:true}, 'load', 'load_exception'],
+    [{seekThrows:true}, 'seek', 'seek_exception'],
+    [{callbackThrows:true}, 'load', 'frame_callback_exception'],
+    [{rearmThrows:true}, 'seek', 'frame_callback_exception'],
+    [{canvasError:true}, 'canvas', 'other'],
+    [{duration:0.5}, 'validate', 'other'],
+    [{missingFrame:true}, 'frame', 'other'],
+  ]) {
+    await videoFixture(options, async ({video, stats}) => {
+      if (source === 'media_error') Object.assign(video, {
+        error: {code: 4, message: 'private provider URL'}, readyState: 1, networkState: 3,
+      });
+      await assert.rejects(inspectVideo(data, undefined, {family:'welcome'}), error => {
+        const row = videoInspectionFailure(error, {details:true});
+        assert.equal(row.stage, stage);
+        assert.equal(row.source, source);
+        assert.equal(row.family, 'welcome');
+        assert.equal(row.bytes, 8);
+        assert.equal(row.width, 256);
+        assert.equal(row.height, 256);
+        assert.equal(row.durationMs, options.duration ? 500 : 5000);
+        assert.equal(row.container, 'mp4');
+        assert.equal(row.structure, 'truncated');
+        assert.equal(row.mediaErrorCode, source === 'media_error' ? 4 : null);
+        assert.equal(row.readyState, source === 'media_error' ? 1 : null);
+        assert.equal(row.networkState, source === 'media_error' ? 3 : null);
+        assert.doesNotMatch(JSON.stringify(row), /private|URL|blob:/);
+        return true;
+      });
+      assert.equal(stats.removed, options.missingFrame ? 2 : 1);
+    });
+  }
 });

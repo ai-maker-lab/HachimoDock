@@ -10,6 +10,7 @@
 enum {
   ITF_NUM_VENDOR = 0,
   ITF_NUM_KEYBOARD,
+  ITF_NUM_POINTER,
   ITF_NUM_TOTAL,
 };
 
@@ -17,6 +18,7 @@ enum {
   EPNUM_VENDOR_OUT = 0x01,
   EPNUM_VENDOR_IN = 0x81,
   EPNUM_KEYBOARD_IN = 0x82,
+  EPNUM_POINTER_IN = 0x83,
 };
 
 static tusb_desc_device_t const desc_device = {
@@ -29,7 +31,7 @@ static tusb_desc_device_t const desc_device = {
   .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
   .idVendor = PET_P4_USB_VID,
   .idProduct = PET_P4_USB_PID,
-  .bcdDevice = 0x0101,
+  .bcdDevice = 0x0102,
   .iManufacturer = 0x01,
   .iProduct = 0x02,
   .iSerialNumber = 0x03,
@@ -42,17 +44,21 @@ uint8_t const *tud_descriptor_device_cb(void) {
 
 static uint8_t const desc_keyboard_report[] = { TUD_HID_REPORT_DESC_KEYBOARD() };
 
+static uint8_t const desc_pointer_report[] = { TUD_HID_REPORT_DESC_MOUSE() };
+
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
-  return instance == 0 ? desc_keyboard_report : NULL;
+  return instance == 0 ? desc_keyboard_report : instance == 1 ? desc_pointer_report : NULL;
 }
 
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN + TUD_HID_DESC_LEN)
+#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN + 2 * TUD_HID_DESC_LEN)
 
 static uint8_t const desc_configuration[] = {
   TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 250),
   TUD_VENDOR_DESCRIPTOR(ITF_NUM_VENDOR, 0x04, EPNUM_VENDOR_OUT, EPNUM_VENDOR_IN, CFG_TUD_VENDOR_EPSIZE),
   TUD_HID_DESCRIPTOR(ITF_NUM_KEYBOARD, 0x05, HID_ITF_PROTOCOL_KEYBOARD,
     sizeof(desc_keyboard_report), EPNUM_KEYBOARD_IN, sizeof(hid_keyboard_report_t), 8),
+  TUD_HID_DESCRIPTOR(ITF_NUM_POINTER, 0, HID_ITF_PROTOCOL_NONE,
+    sizeof(desc_pointer_report), EPNUM_POINTER_IN, 8, 8),
 };
 
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {

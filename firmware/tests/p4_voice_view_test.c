@@ -40,7 +40,17 @@ int main(void) {
   assert(!view.show_voice_overlay);
   state.approval_active = false;
 
-  // An unconfirmed outcome dismisses the overlay and restores the Agent view.
+  // Draft results can be displayed but they never replace an approval.
+  for (unsigned i=PET_VOICE_DRAFT_INSERTED; i<=PET_VOICE_DRAFT_UNCONFIRMED; ++i) {
+    state.voice_feedback.phase = (pet_voice_phase_t)i;
+    pet_p4_build_view_model(&state, &view);
+    assert(view.show_voice_overlay && !view.show_bubble);
+    state.approval_active = true;
+    pet_p4_build_view_model(&state, &view);
+    assert(!view.show_voice_overlay);
+    state.approval_active = false;
+  }
+  // A real unconfirmed submit dismisses the overlay and restores the Agent view.
   state.voice_feedback.phase = PET_VOICE_UNKNOWN;
   pet_p4_build_view_model(&state, &view);
   assert(!view.show_voice_overlay && view.show_bubble);

@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Avatar pipeline family definitions and prompt builders.
+ * [Output] Node regression coverage for partial prompt recovery, subject-adaptive motion grammar and touch-screen feedback prompts.
+ * [Pos] test node in pc/src/lib/avatar-pipeline
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";

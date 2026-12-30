@@ -55,8 +55,7 @@ try {
   assert.deepEqual(await page.evaluate(() => window.bStates.map(s=>s.state)), ["working","done","working"]);
 
   await page.evaluate(() => window.showFeed("C"));
-  await page.waitForFunction(() => window.calls.some(c =>
-    c.args?.route?.includes("agentId=C") && c.args.route.includes("cursor=1")));
+  await page.waitForFunction(() => document.querySelector("output")?.textContent === "live-C");
   assert.equal(await page.locator("output").innerText(), "live-C");
   await page.evaluate(() => window.releaseSnapshot());
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -76,10 +75,21 @@ try {
   await last.scrollIntoViewIfNeeded();
   await page.waitForFunction(() => !document.querySelector(".appearance-card img")?.closest(".appearance-card")?.isSameNode(document.querySelector(".appearance-card")));
   await page.getByRole("button",{name:"重新读取任务"}).click();
+  await page.getByText(/已存试片/).first().waitFor();
   await page.getByText(/已保存 1\/11 段/).first().waitFor();
   assert.equal(await page.getByRole("button",{name:"重新读取任务"}).count(),0);
+  await page.locator(".appearance-history summary").click();
+  await page.locator(".appearance-history__row").filter({hasText:/历史试片.*已保存 1\/11 段/}).waitFor();
+  const feeds = await page.evaluate(() => window.calls
+    .filter(call => call.command.endsWith("_agent_session_feed"))
+    .map(({command, args}) => ({command, agent:args.agentId, id:args.subscriptionId})));
+  const subscribed = feeds.filter(call => call.command === "subscribe_agent_session_feed");
+  const retired = feeds.filter(call => call.command === "unsubscribe_agent_session_feed");
+  assert.deepEqual(subscribed.map(call => call.agent), ["A", "B", "C"]);
+  assert.deepEqual(retired.map(call => call.id), subscribed.map(call => call.id));
+  assert.ok(await page.evaluate(() => window.feedClosed()), "unreleased channel callbacks");
   const commands = await page.evaluate(() => [...new Set(window.calls.map(c=>c.command))]);
-  assert.deepEqual(commands.sort(), ["load_voice_chat_settings","local_bridge_request","plugin:fs|read_file"].sort());
+  assert.deepEqual(commands.sort(), ["load_voice_chat_settings","subscribe_agent_session_feed","unsubscribe_agent_session_feed","plugin:fs|read_file"].sort());
   assert.deepEqual(errors,[]);
-  console.log(`PASS Chromium: B snapshot ${elapsed.toFixed(0)} ms; burst completion ${doneMs.toFixed(0)} ms; ${first.length}/100 initial reads; offscreen focus, scroll eviction and IndexedDB retry verified.`);
+  console.log(`PASS Chromium: B snapshot ${elapsed.toFixed(0)} ms; burst completion ${doneMs.toFixed(0)} ms; ${first.length}/100 initial reads; offscreen focus, scroll eviction, channel cleanup, IndexedDB retry and archive verified.`);
 } finally { await browser.close(); }

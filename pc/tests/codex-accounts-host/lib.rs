@@ -11,3 +11,10 @@ mod local_widget_data {
 
 #[path = "../../src-tauri/src/user_home.rs"]
 mod user_home;
+
+// The isolated account tests do not read system-wide activity.
+mod desktop_activity {
+    pub(crate) fn snapshot() -> Result<serde_json::Value, String> {
+        Err("desktop activity unavailable in account tests".into())
+    }
+}

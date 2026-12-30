@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Tauri community_request IPC, convertFileSrc, and AppLocalData fs reads for public community preview clips.
+ * [Output] Single-slot prioritized community preview cache with instant disk hydration, hover preemption, background prefetch, and bounded blob fallback.
+ * [Pos] library node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { appearanceRequest, readPreviewFile } from "./community-appearance.js";

@@ -37,7 +37,16 @@ test("asynchronous session updates retain the frontend ordering queue", () => {
 
 test("asynchronous microphone signals retain start and stop ordering", () => {
   const dashboard = readFileSync(new URL("../DeviceDashboard.jsx", import.meta.url), "utf8");
-  assert.match(dashboard, /audioSignalQueueRef.current\(startKey,[\s\S]*?\(\) => wifiTarget\s*\? wifiDeviceControl\(invoke, wifiTarget, input\.action === "start" \? "enableMicrophone" : "disableMicrophone"\)\s*: invoke\("audio_bridge_signal", input\)\)/);
-  assert.equal((dashboard.match(/invoke\("audio_bridge_signal"/g) || []).length, 1);
-  assert.equal((dashboard.match(/await sendAudioBridgeSignal\(/g) || []).length, 5);
+  const engine = readFileSync(new URL("../../src-tauri/src/voice_engine.rs", import.meta.url), "utf8");
+  assert.match(dashboard, /audioSignalQueueRef.current\(mapped \? scope : null, current,[\s\S]*?invoke\("audio_bridge_signal"/);
+  assert.match(dashboard, /const rearmDeviceVoice = [\s\S]*?requestVoiceControl\(invoke/);
+  assert.doesNotMatch(dashboard, /"enableMicrophone"|"disableMicrophone"/);
+  assert.match(engine, /IPC_ORDER\.lock\(\)\.await[\s\S]*spawn_blocking[\s\S]*engine\.serial\.lock\(\)/);
+  assert.match(engine, /engine\.cancellation\.load[\s\S]*IPC_ORDER\.lock/);
+  const legacy = dashboard.indexOf("const legacyReady =");
+  const p4 = dashboard.indexOf("const rearmDeviceVoice =");
+  assert.ok(legacy >= 0 && p4 > legacy);
+  assert.doesNotMatch(dashboard.slice(0, legacy), /audio_bridge_signal|requestVoiceControl\s*\(/);
+  assert.doesNotMatch(dashboard.slice(legacy, p4), /requestVoiceControl\s*\(/);
+  assert.doesNotMatch(dashboard.slice(p4), /audio_bridge_signal|toggleAudioBridge/);
 });

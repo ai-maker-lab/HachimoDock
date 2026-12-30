@@ -90,20 +90,22 @@ function nextSessionFeedState(state, action, routingSessions, authoritativeSnaps
     routingSessions,
     clearedAt,
   );
+  let overflow = 0;
   const sessions = displayEnabled
     ? buildP4ConversationQueue(
       visibleRoutingSessions,
       previousQueue,
       action.nowMs,
-      { authoritativeSnapshot, restoreRecentTerminal: true },
+      { authoritativeSnapshot, restoreRecentTerminal: true, pinnedId: action.pinnedId, onOverflow: n => { overflow = n; } },
     )
     : [];
-  const fingerprint = JSON.stringify([sessions, routingSessions]);
+  const fingerprint = JSON.stringify([sessions, routingSessions, overflow]);
   if (sameAgent && fingerprint === state.fingerprint) return state;
   return {
     sessions,
     routingSessions,
     fingerprint,
+    overflow,
     loaded: true,
     agentId,
   };
@@ -114,8 +116,16 @@ export function agentSessionFeedReducer(state, action) {
     case "replace_snapshot": {
       const agentId = action.agentId || "";
       const sameAgent = state.loaded && state.agentId === agentId;
-      const previous = sameAgent ? state.routingSessions : [];
-      const routingSessions = mergeP4SessionSnapshot(previous, action.value, action.concurrentIds);
+      let previous = sameAgent ? state.routingSessions : [];
+      let concurrentIds = action.concurrentIds;
+      if (action.bootstrapEvents?.length) {
+        concurrentIds = new Set(concurrentIds);
+        for (const { session } of action.bootstrapEvents) {
+          previous = mergeP4SessionEvent(previous, session);
+          concurrentIds.add(session.id);
+        }
+      }
+      const routingSessions = mergeP4SessionSnapshot(previous, action.value, concurrentIds);
       return nextSessionFeedState(state, action, routingSessions, true);
     }
     case "apply_event": {
@@ -130,16 +140,18 @@ export function agentSessionFeedReducer(state, action) {
     case "tick_terminal": {
       const agentId = action.agentId || "";
       if (!state.loaded || state.agentId !== agentId) return state;
+      let overflow = 0;
       const sessions = action.displayEnabled === false
         ? []
         : buildP4ConversationQueue(
           filterDismissedP4Sessions(state.routingSessions, action.clearedAt),
           filterDismissedP4Sessions(state.sessions, action.clearedAt),
           action.nowMs,
+          { pinnedId: action.pinnedId, onOverflow: n => { overflow = n; } },
         );
-      const fingerprint = JSON.stringify([sessions, state.routingSessions]);
+      const fingerprint = JSON.stringify([sessions, state.routingSessions, overflow]);
       if (fingerprint === state.fingerprint) return state;
-      return { ...state, sessions, fingerprint };
+      return { ...state, sessions, fingerprint, overflow };
     }
     case "reset":
       return AGENT_SESSION_FEED_INITIAL_STATE;

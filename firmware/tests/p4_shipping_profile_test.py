@@ -17,7 +17,13 @@ def test_four_board_profiles_use_a_common_runtime_and_only_their_own_features():
         return re.sub(r"\$\{([^}]+)\.([a-z0-9_]+)\}", nested, cfg[section][field])
 
     candidate = "env:esp32_p4_program_public_candidate"
-    assert runtime["base"].split() == expand(candidate, "build_flags").split()
+    def instrumented(profile):
+        # Only the four shipping targets link commit timing and the GC wrapper.
+        original = expand(profile, "build_flags").split()
+        i = original.index("-Wl,--wrap=spiffs_api_read")
+        return original[:i] + ["-DPET_P4_INSTALL_TIMING=1", "-Wl,--wrap=spiffs_gc_check"] + original[i:]
+
+    assert runtime["base"].split() == instrumented(candidate)
     versions = set()
     for board, target in (("pico", "pico"), ("wifi6", "wifi6_system_settings")):
         for rev in ("v1", "v3"):
@@ -28,7 +34,7 @@ def test_four_board_profiles_use_a_common_runtime_and_only_their_own_features():
             assert suffix == board
             assert env["build_unflags"].strip() == "${shipping_lean_flags.build_unflags}"
             flags = expand(key, "build_flags").split()
-            shared = expand(candidate + ("_v3" if rev == "v3" else ""), "build_flags").split()
+            shared = instrumented(candidate + ("_v3" if rev == "v3" else ""))
             assert flags == shared + expand("shipping_runtime", board).split() + cfg["shipping_lean_flags"]["build_flags"].split()
             assert ("-DPET_P4_BOARD_PICO=1" in flags) == (board == "pico")
             assert ("-DPET_P4_SYSTEM_WIFI=1" in flags) == (board == "wifi6")

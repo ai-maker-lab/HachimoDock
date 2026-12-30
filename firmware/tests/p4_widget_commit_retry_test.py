@@ -19,6 +19,7 @@ DEFERRED = {
 
 @pytest.fixture
 def wire(monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS.parents[1] / "pc" / "skills" / "petui" / "scripts"))
     monkeypatch.syspath_prepend(str(TOOLS))
     monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=object))
     spec = importlib.util.spec_from_file_location("test_bench", TOOLS / "local_delights_device.py")

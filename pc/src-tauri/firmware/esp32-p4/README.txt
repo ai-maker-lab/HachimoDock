@@ -1,7 +1,10 @@
 Generated firmware staging area.
 
-Run the workspace build entry: ./build test-package --prune-intermediate.
-It builds Pico/WiFi6 v1/v3, verifies one clean source commit, board/revision,
-image hashes, wireless capabilities and size budgets, then stages these files.
-Do not commit generated binaries or reuse an older image for a new package.
-The original versioned binaries remain available in Git history.
+For unreleased versions, build all four boards in a clean checkout and run
+python3 pc/scripts/stage-release-firmware.py --local-build-dir firmware/.pio/build
+from the repository root. See pc/README.md for the list of build targets.
+
+For matching releases, run python3 pc/scripts/stage-release-firmware.py.
+The script checks the four WiFi6 and Pico images against latest-release.json.
+Use --assets-dir with local release archives to work offline.
+Do not commit generated binaries or mix board models or chip revisions.

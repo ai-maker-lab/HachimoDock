@@ -14,19 +14,26 @@ function open(id, saves = {}, seed = 8) {
   const buttons = JSON.parse(read("buttons.json"));
   assert.equal(JSON.parse(read("component.json")).id, id);
   assert.ok(buttons.every(b => !b.event.startsWith("button.sw3.")));
-  const tones = [], writes = [];
+  const tones = [], writes = [], samples = [];
+  if (widget.hachiAudio) {
+    const bank = read("assets/speech.hab");
+    assert.equal(createHash("sha256").update(bank).digest("hex"), widget.hachiAudioSha256);
+  }
   let texts = [], sprites = [], rects = [];
   const {exports:e} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {hachi:{
     load:(slot, fallback) => saves[slot] ?? fallback,
     save(slot, value) {saves[slot] = value; writes.push(slot);},
     tone:(hz, ms, volume) => tones.push([hz, ms, volume]),
+    sample(index) { samples.push(index); return 1; },
+    clock_read:() => 0,
+    service_submit:() => -1, service_poll:() => 0, service_read:() => 0, service_release:() => 0,
     canvas640(){}, random_u32:() => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0),
     rect:(...args) => rects.push(args), sprite:(...args) => sprites.push(args),
     text:(x,y,px,rgb,ptr,n) => texts.push({x,y,value:Buffer.from(e.memory.buffer,ptr,n).toString()}),
   }});
   const event = (type,x,y=0) => e.hachi_event(type,x,y);
   e.hachi_init();
-  return {event, tones, saves, writes,
+  return {event, tones, saves, writes, samples,
     frame(count=1) {
       for(let i=0;i<count;i++) {texts=[];sprites=[];rects=[];e.hachi_frame(33);}
       return {texts,sprites,rects};
@@ -41,6 +48,35 @@ function open(id, saves = {}, seed = 8) {
 
 const play = "button.sw1.short_press", secondary = "button.sw2.short_press", left = "knob.rotate_ccw";
 const right = "knob.rotate_cw", down = "joystick.down";
+
+test("typing cat previews the whole sound row, follows local taps offline and remembers mute", () => {
+  const id = "qiaoqiao-typing-cat";
+  const g = open(id);
+  const labels = frames => g.frame(frames).texts.map(t => t.value);
+  assert.ok(labels(1).includes("奶油轴"));
+  const activity = count => g.event(9, count);
+  activity(0);
+  assert.ok(labels(1).includes("电脑已连接"));
+  for (const x of [500, 549, 603]) {
+    g.tap(x, 281);
+    assert.ok(labels(5).includes("摇杆"));
+  }
+  assert.deepEqual(g.samples, [5,5,5]);
+  activity(1);
+  assert.ok(labels(5).includes("最快 20 键/分"));
+  assert.equal(g.samples.length, 4);
+  g.key(left);
+  assert.ok(labels(5).includes("静音"));
+  const resumed = open(id, g.saves);
+  assert.ok(resumed.frame().texts.some(t => t.value === "静音"));
+  resumed.tap(550,281);
+  resumed.event(9,1);
+  resumed.frame(5);
+  assert.deepEqual(resumed.samples, []);
+  resumed.key(right);
+  assert.ok(resumed.frame().texts.some(t => t.value === "奶油轴"));
+  assert.deepEqual(resumed.samples, [5]);
+});
 
 test("piano repeats separate strikes, deduplicates drags and restores the saved octave", () => {
   const g = open("wasm-piano");

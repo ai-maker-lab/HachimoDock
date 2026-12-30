@@ -1,4 +1,10 @@
-
+/*
+ * [Input] ESP-IDF application images plus post-reboot P4 diagnostics.
+ * [Output] Firmware image metadata/preflight, capability-sized adaptive Base64
+ *          wire chunks, OTA limits/errors, and validated reboot results.
+ * [Pos] Pure firmware transaction contract beneath usb_serial.rs.
+ * [Sync] If this file changes, update `pc/.folder.md`.
+ */
 
 use serde::Serialize;
 use serde_json::Value;

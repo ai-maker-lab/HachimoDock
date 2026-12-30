@@ -1,0 +1,8 @@
+# Only the entropy decoder, its bit reader and variable-length code helpers.
+# Keep the larger reconstruction and prediction objects out of the audio heap.
+[mapping:pet_p4_h264_simd]
+archive: libtinyh264_simd.a
+entries:
+    h264bsd_cavlc (noflash)
+    h264bsd_stream (noflash)
+    h264bsd_vlc (noflash)

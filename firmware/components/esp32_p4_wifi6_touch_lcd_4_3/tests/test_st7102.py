@@ -37,13 +37,23 @@ typedef struct panel {
     esp_err_t (*init)(struct panel *), (*del)(struct panel *), (*reset)(struct panel *);
     esp_err_t (*disp_on_off)(struct panel *, bool);
 } esp_lcd_panel_t, *esp_lcd_panel_handle_t;
-enum { ESP_OK, ESP_ERR_NO_MEM, LCD_CMD_SWRESET=1, LCD_CMD_DISPON=0x29, LCD_CMD_DISPOFF=0x28 };
+enum { ESP_OK, ESP_ERR_NO_MEM, ESP_ERR_INVALID_ARG, ESP_ERR_INVALID_STATE, LCD_CMD_SWRESET=1, LCD_CMD_DISPON=0x29, LCD_CMD_DISPOFF=0x28 };
 #define ESP_RETURN_ON_ERROR(call, tag, ...) do { (void)(tag); int e=(call); if(e) return e; } while(0)
 #define pdMS_TO_TICKS(ms) (ms)
 static void vTaskDelay(int ms) { printf("wait %d\n", ms); }
 static esp_lcd_panel_t dpi;
-static int fail_cmd = -1;
-static int dpi_init(esp_lcd_panel_t *p) { assert(p == &dpi); puts("dpi"); return 0; }
+#define BSP_LCD_PANEL_AUTO 1
+typedef struct { int phase; } st7102_boot_bus_t;
+static int phase;
+static void st7102_boot_begin(st7102_boot_bus_t *bus) {
+    assert(!phase); phase=bus->phase=1; puts("check");
+}
+static void st7102_boot_sample(void) { assert(phase==1 || phase==2); ++phase; puts("readback"); }
+static void st7102_boot_end(const st7102_boot_bus_t *bus) {
+    assert(bus->phase==1 && phase); puts("restore"); phase=0;
+}
+static int fail_cmd = -1, fail_dpi;
+static int dpi_init(esp_lcd_panel_t *p) { assert(p == &dpi && !phase); puts("dpi"); return fail_dpi; }
 static int dpi_del(esp_lcd_panel_t *p) { assert(p == &dpi); puts("del"); return 0; }
 static int esp_lcd_new_panel_dpi(void *b, const int *c, esp_lcd_panel_handle_t *out) {
     assert(b && c); dpi.init=dpi_init; dpi.del=dpi_del; *out=&dpi; return ESP_OK;
@@ -59,20 +69,70 @@ static int esp_lcd_panel_io_tx_param(void *io, int cmd, const void *data, size_t
 int main(void) {
     int config=0;
     esp_lcd_panel_handle_t p=NULL;
-    assert(bsp_new_st7102_panel(&config,&dpi,&config,&p)==ESP_OK);
+    assert(bsp_new_st7102_panel(&config,&dpi,&config,0,&p)==ESP_OK);
     assert(p->reset(p)==ESP_OK && p->init(p)==ESP_OK);
     assert(p->disp_on_off(p,true)==ESP_OK && p->disp_on_off(p,false)==ESP_OK);
+    assert(p->disp_on_off(p,true)==ESP_OK);
+    fail_cmd=0x53;
+    assert(p->disp_on_off(p,false)==-1);
+    assert(p->disp_on_off(p,true)==-1);
+    fail_cmd=0x51;
+    assert(p->disp_on_off(p,true)==-1);
+    fail_cmd=-1;
+    assert(p->disp_on_off(p,true)==ESP_OK);
+    puts("reboot");
+    assert(p->reset(p)==ESP_OK && p->init(p)==ESP_OK);
+    puts("levels");
+    assert(bsp_st7102_set_brightness(NULL,50)==ESP_ERR_INVALID_ARG);
+    assert(bsp_st7102_set_brightness(p,0)==ESP_ERR_INVALID_ARG);
+    assert(bsp_st7102_set_brightness(p,55)==ESP_ERR_INVALID_ARG);
+    assert(bsp_st7102_set_brightness(p,101)==ESP_ERR_INVALID_ARG);
+    for(int i=10;i<=100;i+=10) assert(bsp_st7102_set_brightness(p,i)==ESP_OK);
+    assert(bsp_st7102_set_brightness(p,30)==ESP_OK);
+    fail_cmd=0x51;
+    assert(bsp_st7102_set_brightness(p,60)==-1);
+    fail_cmd=-1;
+    assert(p->disp_on_off(p,false)==ESP_OK);
+    assert(bsp_st7102_set_brightness(p,50)==ESP_ERR_INVALID_STATE);
+    assert(p->disp_on_off(p,true)==ESP_OK);
+    puts("failure");
     fail_cmd=0x3a;
     assert(p->init(p)==-1 && p->del(p)==ESP_OK);
+    puts("saved");
+    fail_cmd=-1;
+    assert(bsp_new_st7102_panel(&config,&dpi,&config,50,&p)==ESP_OK);
+    assert(p->reset(p)==ESP_OK && p->init(p)==ESP_OK);
+    fail_dpi=-2;
+    assert(p->reset(p)==ESP_OK && p->init(p)==-2 && p->del(p)==ESP_OK);
 }
 """)
         self.assertEqual(trace[:5], ["01 0", "wait 120", "f0 1 00", "36 1 00", "3a 1 55"])
-        self.assertEqual(trace[-11:], ["11 0", "wait 120", "29 0", "wait 20", "dpi",
-                                       "29 0", "28 0", "f0 1 00", "36 1 00", "3a 1 55", "del"])
+        first_dpi = trace.index("dpi")
+        self.assertEqual(trace[first_dpi - 13:first_dpi], [
+            "11 0", "wait 120", "29 0", "wait 20", "check", "53 1 24",
+            "51 1 80", "wait 25", "readback", "51 1 ff", "wait 25", "readback", "restore",
+        ])
+        self.assertEqual(trace[first_dpi + 1:trace.index("reboot")], [
+            "29 0", "53 1 20", "28 0",                    # initial enable, sleep
+            "29 0", "53 1 24", "51 1 ff",                # wake without reset
+            "53 1 20", "28 0", "29 0", "53 1 24",         # control failures
+            "29 0", "53 1 24", "51 1 ff", "53 1 20",     # brightness failure
+            "29 0", "53 1 24", "51 1 ff",                # retry both writes
+        ])
+        self.assertEqual(trace[trace.index("reboot") + 1:trace.index("levels")], trace[:first_dpi + 1])
+        self.assertEqual(trace[trace.index("levels") + 1:trace.index("failure")], [
+            "51 1 1a", "51 1 33", "51 1 4d", "51 1 66", "51 1 80",
+            "51 1 99", "51 1 b3", "51 1 cc", "51 1 e6", "51 1 ff",
+            "51 1 4d", "51 1 99", "53 1 20", "28 0", "29 0", "53 1 24", "51 1 4d",
+        ])
+        self.assertEqual(trace[trace.index("failure") + 1:trace.index("saved")],
+                         ["f0 1 00", "36 1 00", "3a 1 55", "53 1 20", "del"])
+        half = ["51 1 80" if line == "51 1 ff" else line for line in trace[:first_dpi + 1]]
+        self.assertEqual(trace[trace.index("saved") + 1:], half + half + ["53 1 20", "del"])
         # Fingerprint of main/main.c lcd_init_cmds from the supplier BOE zip.
         # Each record is command, length, delay in ms, then transmitted bytes.
         records = []
-        for line in trace[5:trace.index("dpi")]:
+        for line in trace[5:trace.index("check")]:
             command, value, *data = line.split()
             if command == "wait":
                 records[-1][2] = int(value)

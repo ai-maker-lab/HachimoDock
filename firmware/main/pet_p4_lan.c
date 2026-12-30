@@ -14,10 +14,13 @@
 #include "pet_p4_ota.h"
 #include "pet_p4_raw_assets.h"
 #include "pet_p4_miniapp.h"
+#include "pet_p4_media.h"
 #include "pet_p4_widget_data.h"
 #include "pet_p4_wasm_trial.h"
 #include "pet_p4_app_host.h"
 #include "pet_p4_wifi_clock.h"
+#include "pet_p4_sleep_schedule_wire.h"
+#include "pet_p4_boot_target_wire.h"
 #include "esp_app_desc.h"
 #include "esp_srp.h"
 #include "esp_heap_caps.h"
@@ -63,6 +66,8 @@
 #define LAN_WIDGET_DATA_MAX 10240
 #define LAN_WIDGET_BOARD_BYTES 15
 #define LAN_WIDGET_PREFIX_BYTES (16 + LAN_WIDGET_BOARD_BYTES)
+#define LAN_DESKTOP_INPUT_MAX (LAN_WIDGET_PREFIX_BYTES + 1024)
+#define LAN_DESKTOP_INPUT_REPLY_MAX 256
 #define LAN_LEASE_MS 10000
 #define LAN_IO_US 1800000
 #define LAN_KEY_SIZE 16
@@ -481,23 +486,58 @@ static bool send_component_capabilities(int fd, mbedtls_gcm_context *gcm, const 
   if (caps) {
     if (full) pet_p4_add_component_capabilities(caps);
     else pet_p4_add_bundle_capabilities(caps);
+    if (full) pet_p4_media_add_resources(caps);
     cJSON_AddStringToObject(caps, "runtimeEvents", "runtime-events-v1");
     cJSON_AddStringToObject(caps, "widgetComponentAv", "paired-component-av-v1");
     if (full) cJSON_AddStringToObject(caps, "widgetLanCommitReason", "commit-reason-v1");
     if (full) cJSON_AddStringToObject(caps, "widgetMaintenance", "paired-component-maintenance-v1");
     cJSON_AddStringToObject(caps, "bubbleOpacity", "p4-bubble-opacity-v1");
     cJSON_AddNumberToObject(caps, "bubbleOpacityValue", pet_p4_bubble_opacity_get());
+    if (full) {
+      pet_sleep_schedule_add_capabilities(caps);
+      pet_boot_target_add_capabilities(caps);
+    }
 #if PET_COMPONENT_NETWORK_ENABLED
     cJSON_AddStringToObject(caps, "widgetComponentNetworkControl", "paired-network-control-v1");
 #endif
   }
-  const bool encoded = caps && cJSON_AddStringToObject(reply, "boardDeviceId", board) &&
+  const bool bound = caps && cJSON_AddStringToObject(reply, "boardDeviceId", board) &&
     cJSON_AddStringToObject(reply, "bootId", pet_p4_boot_identity()) &&
-    cJSON_AddNumberToObject(reply, "association", association) &&
-    cJSON_PrintPreallocated(reply, (char *)plain, full ? LAN_MAX_BODY - 2 : 1024, false);
+    cJSON_AddNumberToObject(reply, "association", association);
+  bool encoded = bound && cJSON_PrintPreallocated(reply, (char *)plain, full ? LAN_MAX_BODY - 2 : 1024, false);
+  if (bound && full && !encoded) {
+    /* Preserve the original capability read even at the frame limit. Missing
+     * evidence is unknown, and never authorizes a component transfer. */
+    cJSON_DeleteItemFromObjectCaseSensitive(caps,"audioResources");
+    encoded=cJSON_PrintPreallocated(reply,(char *)plain,LAN_MAX_BODY-2,false);
+  }
   cJSON_Delete(reply);
   return encoded && pet_device_wifi_association() == association &&
     send_sealed_response(fd, gcm, header, cipher, plain, strlen((char *)plain), deadline);
+}
+
+/* Called only after AEAD verification. Mode 27 shares the boot and board
+ * prefix of widget data, but accepts a single flat object and returns a
+ * correlated receipt. The output replaces the wiped request in scratch. */
+static size_t lan_desktop_input(int fd, uint8_t *plain, size_t size, uint32_t request_generation) {
+  cJSON *reply = NULL;
+  if (size > LAN_WIDGET_PREFIX_BYTES && size <= LAN_DESKTOP_INPUT_MAX &&
+      !atomic_load(&usb_client_active) && !atomic_load(&rtc_wire_busy) &&
+      atomic_load(&control_trusted) &&
+      pet_json_source_text_limit_bytes(plain + LAN_WIDGET_PREFIX_BYTES, size - LAN_WIDGET_PREFIX_BYTES, 1)) {
+    plain[size] = 0;
+    cJSON *request = cJSON_ParseWithLengthOpts((char *)plain + LAN_WIDGET_PREFIX_BYTES,
+        size - LAN_WIDGET_PREFIX_BYTES + 1, NULL, true);
+    if (cJSON_IsObject(request))
+      control_deliver(fd, PET_LAN_CONTROL_DESKTOP_INPUT, plain, size, request_generation, request, &reply, NULL);
+    cJSON_Delete(request);
+  }
+  mbedtls_platform_zeroize(plain, size);
+  if (!reply || !cJSON_PrintPreallocated(reply, (char *)plain, LAN_DESKTOP_INPUT_REPLY_MAX + 6, false) ||
+      strlen((char *)plain) > LAN_DESKTOP_INPUT_REPLY_MAX)
+    strcpy((char *)plain, "{\"ok\":false}");
+  cJSON_Delete(reply);
+  return strlen((char *)plain);
 }
 
 static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_off) {
@@ -553,6 +593,9 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
     case PET_LAN_CONTROL_WIDGET_DATA:
       if (size <= LAN_WIDGET_PREFIX_BYTES || size > LAN_WIDGET_DATA_MAX) return;
       break;
+    case PET_LAN_CONTROL_DESKTOP_INPUT:
+      if (size <= LAN_WIDGET_PREFIX_BYTES || size > LAN_DESKTOP_INPUT_MAX) return;
+      break;
     default: return;
   }
   if (!socket_io(fd, cipher, size + LAN_TAG_SIZE, false, deadline)) return;
@@ -596,7 +639,7 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
       mode == LAN_VOICE_MODE || mode == PET_LAN_CONTROL_COMPONENT || mode == PET_LAN_CONTROL_REBOOT ||
       mode == PET_LAN_CONTROL_KEYBOARD || mode == PET_LAN_CONTROL_PANEL ||
       mode == PET_LAN_CONTROL_APPEARANCE || mode == PET_LAN_CONTROL_WIDGET_DATA ||
-      mode == PET_LAN_CONTROL_APP_HOST;
+      mode == PET_LAN_CONTROL_APP_HOST || mode == PET_LAN_CONTROL_DESKTOP_INPUT;
     if (ok && !usb_active && (mode == 0 || mode == 2 || (atomic_load(&control_trusted) && active_control_mode)))
       client_seen_ms = clock_ms();
     if (ok && mode == 2) {
@@ -622,7 +665,8 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
   if (mode == LAN_VOLUME_REQUEST) mbedtls_platform_zeroize(plain, size);
   const bool wired = atomic_load(&usb_client_active);
   if (ok && mode == LAN_PRESS_MODE) {
-    uint8_t reply[12] = {0};
+    uint8_t reply[77] = {0};
+    size_t length = 12;
     const uint32_t ack = ((uint32_t)plain[32] << 24) | ((uint32_t)plain[33] << 16) |
       ((uint32_t)plain[34] << 8) | plain[35];
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -633,18 +677,10 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
     if (admitted && strlen(pet_p4_boot_identity()) == 16 && !memcmp(plain, pet_p4_boot_identity(), 16) &&
         pet_lan_press_poll(&realtime_press, now, plain + 16, ack)) {
       client_seen_ms = now;
-      reply[0] = 1;
-      const pet_lan_press_event_t *event = realtime_press.count ? &realtime_press.events[0] : NULL;
-      const uint32_t seq = event ? event->seq : 0;
-      const uint16_t ttl = event ? (uint16_t)(event->until - now) : 0;
-      reply[1] = event ? event->context : 0; reply[2] = ttl >> 8; reply[3] = ttl;
-      for (unsigned i = 0; i < 4; ++i) {
-        reply[4+i] = seq >> (24 - 8*i);
-        reply[8+i] = realtime_press.acknowledged >> (24 - 8*i);
-      }
+      length = pet_lan_press_reply(&realtime_press, now, reply);
     }
     xSemaphoreGive(lock);
-    send_sealed_response(fd, &gcm, header, cipher, reply, sizeof(reply), deadline);
+    send_sealed_response(fd, &gcm, header, cipher, reply, length, deadline);
 #if PET_COMPONENT_NETWORK_ENABLED
   } else if (ok && mode == LAN_COMPONENT_NET_MODE) {
     size_t n = lan_component_net_request(plain, size, request_generation);
@@ -690,6 +726,7 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
     uint8_t reply[LAN_VOICE_STATUS_BYTES + 4] = {0};
     if (rtc_wire_trusted(request_generation) &&
         !memcmp(plain, pet_p4_boot_identity(), LAN_RTC_BOOT_BYTES)) {
+      lan_voice_poll();
       lan_voice_status(request_generation, reply);
       bool navigation = size == 17 && plain[16] == 1;
       if (navigation) {
@@ -724,6 +761,9 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
     mbedtls_platform_zeroize(plain, size);
     plain[0] = result;
     send_sealed_response(fd, &gcm, header, cipher, plain, 1, esp_timer_get_time() + LAN_IO_US);
+  } else if (ok && mode == PET_LAN_CONTROL_DESKTOP_INPUT) {
+    size_t length = lan_desktop_input(fd, plain, size, request_generation);
+    send_sealed_response(fd, &gcm, header, cipher, plain, length, deadline);
   } else if (ok && mode == PET_LAN_CONTROL_APP_HOST) {
     cJSON *request = NULL;
     const unsigned op = plain[LAN_APP_PREFIX-1];
@@ -804,14 +844,18 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
   } else if (ok && mode == PET_LAN_CONTROL_PANEL) {
     const unsigned action = plain[16];
     cJSON *request = NULL, *reply = NULL;
-    if ((action == PET_LAN_PANEL_WRITE_INPUT || action == PET_LAN_PANEL_REMOVE_COMPONENT || action == PET_LAN_PANEL_TEXT_PIXELS || action == PET_LAN_PANEL_BUBBLE_FONT || (action == PET_LAN_PANEL_TEST_MESSAGE && size <= 273) || (action == PET_LAN_PANEL_BUBBLE_OPACITY && size <= 64)) && size > 17 &&
+    const bool small_action = action == PET_LAN_PANEL_TEST_MESSAGE ||
+      action == PET_LAN_PANEL_SLEEP_SCHEDULE || action == PET_LAN_PANEL_BOOT_TARGET;
+    if ((action == PET_LAN_PANEL_WRITE_INPUT || action == PET_LAN_PANEL_REMOVE_COMPONENT ||
+         action == PET_LAN_PANEL_TEXT_PIXELS || action == PET_LAN_PANEL_BUBBLE_FONT ||
+         (small_action && size <= 273) || (action == PET_LAN_PANEL_BUBBLE_OPACITY && size <= 64)) && size > 17 &&
         pet_json_source_text_limit_bytes(plain + 17, size - 17, 4)) {
       plain[size] = 0;
       request = cJSON_ParseWithLengthOpts((const char *)plain + 17, size - 17 + 1, NULL, true);
     }
     const bool valid = action == PET_LAN_PANEL_WRITE_INPUT ? lan_panel_valid_input(request)
       : action == PET_LAN_PANEL_REMOVE_COMPONENT ? lan_panel_remove_valid(request)
-      : action == PET_LAN_PANEL_TEST_MESSAGE ? size <= 273 && cJSON_IsObject(request)
+      : small_action ? size <= 273 && cJSON_IsObject(request)
       : action == PET_LAN_PANEL_BUBBLE_OPACITY ? size <= 64 && cJSON_IsObject(request) && cJSON_GetArraySize(request) <= 1
       : action == PET_LAN_PANEL_BUBBLE_FONT ? size <= 4608 && cJSON_IsObject(request)
       : action == PET_LAN_PANEL_TEXT_PIXELS ? size <= 1553 && lan_bubble_valid(request)
@@ -855,7 +899,7 @@ static void handle_peer(int fd, uint8_t *cipher, uint8_t *plain, bool *handed_of
         !socket_io(fd, cipher, LAN_TAG_SIZE, true, deadline)) atomic_fetch_add(&reply_failed, 1);
   }
   cJSON_Delete(update.root);
-  if (mode == LAN_PRIVATE_FEED_MODE
+  if (mode == LAN_PRIVATE_FEED_MODE || mode == PET_LAN_CONTROL_DESKTOP_INPUT
 #if PET_COMPONENT_NETWORK_ENABLED
       || mode == LAN_COMPONENT_NET_MODE
 #endif
@@ -1034,7 +1078,9 @@ void pet_p4_lan_process(pet_p4_runtime_state_t *state, uint64_t now_ms) {
   static uint32_t last_generation, last_pixel_generation;
   const bool usb = pet_p4_state_usb_client_connected(state, now_ms);
   if (usb) pet_p4_lan_usb_active(); else atomic_store(&usb_client_active,false);
-  if (usb || state->approval_active) pet_p4_lan_voice_cancel();
+  /* Retire both unclaimed offers and live mic tokens before accepting an
+   * off-home release. No pending confirmation may survive an app visit. */
+  if (usb || state->approval_active || strcmp(state->screen_page, "main")) pet_p4_lan_voice_cancel();
   if (state->session_voice_lan_button && !lan_voice_held()) {
     state->session_voice_lan_button = 0;
     state->session_voice_active = false;
@@ -1151,7 +1197,8 @@ bool pet_p4_lan_realtime_press(const pet_p4_runtime_state_t *state, uint64_t pre
   pet_lan_press_refresh(&realtime_press, now, allowed);
   uint8_t context = !strcmp(state->screen_page, "main") ? 0 :
     !strcmp(state->screen_page, "app") ? 1 : !strcmp(state->screen_page, "components") ? 2 : 255;
-  if (allowed && pet_lan_press_push(&realtime_press, now, pressed, context)) {
+  const char *stop = pet_p4_conversation_active(state) ? state->conversation_id : NULL;
+  if (allowed && pet_lan_press_push_scoped(&realtime_press, now, pressed, context, stop)) {
     runtime_press_association=pet_device_wifi_association();
     runtime_press_usb_epoch=atomic_load(&runtime_usb_epoch);
     runtime_press_pairing=generation;

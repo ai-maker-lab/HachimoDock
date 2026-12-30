@@ -84,14 +84,31 @@ async fn first_packet_and_preview_stop() {
         socket.write_all(&[2,0]).await.unwrap();
     };
     let mut tts = DoubaoTtsClient::new(config);
-    let greeting = speak_one_logged(&mut tts, &player, "问候", "", async {
+    let key = opening::key("test-board", "test-avatar", "问候", tts.config());
+    let greeting = speak_with_cache(&mut tts, &player, "问候", "", async {
         gate.await.unwrap();
         player.send(PlayerCmd::Begin("greeting".into())).unwrap();
         Ok(())
-    }, || accepted.send(()).unwrap());
+    }, || accepted.send(()).unwrap(), Some(key));
     let (result, ()) = tokio::join!(greeting, server);
     result.unwrap();
     assert_eq!(player.commands.lock().unwrap().len(), 4);
+
+    // Re-entry must not issue a second speech request. The cached audio must
+    // traverse Begin, caption and the paced player in the original order.
+    let (warm, _rx) = Player::channel(Arc::new(Mutex::new(Default::default())));
+    let reused = speak_with_cache(&mut tts, &warm, "问候", "", async {
+        warm.send(PlayerCmd::Begin("second".into())).unwrap();
+        Ok(())
+    }, || {}, Some(key));
+    timeout(Duration::from_millis(300), reused).await.unwrap().unwrap();
+    {
+        let commands = warm.commands.lock().unwrap();
+        assert!(matches!(&commands[0].1, PlayerCmd::Begin(s) if s == "second"));
+        assert!(matches!(&commands[1].1, PlayerCmd::Subtitle(s) if s == "问候"));
+        assert!(matches!(&commands[2].1, PlayerCmd::Pcm(p, _) if p == &[1,0,2,0]));
+    }
+    assert!(timeout(Duration::from_millis(50), listener.accept()).await.is_err());
 
     let id = reserve_persona_voice_preview();
     let preview = persona_voice_preview(PersonaVoicePreviewInput { text: "试听".into(), voice: Default::default() }, Some(id.clone()));

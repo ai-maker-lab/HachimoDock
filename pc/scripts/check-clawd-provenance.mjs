@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Audited MIT-era Clawd bridge files plus repository provenance and notice documents.
+ * [Output] A failing release gate when retained upstream bytes, required notices, or retired wrappers drift without review.
+ * [Pos] Commercial-release provenance guard for desktop source validation.
+ * [Sync] If this file changes, update `scripts/.folder.md` and `docs/clawd-mit-provenance.md`.
+ */
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";

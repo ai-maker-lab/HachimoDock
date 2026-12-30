@@ -1,5 +1,13 @@
+/**
+ * [Input] Appearance name/description, stored `persona-voice.json` documents, Doubao speaker IDs and active native TTS settings.
+ * [Output] Normalized per-appearance persona + voice model (defaults, factory Terrier persona, templates,
+ *          validation, realtime system prompt assembly, human labels) plus the "persona setup pending" marker
+ *          that forces the persona step right after a new appearance is created, and saved-persona events.
+ * [Pos] lib node in pc/src/lib — single source of truth for the 人设与声音 data shape.
+ * [Sync] Update this header, `pc/src/.folder.md`, and `pc/docs/realtime-chat.md`.
+ */
 
-
+import personaDefaults from "./persona-defaults.json" with { type: "json" };
 import voiceCatalog from "./tts-voices.json" with { type: "json" };
 import { speechRequestUrl } from "./custom-speech-settings.js";
 import { hasMimoVoiceDescription, isMimoVoiceDesignModel } from "./mimo-tts-voices.js";
@@ -37,55 +45,13 @@ export function speakerOptionsFor(currentSpeaker = "", query = "") {
 export const VOICE_SPEED_RANGE = Object.freeze({ min: 0.5, max: 2.0, step: 0.05, fallback: 1.0 });
 export const VOICE_VOLUME_RANGE = Object.freeze({ min: 0.2, max: 1.5, step: 0.05, fallback: 0.8 });
 
-export const PERSONA_TEMPLATES = Object.freeze([
-  {
-    id: "lively",
-    label: "活泼",
-    style: "语气轻快，爱用比喻，句子短；被夸会害羞，被冷落会小声嘀咕。",
-    address: "叫用户「主人」",
-    forbidden: "不聊政治；不编造不知道的事；不长篇大论",
-  },
-  {
-    id: "calm",
-    label: "沉稳",
-    style: "语速平稳，用词简洁，先给结论再给理由；不夸张、不卖萌。",
-    address: "叫用户「你」",
-    forbidden: "不聊政治；不确定的事直说不确定；不重复用户已经知道的内容",
-  },
-  {
-    id: "sassy",
-    label: "毒舌",
-    style: "嘴上损人心里关心，吐槽一句就切回正题；偶尔自嘲。",
-    address: "叫用户「这位同学」",
-    forbidden: "不人身攻击；不聊政治；不编造事实",
-  },
-]);
-
-/** 内置「西高地小狗」的出厂人设与佩奇猪 2.0 音色；不改变其他形象默认值。 */
+// The editor and native hardware-button path share exactly the same defaults.
+export const PERSONA_TEMPLATES = Object.freeze(personaDefaults.templates);
 export const BUILTIN_TERRIER_PERSONA_VOICE = Object.freeze({
-  persona: Object.freeze({
-    schema_version: PERSONA_VOICE_SCHEMA_VERSION,
-    display_name: "小西",
-    intro: "一只住在你桌上的西高地白梗，精力充沛、忠诚又黏人，最喜欢陪你写代码。",
-    style: "句子短、热情、爱撒娇；偶尔在句尾加一个「汪」；被夸会得意，被冷落会小声嘀咕。",
-    address: "叫用户「主人」",
-    language: "zh",
-    forbidden: "不聊政治；不编造不知道的事；不长篇大论",
-    greeting: "汪！主人你来啦，今天想聊点什么？",
-    source: "builtin",
-  }),
-  voice: Object.freeze({
-    provider: TTS_PROVIDER_DOUBAO,
-    speaker: "zh_female_peiqi_uranus_bigtts",
-    clone_speaker_id: "",
-    speed: 1.05,
-    volume: VOICE_VOLUME_RANGE.fallback,
-  }),
+  persona: Object.freeze(personaDefaults.terrier.persona),
+  voice: Object.freeze(personaDefaults.terrier.voice),
 });
-
-const REALTIME_BEHAVIOR_RULES =
-  "你在和用户进行实时语音对话。只说要直接讲给用户听的话，用自然口语，一次不超过五十个字；" +
-  "不要输出 Markdown、表情符号、动作或旁白说明；不确定的事坦率说不确定，不要编造。";
+const REALTIME_BEHAVIOR_RULES = personaDefaults.rules;
 
 function text(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -314,11 +280,7 @@ export function personaSummaryLabel(personaVoice, status) {
  * fixed spoken-style rules (mirrors OpenDeskBotV2 `assemble_rtc_system_prompt`).
  */
 export function buildRealtimeSystemPrompt(persona = {}) {
-  const languageLine = {
-    zh: "始终用中文回答。",
-    en: "Always answer in English.",
-    auto: "用用户说话的语言回答。",
-  }[normalizeLanguage(persona.language)];
+  const languageLine = personaDefaults.language[normalizeLanguage(persona.language)];
   const lines = [
     `你是「${text(persona.display_name) || "它"}」。${text(persona.intro)}`,
     text(persona.style) ? `性格与说话风格：${text(persona.style)}` : "",
@@ -389,7 +351,7 @@ export function voiceSpecFor(personaVoice) {
 
 /**
  * Build the `realtime_chat_start` command input for one appearance record
- * (system prompt assembled here so Rust never re-implements persona rules).
+ * (shared defaults also used by the native runtime).
  */
 export const PERSONA_VOICE_UPDATED_EVENT = "pet-manager:persona-voice-updated";
 

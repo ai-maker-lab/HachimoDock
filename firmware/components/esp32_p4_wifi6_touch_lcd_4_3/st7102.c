@@ -18,6 +18,8 @@ static const char *TAG = "st7102";
 
 typedef struct {
     esp_lcd_panel_io_handle_t io;
+    bool backlight_on;
+    uint8_t brightness;
     esp_err_t (*dpi_init)(esp_lcd_panel_t *);
     esp_err_t (*dpi_del)(esp_lcd_panel_t *);
 } st7102_panel_t;
@@ -92,9 +94,51 @@ static const struct {
 static esp_err_t st7102_reset(esp_lcd_panel_t *panel)
 {
     st7102_panel_t *st = panel->user_data;
+    st->backlight_on = false;
     ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(st->io, LCD_CMD_SWRESET, NULL, 0),
                         TAG, "Software reset failed");
     vTaskDelay(pdMS_TO_TICKS(120));
+    return ESP_OK;
+}
+
+// The single-FPC BOE module uses ST7102 LEDPWM. The adapter has no
+// separate backlight wire to the host GPIO. See ST7102 §§6.2.30, 6.2.32.
+static uint8_t st7102_level(unsigned percent)
+{
+    return (uint8_t)((percent * 255U + 50U) / 100U);
+}
+
+static esp_err_t st7102_light_off(st7102_panel_t *st)
+{
+    const uint8_t ctrl = 0x20; // BCTRL remains enabled, BL off
+    st->backlight_on = false;
+    return esp_lcd_panel_io_tx_param(st->io, 0x53, &ctrl, 1);
+}
+
+static esp_err_t st7102_light_on(st7102_panel_t *st, bool boot)
+{
+    const uint8_t ctrl = 0x24; // BCTRL | BL, no dimming
+    st->backlight_on = false;
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(st->io, 0x53, &ctrl, 1),
+                        TAG, "Enable ST7102 backlight");
+    // Match the successful BOE single-FPC power-up sequence. Start no
+    // higher than the saved level, settle twice, then start video. A live
+    // settings update never touches the host mode or delays the render loop.
+    const uint8_t levels[] = {st->brightness < 0x80 ? st->brightness : 0x80, st->brightness};
+    for (unsigned n = boot ? 0 : 1; n < 2; ++n) {
+        esp_err_t err = esp_lcd_panel_io_tx_param(st->io, 0x51, &levels[n], 1);
+        if (err != ESP_OK) {
+            (void)st7102_light_off(st);
+            return err;
+        }
+        if (boot) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+#if BSP_LCD_PANEL_AUTO
+            st7102_boot_sample();
+#endif
+        }
+    }
+    st->backlight_on = true;
     return ESP_OK;
 }
 
@@ -107,25 +151,61 @@ static esp_err_t st7102_init(esp_lcd_panel_t *panel)
                             "Command 0x%02x failed", init_commands[i].command);
         if (init_commands[i].delay_ms) vTaskDelay(pdMS_TO_TICKS(init_commands[i].delay_ms));
     }
-    return st->dpi_init(panel);
+    // The vendor sequence ends with Sleep Out and Display On. Restore the
+    // volatile brightness here on every boot, before video or USB startup.
+#if BSP_LCD_PANEL_AUTO
+    st7102_boot_bus_t bus;
+    st7102_boot_begin(&bus);
+#endif
+    esp_err_t err = st7102_light_on(st, true);
+#if BSP_LCD_PANEL_AUTO
+    st7102_boot_end(&bus);
+#endif
+    ESP_RETURN_ON_ERROR(err, TAG, "ST7102 boot backlight");
+    err = st->dpi_init(panel);
+    if (err != ESP_OK) (void)st7102_light_off(st);
+    return err;
+}
+
+esp_err_t bsp_st7102_set_brightness(esp_lcd_panel_handle_t panel, int percent)
+{
+    if (!panel || panel->init != st7102_init || !panel->user_data ||
+        percent < 10 || percent > 100 || percent % 10) return ESP_ERR_INVALID_ARG;
+    st7102_panel_t *st = panel->user_data;
+    if (!st->backlight_on) return ESP_ERR_INVALID_STATE;
+    const uint8_t level = st7102_level((unsigned)percent);
+    esp_err_t err = esp_lcd_panel_io_tx_param(st->io, 0x51, &level, 1);
+    if (err == ESP_OK) st->brightness = level;
+    return err;
 }
 
 static esp_err_t st7102_disp_on_off(esp_lcd_panel_t *panel, bool on)
 {
     st7102_panel_t *st = panel->user_data;
-    return esp_lcd_panel_io_tx_param(st->io, on ? LCD_CMD_DISPON : LCD_CMD_DISPOFF, NULL, 0);
+    if (on) {
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(st->io, LCD_CMD_DISPON, NULL, 0),
+                            TAG, "ST7102 display on");
+        return st->backlight_on ? ESP_OK : st7102_light_on(st, false);
+    }
+    // Still issue Display Off if the backlight write fails. The caller
+    // follows with Sleep In and records any failed panel commands.
+    esp_err_t light = st7102_light_off(st);
+    esp_err_t display = esp_lcd_panel_io_tx_param(st->io, LCD_CMD_DISPOFF, NULL, 0);
+    return light == ESP_OK ? display : light;
 }
 
 static esp_err_t st7102_del(esp_lcd_panel_t *panel)
 {
     st7102_panel_t *st = panel->user_data;
+    if (st->backlight_on) (void)st7102_light_off(st);
     esp_err_t err = st->dpi_del(panel);
     if (err == ESP_OK) free(st);
     return err;
 }
 
 esp_err_t bsp_new_st7102_panel(esp_lcd_dsi_bus_handle_t bus, esp_lcd_panel_io_handle_t io,
-                               const esp_lcd_dpi_panel_config_t *config, esp_lcd_panel_handle_t *panel)
+                               const esp_lcd_dpi_panel_config_t *config, unsigned brightness,
+                               esp_lcd_panel_handle_t *panel)
 {
     st7102_panel_t *st = calloc(1, sizeof(*st));
     if (!st) return ESP_ERR_NO_MEM;
@@ -135,6 +215,8 @@ esp_err_t bsp_new_st7102_panel(esp_lcd_dsi_bus_handle_t bus, esp_lcd_panel_io_ha
         return err;
     }
     st->io = io;
+    if (brightness < 10 || brightness > 100 || brightness % 10) brightness = 100;
+    st->brightness = st7102_level(brightness);
     st->dpi_init = (*panel)->init;
     st->dpi_del = (*panel)->del;
     (*panel)->user_data = st;

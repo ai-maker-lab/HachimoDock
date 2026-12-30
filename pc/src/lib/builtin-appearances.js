@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Static appearance assets bundled under `pc/public`.
+ * [Output] Built-in clip records with a desktop preview backdrop hint and default WAV cues.
+ * [Pos] lib node in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 export const BUILTIN_TERRIER_APPEARANCE_ID = "builtin-terrier";
 
@@ -45,6 +50,7 @@ export function createBuiltinTerrierAppearance() {
     schema_version: 1,
     id: BUILTIN_TERRIER_APPEARANCE_ID,
     type: "builtin",
+    previewBackdrop: "black",
     name: "西高地小狗",
     description: "默认内置形象，用于展示经典桌宠动作素材。",
     provider: "builtin",

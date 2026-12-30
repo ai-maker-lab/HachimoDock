@@ -2,9 +2,22 @@
 #include "pet_p4_protocol_budget.h"
 #include "pet_p4_wasm_trial.h"
 #include "pet_p4_audio_patch.h"
-
+/*
+ * [Input] UART/native USB protocol traffic, display/input state, and assets.
+ * [Output] initialized P4 runtime with serialized state access, origin-aware
+ *          protocol replies, non-destructive storage mounting, and independent
+ *          render/RX health samples, plus post-OTA synchronization of the
+ *          built-in component bundle carried inside the application image,
+ *          idle appearance-transfer recovery, a lightweight live transfer
+ *          screen, a backlight-gated first complete frame and route-scoped
+ *          checked UART/JTAG writes for negotiated button audio. Wireless
+ *          settings retain the first failed admission check for diagnostics.
+ * [Pos] ESP32-P4 firmware entry point and task coordinator.
+ * [Sync] If this file changes, update firmware/.folder.md.
+ */
 
 #include <stdio.h>
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,7 +55,10 @@
 #include "pet_p4_audio_volume.h"
 
 #include "pet_p4_lcd.h"
+#include "pet_p4_sleep_schedule.h"
+#include "pet_p4_boot_target.h"
 #include "pet_p4_audio.h"
+#include "pet_p4_conversation_video.h"
 #include "pet_p4_ble.h"
 #include "pet_p4_voice_policy.h"
 #include "pet_p4_system_cues.h"
@@ -63,6 +79,7 @@
 #include "pet_p4_transport_config.h"
 #include "pet_p4_control_integrity.h"
 #include "pet_p4_control_session.h"
+#include "pet_p4_ptt_transport.h"
 #if PET_P4_SERIAL_CONTROL_NEGOTIATED
 #include "pet_p4_ota_binary.h"
 #endif
@@ -123,6 +140,9 @@ static size_t g_uart_line_used;
 static SemaphoreHandle_t g_render_mutex;
 static SemaphoreHandle_t g_transport_mutex;
 static bool g_transport_ready;
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+static atomic_bool g_sleep_uart_terminal;
+#endif
 // Shared under g_transport_mutex, not on the audio/render task stacks.
 static char g_transport_log_buffer[1024];
 static SemaphoreHandle_t g_state_mutex;
@@ -277,7 +297,8 @@ static void storage_command_unlock(void *context) {
   configASSERT(xSemaphoreGetMutexHolder(g_state_mutex) == xTaskGetCurrentTaskHandle());
   /* Invalidate asynchronous readers before the first filesystem mutation,
    * not one main-loop iteration after the state lock has been released. */
-  pet_p4_renderer_set_asset_preparation_suspended(true);
+  if (xTaskGetCurrentTaskHandle() != g_protocol_task || !g_state.asset_slot_read_only)
+    pet_p4_renderer_set_asset_preparation_suspended(true);
 #if PET_P4_GAP_PEAK_HOLDER
   worker_locked_end();
 #endif
@@ -490,8 +511,18 @@ static DRAM_ATTR unsigned char g_uart_audio_stage[PET_UART_AUDIO_STAGE_BYTES]
   __attribute__((aligned(PET_UART_AUDIO_STAGE_ALIGNMENT)));
 _Static_assert(__alignof__(g_uart_audio_stage)>=PET_UART_AUDIO_STAGE_ALIGNMENT,
   "audio UART staging must be 64-byte aligned");
-static void uart_audio_queue_all(const char *data,size_t len) {
+static atomic_uint g_uart_audio_failures;
+
+uint32_t pet_p4_audio_uart_failures(void) {
+  return atomic_load(&g_uart_audio_failures);
+}
+
+static size_t uart_audio_write(const char *data,size_t len,unsigned *short_writes) {
   size_t written=0;
+  /* PTT owns its own retry protocol and supplies a short-write counter.
+   * For a live line allow one zero-progress return, including on LF. Never
+   * replay an accepted byte, guess after an error, or wait for UART drain. */
+  int retry_zero = short_writes == NULL;
   while(written<len){
     size_t count=len-written;
     if(count>PET_UART_AUDIO_STAGE_BYTES)count=PET_UART_AUDIO_STAGE_BYTES;
@@ -500,9 +531,16 @@ static void uart_audio_queue_all(const char *data,size_t len) {
     for(size_t i=0;i<count;i++)dst[i]=src[i];
     /* Re-copy ONLY the unaccepted suffix, including after an odd partial return. */
     int n=uart_write_bytes(PET_P4_UART_NUM,g_uart_audio_stage,count);
+    if(n==0 && retry_zero){retry_zero=0;continue;}
     if(n<=0||(size_t)n>count)break;
+    if(short_writes && (size_t)n<count) ++*short_writes;
     written+=(size_t)n;
   }
+  return written;
+}
+static void uart_audio_queue_all(const char *data,size_t len) {
+  if (uart_audio_write(data,len,NULL) != len)
+    atomic_fetch_add(&g_uart_audio_failures, 1);
 }
 
 #if PET_P4_UART_PACING_ACTIVE
@@ -618,6 +656,11 @@ int __wrap_printf(const char *format, ...) {
 }
 
 static int transport_log_vprintf(const char *format, va_list args) {
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED && defined(ESP_PLATFORM)
+  /* Deep-sleep entry may log with the scheduler suspended. Never reacquire
+   * a transport mutex already held for the last UART frame. */
+  if (atomic_load(&g_sleep_uart_terminal)) return 0;
+#endif
 #if PET_P4_RESET_PHASE_TRACE
   PET_RESET_PHASE_SCOPE(log_phase,PET_PHASE_LOG_WAIT);
 #endif
@@ -851,6 +894,10 @@ static void transport_send_audio_line(const char *line, void *ctx) {
   // The transport mutex still prevents JSON/console interleaving.
   transport_send_line_impl(line, ctx, false);
 }
+
+#if PET_P4_SERIAL_CONTROL_NEGOTIATED
+#include "pet_p4_ptt_transport.inc"
+#endif
 
 /* Screenshot-only checked writes. Normal audio/media queueing above is unchanged. */
 #include "pet_p4_screenshot_write.h"
@@ -1745,6 +1792,14 @@ bool pet_p4_ota_uart_route(pet_p4_send_line_fn send, void *ctx) {
 }
 
 #if PET_P4_SYSTEM_WIFI
+/* Called only by the LAN audio worker, outside the HUD/transport locks. */
+bool pet_p4_lan_realtime_home(void) {
+  if (!g_state_mutex || xSemaphoreTake(g_state_mutex, pdMS_TO_TICKS(120)) != pdTRUE) return false;
+  const bool home = !g_state.approval_active && !strcmp(g_state.screen_page, "main");
+  xSemaphoreGive(g_state_mutex);
+  return home;
+}
+
 bool pet_p4_lan_schedule_control(uint32_t token) {
   const pet_p4_protocol_request_t request = {.lan_control = token};
   return g_protocol_queue && xQueueSend(g_protocol_queue, &request, 0) == pdTRUE;
@@ -1755,13 +1810,18 @@ bool pet_settings_av_queue(uint32_t ticket) {
   return g_protocol_queue && xQueueSend(g_protocol_queue,&request,0)==pdTRUE;
 }
 
+/* The single protocol worker releases g_state_mutex for codec, PWM and NVS
+ * access. Keep sleep admission closed until it owns the mutex again. */
+static bool settings_av_in_flight;
+
 static void settings_av_worker(uint32_t ticket) {
   int volume=-1, brightness=-1;
   xSemaphoreTake(g_state_mutex,portMAX_DELAY);
   bool active=pet_settings_active(&g_state) && pet_settings_av_claim(ticket,&volume,&brightness);
-  bool admitted=active && !g_state.asset_transfer_active && !g_state.approval_active &&
+  bool admitted=active && !pet_restart_frozen() && !g_state.asset_transfer_active && !g_state.approval_active &&
       !pet_p4_ota_transfer_active() && !pet_p4_diagnostics_reboot_pending() &&
       !pet_p4_miniapp_storage_busy() && !pet_p4_conversation_active(&g_state);
+  settings_av_in_flight=admitted;
   xSemaphoreGive(g_state_mutex);
   if (!active) return;
   pet_audio_volume_status_t result={.volume=-1};
@@ -1774,6 +1834,7 @@ static void settings_av_worker(uint32_t ticket) {
   const bool brightness_saved = admitted && brightness>=0 && pet_p4_lcd_save_brightness(brightness);
   if (brightness>=0 && !brightness_saved) ok=false;
   xSemaphoreTake(g_state_mutex,portMAX_DELAY);
+  settings_av_in_flight=false;
   pet_settings_av_finish(ticket,result.confirmed?result.volume:-1,pet_p4_lcd_brightness(),ok,brightness_saved);
   settings_volume_receipt();
   xSemaphoreGive(g_state_mutex);
@@ -1792,12 +1853,17 @@ static void run_wireless_control(uint32_t token, void *community_job) {
 #endif
   const bool storage = pet_p4_miniapp_storage_lane_enter();
   g_protocol_storage_command_entered = storage;
-  const bool admitted=storage &&
-    !pet_p4_diagnostics_reboot_pending() && !pet_p4_ota_active() &&
-    !g_state.approval_active && !pet_p4_conversation_active(&g_state);
+  /* As on USB, do not admit mutations between checkpoint and reset/sleep.
+   * Still dispatch so the waiting LAN or community job gets a result. */
+  const pet_setting_gate_t gate = !storage ? PET_SETTING_STORAGE :
+    pet_restart_frozen() ? PET_SETTING_CHECKPOINT :
+    pet_p4_diagnostics_reboot_pending() ? PET_SETTING_REBOOT :
+    pet_p4_ota_active() ? PET_SETTING_OTA :
+    g_state.approval_active ? PET_SETTING_APPROVAL :
+    pet_p4_conversation_active(&g_state) ? PET_SETTING_CONVERSATION : PET_SETTING_READY;
   const bool audio_idle=pet_p4_audio_master_idle();
-  if (community_job) pet_community_run(community_job,admitted && audio_idle && !g_state.asset_transfer_active && pet_settings_active(&g_state));
-  else pet_p4_lan_control_run(&g_state, token, admitted, audio_idle);
+  if (community_job) pet_community_run(community_job,gate == PET_SETTING_READY && audio_idle && !g_state.asset_transfer_active && pet_settings_active(&g_state));
+  else pet_p4_lan_control_run(&g_state, token, gate, audio_idle);
   if (storage) {
     const bool released = pet_p4_miniapp_storage_lane_leave();
     configASSERT(released);
@@ -1812,7 +1878,25 @@ static void run_wireless_control(uint32_t token, void *community_job) {
 }
 #endif
 
+/* Both admission and final handoff run under the state mutex. A busy
+ * interval is re-evaluated, never replayed after its wake deadline. */
+static bool sleep_hardware_idle(uint64_t now_ms) {
+#if PET_P4_SYSTEM_WIFI
+  if (settings_av_in_flight) return false;
+#endif
+  uint64_t epoch;
+  return !pet_p4_ota_active() && !pet_p4_diagnostics_reboot_pending() &&
+    !g_state.asset_transfer_active && !g_state.asset_slot_read_only &&
+    !pet_p4_appearance_active() && !pet_p4_raw_asset_chunk_active() &&
+    !pet_p4_miniapp_storage_busy() && !pet_p4_media_install_pending() &&
+    !pet_p4_conversation_active(&g_state) && !pet_p4_audio_active() &&
+    !g_state.session_voice_active && g_state.voice_feedback.phase != PET_VOICE_FINALIZING &&
+    g_state.voice_feedback.phase != PET_VOICE_SUBMITTING &&
+    !pet_p4_state_approval_pending(&g_state, now_ms) && pet_fs_activity_idle_epoch(&epoch);
+}
+
 #include "pet_p4_restart.inc"
+#include "pet_p4_sleep_notice.inc"
 #include "pet_p4_input_tx.inc"
 
 static void protocol_worker_task(void *arg) {
@@ -2249,17 +2333,27 @@ static void usb_rx_task(void *arg) {
 
 static int uart_read_protocol(uint8_t *buf, size_t capacity, bool raw_mode) {
   const TickType_t wait = pdMS_TO_TICKS(20);
-  if (capacity < 2 || raw_mode || !pet_p4_ota_uart_active()) {
+  if (capacity < 2) {
     return uart_read_bytes(PET_P4_UART_NUM, buf, capacity, wait);
   }
-  /* The driver waits for the requested count even after receiving the LF.
-   * During OTA the sender is waiting for our ACK. Block only for the first
-   * byte, then take up to one buffer of immediately available bytes. Keep
-   * the first byte even if the second read races a driver error. */
+  /* A raw header may still be queued when we enter this read. Wait for a
+   * byte before sampling ownership: raw_mode describes the LAST dispatch,
+   * not this one. Never hold the model mutex over either driver call. */
   int first = uart_read_bytes(PET_P4_UART_NUM, buf, 1, wait);
   if (first < 0) vTaskDelay(1);
   if (first <= 0) return first;
-  int extra = uart_read_bytes(PET_P4_UART_NUM, buf + 1, capacity - 1, 0);
+  bool drain = !raw_mode && pet_p4_ota_uart_active();
+  /* A busy model keeps the normal batch size. RX must keep draining the
+   * hardware queue even while another task owns the model. */
+  if (!drain && xSemaphoreTake(g_state_mutex, 0) == pdTRUE) {
+    drain = pet_p4_serial_appearance_on_route(transport_send_line, (void *)&g_uart_route)
+      && !pet_p4_raw_asset_chunk_active_for_route(transport_send_line, (void *)&g_uart_route);
+    xSemaphoreGive(g_state_mutex);
+  }
+  /* A stop-and-wait control line needs an ACK, not a 20 ms wait to fill
+   * the buffer after LF. Preserve full reads for raw bodies and ordinary
+   * traffic. This only selects batching; dispatch rechecks the route. */
+  int extra = uart_read_bytes(PET_P4_UART_NUM, buf + 1, capacity - 1, drain ? 0 : wait);
   return extra > 0 ? first + extra : first;
 }
 
@@ -2299,8 +2393,11 @@ static void uart_rx_task(void *arg) {
  * model turn still samples its own now_ms exactly once after the lock. */
 static inline int64_t pet_p4_gap_clock_us(void){return esp_timer_get_time();}
 #endif
+/* The storage worker only prepares the runtime. The main task publishes
+ * navigation after joining that worker, before admitting USB or LAN input. */
+static bool boot_component_requested, boot_component_opened;
 static void boot_catalog_initialize(void) {
-  esp_err_t miniapp_err = pet_p4_miniapp_init();
+  esp_err_t miniapp_err = pet_p4_miniapp_init(boot_component_requested);
   (void)pet_boot_trace_mark(PET_BOOT_CATALOG_DONE);
   pet_p4_boot_memory_checkpoint(PET_MEMORY_BOOT_CATALOG);
   if (miniapp_err != ESP_OK && miniapp_err != ESP_ERR_INVALID_STATE) {
@@ -2317,6 +2414,7 @@ static void boot_catalog_initialize(void) {
   if (builtin_sync_err != ESP_OK) {
     ESP_LOGW(TAG, "built-in component sync failed: %s", esp_err_to_name(builtin_sync_err));
   }
+  boot_component_opened = boot_component_requested && pet_boot_target_open();
 }
 
 static void boot_catalog_task(void *arg) {
@@ -2341,6 +2439,7 @@ static void boot_catalog_with_animation(bool display_ready, unsigned long long *
 
   pet_p4_view_model_t view;
   pet_p4_build_view_model(&g_state, &view);
+  view.component_loading = boot_component_requested;
   const uint32_t submitted_before = pet_p4_renderer_metrics().submitted_frames;
   TickType_t wait_ticks = pdMS_TO_TICKS(PET_P4_MAIN_RENDER_INTERVAL_MS);
   while (xSemaphoreTake(complete, wait_ticks) != pdTRUE) {
@@ -2364,6 +2463,29 @@ static void boot_catalog_with_animation(bool display_ready, unsigned long long *
 #endif
   ESP_LOGI(TAG, "boot animation submitted_frames=%u",
     (unsigned) (pet_p4_renderer_metrics().submitted_frames - submitted_before));
+}
+
+/* Main task, g_state_mutex held. Slot activation and upload commit publish
+ * the manifest and parsed catalog together and advance asset_revision under
+ * this same lock. Keep the private render copy for that revision only. The
+ * zeroed first snapshot, an empty catalog and a wrapped revision all take
+ * the full path. No renderer pointer may refer back to the live model. */
+static void snapshot_render_state_locked(bool rtc_ready) {
+  if (!rtc_ready || g_state.asset_transfer_active || g_state.asset_slot_read_only ||
+      !g_state.asset_revision || g_state.asset_revision != g_render_state->asset_revision ||
+      !g_state.asset_family_count || g_state.asset_family_count != g_render_state->asset_family_count ||
+      g_state.asset_catalog.codec != PET_P4_ASSET_CODEC_H264) {
+    memcpy(g_render_state, &g_state, sizeof(*g_render_state));
+    return;
+  }
+  const size_t start = offsetof(pet_p4_runtime_state_t, asset_manifest_json);
+  const size_t end = offsetof(pet_p4_runtime_state_t, asset_catalog) + sizeof(g_state.asset_catalog);
+  _Static_assert(offsetof(pet_p4_runtime_state_t, asset_catalog) ==
+                   offsetof(pet_p4_runtime_state_t, asset_manifest_json) + sizeof(g_state.asset_manifest_json),
+                 "Only published appearance fields may be retained");
+  memcpy(g_render_state, &g_state, start);
+  memcpy((unsigned char *)g_render_state + end, (const unsigned char *)&g_state + end,
+         sizeof(*g_render_state) - end);
 }
 
 void app_main(void) {
@@ -2396,6 +2518,9 @@ void app_main(void) {
   unsigned long long last_hello_ms = 0;
   unsigned long long last_render_ms = 0;
   unsigned long long last_rendered_update_ms = 0;
+#if PET_P4_CONVERSATION_VIDEO
+  bool rtc_render_seen = false;
+#endif
   unsigned long long last_transfer_render_ms = 0;
   unsigned long long last_lcd_keepalive_ms = 0;
   unsigned long long last_rx_health_warning_ms = 0;
@@ -2451,6 +2576,8 @@ void app_main(void) {
   (void)factory_board_known;
 #endif
   pet_p4_state_init(&g_state, board_device_id);
+  pet_sleep_schedule_load();
+  boot_component_requested = pet_boot_target_load();
 #if PET_P4_HELLO_ASYNC
   snprintf(g_hello_board_id,sizeof(g_hello_board_id),"%s",board_device_id);
 #endif
@@ -2522,6 +2649,7 @@ void app_main(void) {
   if (lcd_err == ESP_OK) {
     pet_p4_view_model_t boot_view;
     pet_p4_build_view_model(&g_state, &boot_view);
+    boot_view.component_loading = boot_component_requested;
     bool pet_visible = false;
     render_err = pet_p4_renderer_render_boot(&g_state, &boot_view, &pet_visible);
     if (render_err == ESP_OK) {
@@ -2552,9 +2680,13 @@ void app_main(void) {
   );
   transport_send_line(lcd_status, NULL);
 
-  // Show the home screen before verifying the installed component packages.
-  // Keep command and input processing gated on catalog recovery and seeding.
+  // Show the pet or a loading frame while validating installed packages.
   boot_catalog_with_animation(runtime_render_healthy, &last_render_ms);
+  if (boot_component_opened) {
+    pet_p4_miniapp_sync_stats(&g_state.stats);
+    snprintf(g_state.screen_page, sizeof(g_state.screen_page), "app");
+    g_state.last_update_ms += 1;
+  }
 #if PET_P4_EVENTS
   pet_local_alarm_boot();
 #endif
@@ -2797,12 +2929,19 @@ void app_main(void) {
     }
     firmware_transfer_active = pet_p4_ota_transfer_active();
     bool transfer_active = g_state.asset_transfer_active || firmware_transfer_active;
-    pet_p4_renderer_set_asset_preparation_suspended(transfer_active || pet_p4_miniapp_storage_busy()
-      || pet_p4_appearance_active());
-    if (transfer_was_active && !transfer_active) {
-      pet_p4_renderer_reset_playback();
+    /* Slot observations also own transfer exclusion but cannot change storage.
+     * Do not advance cache epochs or synthesize a completed transfer while
+     * the state mutex is lent out for a read. Preserve any prior suspension. */
+    const bool preserve_slot_frame = g_state.asset_slot_read_only
+      && !firmware_transfer_active && !pet_p4_appearance_active();
+    if (!preserve_slot_frame) {
+      pet_p4_renderer_set_asset_preparation_suspended(transfer_active || pet_p4_miniapp_storage_busy()
+        || pet_p4_appearance_active());
+      if (transfer_was_active && !transfer_active) {
+        pet_p4_renderer_reset_playback();
+      }
+      transfer_was_active = transfer_active;
     }
-    transfer_was_active = transfer_active;
 #if PET_P4_HELLO_ASYNC
     const bool start_board_probe = board_probe_needed
 #if PET_P4_SYSTEM_WIFI
@@ -2840,14 +2979,34 @@ void app_main(void) {
       keep_lcd_awake = true;
       last_lcd_keepalive_ms = now_ms;
     }
-    const uint64_t since_render = now_ms - last_render_ms;
     const bool main_page = !strcmp(g_state.screen_page, "main");
     const bool animated_component = !strcmp(g_state.screen_page, "app") &&
       (pet_p4_miniapp_slicing_active() || pet_p4_miniapp_media_surface_animated());
-    const bool pet_animation = main_page && !pet_p4_conversation_active(&g_state) &&
-      pet_p4_renderer_appearance_animating();
-    const uint64_t render_interval = pet_animation || animated_component || !strcmp(g_state.screen_page, "touch_test")
-      ? 33ULL : PET_P4_MAIN_RENDER_INTERVAL_MS;
+    const bool conversation = pet_p4_conversation_active(&g_state);
+    bool pet_animation = main_page && pet_p4_renderer_appearance_animating();
+    uint32_t animation_interval = 33;
+#if PET_P4_CONVERSATION_VIDEO
+    // Only speed up an initialized conversation. Startup still protects audio.
+    const bool rtc_ready = main_page && conversation && pet_p4_audio_conversation_video_ready();
+    // Input handling or DSP preemption can cross a frame or loop deadline.
+    if (rtc_ready) now_ms = (uint64_t)esp_timer_get_time() / 1000ULL;
+    if (!rtc_ready) rtc_render_seen = false;
+    animation_interval = pet_p4_renderer_conversation_tick(rtc_ready, (uint32_t)now_ms);
+    if (conversation) pet_animation = rtc_ready && (pet_animation || pet_p4_renderer_appearance_frame_pending());
+#else
+    const bool rtc_ready = false;
+    if (conversation) pet_animation = false;
+#endif
+    const uint64_t since_render = now_ms - last_render_ms;
+    const uint64_t render_interval =
+#if PET_P4_CONVERSATION_VIDEO
+      // Do not wait out the previous page's interval on a newly ready call.
+      // Retain the normal cadence under DSP pressure or with a frame in flight.
+      rtc_ready && !rtc_render_seen && animation_interval == 33 &&
+        !pet_p4_renderer_appearance_frame_pending() ? 0 :
+#endif
+      pet_animation || animated_component || !strcmp(g_state.screen_page, "touch_test")
+      ? animation_interval : PET_P4_MAIN_RENDER_INTERVAL_MS;
     // Leave PSRAM bandwidth for the pending decode. A state update or touch
     // uses the normal refresh rate; timed overlays refresh by 66 ms while an
     // otherwise quiet main page lets slower v1 decodes finish up to 120 ms.
@@ -2863,12 +3022,15 @@ void app_main(void) {
     // conversion and scanout, so a second delay after LCD completion is idle time.
     const bool render_due = since_render >= render_interval &&
       (!defer_repeat || pet_p4_renderer_appearance_frame_due(now_ms));
-    if (lcd_err == ESP_OK && transfer_active
+    if (lcd_err == ESP_OK && transfer_active && !preserve_slot_frame
         && now_ms - last_transfer_render_ms >= 500ULL) {
       render_transfer_frame = true;
       last_transfer_render_ms = now_ms;
     } else if (lcd_err == ESP_OK && !transfer_active && render_due) {
-      memcpy(g_render_state, &g_state, sizeof(*g_render_state));
+      snapshot_render_state_locked(rtc_ready);
+#if PET_P4_CONVERSATION_VIDEO
+      rtc_render_seen = rtc_ready;
+#endif
       bool test_notice = pet_p4_test_message_visible(&g_state, now_ms);
       if (test_notice) g_render_state->session_queue_count = 0;
       pet_p4_build_view_model(g_render_state, &render_view);
@@ -2997,6 +3159,12 @@ void app_main(void) {
     } else {
       pet_p4_ota_runtime_failed(now_ms);
     }
+#if PET_P4_CONVERSATION_VIDEO
+    // At most one immediate pass per successful render. Re-check input and
+    // all guards on the next pass. Never spin waiting for the decoder.
+    if (render_frame && runtime_render_healthy && rtc_ready && animation_interval == 33 &&
+        pet_p4_renderer_appearance_frame_due((uint64_t)esp_timer_get_time() / 1000ULL)) continue;
+#endif
     vTaskDelay(pdMS_TO_TICKS(PET_P4_MAIN_LOOP_DELAY_MS));
   }
 }

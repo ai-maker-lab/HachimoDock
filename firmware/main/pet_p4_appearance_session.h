@@ -2,12 +2,23 @@
  * state mutex; route tokens are compared, never dereferenced. Not authentication. */
 #pragma once
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
 typedef void (*pet_appearance_sender_t)(const char *,void *);
-typedef struct {pet_appearance_sender_t sender;const void *route;char id[64];uint8_t kind;bool active,operation_active,recovery_blocked;uint64_t generation;}pet_appearance_session_t;
+typedef struct {
+  pet_appearance_sender_t sender;
+  const void *route;
+  char id[64];
+  uint8_t kind;
+  bool active,operation_active,recovery_blocked;
+  uint64_t generation;
+  /* Only the pinned first upload phase can post this while outside the model
+   * lock. The main loop consumes it once. Release discards unconsumed work. */
+  atomic_bool exit_component;
+} pet_appearance_session_t;
 static inline bool pet_appearance_id_valid(const char *id){
   if(!id)return false;
   size_t n=0;for(;n<64&&id[n];n++){

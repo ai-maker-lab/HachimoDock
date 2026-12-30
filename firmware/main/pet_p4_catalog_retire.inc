@@ -61,7 +61,9 @@ static bool retire_services(unsigned slot,const char *id,const miniapp_catalog_i
 #if PET_P4_SCOPED_WRITE
   if(!pet_private_retire_component(id))return false;
 #endif
-  return true;
+  /* Single and batch deletes, including recovery after a power loss, reach
+   * this point only after durable removal. Keep the intent if NVS fails. */
+  return pet_boot_target_removed(id);
 }
 
 /* A failed loader could mean I/O or allocation failure. Discard a pre-commit

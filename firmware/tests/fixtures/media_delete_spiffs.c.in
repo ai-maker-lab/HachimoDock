@@ -22,7 +22,7 @@ static bool held, idle;
 static unsigned scans, unlinks, misses, stop_after, yields;
 static uint64_t epoch;
 static int64_t now;
-static enum { NORMAL, EPOCH_CHANGE, DEADLINE, BAD_CLOSE } fault;
+static enum { NORMAL, EPOCH_CHANGE, DEADLINE, BAD_CLOSE, READ_ERROR } fault;
 static struct {unsigned serial;} g_pending;
 static void lock(void) { assert(!held); held = true; }
 static void unlock(void) { assert(held); held = false; }
@@ -48,16 +48,25 @@ static int fixture_unlink(const char *p) {
 }
 #define opendir open_dir
 #define closedir close_dir
-#define readdir(d) vfs_spiffs_readdir(&ctx, d)
+#define readdir(d) (fault == READ_ERROR ? (errno = EIO, NULL) : vfs_spiffs_readdir(&ctx, d))
 #define unlink fixture_unlink
 #define remove fixture_unlink
 #include "esp_log.h"
-/* No payload writes in this case. Keep the real install loops and VFS calls. */
+/* Keep the real install loops and VFS calls. Only speech has a payload here. */
 typedef struct {unsigned offset, size;} cmedia_file_t;
 static struct {unsigned count;} g_stage;
 #if PET_P4_WASM_AUDIO
 static struct {unsigned size;} g_speech_stage;
-#define speech_write(...) (abort(), false)
+static uint64_t cleanup_reads;
+static bool fixture_speech_write(const char *tmp, const char *path) {
+  assert(held && g_speech_stage.size == 4);
+  assert(!strcmp(tmp, "/spiffs/p4m07-1-a0.tmp") && !strcmp(path, "/spiffs/p4m07-1-a0.bin"));
+  cleanup_reads = reads; /* Count only the pre-write cleanup on both paths. */
+  int fd = SPIFFS_open(ctx.fs, tmp + 7, SPIFFS_CREAT | SPIFFS_WRONLY | SPIFFS_TRUNC, 0);
+  assert(fd >= 0 && SPIFFS_write(ctx.fs, fd, "keep", 4) == 4 && SPIFFS_close(ctx.fs, fd) == 0);
+  return SPIFFS_rename(ctx.fs, tmp + 7, path + 7) == 0;
+}
+#define speech_write(tmp, path, ...) fixture_speech_write(tmp, path)
 #endif
 static const cmedia_file_t *staged(pet_cext_media_kind_t kind, const char *id) {
   (void)kind; (void)id; abort();
@@ -127,6 +136,19 @@ static bool install_without_media(void) {
   assert(!held);
   return ok;
 }
+#if PET_P4_WASM_AUDIO
+static bool install_speech_only(void) {
+  pet_cext_runtime_t runtime = {0};
+  runtime.speech_sha256[0] = 'a';
+  g_speech_stage.size = 4;
+  scans = unlinks = misses = 0;
+  reads = cleanup_reads = 0;
+  bool ok = pet_cmedia_persist(7, 1, &runtime);
+  g_speech_stage.size = 0;
+  assert(!held);
+  return ok;
+}
+#endif
 int main(void) {
   enum { candidates = 48 + 4 * PET_P4_WASM_AUDIO };
   spiffs fs; spiffs_config cfg;
@@ -200,8 +222,43 @@ int main(void) {
   stop_after = 0;
   assert(install_without_media() && unlinks == 1);
   check_file("/p4m07-1-a0.bin",false);
+
+  /* Only the target bank needs an unconditional unlink. Keep active media,
+   * unrelated slots and legacy names outside the installation sweep. */
+  enum { regular = 2 * (PET_SAMPLE_MAX_SLOTS + PET_CEXT_CLIP_MAX + PET_CEXT_BIG_MAX) };
+  put("/p4m07-0-a0.bin"); put("/p4m07-1-c3.tmp"); put("/p4m08-1-s0.bin");
+  /* Start both paths with identical physical contents and cold caches. */
+  static unsigned char before[N];
+  SPIFFS_unmount(&fs); memcpy(before, image, N); mount_new(&fs, &cfg);
+  idle = false;
+  assert(install_speech_only() && scans == 0 && unlinks == regular + 1 && misses == unlinks);
+  baseline = cleanup_reads;
+  SPIFFS_unmount(&fs); memcpy(image, before, N); mount_new(&fs, &cfg);
+  idle = true;
+  assert(install_speech_only() && scans >= 1 && scans <= 2 && unlinks == 1 && misses == 1);
+  assert(cleanup_reads < baseline);
+  printf("speech-only cleanup: fallback misses=%u, NOR reads=%" PRIu64 "; guarded misses=%u, NOR reads=%" PRIu64 "\n",
+         regular + 1, baseline, misses, cleanup_reads);
+  for (fault = EPOCH_CHANGE; fault <= READ_ERROR; ++fault) {
+    put("/p4m07-1-b1.tmp");
+    assert(install_speech_only() && scans == (fault == READ_ERROR ? 2u : 1u));
+    assert(unlinks == regular + 1 && misses == regular - 1);
+    check_file("/p4m07-1-b1.tmp", false);
+  }
+  fault = NORMAL;
+  put("/p4m07-1-s3.bin");
+  stop_after = 1;
+  assert(!install_speech_only() && unlinks == 2 && !cleanup_reads);
+  check_file("/p4m07-1-s3.bin", false); check_file("/p4m07-1-a0.bin", true);
+  stop_after = 0;
+  assert(install_speech_only() && unlinks == 1 && !misses);
 #endif
   SPIFFS_unmount(&fs); mount_new(&fs, &cfg);
+#if PET_P4_WASM_AUDIO
+  check_file("/p4m07-1-a0.bin", true); check_file("/p4m07-1-a0.tmp", false);
+  check_file("/p4m07-0-a0.bin", true); check_file("/p4m07-1-c3.tmp", true);
+  check_file("/p4m08-1-s0.bin", true);
+#endif
   check_file("/p4m07-1-c0.tmp",false); check_file("/p4m07-0-c0.tmp",true);
   check_file("/p4s07-1-10.tmp",false); check_file("/p4s07-0-10.tmp",true);
   check_file("/p4m08-1-c3.tmp",true); check_file("/private-save",true);

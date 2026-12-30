@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Tauri USB scan/connect/status commands, persisted bindings and automatic discovery preference.
+ * [Output] USB setup within normal navigation pauses discovery during OTA, ignores BLE fallback links and only locks completion after successful dashboard handoff.
+ * [Pos] component node in pc/src
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";

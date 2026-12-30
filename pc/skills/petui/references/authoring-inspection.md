@@ -11,6 +11,7 @@
 | 多个面板显示同一数字 | [PC 单字段授权](creation-sharing.md) | 仅共享获准的整数，实测双方切版及撤销 |
 | 设备离开电脑后持续读公开 API、私人 HTTPS 或 MQTT | [设备联网](wifi-data.md)，在组件内完成私人服务授权 | 设备独立供电，重启后读取一条新数据 |
 | 在设备显示电脑状态或用户的本机数据 | [PC 快照与传输](live-data.md)，按来源选择提供器 | 核对实际激活的组件、数据源、USB 或 Wi-Fi 接收计数和时效 |
+| 今日按键数、点击热区和快捷操作汇总 | [组合应用的本机活动统计](composition.md#本机活动统计)，按需选择指标 | 检查 `desktopActivityLifecycle: 1`，用 USB 和已配对 Wi-Fi 验证首次打开、离开、续期、过期和用户关闭 |
 | 用 Python 处理用户选的文本或公开 JSON | [桌面 Python 插件](python-plugins.md)，检查工具公布的能力和输入类型 | 预览返回字段，新用户授权后检查绑定，升级再验一次 |
 | 组合多个数据源、刷新或切换页面 | [组合应用](composition.md)、[工作流](workflows.md)、[页面导航](app-navigation.md) | 检查各来源的绑定、等待数据的画面和操作反馈 |
 | 制作表单、列表或精细布局 | [表单](app-form.md)、[应用界面](app-surface.md)、[界面验收](ui-design.md) | 核对首屏、长文本、输入和返回 |

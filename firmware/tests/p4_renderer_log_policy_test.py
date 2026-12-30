@@ -83,3 +83,24 @@ int main(void) {
 }
 '''
     compile_run(tmp_path, f"#define TEST_LOG_LEVEL {level}\n#define EXPECT_BLOCKED {int(blocked)}\n" + code, "logging")
+
+
+def test_wireless_sdk_warning_policy_does_not_override_firmware_logging():
+    from configparser import ConfigParser
+    profiles = ConfigParser(interpolation=None)
+    profiles.read(ROOT / "platformio.ini")
+    # Wi-Fi builds get their normal WARN level from sdkconfig. A second global
+    # definition would make selected SDK severity depend on command line order.
+    for key in ("base", "wifi6", "v3"):
+        assert "LOG_LOCAL_LEVEL" not in profiles["shipping_runtime"][key]
+    assert "LOG_LOCAL_LEVEL" not in profiles["shipping_lean_flags"]["build_flags"]
+    assert "-DLOG_LOCAL_LEVEL=2" in profiles["shipping_runtime"]["pico"]
+    cmake = (ROOT / "main/CMakeLists.txt").read_text()
+    start = cmake.index("foreach(sdk_module ")
+    end = cmake.index("endforeach()", start)
+    selected = cmake[start:cmake.index(")", start)].split()[1:]
+    assert set(selected) == {"esp_driver_i2c", "esp_driver_i2s", "esp_driver_ledc",
+                             "mqtt", "sdmmc", "tcp_transport", "esp-tls",
+                             "esp_http_client", "spi_flash"}
+    assert "PRIVATE LOG_LOCAL_LEVEL=1" in cmake[start:end]
+    assert cmake.count("LOG_LOCAL_LEVEL=") == 1

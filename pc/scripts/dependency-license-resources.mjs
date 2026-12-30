@@ -16,8 +16,8 @@ export const dependencyLicenseResources = Object.freeze([
   ['MPL-2.0.txt', '3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04'],
   ['DEPENDENCY-LICENSE-NOTICE.md', '357b4e159c983730eb6fda2b312226f52b511793a223189c8e991f79396c6782'],
   ['Node-26.13.1-LICENSE.txt', '8e603aa87c70d36e497004f0dec63111511cb61b7d65ace12e10ea791599286c'],
-  ['DESKTOP-RUNTIME-LICENSES.txt', '478f32d8e3eb9cd57de90fc8a174e3c60d8edf49c879127d2a9ea01d8093be20'],
-  ['DESKTOP-RUNTIME-DEPENDENCIES.json', 'eb940b8724eec76f8374e7323eeab9510e3ce8f673269139ab3241667a1f13d9'],
+  ['DESKTOP-RUNTIME-LICENSES.txt', '0ef99dc3cd2127e638bf3b7864b25da5336daf79a5c6585353244c1ee30ceade'],
+  ['DESKTOP-RUNTIME-DEPENDENCIES.json', '0da2640f691de305fb238560ef602601e17099da5d661ba0ad2d36ed41cce57a'],
 ].map(([name, sha256]) => Object.freeze({ name, sha256 })));
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -56,9 +56,10 @@ export function copyDependencyLicenses(sourceDirectory, destinationDirectory) {
   return receipt;
 }
 
-// SHA-256 of the executable in each official Node.js v26.13.1 distribution.
+// Official Node.js v26.13.1 distributions and the exact signed release copy.
 const reviewedNodeBinaries = new Set([
   'd931c649850ffa7155b8ceffb400dc916ef325866e509cc52ae36e33e8fbb9a9', // linux-x64
+  '250149afb19504999a7d2f82e04f78b362f141b6e28c08de1bda95c03b90504a', // macOS arm64, signed in HachimiDock v0.1.372
   '266dec4dce3a6cdcf5cdc38722a00cf5ae6a12cc51068d2a227655bbb75751ec', // darwin-arm64
   'e85cb6dd5f916a2aa0d05a5874dcf7c69b1ebd7a5347d7ff912bb4d9339f5e23', // darwin-x64
   'f5109dc868ec38703ad8f305e0aceece717cb60d4889873f434017af4e96cccb', // win-x64

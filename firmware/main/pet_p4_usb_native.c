@@ -1,4 +1,11 @@
-
+/*
+ * [Input] TinyUSB vendor frames for JSON control and raw asset payloads.
+ * [Output] framed native-USB responses, callback-safe queued protocol work,
+ *          serialized runtime mutations, transactional asset writes,
+ *          restart-safe/idle-timeout slot cleanup, and legacy-pack migration.
+ * [Pos] ESP32-P4 high-speed USB device transport.
+ * [Sync] If this file changes, update firmware/protocol.md and .folder.md.
+ */
 
 #include <dirent.h>
 #include <errno.h>
@@ -8,6 +15,7 @@
 #include <stdatomic.h>
 #include <limits.h>
 
+#include "pet_p4_component_hid.h"
 #include "cJSON.h"
 #include "pet_p4_json_source.h"
 #include "esp_check.h"
@@ -266,50 +274,18 @@ static void send_asset_ack(const char *transfer_id, const char *phase, const cha
 __attribute__((noinline, optimize("Oz")))
 #endif
 static bool clear_slot_files(int slot) {
-  pet_p4_renderer_set_asset_preparation_suspended(true);
-  if (slot < 0 || slot > 1) return false;
-  char prefix[8];
-  snprintf(prefix, sizeof(prefix), "s%d_", slot);
-  while (true) {
-    DIR *dir = opendir("/spiffs");
-    struct dirent *entry;
-    char fs_path[96];
-    bool found = false;
-    if (!dir) return false;
-    while ((entry = readdir(dir)) != NULL) {
-      if (strncmp(entry->d_name, prefix, strlen(prefix)) != 0) continue;
-      size_t name_size = strlen(entry->d_name);
-      const char base[] = "/spiffs" "/";
-      if (name_size >= sizeof(fs_path) - (sizeof(base)-1U)) { closedir(dir); return false; }
-      memcpy(fs_path, base, sizeof(base)-1U);
-      memcpy(fs_path+sizeof(base)-1U, entry->d_name, name_size+1U);
-      found = true;
-      break;
-    }
-    closedir(dir);
-    if (!found) {
-      if (slot == PET_P4_RAW_APPEARANCE_SLOT && pet_p4_raw_assets_available()&&!g_native_preserve_raw) {
-        char error[96];
-        if (!pet_p4_raw_assets_invalidate(error, sizeof(error))) {
-          ESP_LOGE(TAG, "failed to invalidate native raw slot: %s", error);
-          return false;
-        }
-      }
-      return true;
-    }
-    errno = 0;
-    if (remove(fs_path) != 0 && errno != ENOENT) {
-      ESP_LOGE(TAG, "failed to clear appearance slot=%d path=%s error=%s",
-               slot, fs_path, errno ? strerror(errno) : "unknown");
-      return false;
-    }
-  }
+  char error[96];
+  return pet_p4_appearance_clear_staging_files(slot)
+    && (g_native_preserve_raw || !pet_p4_raw_assets_available()
+        || pet_p4_raw_assets_invalidate(error, sizeof(error)));
 }
 
 static bool ensure_transfer_slot(const char *transfer_id) {
   if (g_target_slot < 0 || strcmp(g_cleaned_transfer_id, transfer_id ? transfer_id : "") != 0) {
     g_target_slot = PET_P4_RAW_APPEARANCE_SLOT;
-    if (!clear_slot_files(g_target_slot)) return false;
+    /* Prepare erases the header with the first block. A preserve-raw
+     * upload must not touch the header at all. */
+    if (!pet_p4_appearance_clear_staging_files(g_target_slot)) return false;
     snprintf(g_cleaned_transfer_id, sizeof(g_cleaned_transfer_id), "%s", transfer_id ? transfer_id : "");
   }
   return g_target_slot >= 0;
@@ -647,7 +623,10 @@ static void handle_complete_frame(uint8_t kind,const uint8_t *payload,uint32_t l
     bool available=pet_p4_raw_assets_available();
     if(available&&g_native_raw_limit==UINT32_MAX)g_native_raw_limit=pet_p4_raw_assets_capacity_bytes();
     prepared=!available||raw_size<=pet_p4_raw_assets_capacity_bytes();
-    if(prepared){g_native_write_attempted=true;prepared=ensure_transfer_slot(g_transfer_id);}
+    if(prepared){
+      if(!g_native_preserve_raw)pet_p4_appearance_upload_started(&op);
+      g_native_write_attempted=true;prepared=ensure_transfer_slot(g_transfer_id);
+    }
     if(prepared&&available&&!g_native_preserve_raw){char error[128];prepared=pet_p4_raw_assets_prepare(raw_size,error,sizeof(error));}
     if(!prepared){g_native_failed=true;send_asset_ack(g_transfer_id,"file-begin",NULL,false,"appearance prepare failed");}
   }
@@ -832,8 +811,14 @@ static void native_keyboard_poll(void) {
   if (tud_hid_keyboard_report(0, modifiers, keys)) g_keyboard_release_at = now + 45;
 }
 
+#include "pet_p4_component_hid_transport.inc"
+
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     hid_report_type_t type, uint8_t *buffer, uint16_t length) {
+  if (instance == 1 && !report_id && type == HID_REPORT_TYPE_INPUT && length >= sizeof(hid_mouse_report_t)) {
+    memset(buffer, 0, sizeof(hid_mouse_report_t));
+    return sizeof(hid_mouse_report_t);
+  }
   if (instance != 0 || report_id != 0 || type != HID_REPORT_TYPE_INPUT ||
       length < sizeof(hid_keyboard_report_t)) return 0;
   memset(buffer, 0, sizeof(hid_keyboard_report_t));
@@ -852,6 +837,7 @@ static void tusb_device_task(void *arg) {
       atomic_load_explicit(&g_keyboard_online, memory_order_acquire);
     tud_task_ext(keyboard_waiting ? 12 : UINT32_MAX, false);
     native_keyboard_poll();
+    component_hid_poll();
   }
 }
 
@@ -950,12 +936,14 @@ static void native_mount_changed(int state){
   if(g_rx_queue)(void)xQueueSend(g_rx_queue,&wake,0);
 }
 void tud_mount_cb(void) {
+  component_hid_invalidate();
   g_keyboard_release_at = 0;
   atomic_store(&g_voice_key_pending, VOICE_KEY_NONE);
   atomic_store(&g_keyboard_online, true);
   native_mount_changed(1);
 }
 void tud_umount_cb(void) {
+  component_hid_invalidate();
   atomic_store(&g_keyboard_online, false);
   atomic_store(&g_voice_key_pending, VOICE_KEY_NONE);
   g_keyboard_release_at = 0;
@@ -963,6 +951,7 @@ void tud_umount_cb(void) {
 }
 
 void tud_suspend_cb(bool remote_wakeup_en) {
+  component_hid_invalidate();
   (void) remote_wakeup_en;
   atomic_store(&g_keyboard_online, false);
   atomic_store(&g_voice_key_pending, VOICE_KEY_NONE);

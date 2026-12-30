@@ -37,12 +37,12 @@ try {
       if (command==="lan_panel_control") return {};
       if (command==="inspect_clawpkg") return entry;
       if (command==="lan_component_preview") return {id:entry.id,version:entry.version,digest:"digest"};
-      if (command==="lan_component_install") {committed=true;throw Error("无线安装提交结果未确认，请查看设备组件列表。");}
+      if (command==="device_install_component") {committed=true;throw Error("无线安装提交结果未确认，请查看设备组件列表。");}
       if (command.startsWith("plugin:") || command==="set_exit_reasons") return 0;
       return {};
     }};
-    const React=(await import("/node_modules/.vite/deps/react.js")).default;
-    const {createRoot}=(await import("/node_modules/.vite/deps/react-dom_client.js")).default;
+    const React=(await import("/@id/react")).default;
+    const {createRoot}=(await import("/@id/react-dom/client")).default;
     const {FixtureContext}=await import("/src/shell/DeviceContext.jsx");
     const {ToastProvider}=await import("/src/shell/ToastStack.jsx");
     const {default:Center}=await import("/src/ComponentCenter.jsx");
@@ -53,14 +53,21 @@ try {
   try {
     await page.getByText("无线核对样例",{exact:true}).first().click();
     await page.getByRole("button",{name:"同步到设备",exact:true}).click();
-    await page.getByText("安装结果待核对",{exact:true}).first().waitFor();
-    assert.equal(await page.getByRole("button",{name:"重试",exact:true}).count(),0);
+    const dialog=page.locator("section.ota-modal");
+    await dialog.getByText("安装结果待核对",{exact:true}).waitFor();
+    assert.equal(await dialog.getByRole("button",{name:"重试",exact:true}).count(),0);
     const count=()=>page.evaluate(()=>window.calls.filter(c=>c.command==="lan_panel_control" && c.args.operation==="readComponents").length);
     const before=await count();
-    await page.getByRole("button",{name:"刷新设备组件清单"}).click();
-    await page.getByText("已从原设备的最新清单确认安装版本 2.0.0。").waitFor();
+    await dialog.getByRole("button",{name:"刷新设备组件清单"}).click();
+    await dialog.getByText("已从原设备的最新清单确认安装版本 2.0.0。").waitFor();
     assert.equal(await count(),before+1);
-    assert.equal(await page.evaluate(()=>window.calls.filter(c=>c.command==="lan_component_install").length),1);
+    const writes=await page.evaluate(()=>window.calls.filter(c=>c.command==="device_install_component"));
+    assert.equal(writes.length,1);
+    const {target,preview,expectedVersionHash}=writes[0].args.input;
+    assert.deepEqual(target,{transport:"wifi",boardDeviceId:"test-board",bootId:"0000000000000001",connectionId:""});
+    assert.equal(preview.expectedAssociation,1);
+    assert.equal(preview.digest,"digest");
+    assert.equal(expectedVersionHash,"fixture-hash");
     assert.deepEqual(errors,[]);
   } catch(error) {
     console.error(errors,(await page.locator("body").innerText()).slice(-1600),await page.evaluate(()=>window.calls?.slice(-8)));

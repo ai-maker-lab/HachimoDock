@@ -131,15 +131,17 @@ pub(super) fn failed_press(
     peer: &Peer,
     board: &str,
     boot: &str,
-    seq: u32,
-    owner: &[u8; 16],
+    live: impl Fn() -> bool,
+    confirm: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let _lane = widget_data::foreground()?;
     let scope = Scope::capture(peer, usb)
         .filter(|s| s.matches(board, boot))
         .ok_or("无线按键连接已变化")?;
-    let owner = uuid::Uuid::from_bytes(*owner).simple().to_string();
-    (scope.exchange(usb, 2, Some(&json!({"sequence":seq,"owner":owner})))? == [1])
+    if !live() || !scope.local(usb) { return Err("无线按键已过期".into()); }
+    confirm()?;
+    let notice = json!({"componentId":"realtime-chat","title":"实时对话","text":"启动失败，请在客户端查看详情。"});
+    (scope.exchange_checked(1, Some(&notice), || live() && scope.local(usb))? == [1])
         .then_some(())
         .ok_or_else(|| "该按键已过期或已提示".into())
 }
@@ -167,7 +169,12 @@ pub(crate) fn start(app: tauri::AppHandle, usb: UsbSerialManager) {
         let mut scope: Option<Scope> = None;
         let mut next = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_millis(1800));
+            let interval = Duration::from_millis(1800);
+            if scope.is_none() {
+                super::idle_poll::wait(interval);
+            } else {
+                std::thread::sleep(interval);
+            }
             let Some(_lane) = widget_data::background(&usb) else {
                 continue;
             };

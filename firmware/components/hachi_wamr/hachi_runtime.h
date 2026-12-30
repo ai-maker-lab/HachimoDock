@@ -77,6 +77,7 @@ typedef struct {
     hachi_text_layer_t text;
     unsigned text_work;
     bool drawing_frame, inbox_callback;
+    uint8_t desktop_input; /* bit 0: activity, bit 1: committed UTF-8 */
     bool frame_continuation;
     bool frame_pending;
 #if HACHI_STACK_ENABLED

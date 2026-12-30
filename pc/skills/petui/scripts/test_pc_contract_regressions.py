@@ -6,8 +6,61 @@ from pathlib import Path
 import bounded_app
 import data_rows
 import validate_generated_widget as validator
+from app_services import application_errors
 
-SUITE = json.loads(Path(__file__).resolve().parents[3].joinpath('test-fixtures/petui/component-navigation-cases.json').read_text(encoding='utf-8'))
+ROOT = Path(__file__).parent.parent
+SUITE = json.loads((ROOT / 'contracts/pc-contract-regressions-v1.json').read_text(encoding='utf-8'))
+COMPOSITION = json.loads((ROOT / 'contracts/composition-v1.json').read_text(encoding='utf-8'))
+
+
+class DesktopActivityContract(unittest.TestCase):
+    def test_shared_activity_vectors(self):
+        for outcome, sources in COMPOSITION['desktopActivity'].items():
+            for source in sources:
+                with self.subTest(source=source):
+                    declaration = copy.deepcopy(COMPOSITION['declaration'])
+                    plan = declaration['content'][0]
+                    plan['sources']['labels'] = source
+                    plan['bindings']['caption']['pointer'] = '/status'
+                    errors = application_errors(declaration, COMPOSITION['runtime'])
+                    self.assertEqual(not errors, outcome == 'valid', errors)
+
+    def test_documented_plan_and_refresh_only(self):
+        guide = (ROOT / 'references/composition.md').read_text(encoding='utf-8')
+        section = guide.split('## 本机活动统计\n', 1)[1]
+        plan = json.loads(section.split('```json\n', 1)[1].split('```', 1)[0])
+        self.assertEqual(plan['sources']['activity']['metrics'], ['keys'])
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                runtime = {
+                    'host': True, 'tick': [], 'surface': {'bindings': 'p4-variable-bindings-v1'},
+                    'vars': {k: {'type': 'string', 'init': ''} for k in ('keys', 'status')},
+                    'transitions': [{'from': '*', 'on': 'host.refresh'}],
+                }
+                if version > 1:
+                    runtime.update(host_context='p4-host-context-v1', input={'engine': 'p4-input-v1'})
+                declaration = {
+                    'schemaVersion': 1, 'engine': f'pc-app-composition-v{version}', 'service': 'composition',
+                    'content': [plan], 'actions': {'host.refresh': 'activity:refresh'},
+                }
+                self.assertEqual(application_errors(declaration, runtime), [])
+                for operation in ('start', 'stop', 'always', 'next'):
+                    declaration['actions']['host.refresh'] = 'activity:' + operation
+                    self.assertTrue(application_errors(declaration, runtime), operation)
+
+    def test_duplicate_activity_aliases_are_rejected_even_when_both_are_bound(self):
+        declaration = copy.deepcopy(COMPOSITION['declaration'])
+        plan = declaration['content'][0]
+        activity = {'kind': 'local-telemetry', 'source': 'desktop.activity'}
+        plan['sources']['labels'] = activity
+        plan['bindings']['caption']['pointer'] = '/status'
+        plan['sources']['second'] = {'kind': 'local-telemetry', 'source': 'agent.usage'}
+        plan['bindings']['count'] = {'source': 'second', 'pointer': '/today', 'fallback': 0}
+        self.assertEqual(application_errors(declaration, COMPOSITION['runtime']), [])
+        for options in ({}, {'lifecycle': 'foreground', 'metrics': ['keys']}):
+            plan['sources']['second'] = {**activity, **options}
+            self.assertTrue(application_errors(declaration, COMPOSITION['runtime']))
+
 
 class PcContractRegressions(unittest.TestCase):
     def test_scene_guard_slots_match_complete_runtime_validator(self):

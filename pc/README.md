@@ -10,17 +10,20 @@ Agent 能力及平台限制见 [接入矩阵](docs/agent-integration-audit.md)�
 
 ## 环境与测试 / Requirements and tests
 
-安装 Git、Node.js 22+、Rust stable，以及 Tauri 对应平台的系统依赖。当前源码素材使用普通 Git 保存，不需要 Git LFS 额度。Windows 需要 MSVC C++ Build Tools 和 WebView2；macOS 需要 Xcode Command Line Tools。
+网页开发和测试需要 Git、Node.js 22+。打包请使用官方 Node.js **26.13.1**、Rust、CMake、tar 以及 Tauri 对应平台的系统依赖。当前源码素材使用普通 Git 保存，不需要 Git LFS 额度。Windows 需要 MSVC C++ Build Tools 和 WebView2。macOS 需要 Xcode Command Line Tools。
 
 从仓库根目录运行 / From the repository root:
 
 ```sh
 cd pc
 npm ci
+npm ci --prefix src-tauri/bridge/packages/clawd-backend-service --omit=dev --ignore-scripts
 npm test
 npm run test:bridge
 npm run build:web
 ```
+
+第二条 `npm ci` 按独立锁文件安装本机 Agent 桥接服务的生产依赖。只运行第一条会漏掉打包需要的 `ws`。客户端构建不依赖社区服务端源码或运营凭据。社区页面在运行时按 URL 加载。
 
 `npm run dev:web` 只预览网页 UI，不提供设备、系统权限及本机 Agent 功能。完整客户端使用 `npm run dev`，先按下文准备运行时依赖。Web-only development is not a substitute for the native application.
 
@@ -79,24 +82,49 @@ node --test pc/scripts/test-framework-offline.test.mjs
 
 ## 完整客户端依赖 / Native runtime dependencies
 
-应用打包需要目标平台的可重定位 Node.js 和 FFmpeg 8.1.3、对应许可证与源码。默认会校验准备脚本记录的已审核 FFmpeg 构建哈希。准备方式见 [runtime-dependencies.md](docs/runtime-dependencies.md)。
+### 准备四套 OTA 固件
+
+请使用干净的 Git 检出目录。四套镜像都要包含对应板型、芯片修订版、源码所声明的固件版本和同一个 Git 提交号。下载的源码 ZIP 缺少 Git 身份，无法直接通过本地固件暂存校验。
+
+如果源码与 [最新发布清单](../latest-release.json) 的固件版本一致，可在仓库根目录运行 `python3 pc/scripts/stage-release-firmware.py`。如果源码的 R 号更新，请按下面的步骤从同一次检出编译四套镜像。只复用正式版的桌面运行时不要求复用旧固件。
+
+1. 按[固件构建指南](../firmware/BUILD.md)安装 PlatformIO 6.1.19 及其依赖。四个目标默认均开启 [Mirui](../firmware/native/sprite-stack/README.md)，需要 Python 3.12+、Rust 1.97.0 和对应的 RISC-V 目标。
+2. 依照 [SDK 准备脚本](../firmware/tools/prepare_ci_sdk.py) 的 `WAMR_URL` 和 `WAMR_SHA256` 下载、校验并解压 WAMR，设置 `WAMR_ROOT` 指向包含 `build-scripts/runtime_lib.cmake` 的源码目录。
+3. 给 v3 和 v1 分别指定仓库外的 PlatformIO Core 目录。下方示例使用 macOS shell，`PIO_V3`、`PIO_V1` 是两个不同的绝对路径。WiFi6 v1 编译仍使用 v1 工具链，链接时需要一个仅含兼容 `ld` 的临时目录。
 
 ```sh
-npm run prepare:desktop
-npm run dev
+rustup toolchain install 1.97.0 --profile minimal
+rustup target add --toolchain 1.97.0 riscv32imafc-unknown-none-elf
+test -n "$PIO_V3" && test -n "$PIO_V1" && test "$PIO_V3" != "$PIO_V1" || exit 1
+test -f "$WAMR_ROOT/build-scripts/runtime_lib.cmake" || exit 1
+export PLATFORMIO_CORE_DIR="$PIO_V3"
+python3 -m platformio run -d firmware -e esp32_p4_wifi6_system_settings_v3 --disable-auto-clean
+python3 -m platformio run -d firmware -e esp32_p4_pico_v3 --disable-auto-clean
+
+export PLATFORMIO_CORE_DIR="$PIO_V1"
+export PET_P4_PRE_V3_LINKER_DIR="$(mktemp -d)"
+ln -s "$PIO_V3/packages/toolchain-riscv32-esp/riscv32-esp-elf/bin/ld" "$PET_P4_PRE_V3_LINKER_DIR/ld"
+python3 -m platformio run -d firmware -e esp32_p4_wifi6_system_settings_v1 --disable-auto-clean
+unset PET_P4_PRE_V3_LINKER_DIR
+python3 -m platformio run -d firmware -e esp32_p4_pico_v1 --disable-auto-clean
+python3 pc/scripts/stage-release-firmware.py --local-build-dir firmware/.pio/build
 ```
 
-完整构建 / Build installers:
+如使用独立的 `PLATFORMIO_BUILD_DIR`，请把最后一个参数改成该目录。不同主机可共用同一组镜像。跨机准备时，在两端检出同一提交，保留四个目标子目录与各自的 `firmware.bin`，然后在目标主机再次运行最后一条暂存命令。
 
-```sh
-# macOS arm64
-npm run build:mac:local
-# Windows x64，在 Windows 开发终端执行 / on Windows
-npm run build:win
-```
+### 准备桌面运行时并打包
 
-Rust 检查需要先准备完整资源：`cargo test --manifest-path src-tauri/Cargo.toml --lib`。
-macOS 本机测试包使用固定 Developer ID 证书本地签名（跳过 Apple 公证）；正式 Release 与特殊包均须完成 Apple 公证并装订票据。Windows 发布签名由发行者自行配置。
+进入 `pc/`，按[运行时依赖](docs/runtime-dependencies.md)准备目标架构的 Node.js、FFmpeg、许可证与对应源码，开启 `PETUI_MIRUI_STACK=1`。每个目标会重建相同路径的资源目录。请串行构建，或为不同平台使用独立检出目录。
+
+| 目标 | 在 `pc/` 下运行 | 产物 |
+| --- | --- | --- |
+| Apple silicon Mac | `npm run build:mac` | 本机使用的 App 和 DMG，默认临时签名 |
+| Windows x64 开发者终端 | `npm run build:win` | Tauri 提供的 NSIS 和 MSI |
+| macOS 交叉构建 Windows x64 | `npm run build:win:portable` 成功后运行 `npm run bundle:win:cross` | 与正式版同类的定制 NSIS 安装器 |
+
+这些命令会执行资源准备。单独检查依赖可运行 `npm run prepare:desktop`，然后可运行 `cargo test --manifest-path src-tauri/Cargo.toml --lib`。开发模式按上面的说明设置网页来源权限。
+
+`npm run build:mac:local` 额外依赖发行者自行配置的 Developer ID 证书和本地签名配置。公开分发还应按[项目许可](../LICENSE)确认授权，完成 Apple 公证及票据装订。Windows Authenticode 签名也需要发行者自行配置。安装器格式、签名、生成时间、工具链和源码版本均可影响最终摘要。
 
 ## 目录说明 / Directory guide
 

@@ -9,6 +9,9 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
+#if PET_P4_INSTALL_TIMING
+#include "pet_p4_install_timing.inc"
+#endif
 #include <string.h>
 #ifndef PET_STORAGE_IO_HOST_TEST
 #include "esp_idf_version.h"
@@ -119,7 +122,10 @@ _Static_assert(sizeof(uniform_entries)+sizeof(uniform_replace)<=43008,"private c
 #endif
 #endif
 #if PET_P4_STORAGE_PAGE_CACHE_ENABLE
-enum {PAGE_CACHE_SETS=1024,PAGE_CACHE_WAYS=2,PAGE_CACHE_BYTES=512,PAGE_CACHE_SLOTS=2048};
+/* One 512-byte lookup page per 4 KiB block of the 0x8e0000-byte storage
+ * partition. Fewer ways in aggregate churn on every SPIFFS GC scan. */
+enum {PAGE_CACHE_SETS=1136,PAGE_CACHE_WAYS=2,PAGE_CACHE_BYTES=512,
+      PAGE_CACHE_SLOTS=PAGE_CACHE_SETS*PAGE_CACHE_WAYS};
 #include "pet_p4_storage_page_entry.h"
 /* Standard .bss is internal SRAM NOLOAD in both P4 SDK linker profiles,
  * not .ext_ram.bss/PSRAM. Keep zero-initialized metadata out of flash .data;
@@ -130,7 +136,8 @@ static EXT_RAM_BSS_ATTR uint8_t page_bytes[PAGE_CACHE_SLOTS][PAGE_CACHE_BYTES] _
 static DRAM_ATTR uint64_t page_mutation;
 static DRAM_ATTR uint32_t page_disabled_generation,page_owner_generation;
 static DRAM_ATTR spiffs *page_owner;
-_Static_assert(sizeof(page_entries)+sizeof(page_replace)==17408,"private full-page metadata budget");
+_Static_assert(sizeof(page_entries)+sizeof(page_replace)==19312,"private full-page metadata budget");
+_Static_assert(sizeof(page_bytes)==1163264,"private full-page payload budget");
 #endif
 #if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
 /* SPIFFS owns the filesystem lock during each HAL operation. A single
@@ -368,6 +375,9 @@ s32_t __wrap_spiffs_api_read(spiffs *fs,uint32_t address,uint32_t size,uint8_t *
   bytes=catalog_read_size(t,fs,address,size,buffer);
   if(bytes>size)destination=catalog_run;
 #endif
+#if PET_P4_INSTALL_TIMING
+  if (install_owned()) ++installing.reads;
+#endif
   errno=saved;s32_t result=__real_spiffs_api_read(fs,address,bytes,destination);
 #if PET_P4_STORAGE_BOOT_CACHE_BATCH_ENABLED && PET_P4_STORAGE_PAGE_CACHE_APPLY
   if(bytes>size && result!=0){
@@ -382,6 +392,9 @@ s32_t __wrap_spiffs_api_read(spiffs *fs,uint32_t address,uint32_t size,uint8_t *
     bytes=size;
     t=observe_begin(PET_STORAGE_IO_READ,size);
     errno=saved;
+#if PET_P4_INSTALL_TIMING
+    if (install_owned()) ++installing.reads;
+#endif
     result=__real_spiffs_api_read(fs,address,size,buffer);
   }
 #endif
@@ -421,6 +434,9 @@ s32_t __wrap_spiffs_api_write(spiffs *fs,uint32_t address,uint32_t size,uint8_t 
 #if PET_P4_RESET_PHASE_TRACE
   pet_reset_phase_set(PET_PHASE_HAL_WRITE_NATIVE);
 #endif
+#if PET_P4_INSTALL_TIMING
+  if (install_owned()) ++installing.writes;
+#endif
   errno=saved;s32_t result=__real_spiffs_api_write(fs,address,size,buffer);saved=errno;
 #if PET_P4_RESET_PHASE_TRACE
   pet_reset_phase_set(PET_PHASE_HAL_WRITE_META);
@@ -441,7 +457,17 @@ s32_t __wrap_spiffs_api_erase(spiffs *fs,uint32_t address,uint32_t size){
 #if PET_P4_RESET_PHASE_TRACE
   pet_reset_phase_set(PET_PHASE_HAL_ERASE_NATIVE);
 #endif
+#if PET_P4_INSTALL_TIMING
+  const bool measure = install_owned();
+  int64_t start = measure ? esp_timer_get_time() : 0;
+#endif
   errno=saved;s32_t result=__real_spiffs_api_erase(fs,address,size);saved=errno;
+#if PET_P4_INSTALL_TIMING
+  if (measure) {
+    ++installing.erases;
+    installing.erase_us += (uint32_t)(esp_timer_get_time() - start);
+  }
+#endif
 #if PET_P4_RESET_PHASE_TRACE
   pet_reset_phase_set(PET_PHASE_HAL_ERASE_META);
 #endif

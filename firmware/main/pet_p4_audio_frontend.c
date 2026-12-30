@@ -77,6 +77,16 @@ static uint64_t processing_us, maximum_us;
 static uint64_t aec_us, ns_us, vad_us;
 static pet_p4_afe_metrics_t metrics;
 static pet_latency_window_t latency;
+#if PET_P4_CONVERSATION_VIDEO
+/* Unlike per-stream diagnostics these survive AEC resets between turns. */
+static uint32_t video_busy, video_late;
+void pet_p4_afe_video_load(uint32_t *busy, uint32_t *late) {
+  portENTER_CRITICAL(&ref_lock);
+  *busy = video_busy;
+  *late = video_late;
+  portEXIT_CRITICAL(&ref_lock);
+}
+#endif
 pet_p4_afe_metrics_t pet_p4_afe_metrics(void) {
   portENTER_CRITICAL(&ref_lock);
   pet_p4_afe_metrics_t copy = metrics;
@@ -287,6 +297,10 @@ bool pet_p4_afe_feed(const int16_t *mic) {
   ++metrics.frames;
   pet_latency_record(&latency, elapsed);
   if (elapsed > 20000 && metrics.over_20ms_frames != UINT32_MAX) ++metrics.over_20ms_frames;
+#if PET_P4_CONVERSATION_VIDEO
+  if (elapsed >= 16000) ++video_busy;
+  if (elapsed > 20000) ++video_late;
+#endif
   metrics.last_us = elapsed;
   if (elapsed > metrics.max_us) metrics.max_us = elapsed;
   metrics.aec_us = aec_us - aec_before;

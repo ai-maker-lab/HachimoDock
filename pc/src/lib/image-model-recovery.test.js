@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { publicGenerationConfig, resumeGenerationImageEdit, unknownStartFrames } from "./avatar-pipeline/session.js";
+import { hasLocalWriteback, generationAccount, publicGenerationConfig, resumeGenerationImageEdit, unknownStartFrames } from "./avatar-pipeline/session.js";
 import { DEFAULT_VOLCANO_IMAGE_MODEL } from "./avatar-pipeline/providers/volcano-image.js";
 
 const journal = (config) => JSON.parse(JSON.stringify(publicGenerationConfig(config)));
@@ -25,14 +25,18 @@ async function resume(session) {
   const start = source.indexOf("export async function resumeGenerationTask(");
   const end = source.indexOf("export async function dismissGenerationSession(", start);
   assert.ok(start >= 0 && end > start);
-  const context = vm.createContext({ File, Uint8Array, resumeGenerationImageEdit, unknownStartFrames, sessionTransitionPending: false,
+  const credentialVersion = crypto.randomUUID();
+  const context = vm.createContext({ File, Uint8Array, hasLocalWriteback, generationAccount, resumeGenerationImageEdit, unknownStartFrames, sessionTransitionPending: false,
     isGenerationRunning: () => false, loadGenerationSession: async () => structuredClone(session),
-    loadProviderConfig: () => ({ apiKey: "fixture-video-current", imageModel: "ep-new-settings" }),
-    loadArkImageConfig: () => ({ apiKey: "fixture-image-current", model: "ep-new-settings" }),
+    loadProviderConfig: () => ({ credentialVersion, apiKey: "fixture-video-current", imageModel: "ep-new-settings" }),
+    loadArkImageConfig: () => ({ credentialVersion, apiKey: "fixture-image-current", model: "ep-new-settings" }),
     startGenerationTask: (input) => calls.push(input),
   });
   vm.runInContext(source.slice(start, end).replace(/^export /, "") + "\nthis.resume = resumeGenerationTask;", context);
-  await context.resume();
+  await context.resume("current", { confirmAccount: issue => {
+    assert.match(issue, /缺少账号信息/);
+    return true;
+  }});
   return calls;
 }
 

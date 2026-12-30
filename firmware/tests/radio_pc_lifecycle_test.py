@@ -48,7 +48,12 @@ def fixture():
     impl Snapshot {fn queue(&self)->Vec<Station>{self.catalog.clone()}}
     #[derive(Default)] struct DeviceState {unknown:AtomicBool}
     impl DeviceState {fn ensure_known(&self)->Result<(),String>{if self.unknown.load(Ordering::SeqCst){Err("unknown ACK".into())}else{Ok(())}}}
-    struct Service {id:String,version:String,extension:Extension,usb:UsbSerialManager,data:Mutex<Snapshot>,binding:Mutex<Option<RadioConnectionBinding>>,operation:Mutex<()>,visibility:Mutex<(u64,u64,bool,Instant)>,pending_auto:AtomicBool,auto_station:Mutex<Option<String>>,device_state:DeviceState,library_fail:AtomicBool,starts:AtomicU64}
+    // Stub transport admission only. The real visibility, pending lease and
+    // cancellation logic are extracted below; gate races have Rust tests.
+    struct MediaPermit;
+    fn acquire_media(_: &str, _: &str, _: &str, _: &str, _: u64) -> Result<MediaPermit,String> {Ok(MediaPermit)}
+    mod component_audio { pub fn next_media_operation()->u64 {1} }
+    struct Service {id:String,source:String,version:String,extension:Extension,usb:UsbSerialManager,data:Mutex<Snapshot>,binding:Mutex<Option<RadioConnectionBinding>>,operation:Mutex<()>,visibility:Mutex<(u64,u64,bool,Instant)>,pending_auto:Mutex<Option<PendingRadio>>,playing_view:Mutex<Option<RadioView>>,last_request:Mutex<Instant>,discovering:AtomicBool,device_state:DeviceState,library_fail:AtomicBool,starts:AtomicU64}
     struct Host {owner:Arc<owner::Guard>,root:PathBuf,usb:UsbSerialManager,services:Mutex<HashMap<String,Arc<Service>>>,operation:Mutex<()>,requests:Mutex<()>}
     static HOST:OnceLock<Host>=OnceLock::new();
     mod realtime_chat_log {
@@ -62,15 +67,17 @@ def fixture():
     o=(root/'component_media/owner.rs').read_text();head+=o[o.index('impl Scope {'):o.index('#[derive(Clone, Debug, PartialEq, Eq)]\npub(super) struct Record')].replace('impl Scope','impl owner::Scope')
     head+=between('#[derive(Clone, Debug, PartialEq, Eq)]\nstruct RadioConnectionBinding','fn radio_device_state_for_binding')
     head+=between('fn service(id:','// App-private durable owner evidence')
+    head+=between('type RadioView =', 'struct Service {')
     head+='impl Service {\n'+between('    fn owner_scope(', '    fn poison_bound_owner(')
     head+=r'''
-     fn retire_for_connection_change(&self){self.pending_auto.store(false,Ordering::SeqCst);}
-     fn stop(&self,_:&str,_:&str){self.pending_auto.store(false,Ordering::SeqCst);}
+     fn retire_for_connection_change(&self){self.cancel_auto();}
+     fn stop(&self,_:&str,_:&str){self.cancel_auto();}
      fn ensure_catalog(self:&Arc<Self>){} // Mock asynchronous discovery boundary: tests inject its result.
      fn snapshot(&self)->Value{json!(*self.data.lock().unwrap())}
      fn library(&self)->Result<(),String>{if self.library_fail.load(Ordering::SeqCst){self.device_state.unknown.store(true,Ordering::SeqCst);Err("unknown ACK".into())}else{Ok(())}}
-     fn start_with_policy(&self,station:Station,_:bool)->Result<(),String>{self.data.lock().unwrap().current=Some(station);self.starts.fetch_add(1,Ordering::SeqCst);self.data.lock().unwrap().state="buffering".into();Ok(())}
+     fn start_with_policy(&self,station:Station,_:bool)->Result<(),String>{assert!(self.cancel_auto());self.data.lock().unwrap().current=Some(station);self.starts.fetch_add(1,Ordering::SeqCst);self.data.lock().unwrap().state="buffering".into();Ok(())}
     '''
+    head+=between('    fn live_view(&self)', '    // Call only under')
     head+=between('    fn maybe_auto(', '    fn start(self:')+'}\n'
     # Exact execute preconditions + locking + visibility branch; omit unrelated search/controls.
     e=between('fn execute_for_binding(', '    if matches!(op,"stop"|"toggle"')
@@ -81,13 +88,13 @@ def fixture():
     fn resolve(_:&str)->Result<(String,Extension),String>{Ok(("verified-fixture".into(),Extension{discovery:Some(Discovery{auto_play_on_enter:true}),permissions:json!({}),catalog_rows:vec![json!({"id":"preset","hls":false})]}))}
     fn create_service_with_owner(id:String,version:String,extension:Extension,_:PathBuf,usb:UsbSerialManager,_:Arc<owner::Guard>)->Arc<Service>{
      let binding=radio_connection_binding(&usb.status()).ok();
-     Arc::new(Service{id,version,extension,usb,data:Mutex::new(Snapshot{current:Some(Station{id:"hls".into(),hls:true}),catalog:vec![Station{id:"hls".into(),hls:true}],..Default::default()}),binding:Mutex::new(binding),operation:Mutex::new(()),visibility:Mutex::new((0,0,false,Instant::now())),pending_auto:AtomicBool::new(false),auto_station:Mutex::new(None),device_state:DeviceState::default(),library_fail:AtomicBool::new(false),starts:AtomicU64::new(0)})
+     Arc::new(Service{source:format!("pc.{id}"),id,version,extension,usb,data:Mutex::new(Snapshot{current:Some(Station{id:"hls".into(),hls:true}),catalog:vec![Station{id:"hls".into(),hls:true}],..Default::default()}),binding:Mutex::new(binding),operation:Mutex::new(()),visibility:Mutex::new((0,0,false,Instant::now())),pending_auto:Mutex::new(None),playing_view:Mutex::new(None),last_request:Mutex::new(Instant::now()),discovering:AtomicBool::new(true),device_state:DeviceState::default(),library_fail:AtomicBool::new(false),starts:AtomicU64::new(0)})
     }
     '''
     head+=f'#[path="{root}/component_service_settings.rs"] mod component_service_settings;\n#[path="{root}/component_media/owner.rs"] mod real_owner;\n'
     head+=between('fn request_for_binding(', '#[tauri::command]\npub async fn component_extension_request')
     # Frozen R280 visibility branch: unknown metadata must not start stale current.
-    head+='fn legacy_visibility(s:Arc<Service>,input:Value)->Result<Value,String>{\nlet id="city-radio";let op="visibility";\n    if op=="visibility" {\n        let boot=input["boot"].as_u64().ok_or("无效媒体生命周期")?;\n        let epoch=input["epoch"].as_u64().ok_or("无效媒体生命周期")?;\n        let visible=input["visible"].as_bool().ok_or("无效媒体生命周期")?;\n        let mut prior=s.visibility.lock().unwrap();\n        if boot==prior.0 && epoch<prior.1 {return Ok(s.snapshot());}\n        let entered=visible && (boot!=prior.0 || epoch!=prior.1 || !prior.2);\n        *prior=(boot,epoch,visible,Instant::now());drop(prior);\n        let device_direct = id == "city-radio" && input["deviceDirect"].as_bool() == Some(true);\n        if !visible || device_direct {s.pending_auto.store(false,Ordering::SeqCst);}\n        else if entered && s.extension.discovery.as_ref().is_some_and(|d|d.auto_play_on_enter) {\n            s.pending_auto.store(true,Ordering::SeqCst);\n            crate::realtime_chat_log::record("","radio_auto_play",json!({"stage":"enter","count":s.data.lock().unwrap().queue().len()}));\n        }\n        s.maybe_auto();\n        return Ok(s.snapshot());\n    }\nErr("unsupported legacy operation".into())\n}\n'
+    head+='fn legacy_visibility(s:Arc<Service>,input:Value)->Result<Value,String>{\nlet id="city-radio";let op="visibility";\n    if op=="visibility" {\n        let boot=input["boot"].as_u64().ok_or("无效媒体生命周期")?;\n        let epoch=input["epoch"].as_u64().ok_or("无效媒体生命周期")?;\n        let visible=input["visible"].as_bool().ok_or("无效媒体生命周期")?;\n        let mut prior=s.visibility.lock().unwrap();\n        if boot==prior.0 && epoch<prior.1 {return Ok(s.snapshot());}\n        let entered=visible && (boot!=prior.0 || epoch!=prior.1 || !prior.2);\n        *prior=(boot,epoch,visible,Instant::now());drop(prior);\n        let device_direct = id == "city-radio" && input["deviceDirect"].as_bool() == Some(true);\n        if !visible || device_direct {s.cancel_auto();}\n        else if entered && s.extension.discovery.as_ref().is_some_and(|d|d.auto_play_on_enter) {\n            s.arm_auto(None)?;\n            crate::realtime_chat_log::record("","radio_auto_play",json!({"stage":"enter","count":s.data.lock().unwrap().queue().len()}));\n        }\n        s.maybe_auto();\n        return Ok(s.snapshot());\n    }\nErr("unsupported legacy operation".into())\n}\n'
     head+=r'''
     #[test] fn fresh_service_initial_visibility_matrix(){
      let dir=tempfile::tempdir().unwrap();
@@ -111,7 +118,7 @@ def fixture():
      // recognize the explicit format reason and choose the exact verified key.
      let fallback=json!({"operation":"visibility","boot":43,"epoch":2,"visible":true,"deviceDirect":true,"fallback":"format_unsupported","key":"local"});
      legacy_visibility(s.clone(),fallback.clone()).unwrap();
-     assert_eq!(s.starts.load(Ordering::SeqCst),0);assert!(!s.pending_auto.load(Ordering::SeqCst));
+     assert_eq!(s.starts.load(Ordering::SeqCst),0);assert!(!s.has_pending_auto());
      // Restore previous epoch so the new PC receives the same first handoff.
      s.visibility.lock().unwrap().1=1;
      s.data.lock().unwrap().catalog.push(Station{id:"local".into(),hls:false});
@@ -126,11 +133,11 @@ def fixture():
        s.device_state.unknown.store(unknown,Ordering::SeqCst);
        execute_for_binding("city-radio",fallback.clone(),Some(&binding)).unwrap();assert_eq!(s.starts.load(Ordering::SeqCst),0);
        if !unknown { // No matching catalog key yet: do not start stale HLS current.
-         assert!(s.pending_auto.load(Ordering::SeqCst));
+         assert!(s.has_pending_auto());
          s.data.lock().unwrap().catalog.push(Station{id:"local".into(),hls:false});s.maybe_auto();
          assert_eq!(s.starts.load(Ordering::SeqCst),1);assert_eq!(s.data.lock().unwrap().current.as_ref().unwrap().id,"local");
        } else {
-         assert!(!s.pending_auto.load(Ordering::SeqCst));
+         assert!(!s.has_pending_auto());
          s.device_state.unknown.store(false,Ordering::SeqCst);s.data.lock().unwrap().catalog.push(Station{id:"local".into(),hls:false});
          execute_for_binding("city-radio",fallback.clone(),Some(&binding)).unwrap();assert_eq!(s.starts.load(Ordering::SeqCst),0);
        }
@@ -144,7 +151,7 @@ def fixture():
      reset();request_for_binding("city-radio".into(),event(true),Some(&binding)).unwrap();let s=service("city-radio").unwrap();
      let dev_failed=json!({"operation":"visibility","boot":43,"epoch":2,"visible":true,"deviceDirect":true,"fallback":"device_failed","key":"preset"});
      legacy_visibility(s.clone(),dev_failed.clone()).unwrap();
-     assert_eq!(s.starts.load(Ordering::SeqCst),0);assert!(!s.pending_auto.load(Ordering::SeqCst));
+     assert_eq!(s.starts.load(Ordering::SeqCst),0);assert!(!s.has_pending_auto());
      s.visibility.lock().unwrap().1=1;
      execute_for_binding("city-radio",dev_failed.clone(),Some(&binding)).unwrap();
      assert_eq!(s.starts.load(Ordering::SeqCst),1);
@@ -158,10 +165,22 @@ def fixture():
      reset();usb.0.lock().unwrap().boot_id.clear();assert!(radio_connection_binding(&usb.status()).is_err());assert!(request_for_binding("city-radio".into(),event(false),Some(&binding)).is_err());assert_eq!(log_count(),0);usb.0.lock().unwrap().boot_id=binding.scope.boot.clone();
      println!("PASS invalid boot binding: admission blocked before auto log");
      reset();request_for_binding("city-radio".into(),json!({"operation":"status"}),Some(&binding)).unwrap();let s=service("city-radio").unwrap();s.data.lock().unwrap().catalog.clear();
-     execute_for_binding("city-radio",event(false),Some(&binding)).unwrap();assert!(s.pending_auto.load(Ordering::SeqCst));assert_eq!(log_count(),1);
+     execute_for_binding("city-radio",event(false),Some(&binding)).unwrap();assert!(s.has_pending_auto());assert_eq!(log_count(),1);
      s.data.lock().unwrap().catalog=vec![Station{id:"hls".into(),hls:true}];s.maybe_auto();assert_eq!(s.starts.load(Ordering::SeqCst),1);assert_eq!(log_count(),2);println!("PASS delayed catalog: pending survives then starts");
+     reset();request_for_binding("city-radio".into(),json!({"operation":"status"}),Some(&binding)).unwrap();let s=service("city-radio").unwrap();
+     s.data.lock().unwrap().catalog.clear();
+     execute_for_binding("city-radio",event(false),Some(&binding)).unwrap();assert!(s.has_pending_auto());
+     let hidden=json!({"operation":"visibility","boot":43,"epoch":2,"visible":false});
+     execute_for_binding("city-radio",hidden,Some(&binding)).unwrap();assert!(!s.has_pending_auto());
+     s.data.lock().unwrap().catalog=vec![Station{id:"hls".into(),hls:true}];s.maybe_auto();
+     for epoch in [1,2] {
+       let mut stale=event(false);stale["epoch"]=epoch.into();
+       execute_for_binding("city-radio",stale,Some(&binding)).unwrap();
+     }
+     assert_eq!(s.starts.load(Ordering::SeqCst),0);assert!(!s.has_pending_auto());
+     println!("PASS stale visibility and delayed discovery cannot restart a cancelled instance");
      reset();request_for_binding("city-radio".into(),json!({"operation":"status"}),Some(&binding)).unwrap();let s=service("city-radio").unwrap();s.library_fail.store(true,Ordering::SeqCst);
-     execute_for_binding("city-radio",event(false),Some(&binding)).unwrap();assert_eq!(log_count(),3);assert_eq!(s.starts.load(Ordering::SeqCst),0);assert!(!s.pending_auto.load(Ordering::SeqCst));
+     execute_for_binding("city-radio",event(false),Some(&binding)).unwrap();assert_eq!(log_count(),3);assert_eq!(s.starts.load(Ordering::SeqCst),0);assert!(!s.has_pending_auto());
      execute_for_binding("city-radio",event(false),Some(&binding)).unwrap();assert_eq!(log_count(),3);println!("PASS unknown library ACK: enter/start/error logged; no unsafe retry");
     }
     '''

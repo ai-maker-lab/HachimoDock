@@ -1,4 +1,4 @@
-//! Owner-only local capability bootstrap shared by approval and voice callers.
+//! Owner-only local capability bootstrap for approval, voice and wallet callers.
 //! Credentials are never obtained from HTTP, URLs, redirects, or diagnostics.
 use serde_json::Value;
 use std::io::Read;
@@ -12,14 +12,23 @@ pub(crate) struct Capability {
     pub token: String,
 }
 
-pub(crate) fn load(role: &str) -> Result<Capability, String> {
-    let file = std::env::var_os("HACHIMODOCK_DSH_CAPABILITY_FILE")
+pub(crate) fn capability_path() -> Option<PathBuf> {
+    std::env::var_os("HACHIMODOCK_DSH_CAPABILITY_FILE")
+        .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(|h| PathBuf::from(h).join(".claw-pet/dsh-bridge/capability.json"))
+            crate::dsh_paths::user_home(
+                cfg!(windows),
+                std::env::var_os("HOME").as_deref(),
+                std::env::var_os("USERPROFILE").as_deref(),
+            )
+            .as_deref()
+            .map(crate::dsh_paths::capability_file)
         })
-        .ok_or("DSH capability unavailable")?;
+}
+
+pub(crate) fn load(role: &str) -> Result<Capability, String> {
+    let file = capability_path().ok_or("DSH capability unavailable")?;
     let dir = file.parent().ok_or("DSH capability unavailable")?;
     let dm = std::fs::symlink_metadata(dir).map_err(|_| "DSH unpaired")?;
     if !dm.is_dir() || dm.file_type().is_symlink() {
@@ -118,6 +127,111 @@ pub(crate) fn client(timeout: Duration) -> Result<reqwest::blocking::Client, Str
         .build()
         .map_err(|_| "DSH HTTP client unavailable".into())
 }
+
+const WALLET_MAX_BYTES: usize = 4096;
+
+/// Deliberately coarse categories only. Do not surface paths, server bodies,
+/// credentials, or account identifiers in the quota snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalletError {
+    NotReady,
+    Unavailable,
+    Access,
+    Busy,
+    Timeout,
+    Invalid,
+    Changed,
+}
+
+fn wallet_capability_error(error: &str) -> WalletError {
+    match error {
+        "DSH capability unavailable" | "DSH unpaired" => WalletError::NotReady,
+        "invalid DSH capability role" => WalletError::Unavailable,
+        _ => WalletError::Access,
+    }
+}
+
+fn wallet_status(status: reqwest::StatusCode) -> Result<(), WalletError> {
+    use reqwest::StatusCode;
+    match status {
+        StatusCode::OK => Ok(()),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(WalletError::Access),
+        StatusCode::TOO_MANY_REQUESTS => Err(WalletError::Busy),
+        StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => Err(WalletError::Timeout),
+        _ => Err(WalletError::Unavailable),
+    }
+}
+
+/// A v2 bridge without the dedicated wallet capability is an older build.
+/// Never substitute an approval/session capability or another account's key.
+pub(crate) fn account_balance() -> Result<Value, WalletError> {
+    let cap = load("wallet").map_err(|e| wallet_capability_error(&e))?;
+    let response = client(Duration::from_secs(6))
+        .map_err(|_| WalletError::NotReady)?
+        .get(format!("{}/account/balance", cap.base_url))
+        .bearer_auth(&cap.token)
+        .send()
+        .map_err(|e| {
+            if e.is_timeout() { WalletError::Timeout } else { WalletError::NotReady }
+        })?;
+    wallet_status(response.status())?;
+    let mut raw = Vec::new();
+    response
+        .take(WALLET_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| WalletError::Invalid)?;
+    let balance = parse_wallet(&raw).ok_or(WalletError::Invalid)?;
+    // A managed profile reload can replace the endpoint during a slow lookup.
+    let current = load("wallet").map_err(|_| WalletError::Changed)?;
+    if current.epoch != cap.epoch || current.base_url != cap.base_url || current.token != cap.token {
+        return Err(WalletError::Changed);
+    }
+    Ok(balance)
+}
+
+fn parse_wallet(raw: &[u8]) -> Option<Value> {
+    use serde::{Deserialize, Serialize};
+    use std::sync::LazyLock;
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Balance {
+        status: String,
+        value: Vec<Wallet>,
+        bonus_wallets: Vec<Wallet>,
+    }
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wallet {
+        currency: String,
+        balance: String,
+    }
+    static DECIMAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\A[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,2})?\z").unwrap()
+    });
+    if raw.len() > WALLET_MAX_BYTES {
+        return None;
+    }
+    let body: Balance = serde_json::from_slice(raw).ok()?;
+    if body.status != "ready"
+        || (body.value.is_empty() && body.bonus_wallets.is_empty())
+        || body.value.len() > 16
+        || body.bonus_wallets.len() > 16
+    {
+        return None;
+    }
+    for row in body.value.iter().chain(&body.bonus_wallets) {
+        if !matches!(row.currency.as_str(), "CNY" | "USD")
+            || row.balance.len() > 48
+            || !DECIMAL.is_match(&row.balance)
+            || row.balance.parse::<f64>().ok()?.abs() >= 1e15
+        {
+            return None;
+        }
+    }
+    serde_json::to_value(body).ok()
+}
+
 #[allow(dead_code)]
 pub(crate) fn get(cap: &Capability, path: &str) -> Result<Value, String> {
     if !["/sessions"].contains(&path) {
@@ -185,4 +299,71 @@ pub(crate) fn post(cap: &Capability, path: &str, body: &Value) -> Result<Value, 
         return Err(format!("DSH {code} (HTTP {})", status.as_u16()));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod wallet_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wallet_diagnostics_never_infer_login_or_display_upstream_errors() {
+        use reqwest::StatusCode;
+        use WalletError::*;
+        assert_eq!(wallet_capability_error("DSH unpaired"), NotReady);
+        assert_eq!(wallet_capability_error("invalid DSH capability role"), Unavailable);
+        assert_eq!(wallet_capability_error("invalid Windows DSH capability path"), Access);
+        assert_eq!(wallet_capability_error("untrusted private data"), Access);
+        assert_eq!(wallet_status(StatusCode::OK), Ok(()));
+        for (code, issue) in [
+            (401, Access), (403, Access), (404, Unavailable), (408, Timeout),
+            (429, Busy), (503, Unavailable), (504, Timeout), (302, Unavailable),
+        ] {
+            assert_eq!(wallet_status(StatusCode::from_u16(code).unwrap()), Err(issue));
+        }
+    }
+
+    #[test]
+    fn wallet_preserves_separate_grants_decimal_precision_and_currency() {
+        let receipt = json!({
+            "status":"ready", "value":[{"currency":"USD","balance":"-1.02E-7"}],
+            "bonusWallets":[{"currency":"CNY","balance":"20.0100"},{"currency":"CNY","balance":"0"}]
+        });
+        let parse = |v: &Value| parse_wallet(&serde_json::to_vec(v).unwrap());
+        assert_eq!(parse(&receipt).as_ref(), Some(&receipt));
+        let mut grants_only = receipt.clone();
+        grants_only["value"] = json!([]);
+        assert_eq!(parse(&grants_only).as_ref(), Some(&grants_only));
+        for field in ["status", "value", "bonusWallets"] {
+            let mut missing = receipt.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(parse(&missing).is_none());
+        }
+        for amount in [
+            json!(true), json!(0), json!("1\n"), json!("NaN"), json!("1e99"),
+            json!("0x10"), json!("1.2.3"), json!("1e-999"), json!("0".repeat(49)),
+        ] {
+            let mut bad = receipt.clone();
+            bad["value"][0]["balance"] = amount;
+            assert!(parse(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn wallet_rejects_unknown_fields_oversized_or_partial_receipts() {
+        let row = json!({"currency":"CNY","balance":"12"});
+        for invalid in [
+            json!({"status":"ready","value":[],"bonusWallets":[]}),
+            json!({"status":"failed","value":[row],"bonusWallets":[]}),
+            json!({"status":"ready","value":[row],"bonusWallets":[],"profile":{}}),
+            json!({"status":"ready","value":[row],"bonusWallets":[{"currency":"USD","balance":"1","extra":0}]}),
+            json!({"status":"ready","value":[row],"bonusWallets":[{"currency":"JPY","balance":"1"}]}),
+            json!({"status":"ready","value":[row],"bonusWallets":vec![row.clone(); 17]}),
+        ] {
+            assert!(parse_wallet(&serde_json::to_vec(&invalid).unwrap()).is_none());
+        }
+        let mut raw = serde_json::to_vec(&json!({"status":"ready","value":[row],"bonusWallets":[]})).unwrap();
+        raw.resize(WALLET_MAX_BYTES + 1, b' ');
+        assert!(parse_wallet(&raw).is_none());
+    }
 }

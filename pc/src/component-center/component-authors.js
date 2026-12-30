@@ -1,6 +1,7 @@
-// Display pen names for project-maintained components. These are not claims
-// about independent contributors; original legal notices stay in each package.
+// Display credits for bundled components, including community originals.
+// Preserve legal notices in the package and the byline on community records.
 export const COMPONENT_AUTHORS = Object.freeze({
+  'qiaoqiao-typing-cat':'Ethan张宇',
   'stock-watchlist':'cobi123','wooden-fish':'橘子酱','music-player':'晚风',
   'upcoming-todos':'土豆泥','computer-status':'手搓飞机',
   'two-key-pong':'弹珠汽水','bloomfrog_companion':'青团',

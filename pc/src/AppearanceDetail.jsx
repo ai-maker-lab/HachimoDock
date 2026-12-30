@@ -1,11 +1,19 @@
-
+/**
+ * [Input] An appearanceId persisted by `lib/appearance-store.js` plus centralized API-settings navigation.
+ * [Output] Preview-first wide appearance workspace, unified sticky current-state inspector, full-width state rail, contextual details drawer,
+ *          global WAV cue controls shared by every appearance, persisted video generation parameters and direct per-state MP4 replacement and shared reference-file previews,
+ *          Ark-background single-state image+prompt regeneration with read-only provider credential readiness, inline progress, cancellable exact-board USB/Wi-Fi appearance transfer, and full known-state rail.
+ *          Single actions journal image and video intent, receipts and pending local writes under the same per-appearance reservation.
+ * [Pos] component node in pc/src
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 import { refreshGenerationFields, generationEndpointIssue } from "./lib/avatar-pipeline/provider-draft.js";
 import { formatModelIssue } from "./lib/model-issue.js";
 import { normalizeGenerationErrorMessage } from "./lib/generation-issue.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { hasUnconfirmedRequest, markUnconfirmedRequest, claimAction, currentAction, publishAction, observeActions, assertNoActiveAction } from "./lib/appearance-jobs.js";
+import { hasUnconfirmedRequest, markUnconfirmedRequest, claimAction, currentAction, publishAction, observeActions, reserveAppearance, assertNoActiveAction } from "./lib/appearance-jobs.js";
 import { getGenerationTask } from "./lib/generation-task.js";
 import { setExitReason, useExitProtection } from "./lib/exit-protection.js";
 import {
@@ -25,11 +33,13 @@ import {
   readAppearanceSourceImage,
 } from "./lib/appearance-store.js";
 import { DeviceContext } from "./shell/DeviceContext.jsx";
+import { appearanceMediaVersion } from "./lib/appearance-delivery.js";
 import { useAppearanceDelivery } from "./lib/use-appearance-delivery.js";
 import GlobalAudioCuesPanel from "./GlobalAudioCuesPanel.jsx";
 import AppearancePreview from "./AppearancePreview.jsx";
 import { mediaFromFamily, mediaFromSourceImage, mediaFromSourcePreview } from "./lib/appearance-preview.js";
 import { FAMILIES } from "./lib/avatar-pipeline/families.js";
+import { chooseSingleAction, openSingleActionJournal } from "./lib/avatar-pipeline/session.js";
 import { runSingleFamilyVideo } from "./lib/avatar-pipeline/run.js";
 import {
   DEFAULT_ADVANCED,
@@ -128,7 +138,7 @@ function singleStateProgressFromPipeline(progress, fallbackFamily) {
 export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wifiConnected = false, onBack, onOpenApiSettings }) {
   const device = useContext(DeviceContext);
   const { available: canDeliver, send: sendAppearance, cancel: cancelAppearance } = useAppearanceDelivery(
-    device?.usb, device?.wifi, device?.binding?.boardDeviceId || boardDeviceId, appearanceId,
+    device?.usb, device?.wifi, device?.binding?.boardDeviceId || boardDeviceId, appearanceId, getAppearance,
   );
   const [record, setRecord] = useState(null);
   const [error, setError] = useState("");
@@ -136,6 +146,7 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
   const [stateVideoState, setStateVideoState] = useState("idle");
   const [stateVideoMessage, setStateVideoMessage] = useState("");
   const [appearanceCancelPending, setAppearanceCancelPending] = useState(false);
+  const deletionProof = useRef();
   const [deleteState, setDeleteState] = useState("idle"); // idle | confirm | deleting
   const [deleteError, setDeleteError] = useState("");
   const [singleStateImageFile, setSingleStateImageFile] = useState(null);
@@ -147,8 +158,10 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
   const singleStateViewRef = useRef({ appearanceId: "", family: "" });
   // Which card owns the single "替换到板端" action: the MP4 upload or AI regeneration.
   const [boardSyncOwner, setBoardSyncOwner] = useState("regenerate");
-  const deliveryPending = useRef(false);
-  useExitProtection(singleStateStatus === "generating" ? "形象动作仍在生成" : singleStateStatus === "syncing" ? "形象资源仍在同步" : stateVideoState === "saving" ? "形象视频仍在保存" : "");
+  const deliveryPending = useRef(null);
+  const uploadPending = useRef(false);
+  const [deliveryActive, setDeliveryActive] = useState(false);
+  useExitProtection(singleStateStatus === "generating" ? "形象动作仍在生成" : deliveryActive ? "形象资源仍在同步" : stateVideoState === "saving" ? "形象视频仍在保存" : "");
   const [singleStateMessage, setSingleStateMessage] = useState("");
   const [singleStateProgress, setSingleStateProgress] = useState(null);
   const [singleStateDialogOpen, setSingleStateDialogOpen] = useState(false);
@@ -212,6 +225,7 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
   useEffect(() => {
     setSingleStatePrompt(activeRecord?.prompt || "");
     setSingleStateImageFile(null);
+    if (deliveryPending.current || uploadPending.current) return;
     // Returning to the action that is still generating restores its progress;
     // any other action starts idle while the background job keeps running.
     const job = currentAction(record?.id);
@@ -326,6 +340,14 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
   const handleDelete = useCallback(async () => {
     if (!record || deleteState === "deleting") return;
     if (deleteState !== "confirm") {
+      try {
+        assertNoActiveAction(record.id);
+      } catch (error) {
+        setDeleteError(error.message);
+        return;
+      }
+      setDeleteError("");
+      deletionProof.current = device?.currentDisplay?.appearanceProof;
       setDeleteState("confirm");
       return;
     }
@@ -341,26 +363,30 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     }
     setDeleteState("deleting");
     setDeleteError("");
+    let deletion;
     try {
-      assertNoActiveAction(record.id);
-      if (isActiveOnDevice && device?.applyDesktopPet) {
+      deletion = reserveAppearance(record.id, "delete");
+      const expectedTarget = await device.verifyAppearanceForDeletion(activeAppearanceId, deletionProof.current);
+      if (isActiveOnDevice) {
         const builtinAppearance = listBuiltinAppearances()[0];
-        if (builtinAppearance) {
-          await device.applyDesktopPet(builtinAppearance, {
-            initialProgress: {
-              text: "正在把设备恢复为内置默认形象…",
-              percent: 0,
-            },
-          });
-        }
+        if (!builtinAppearance || !device?.applyDesktopPet) throw new Error("无法恢复内置形象，已保留当前形象。");
+        await device.applyDesktopPet(builtinAppearance, {
+          expectedTarget,
+          initialProgress: {
+            text: "正在把设备恢复为内置默认形象…",
+            percent: 0,
+          },
+        });
       }
-      await deleteAppearance(record.id);
+      await deleteAppearance(record.id, deletion);
       await device?.refreshAppearances?.();
       onBack?.();
     } catch (deleteFailure) {
       console.error(deleteFailure);
       setDeleteError(deleteFailure?.message || String(deleteFailure));
       setDeleteState("idle");
+    } finally {
+      deletion?.release();
     }
   }, [deleteState, device, record, onBack]);
 
@@ -378,10 +404,13 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
       setStateVideoMessage("请上传 MP4 格式的状态视频。");
       return;
     }
-    if (currentAction(record.id)?.family === activeFamily) return;
+    if (currentAction(record.id)?.family === activeFamily || deliveryPending.current || uploadPending.current) return;
+    uploadPending.current = true;
     setStateVideoState("saving");
     setStateVideoMessage("正在写入客户端状态视频...");
+    let editing;
     try {
+      editing = reserveAppearance(record.id, "upload");
       const videoBytes = await readFileAsBytes(file);
       const nextRecord = await replaceFamilyVideo({
         appearanceId: record.id,
@@ -402,6 +431,9 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
       console.error(replaceFailure);
       setStateVideoState("error");
       setStateVideoMessage(replaceFailure?.message || String(replaceFailure));
+    } finally {
+      editing?.release();
+      uploadPending.current = false;
     }
   }, [activeFamily, activeRecord?.prompt, record, stateVideoState]);
 
@@ -472,7 +504,8 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     singleStateDialogOpen && Boolean(activeRecord),
   );
 
-  const handleSingleStateGenerate = useCallback(async () => {
+  const handleSingleStateGenerate = useCallback(async (recoverOnly = false) => {
+    recoverOnly = recoverOnly === true;
     if (!record || !activeRecord || currentAction(record.id) || singleStateStatus === "generating") return;
     const full = getGenerationTask();
     if (full.status === "running" && full.appearanceId === record.id) {
@@ -485,28 +518,35 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
       setSingleStateMessage("内置形象不能直接替换单个状态，请先创建自定义形象后再编辑。");
       return;
     }
-    if (!singleStateImageFile) {
+    if (!recoverOnly && !singleStateImageFile) {
       setSingleStateStatus("error");
       setSingleStateMessage("请先上传当前状态的参考图片。");
       return;
     }
     const prompt = singleStatePrompt.trim();
-    if (!prompt) {
+    if (!recoverOnly && !prompt) {
       setSingleStateStatus("error");
       setSingleStateMessage("请填写用于生成当前动作的描述。");
       return;
     }
-    if (singleStateGenerationReadyIssue) {
+    if (!recoverOnly && singleStateGenerationReadyIssue) {
       setSingleStateStatus("error");
       setSingleStateMessage(singleStateGenerationReadyIssue);
       return;
     }
 
     const job = { appearanceId: record.id, family: activeRecord.family, message: "", progress: null };
-    if (hasUnconfirmedRequest(job) && !window.confirm(
+    if (!recoverOnly && hasUnconfirmedRequest(job) && !window.confirm(
       "上次生成这个动作的请求可能已计费，客户端未确认保存成功。请先核对服务商任务记录。仍要重新提交一次可能收费的请求吗？"
     )) return;
     const exitId = "single-generation:" + crypto.randomUUID();
+    try {
+      assertNoActiveAction(job.appearanceId);
+    } catch (error) {
+      setSingleStateStatus("error");
+      setSingleStateMessage(error.message);
+      return;
+    }
     if (!claimAction(job)) return;
     setExitReason(exitId, "形象动作仍在生成");
     const updateJob = (message, progress) => {
@@ -516,13 +556,18 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     };
     let outcome;
     try {
-      try { await persistSingleStateProviderConfig(); } catch (error) {
-        outcome = { error: formatModelIssue("storage", "本机生成配置", error) };
-        return;
+      const { previous, checkpoint } = await openSingleActionJournal(job);
+      if (recoverOnly && !previous) throw Error("此动作没有可恢复的记录。");
+      if (!recoverOnly) {
+        try { await persistSingleStateProviderConfig(); } catch (error) {
+          outcome = { error: formatModelIssue("storage", "本机生成配置", error) };
+          return;
+        }
       }
       const trimmedModel = model.trim();
       const providerConfig = {
         provider: providerId,
+        credentialVersion: loadProviderConfig(providerId).credentialVersion,
         apiKey,
         baseUrl: isVolcengine ? VOLCENGINE_BASE_URL : baseUrl,
         model: trimmedModel,
@@ -546,18 +591,18 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
         message: `正在生成 ${activeRecord.family} 状态素材…`,
         tone: "running",
       });
-      let submitted = false;
+      const operation = chooseSingleAction(previous, {
+        expectedVideoPath: activeRecord.videoPath || "", prompt, providerConfig, skipProcessing: !processBackground, recoverOnly,
+      }, message => window.confirm(message));
+      if (!operation) { outcome = { error: "已取消，未提交请求。" }; return; }
       const result = await runSingleFamilyVideo({
+        operation, checkpoint,
         imageFile: singleStateImageFile,
         family: activeRecord.family,
         prompt,
         providerConfig,
         skipProcessing: !processBackground,
         onProgress: (progress) => {
-          if (!submitted && progress?.status === "submitting") {
-            submitted = true;
-            markUnconfirmedRequest(job, true);
-          }
           updateJob(progress?.message || undefined, singleStateProgressFromPipeline(progress, activeRecord.family));
         },
       });
@@ -576,8 +621,10 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
         videoUrl: result.family.videoUrl,
         prompt: result.family.prompt,
       });
-      markUnconfirmedRequest(job, false);
       outcome = { record: nextRecord };
+      // The local replacement is committed. Cleanup failure cannot roll it back.
+      try { await checkpoint(null); } catch { /* Old path stays guarded by the next operation. */ }
+      markUnconfirmedRequest(job, false);
     } catch (error) {
       outcome = { error: normalizeGenerationErrorMessage(error, providerId) || "生成未完成，请先核对服务商任务记录。" };
     } finally {
@@ -612,8 +659,10 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
       setSingleStateMessage("当前不是桌面客户端运行环境，无法替换到板端。");
       return;
     }
-    if (!canDeliver || deliveryPending.current) return;
-    deliveryPending.current = true;
+    if (!canDeliver || deliveryPending.current || uploadPending.current) return;
+    const operation = { id: record.id, version: appearanceMediaVersion(record) };
+    deliveryPending.current = operation;
+    setDeliveryActive(true);
     // Report progress only in the card that owns the board-sync action, so the
     // same status never appears twice in the sidebar.
     const onUploadCard = boardSyncOwner === "upload";
@@ -635,22 +684,37 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
         setStateVideoMessage("");
         return;
       }
+      // The delivery hook re-reads the manifest before releasing the request,
+      // board and boot scope. Background jobs can publish another version.
+      const live = message.record;
+      if (deliveryPending.current !== operation || singleStateViewRef.current.appearanceId !== operation.id) return;
+      if (appearanceMediaVersion(live) !== operation.version) {
+        setRecord(live);
+        setHasPendingBoardSync(true);
+        setSingleStateStatus("idle");
+        const note = "传输期间本地素材已更新，请重新替换到板端。";
+        showSync(note, "idle", note);
+        return;
+      }
       setSingleStateStatus("synced");
       setHasPendingBoardSync(false);
-      showSync(message, "success", message);
+      showSync(message.notice, "success", message.notice);
     } catch (syncFailure) {
       console.error(syncFailure);
       const message = syncFailure?.message || String(syncFailure);
       const cancelled = message.includes(APPEARANCE_SYNC_CANCELLED_MESSAGE);
       setSingleStateStatus(cancelled ? "cancelled" : "error");
       showSync(
-        cancelled ? "形象素材传输已中断，设备继续保留原素材。" : message,
+        cancelled ? "传输已中断，本地素材已保留。设备可能已切回内置形象，请核对。" : message,
         cancelled ? "success" : "error",
-        cancelled ? "传输已中断；客户端素材仍已保存，可再次替换到板端。" : message,
+        cancelled ? "传输已中断，本地素材已保留。请先核对设备当前形象。" : message,
       );
     } finally {
-      deliveryPending.current = false;
-      setAppearanceCancelPending(false);
+      if (deliveryPending.current === operation) {
+        deliveryPending.current = null;
+        setDeliveryActive(false);
+        setAppearanceCancelPending(false);
+      }
     }
   }, [boardSyncOwner, canDeliver, record, sendAppearance, singleStateStatus]);
 
@@ -709,10 +773,9 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
     : null;
   const isBuiltin = record.type === "builtin";
   const stateVideoInputId = `state-video-${record.id}-${activeFamily || "none"}`;
-  const singleStateBusy = singleStateStatus === "generating" || singleStateStatus === "syncing";
-  const appearanceSyncing =
-    singleStateStatus === "syncing";
   const stateVideoBusy = stateVideoState === "saving";
+  const singleStateBusy = singleStateStatus === "generating" || deliveryActive || stateVideoBusy;
+  const appearanceSyncing = deliveryActive;
   const canUploadStateVideo = Boolean(activeRecord) && !isBuiltin && !singleStateBusy && !stateVideoBusy;
   // A regeneration job for another action keeps running in the background;
   // block new submissions (and board sync of a half-updated record) until it ends.
@@ -981,6 +1044,8 @@ export default function AppearanceDetail({ appearanceId, boardDeviceId = "", wif
                     {singleStateBusy || singleStateJobElsewhere ? <Loader size={14} className="spin" /> : <ImageUp size={14} />}
                     <span>{singleStateJobElsewhere ? `“${singleStateJobLabel}”生成中…` : "重新生成当前状态"}</span>
                   </button>
+                  <button type="button" className="btn-secondary btn-sm" disabled={!canRegenerateState}
+                    onClick={() => handleSingleStateGenerate(true)}>恢复上次结果</button>
                   {canSyncSingleState && boardSyncOwner !== "upload" && (
                     <button
                       className="btn-primary"

@@ -1,5 +1,10 @@
 import {SUBJECT_MOTION_POLICY_EN} from './motion-semantics.js';
-
+/**
+ * [Input] thinking-model JSON response and FAMILIES from this folder.
+ * [Output] strict prompt manifest, opt-in local completion for partial custom batches and subject-adaptive motion grammar.
+ * [Pos] lib node in pc/src/lib/avatar-pipeline
+ * [Sync] If this file changes, update this header.
+ */
 
 import { CUSTOM_GENERATION_FAMILIES, FAMILIES } from "./families.js";
 import { parseStrictModelJson } from './model-json.js';

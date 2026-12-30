@@ -1,4 +1,8 @@
-
+/**
+ * [Input] Optional title, subtitle, actions, and the controls that belong together.
+ * [Output] A labeled functional region: the page stays white, and the controls sit in one gray rounded surface.
+ * [Pos] Shared shell primitive in pc/src/shell. Card delegates its frame here.
+ */
 import React from "react";
 
 export default function RegionCard({ id, title, subtitle, actions, children, className = "", tabIndex }) {

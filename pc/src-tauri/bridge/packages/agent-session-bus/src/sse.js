@@ -24,20 +24,16 @@ function openSseStream(res, extraHeaders = {}) {
 function writeSseEvent(res, event, data) {
   if (res.writableEnded || res.destroyed) return false;
   const payload = typeof data === "string" ? data : JSON.stringify(data);
-  res.write(`event: ${event}\n`);
-  for (const line of payload.split(/\r?\n/)) {
-    res.write(`data: ${line}\n`);
-  }
-  res.write("\n");
+  // A token should consume one managed pipe frame, including its delimiter.
+  const lines = payload.split(/\r?\n/).map(line => `data: ${line}\n`).join("");
+  res.write(`event: ${event}\n${lines}\n`);
   return true;
 }
 
 function writeSseComment(res, text) {
   if (res.writableEnded || res.destroyed) return false;
-  for (const line of String(text).split(/\r?\n/)) {
-    res.write(`: ${line}\n`);
-  }
-  res.write("\n");
+  const lines = String(text).split(/\r?\n/).map(line => `: ${line}\n`).join("");
+  res.write(lines + "\n");
   return true;
 }
 

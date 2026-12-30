@@ -65,7 +65,13 @@ impl Binding {
     pub fn status(&self,usb:&UsbSerialManager,topic:&str,mut payload:Value)->Result<Value,String> {
         if !self.local(usb) {return Err("组件原连接已断开或更换".into());}
         if let Route::Usb{board,connection}=&self.route {
-            return usb.media_status_for_connection(board,*connection,topic,payload);
+            if topic == "media/begin" && self.source.starts_with("app.") {
+                if self.instance.is_empty() || payload["source"] != self.source {
+                    return Err("组件播放实例已变化".into());
+                }
+                payload["hostInstance"] = json!(self.instance);
+            }
+            return usb.media_status_for_boot(board,*connection,&self.boot,topic,payload);
         }
         let (peer,assoc)=self.wifi.as_ref().ok_or("缺少无线连接")?;
         if topic=="media/begin" {payload["source"]=json!(self.source);}
@@ -355,7 +361,12 @@ pub fn radio_worker(usb:UsbSerialManager){
     std::thread::spawn(move||{
         let mut state = RadioPollState::default();
         loop {
-            std::thread::sleep(Duration::from_millis(if state.visible_before{350}else{1800}));
+            let interval = Duration::from_millis(if state.visible_before { 350 } else { 1800 });
+            if state.target.is_none() && !state.visible_before {
+                super::idle_poll::wait(interval);
+            } else {
+                std::thread::sleep(interval);
+            }
             if let Some((view,event)) = radio_worker_step(
                 &mut state,
                 &RADIO,

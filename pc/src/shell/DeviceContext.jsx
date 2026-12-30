@@ -1,5 +1,17 @@
+/**
+ * [Input] children tree consuming useDeviceContext; Tauri invoke/listen for verified P4 USB status, appearance sync progress, manual serial rescan, bindings, and agents; lib helpers for appearance/agent storage.
+ * [Output] Shared device state with verified USB priority and authenticated Wi-Fi reachability, current Agent selection and appearance, and explicit Agent follow over the active transport. Appearance transfers use the active supported transport.
+ *          Verified USB hot-plug reconciles existing bindings without creating new ones.
+ *          Device appearance reads are scoped to a live connection and rechecked before deletion.
+ *          Saved-persona events refresh the current target immediately; every conversation start reads fresh disk settings.
+ *          Current-key usage help is published by the dashboard and consumed across setup surfaces.
+ *          Agent changes check the live device route and share Bridge restarts with voice recovery.
+ *          USB and Wi-Fi deletion recheck the observed pack, board, connection and boot before any reset or local removal.
+ * [Pos] component node in pc/src/shell
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
-
+import { reserveAppearance } from "../lib/appearance-jobs.js";
 import React, {
   createContext,
   useCallback,
@@ -14,7 +26,7 @@ import { ensureBridgeRuntime } from "../lib/bridge-runtime.js";
 import { isFirmwareUpdating, useFirmwareUpdating } from "../lib/firmware-progress.js";
 import { boundedLanRead, LAN_AGENT_PAIRING_UPDATED, readRealtimeWifiBoard } from "../dashboard/lanAgentPairing.js";
 import { buildUsageHelp } from "../lib/usage-help.js";
-import { createRealtimePressHandler } from "../lib/realtime-press.js";
+import { realtimeStartFailure } from "../lib/realtime-press.js";
 import { useOptionalToast } from "./ToastStack.jsx";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -37,11 +49,11 @@ import {
 } from "../lib/desktop-pet-assignment.js";
 import { APPEARANCE_RETRY_STALE_MESSAGE, appearanceRetryMatches } from "../lib/appearance-switch-retry.js";
 import { fetchAgentBusStatus, fetchAgentSessions } from "../lib/agent-bus-client.js";
-import { agentFollowSnapshot, dispatchFollowSwitch, ensureFollowQueueRuntime, followRouteKey, updateFollowQueue, usbNavigationOrigin, workbuddyFollowSnapshot } from "../lib/follow-queue.js";
+import { agentFollowSnapshot, dispatchFollowSwitch, ensureFollowQueueRuntime, followRouteKey, freshNavigation, listenUsbNavigation, updateFollowQueue, workbuddyFollowSnapshot } from "../lib/follow-queue.js";
 import { wifiAppearanceProgress } from "../lib/appearance-delivery.js";
-import { getAppearance, listAppearances } from "../lib/appearance-store.js";
+import { listAppearances } from "../lib/appearance-store.js";
 import { BUILTIN_TERRIER_APPEARANCE_ID } from "../lib/builtin-appearances.js";
-import { buildRealtimeChatStartInput, PERSONA_VOICE_UPDATED_EVENT, withAppearancePersona } from "../lib/persona-voice.js";
+import { PERSONA_VOICE_UPDATED_EVENT, withAppearancePersona } from "../lib/persona-voice.js";
 import { componentPetVoice, createComponentVoiceSync } from "../lib/component-pet-voice.js";
 import {
   readActiveComponentForTarget,
@@ -53,13 +65,13 @@ import {
   normalizeUsbStatusPayload,
   pairedWifiTarget,
   pairedWifiTargetsEqual,
-  preferredCompanionLinks,
-  reconcileAppearanceFromDeviceObservation,
-  usbStatusSnapshotsEqual,
+  createDeviceSnapshotSink,
+  routedWifi,
+  appearanceObservation, readAppearanceWhenReady,
 } from "./DeviceContext.pure.js";
 
 export { deriveCurrentDisplay };
-import { createStatusReconciler, mergeStatus } from "../lib/status-reconciler.js";
+import { createStatusReconciler, mergeStatus, mergeStopResult } from "../lib/status-reconciler.js";
 
 const EMPTY_APPEARANCE_SYNC = {
   pending: false,
@@ -97,6 +109,8 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   useEffect(() => { if (!binding) setUsageHelp(EMPTY_USAGE_HELP); }, [binding]);
 
   const [direct, setUsb] = useState({ connected: false, portName: "", boardDeviceId: "" });
+  const [deviceRoute, setDeviceRoute] = useState(null);
+  const acceptSnapshot = useMemo(() => createDeviceSnapshotSink(setUsb, setDeviceRoute), []);
   const [wifiStatus, setWifiStatus] = useState(null);
   const [wifiPairing, setWifiPairing] = useState(undefined);
   const [wifiSettingsOpen, setWifiSettingsOpen] = useState(false);
@@ -113,14 +127,15 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   }, []);
   const pairedStatus = observedRoute === wifiRoute ? wifiStatus : null;
   const wifiReadError = observedRoute === wifiRoute ? snapshotError : "";
-  const { usb, wifi } = useMemo(() => preferredCompanionLinks(direct, pairedStatus), [direct, pairedStatus]);
+  const usb = direct;
+  const wifi = direct.connected ? null : routedWifi(deviceRoute, pairedStatus);
   const { deviceOnline, onlineBoardDeviceId } = useMemo(
     () => deriveDeviceReachability({ usb, wifi }),
     [usb, wifi],
   );
   const activeBoardDeviceId = onlineBoardDeviceId || binding?.boardDeviceId || "";
   const realtimeWifiReady = Boolean(wifi && !wifi.usbActive && wifiStatus?.wirelessRealtime && wifiStatus?.controlTrusted);
-  const [wifiAppearance, setWifiAppearance] = useState(null);
+  const [observedAppearance, setObservedAppearance] = useState(null);
   const [appearances, setAppearances] = useState([]);
   const [appearanceId, setAppearanceId] = useState(readActiveAppearanceId);
   const confirmAppearance = useCallback((id) => {
@@ -210,30 +225,70 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const observationScopeRef = useRef("");
   observationScopeRef.current = appearanceScope;
   const pendingObservationRef = useRef(null);
-  const reconcileAppearanceFromDevice = useCallback(async () => {
+  const reconcileAppearanceFromDevice = useCallback(async ({ fresh = false } = {}) => {
     const scope = observationScopeRef.current;
-    if (isFirmwareUpdating() || !scope || pendingObservationRef.current?.scope === scope || appearanceAssignmentOwnerRef.current) return;
+    if (isFirmwareUpdating() || !scope || appearanceAssignmentOwnerRef.current) return;
+    if (pendingObservationRef.current?.scope === scope) {
+      if (!fresh) return pendingObservationRef.current.promise;
+      await pendingObservationRef.current.promise;
+      if (isFirmwareUpdating() || scope !== observationScopeRef.current || pendingObservationRef.current || appearanceAssignmentOwnerRef.current) return;
+    }
+    clearTimeout(appearanceReconcileTimerRef.current);
     const [transport, boardDeviceId, bootId] = JSON.parse(scope);
     const generation = appearanceSyncTokenRef.current;
     const observationRequest = { scope };
     pendingObservationRef.current = observationRequest;
+    const current = () => pendingObservationRef.current === observationRequest &&
+      scope === observationScopeRef.current && generation === appearanceSyncTokenRef.current &&
+      !isFirmwareUpdating() && !appearanceAssignmentOwnerRef.current;
+    const read = () => transport === "usb"
+      ? invoke("usb_query_active_appearance", { expectedBoardDeviceId: boardDeviceId })
+      : invoke("lan_query_active_appearance", { boardDeviceId, bootId });
+    observationRequest.promise = readAppearanceWhenReady(read, current).then(observation => {
+      if (!current()) return;
+      const target = appearanceObservation(scope, observation);
+      setObservedAppearance(target);
+      if (target.appearanceId && target.appearanceId !== readActiveAppearanceId()) confirmAppearance(target.appearanceId);
+      return target;
+    }).catch(error => {
+      if (!current()) return;
+      const reason = String(error?.code || error?.message || error);
+      const status = reason === "appearance_recovery_requires_firmware_update" ? "unsupported"
+        : /^(appearance_recovery_(busy|waiting_quiescence)|usb_busy)$/.test(reason) ? "busy" : "failed";
+      setObservedAppearance({ scope, status });
+    });
     try {
-      const observation = transport === "usb"
-        ? await invoke("usb_query_active_appearance", { expectedBoardDeviceId: boardDeviceId })
-        : await invoke("lan_query_active_appearance", { boardDeviceId, bootId });
-      if (pendingObservationRef.current !== observationRequest || scope !== observationScopeRef.current || generation !== appearanceSyncTokenRef.current
-          || appearanceAssignmentOwnerRef.current) return;
-      const target = reconcileAppearanceFromDeviceObservation(observation, "");
-      if (transport === "wifi") {
-        setWifiAppearance(target ? { boardDeviceId, bootId, appearanceId: target.appearanceId } : null);
-      }
-      if (target && target.appearanceId !== readActiveAppearanceId()) confirmAppearance(target.appearanceId);
-    } catch {
-      // A busy or disconnected device can be observed after its next settled event.
+      return await observationRequest.promise;
     } finally {
       if (pendingObservationRef.current === observationRequest) pendingObservationRef.current = null;
     }
   }, [confirmAppearance]);
+  // A cached pack may belong to a previous boot. Refresh the display as a
+  // side effect, but never reinterpret the destructive choice on that basis.
+  const verifyAppearanceForDeletion = useCallback(async (expectedId, expectedProof) => {
+    const generation = appearanceSyncTokenRef.current;
+    const unchanged = () => !isFirmwareUpdating() && appearanceScope === observationScopeRef.current &&
+      generation === appearanceSyncTokenRef.current && !appearanceAssignmentOwnerRef.current;
+    if (!unchanged()) throw new Error("设备正在切换，请稍后重新确认删除。");
+    if (!usb.connected && !wifi?.appearanceCapacity && expectedProof === "offline") {
+      const live = await invoke("usb_get_status");
+      if (live?.connected !== false || !unchanged()) throw new Error("设备连接已变化，请重新确认删除。");
+      return;
+    }
+    if (!appearanceScope || (!usb.connected && (!wifi?.controlTrusted || wifi.usbActive))) {
+      throw new Error("无法核对设备当前形象，请通过 USB 连接或授权 Wi-Fi 控制后重试。");
+    }
+    const observed = await reconcileAppearanceFromDevice({ fresh: true });
+    if (!observed?.proof || !unchanged()) {
+      throw new Error("未能确认设备当前形象与本地素材包完全匹配，已保留本地素材。请检查连接或重新同步后重试。");
+    }
+    if (observed.appearanceId !== expectedId || observed.proof !== expectedProof) {
+      throw new Error("设备连接或当前形象已变化，请核对后重新确认删除。");
+    }
+    const { transport, boardDeviceId, bootId, connectionId } = observed;
+    return { transport, boardDeviceId, bootId, connectionId };
+  }, [usb.connected, wifi, appearanceScope, reconcileAppearanceFromDevice]);
+
   const scheduleAppearanceReconcile = useCallback((delayMs = 1500) => {
     if (appearanceReconcileTimerRef.current) clearTimeout(appearanceReconcileTimerRef.current);
     appearanceReconcileTimerRef.current = setTimeout(() => {
@@ -247,14 +302,23 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   // 连接代次（板卡+boot+连接 ID）落定后对账一次。
   useEffect(() => {
     observationScopeRef.current = appearanceScope;
+    setObservedAppearance(null);
     if (appearanceScope) scheduleAppearanceReconcile(2500);
-    return () => { observationScopeRef.current = ""; pendingObservationRef.current = null; };
+    return () => {
+      clearTimeout(appearanceReconcileTimerRef.current);
+      observationScopeRef.current = "";
+      pendingObservationRef.current = null;
+    };
   }, [appearanceScope, scheduleAppearanceReconcile]);
   // 任意 USB 形象同步（含批量、非本窗口发起）进入静默期后对账一次。
   useEffect(() => {
     let unlisten = null;
     let disposed = false;
-    listen("usb-sync-progress", () => scheduleAppearanceReconcile(10000))
+    listen("usb-sync-progress", () => {
+      pendingObservationRef.current = null;
+      setObservedAppearance(null);
+      scheduleAppearanceReconcile(10000);
+    })
       .then((stop) => {
         if (disposed) { try { stop(); } catch { /* already gone */ } } else { unlisten = stop; }
       })
@@ -281,18 +345,15 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       inFlight = true;
       const startedAt = revision;
       slowWarningTimer = setTimeout(() => {
-        console.warn("[DeviceContext] usb_get_status is taking longer than expected");
+        console.warn("[DeviceContext] local device snapshot is taking longer than expected");
       }, USB_STATUS_SLOW_WARNING_MS);
       try {
-        const status = await invoke("usb_get_status");
+        const snapshot = await invoke("device_connection_snapshot", { refreshWifi: false });
         if (cancelled || startedAt !== revision) return;
-        const nextUsb = normalizeUsbStatusPayload(status);
-        setUsb((currentUsb) => (
-          usbStatusSnapshotsEqual(currentUsb, nextUsb) ? currentUsb : nextUsb
-        ));
+        acceptSnapshot(snapshot);
       } catch (err) {
         if (cancelled) return;
-        console.warn("[DeviceContext] usb_get_status failed", err);
+        console.warn("[DeviceContext] local device snapshot failed", err);
       } finally {
         if (slowWarningTimer) clearTimeout(slowWarningTimer);
         slowWarningTimer = null;
@@ -354,7 +415,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       if (slowWarningTimer) clearTimeout(slowWarningTimer);
       unlisteners.forEach((stop) => { try { stop(); } catch { /* already closed */ } });
     };
-  }, []);
+  }, [acceptSnapshot]);
 
   useEffect(() => {
     if (!watchWifi) {
@@ -366,6 +427,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     let verifiedAt = null;
     let lastPollAt = null;
     let hiddenTicks = 0;
+    let appliedFrame = null;
     const refreshWifi = async (fresh = false) => {
       // Also runs on focus after system sleep, when interval callbacks may have paused.
       // Keep the existing wifiStatus while the fresh snapshot is in flight so returning
@@ -377,9 +439,12 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       lastPollAt = Date.now();
       hiddenTicks = 0;
       const snapshot = await reconciler.poll(
-        () => boundedLanRead(invoke("lan_connection_snapshot"), "Wi-Fi 状态读取超时，请刷新重试。")
-          .catch(error => ({ address: false, status: null, error: error?.message || String(error) })),
-        ({ address, status, error }) => {
+        () => boundedLanRead(invoke("device_connection_snapshot", { refreshWifi: true }), "Wi-Fi 状态读取超时，请刷新重试。")
+          .catch(error => ({ readError: error?.message || String(error) })),
+        (frame) => {
+          if (!frame.readError && !acceptSnapshot(frame)) return;
+          appliedFrame = frame;
+          const { address, status, error } = frame.lan || { address: false, status: null, error: frame.readError };
           const target = status && pairedWifiTarget(status);
           verifiedAt = target ? Date.now() : null;
           setObservedRoute(wifiRoute);
@@ -389,7 +454,8 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
           setWifiStatus(previous => pairedWifiTargetsEqual(previous, target) ? previous : target);
         },
       );
-      return pairedWifiTarget(snapshot?.status);
+      // A manual caller sharing this poll must not receive a discarded frame.
+      return snapshot && snapshot === appliedFrame ? pairedWifiTarget(snapshot.lan?.status) : null;
     };
     const onPairingChange = event => {
       verifiedAt = null;
@@ -434,10 +500,10 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         document.removeEventListener("visibilitychange", onVisibilityRefresh);
       }
     };
-  }, [watchWifi, wifiRoute]);
+  }, [watchWifi, wifiRoute, acceptSnapshot]);
 
   // --- Initial: load bridge profile, detect agents, list appearances ---
-  const loadAppearancesData = useCallback(async ({ force = false } = {}) => {
+  const loadAppearancesData = useCallback(async ({ force = false, throwOnError = false } = {}) => {
     try {
       const records = await listAppearances({ force });
       setAppearances(records);
@@ -445,12 +511,13 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       return records;
     } catch (err) {
       console.warn("[DeviceContext] listAppearances failed", err);
+      if (throwOnError) throw err;
       return [];
     }
   }, []);
 
   const refreshAppearances = useCallback(
-    () => loadAppearancesData({ force: true }),
+    (options) => loadAppearancesData({ force: true, throwOnError: options?.throwOnError }),
     [loadAppearancesData],
   );
 
@@ -587,33 +654,54 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
 
   const rescanUsbDevices = useCallback(async () => {
     if (isFirmwareUpdating()) return null;
+    // Rescan refreshes the current link. Only setup explicitly changes ports.
+    const readStatus = async () => normalizeUsbStatusPayload(await invoke("usb_get_status"));
+    const healthyUsb = status => status.connected && status.transport === "usb"
+      && !status.boardWedged && status.connectionId
+      && String(status.boardDeviceId).trim() && String(status.portName).trim();
+    const finish = (status, devices) => {
+      setUsb(status);
+      return { devices, status };
+    };
+    const initial = await readStatus();
+    if (isFirmwareUpdating()) return null;
+    if (healthyUsb(initial)) return finish(initial, []);
+
     const devices = await invoke("usb_scan_devices");
+    if (isFirmwareUpdating()) return null;
     const list = Array.isArray(devices) ? devices : [];
-    let connectedStatus = null;
     let lastError = null;
     for (const device of list) {
-      if (isFirmwareUpdating()) return null;
       const portName = device?.portName;
       if (!portName) continue;
+      // Auto-connect can win during enumeration or after a failed probe.
+      // The native owner rechecks again under its connection guard.
+      const current = await readStatus();
+      if (isFirmwareUpdating()) return null;
+      if (healthyUsb(current)) return finish(current, list);
       try {
         const candidateStatus = normalizeUsbStatusPayload(
-          await invoke("usb_connect", { portName }),
+          await invoke("usb_connect", { portName, rescanOnly: true }),
         );
-        if (candidateStatus.connected) {
-          connectedStatus = candidateStatus;
-          break;
-        }
+        if (isFirmwareUpdating()) return null;
+        if (candidateStatus.connected) return finish(candidateStatus, list);
       } catch (error) {
-        if (!lastError || String(lastError?.message || lastError) !== "appearance_raw_stream_quarantined_no_probe") {
+        if (isFirmwareUpdating()) return null;
+        if (String(lastError?.message || lastError) !== "appearance_raw_stream_quarantined_no_probe") {
           lastError = error;
         }
+        // Guard contention is global. A busy individual port can still be
+        // followed by another candidate, as in the offline setup flow.
+        const reason = String(error?.code || error?.message || error);
+        if (reason === "usb_busy" || reason === "usb_auto_connection_already_active"
+            || reason.startsWith("固件升级进行中")) break;
       }
     }
-    const nextUsb = connectedStatus || normalizeUsbStatusPayload(await invoke("usb_get_status"));
+    const nextUsb = await readStatus();
     if (isFirmwareUpdating()) return null;
-    setUsb(nextUsb);
+    const result = finish(nextUsb, list);
     if (!nextUsb.connected && lastError) throw lastError;
-    return { devices: list, status: nextUsb };
+    return result;
   }, []);
 
   const currentDisplay = useMemo(() => {
@@ -624,16 +712,13 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       agentOptions,
       activeAgentId,
     );
-    const verified = wifi && !wifi.usbActive && wifiAppearance?.boardDeviceId === wifi.boardDeviceId
-      && wifiAppearance.bootId === wifi.bootId;
-    if (verified) {
-      const retained = appearances.find(record => record.id === wifiAppearance.appearanceId);
-      if (retained) return { ...display, appearance: retained };
-    }
-    return wifi?.appearanceCapacity
-      ? { ...display, appearanceUnverified: true }
-      : display;
-  }, [appearanceId, enabledAgents, appearances, agentOptions, activeAgentId, wifi, wifiAppearance]);
+    if (!usb.connected && !wifi?.appearanceCapacity) return { ...display, appearanceProof: "offline" };
+    const observed = appearanceScope && observedAppearance?.scope === appearanceScope ? observedAppearance : null;
+    const retained = observed && appearances.find(record => record.id === observed.appearanceId);
+    if (retained && observed.proof) return { ...display, appearance: retained, appearanceProof: observed.proof };
+    return { ...display, appearance: null, configuredAppearance: retained || display.appearance, appearanceUnverified: true,
+      appearanceStatus: !appearanceScope ? "unavailable" : observed?.proof ? "unmatched" : observed?.status || "checking" };
+  }, [appearanceId, enabledAgents, appearances, agentOptions, activeAgentId, usb.connected, wifi, appearanceScope, observedAppearance]);
   const deviceConnected = usb.connected;
 
   const applyWifiDesktopPet = useCallback(async (appearance, intentOptions = {}) => {
@@ -648,6 +733,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     if (intentOptions.requireRetryIntent && !appearanceRetryMatches(appearanceRetryIntentRef.current, retryScope)) {
       throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
     }
+    const lease = reserveAppearance(appearance.id, "sync");
     // Any other explicit switch is a new intent and invalidates a leftover retry entry.
     appearanceRetryIntentRef.current = null;
     appearanceSyncTokenRef.current += 1;
@@ -672,6 +758,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       });
       if (owner.cancelRequested) throw new Error(APPEARANCE_SYNC_CANCELLED_MESSAGE);
       if (!current()) throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
+      owner.submitted = true;
       const outcome = await invoke("lan_sync_appearance", { appearanceId: appearance.id,
         boardDeviceId: owner.boardDeviceId, bootId: owner.bootId, requestId: owner.requestId });
       if (!current()) throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
@@ -679,7 +766,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         throw new Error("设备形象结果尚未确认。");
       }
       verified = true;
-      setWifiAppearance({ boardDeviceId: wifi.boardDeviceId, bootId: wifi.bootId, appearanceId: appearance.id });
+      setObservedAppearance(null);
       confirmAppearance(appearance.id);
       notice = outcome === "alreadyActive" ? `已确认设备正在使用「${appearance.name}」`
         : outcome === "activated" ? `已切换至设备上的「${appearance.name}」`
@@ -691,7 +778,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       const error = reason instanceof Error ? reason : new Error(reason?.message || String(reason));
       if (!current()) throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
       if (!verified) {
-        setWifiAppearance(current => current?.boardDeviceId === owner.boardDeviceId ? null : current);
+        setObservedAppearance(null);
       }
       if (error?.message === APPEARANCE_SYNC_CANCELLED_MESSAGE) {
         error.userCancelled = true;
@@ -711,10 +798,11 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       throw error;
     } finally {
       try { unlisten?.(); } catch { /* Keep the device result. */ }
+      lease.release();
       if (appearanceAssignmentOwnerRef.current === owner) {
         appearanceAssignmentOwnerRef.current = null;
         setAppearanceSync(EMPTY_APPEARANCE_SYNC);
-        if (!verified) scheduleAppearanceReconcile();
+        scheduleAppearanceReconcile();
       }
     }
     return result;
@@ -743,6 +831,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       if (requireRetryIntent && !appearanceRetryMatches(appearanceRetryIntentRef.current, retryScope)) {
         throw new Error(APPEARANCE_RETRY_STALE_MESSAGE);
       }
+      const lease = reserveAppearance(appearance.id, "sync");
       appearanceRetryIntentRef.current = null;
       const syncToken = appearanceSyncTokenRef.current + 1;
       appearanceSyncTokenRef.current = syncToken;
@@ -759,7 +848,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       };
       appearanceAssignmentOwnerRef.current = owner;
       const isCurrent = (intentId = owner.intentId) => appearanceAssignmentOwnerRef.current === owner
-        && intentId === owner.intentId && !owner.cancelRequested
+        && intentId === owner.intentId && (!owner.cancelRequested || owner.submitted)
         && appearanceUsbRef.current.connected === true
         && (!owner.boardDeviceId || appearanceUsbRef.current.boardDeviceId === owner.boardDeviceId)
         && (!owner.connectionId || appearanceUsbRef.current.connectionId === owner.connectionId)
@@ -812,11 +901,12 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
           currentAppearanceId,
           followIntentId: owner.intentId,
           expectedTarget: owner,
+          onSubmit: () => { owner.submitted = true; },
           onProgress: emitAppearanceSyncProgress,
           isCurrent,
         });
         confirmAppearance(appearance.id);
-        setWifiAppearance(null);
+        setObservedAppearance(null);
         setAppearanceRecovery(current => current?.boardDeviceId === owner.boardDeviceId ? null : current);
         publishAppearanceSettled({
           ok: true,
@@ -827,14 +917,17 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         });
         return { notice };
       } catch (reason) {
-        const error = reason instanceof Error ? reason : new Error(reason?.message || String(reason));
+        const error = owner.cancelRequested && !owner.submitted
+          ? new Error(APPEARANCE_SYNC_CANCELLED_MESSAGE)
+          : reason instanceof Error ? reason : new Error(reason?.message || String(reason));
         if (error.message === APPEARANCE_RETRY_STALE_MESSAGE) throw error;
         if (error?.code === "appearance-confirmation-required" || error?.message === APPEARANCE_SYNC_CANCELLED_MESSAGE) {
           setAppearanceRecovery({
             boardDeviceId: owner.boardDeviceId,
             phase: "needed",
             checking: false,
-            message: "暂时无法确认设备状态，本次未切换。请检查连接后再试。",
+            message: error.outcome === "not_submitted" ? error.message
+              : "正在核对设备当前形象，请勿重复提交。",
           });
         }
         // Cancellations and clicks superseded by another switch keep their inline
@@ -864,6 +957,7 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         }
         throw error;
       } finally {
+        lease.release();
         if (appearanceAssignmentOwnerRef.current === owner) appearanceAssignmentOwnerRef.current = null;
         if (appearanceSyncTokenRef.current === syncToken) {
           setAppearanceSync({
@@ -906,19 +1000,60 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   }, [appearances, applyDesktopPet, usb.boardDeviceId, usb.connectionId, usb.bootId, wifi]);
 
   const pushToast = useOptionalToast()?.push;
+  useEffect(() => {
+    if (!pushToast) return;
+    let closed = false;
+    const release = listen("component-resource-recovery", ({ payload }) => {
+      if (closed) return;
+      pushToast({ tone: payload?.ok ? "success" : "warning",
+        title: payload?.ok ? "设备组件资源已自动修复" : "未能确认组件资源修复结果",
+        message: payload?.ok ? payload.componentId : "请刷新设备组件清单，核对资源状态。" });
+    }).catch(() => null);
+    return () => { closed = true; release.then(stop => stop?.()); };
+  }, [pushToast]);
   // Serialize the session route and membership writes to the same profile.
   // Compute each change after the previous write has finished.
   const [dismissedBySource, setDismissedBySource] = useState({});
   const sourceRoute = useRef();
-  sourceRoute.current = { dismissedBySource, usb, wifi, realtimeActive: realtimeChat.active };
+  sourceRoute.current = { dismissedBySource, usb, wifi, realtimeActive: realtimeChat.active,
+    checkSwitch: () => invoke("check_agent_switch") };
   const changeSources = useCallback((operation, id, intent) => {
     const requestedRoute = followRouteKey(sourceRoute.current);
+    // Capture refusal at click time, even if a previous profile write or a
+    // session lookup outlives the utterance. Membership edits stay independent.
+    const selected = currentSources.current.activeAgentId;
+    const switching = (operation === "select" && (intent || id !== selected || currentSources.current.pendingFollow))
+      || (operation === "remove" && id === selected);
+    const admission = switching
+      ? sourceRoute.current.checkSwitch().then(() => null, error => error || new Error("无法确认语音状态"))
+      : null;
+    // Claim immediately, including during a blocked recording. Recreating the
+    // WebView must never turn an old joystick input into a new switch.
+    const wifiClaim = intent?.transport === "wifi" ? invoke("take_wifi_navigation", {
+      boardDeviceId: intent.board, bootId: intent.boot, sequence: intent.sequence,
+      origin: intent.origin, direction: intent.direction,
+    }).catch(() => null) : null;
     const routeCurrent = () => {
+      if (!freshNavigation(intent)) return false;
+      if (wifiClaim && sourceRoute.current.wifi?.selectionSequence !== intent.sequence) return false;
+      if (intent?.transport === "usb") {
+        const { usb } = sourceRoute.current;
+        if (!usb.connected || usb.boardWedged || usb.transport !== "usb" || usb.runtime !== "esp-p4") return false;
+      }
       if (requestedRoute === followRouteKey(sourceRoute.current)) return true;
       if (intent) return false;
       throw new Error("设备连接已变化，请重新选择跟随的 Agent。");
     };
     const write = profileWrites.current.then(async () => {
+      if (wifiClaim) {
+        const timing = await wifiClaim;
+        if (!timing) return;
+        intent = { ...intent, observedAt: timing.observedAt, expiresAt: timing.expiresAt };
+      }
+      if (admission) {
+        const denied = await admission;
+        if (denied) throw denied;
+      }
       if (!routeCurrent()) return;
       const current = currentSources.current;
       const { usb, wifi, realtimeActive } = sourceRoute.current;
@@ -933,8 +1068,10 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       const restore = current.pendingFollow && operation === "select" && id === current.activeAgentId;
       if (next === current && !restore) return;
       const { enabledAgents: enabled, activeAgentId: active } = next;
-      if (realtimeActive) throw new Error("请先结束实时对话，再调整跟随。");
-      if (route && (restore || active !== current.activeAgentId)) {
+      const membershipOnly = !restore && active === current.activeAgentId;
+      if (membershipOnly && current.pendingFollow) throw new Error("请先核对待确认的跟随切换。");
+      if (!membershipOnly && realtimeActive) throw new Error("请先结束实时对话，再切换 Agent。");
+      if (route && !membershipOnly) {
         if (!usb.connected && wifi?.usbActive) {
           if (intent) return;
           throw new Error("设备尚未就绪，请稍后再切换 Agent。");
@@ -956,19 +1093,31 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
         }
         if (!routeCurrent()) return;
         if (sourceRoute.current.realtimeActive) throw new Error("请先结束实时对话，再调整跟随。");
-        await dispatchFollowSwitch({ invoke, readBridgeSelection, usb, wifi, current, next, initialSessions });
+        const navigationCurrent = intent?.transport === "usb"
+          ? () => routeCurrent() && !sourceRoute.current.realtimeActive
+            && currentSources.current === current && !current.pendingFollow
+          : undefined;
+        const submitted = await dispatchFollowSwitch({ invoke, readBridgeSelection, usb, wifi,
+          current, next, initialSessions, navigationCurrent, navigationSequence: wifiClaim ? intent.sequence : undefined });
+        if (submitted === false) return;
       } else {
         // Offline and inactive-member edits have no device side effects.
-        await invoke("save_agent_selection", { input: { enabledAgents: [...enabled], selectedAgentId: active } });
+        await invoke("save_agent_selection", { input: {
+          enabledAgents: [...enabled], selectedAgentId: active,
+          ...(membershipOnly ? { membershipOnly: true, expectedEnabledAgents: [...current.enabledAgents] } : {}),
+        } });
       }
       setPendingFollow(null);
       currentSources.current = { enabledAgents: enabled, activeAgentId: active };
-      setActiveAgentId(active);
+      if (!membershipOnly) setActiveAgentId(active);
       setEnabledAgents(enabled);
       saveEnabledAgents(enabled);
+      // Rust updates the subscription set without replacing the current
+      // device route, retained voice writer, or a running bridge process.
+      if (membershipOnly) return;
       try {
-        await ensureFollowQueueRuntime(operation, fetchAgentBusStatus, forceRestart =>
-          ensureBridgeRuntime({ forceRestart, fresh: true }));
+        await ensureFollowQueueRuntime(fetchAgentBusStatus, () =>
+          ensureBridgeRuntime({ forceRestart: false, fresh: true }));
       } catch (error) {
         // The selection is already committed. Never replay device I/O for a
         // runtime failure, or tell the user their confirmed switch failed.
@@ -980,40 +1129,36 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   }, [readBridgeSelection, pushToast]);
 
   const lastNavigation = useRef({});
-  const navigate = useCallback((transport, board, boot, sequence, origin, direction, connection) => {
+  const navigate = useCallback((transport, board, boot, sequence, origin, direction, connection, timing) => {
     if (!board || !boot || !sequence || ![-1, 1].includes(direction)) return;
     const last = lastNavigation.current[transport];
     if (last?.board === board && last.boot === boot && last.sequence >= sequence) return;
     lastNavigation.current[transport] = { board, boot, sequence };
-    changeSources("select", "", { board, boot, origin, direction, transport, connection }).catch(error => {
+    changeSources("select", "", { board, boot, origin, direction, transport, connection, sequence, ...timing }).catch(error => {
       pushToast?.({ tone: "warning", title: "摇杆切换未完成", message: String(error?.message || error) });
     });
   }, [changeSources, pushToast]);
   useEffect(() => {
-    let disposed = false;
-    let stop;
-    listen("usb-message", ({ payload: envelope }) => {
-      const row = envelope?.payload;
-      if (envelope?.topic !== "input/event" || row?.context !== "main" || !sourceRoute.current.usb.connected) return;
-      const origin = usbNavigationOrigin(row, sourceRoute.current.usb, currentSources.current.activeAgentId);
-      if (!origin) return;
-      navigate("usb", row.boardDeviceId, row.bootId, row.seq, origin,
-        row.action === "nav_left" ? -1 : row.action === "nav_right" ? 1 : 0, row._nativeUsbScope.connectionId);
-    }).then(unlisten => { if (disposed) unlisten(); else stop = unlisten; }).catch(() => {});
-    return () => { disposed = true; stop?.(); };
-  }, [navigate]);
+    if (!activeAgentId || !usb.connected || usb.transport !== "usb" || !usb.boardDeviceId
+        || !usb.bootId || !usb.connectionId || usb.boardWedged) return;
+    return listenUsbNavigation({
+      listen, invoke, navigate, ready: () => profileWrites.current,
+      current: () => ({ ...sourceRoute.current, sources: currentSources.current }),
+    });
+  }, [navigate, activeAgentId, usb.connected, usb.transport, usb.runtime, usb.boardDeviceId,
+    usb.bootId, usb.connectionId, usb.boardWedged]);
   useEffect(() => {
-    if (wifi) navigate("wifi", wifi.boardDeviceId, wifi.bootId, wifi.selectionSequence, wifi.selectionAgent, wifi.selectionDirection);
-  }, [wifi, navigate]);
+    if (wifi && activeAgentId && !usb.connected) navigate("wifi", wifi.boardDeviceId, wifi.bootId, wifi.selectionSequence, wifi.selectionAgent, wifi.selectionDirection);
+  }, [wifi, navigate, activeAgentId, usb.connected]);
 
   const rememberAgent = useCallback(id => changeSources("select", id), [changeSources]);
   const enableQueuedAgent = useCallback(async id => {
     await changeSources("enable", id);
-    return { notice: `已启动 ${channelLabelForId(agentOptions, id)}` };
+    return { notice: `已将 ${channelLabelForId(agentOptions, id)} 加入跟随队列` };
   }, [agentOptions, changeSources]);
   const removeQueuedAgent = useCallback(async id => {
     await changeSources("remove", id);
-    return { notice: `已关闭 ${channelLabelForId(agentOptions, id)}` };
+    return { notice: `已取消跟随 ${channelLabelForId(agentOptions, id)}` };
   }, [agentOptions, changeSources]);
 
   const cancelAppearanceSync = useCallback(async (expectedRequestId) => {
@@ -1022,7 +1167,11 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     }
     const owner = appearanceAssignmentOwnerRef.current;
     if (!owner || (typeof expectedRequestId === "string" && owner.requestId !== expectedRequestId)) return { requested: false };
+    // Before submission the UI can stop this intent locally. After submission
+    // only a native response can say whether it stopped or already committed.
     owner.cancelRequested = true;
+    if (!owner.submitted) return { requested: true };
+    const previous = appearanceSync.progress;
     const text = appearanceSync.progress?.indeterminate ? "正在取消形象切换…"
       : appearanceSync.transport === "wifi" ? "正在中断 Wi-Fi 形象传输…"
         : usb.transport === "ble" ? "正在中断蓝牙形象传输…" : "正在中断 USB 形象传输…";
@@ -1031,14 +1180,18 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       cancelling: true,
       progress: { ...current.progress, text },
     }));
+    const restore = () => {
+      if (appearanceAssignmentOwnerRef.current !== owner) return;
+      owner.cancelRequested = false;
+      setAppearanceSync(current => ({ ...current, cancelling: false,
+        progress: current.progress?.text === text ? previous : current.progress }));
+    };
     try {
       const result = await invoke("usb_cancel_appearance_sync", { requestId: owner.requestId });
-      if (!result?.requested && appearanceAssignmentOwnerRef.current === owner) {
-        setAppearanceSync((current) => ({ ...current, cancelling: false }));
-      }
+      if (!result?.requested) restore();
       return result;
     } catch (error) {
-      if (appearanceAssignmentOwnerRef.current === owner) setAppearanceSync(current => ({ ...current, cancelling: false }));
+      restore();
       throw error;
     }
   }, [appearanceSync.cancelling, appearanceSync.pending, appearanceSync.progress, appearanceSync.transport, usb.transport]);
@@ -1109,28 +1262,23 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const startRealtimeChat = useCallback(async (options = {}) => {
     const target = realtimeTargetRef.current;
     const selectedAppearance = options.appearance || target.appearance;
-    const appearance = selectedAppearance ? await getAppearance(selectedAppearance.id) : null;
+    const appearanceId = selectedAppearance?.id;
     const boardDeviceId = String(options.boardDeviceId || target.boardDeviceId || await readRealtimeWifiBoard() || "").trim();
-    if (!appearance) throw new Error("设备上还没有形象，先在画廊里应用一个形象");
-    if (!appearance.personaVoice?.configured) {
-      throw new Error(`「${appearance.name}」还没有设置人设与声音，先在画廊卡片右下角设置`);
-    }
+    if (!appearanceId) throw new Error("设备上还没有形象，先在画廊里应用一个形象");
     if (!boardDeviceId) throw new Error("请通过 USB 连接设备，或在设置中完成 Wi-Fi 配对。");
     if (options.isCurrent && !options.isCurrent()) throw new Error("对话请求已取消");
     realtimeReconcilerRef.current?.invalidate();
-    const status = options.lanPress
-      ? await invoke("lan_realtime_toggle", { token: options.lanPress, input: buildRealtimeChatStartInput(appearance, boardDeviceId) })
-      : await invoke("realtime_chat_start", { input: buildRealtimeChatStartInput(appearance, boardDeviceId) });
+    const status = await invoke("realtime_chat_start", { input: { boardDeviceId, appearanceId } });
     realtimeReconcilerRef.current?.invalidate();
     setRealtimeChat((current) => mergeStatus(current, { ...status, error: "" }));
     return status;
   }, []);
 
-  const stopRealtimeChat = useCallback(async (reason = "ui") => {
+  const stopRealtimeChat = useCallback(async (reason = "ui", expectedSessionId) => {
     realtimeReconcilerRef.current?.invalidate();
-    const status = await invoke("realtime_chat_stop", { reason });
+    const status = await invoke("realtime_chat_stop", { reason, expectedSessionId });
     realtimeReconcilerRef.current?.invalidate();
-    setRealtimeChat((current) => mergeStatus(current, status));
+    setRealtimeChat((current) => mergeStopResult(current, status, expectedSessionId));
     return status;
   }, []);
 
@@ -1165,32 +1313,14 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("focus", resume);
     schedule();
-    const lanPress = createRealtimePressHandler({
-      accept: token => invoke("lan_realtime_toggle", { token, input: null }),
-      configure: (token, isCurrent) => startRealtimeChat({ boardDeviceId: token.boardDeviceId, lanPress: token, isCurrent }),
-      onConfigurationFailure: token => invoke("lan_realtime_toggle", { token, input: null, configurationFailed: true }),
-      onError: error => setRealtimeChat(current => ({ ...current, error: error?.message || String(error) })),
-    });
-    // 板端「实时对话」键：Rust 不知道设备上是哪个形象，由这里用当前形象拉起会话。
-    listen("realtime-chat-request", (event) => {
-      const boardDeviceId = String(event?.payload?.boardDeviceId || "").trim();
-      startRealtimeChat({ boardDeviceId }).catch((error) => {
-        reconciler.invalidate();
-        if (disposed) return;
-        const message = error?.message || String(error);
-        setRealtimeChat((current) => ({ ...current, active: false, state: "idle", error: message }));
-        invoke("usb_send_speech", { text: message.slice(0, 60), expectedBoardDeviceId: boardDeviceId }).catch(() => {});
-      });
-    }).then(async (stop) => {
-      if (disposed) { stop(); return; }
-      unlisteners.push(stop);
-      // Install key acceptance only after realtime UI handling is registered.
-      const stopLan = await listen("lan-realtime-press", lanPress.handle);
-      if (disposed) stopLan(); else unlisteners.push(stopLan);
-    }).catch(() => {});
+    // Buttons are consumed entirely by the native runtime, even during navigation.
+    listen("realtime-chat-start-error", ({ payload }) => {
+      if (disposed || !payload?.error) return;
+      reconciler.invalidate();
+      setRealtimeChat(current => realtimeStartFailure(current, payload, realtimeTargetRef.current.boardDeviceId));
+    }).then(stop => { if (disposed) stop(); else unlisteners.push(stop); }).catch(() => {});
     return () => {
       disposed = true;
-      lanPress.dispose();
       reconciler.dispose();
       if (realtimeReconcilerRef.current === reconciler) realtimeReconcilerRef.current = null;
       clearTimeout(refresh);
@@ -1236,6 +1366,8 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       startRealtimeChat,
       stopRealtimeChat,
       applyDesktopPet,
+      verifyAppearanceForDeletion,
+      reconcileAppearanceFromDevice,
       retryAppearanceSwitch,
       acknowledgeAppearanceSettled,
       rememberAgent,
@@ -1282,6 +1414,8 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
       startRealtimeChat,
       stopRealtimeChat,
       applyDesktopPet,
+      verifyAppearanceForDeletion,
+      reconcileAppearanceFromDevice,
       retryAppearanceSwitch,
       acknowledgeAppearanceSettled,
       rememberAgent,

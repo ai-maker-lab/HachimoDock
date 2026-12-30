@@ -26,7 +26,7 @@ test('native home selector and Windows launcher share the current profile',()=>{
  const lib=fs.readFileSync(new URL('../src-tauri/src/lib.rs',import.meta.url),'utf8');
  assert.match(lib,/mod user_home;/);assert.match(lib,/fn get_home_dir\(\)[\s\S]*?user_home::current\(\)/);
  const prepare=lib.slice(lib.indexOf('async fn prepare_petui_authoring'),lib.indexOf('async fn build_petui_project'));
- assert.match(prepare,/let home = get_home_dir\(\)\?/);assert.match(prepare,/"skillPath": home\.join\("\.agents\/skills\/petui"\)/);
+ assert.match(prepare,/let home = get_home_dir\(\)\?/);assert.match(prepare,/"skillPath": skill_path/);assert.match(prepare,/home\.join\("\.agents\/skills\/petui"\)/);
  const launcher=fs.readFileSync(new URL('../skills/petui/scripts/petui.cmd',import.meta.url),'utf8');
  assert.match(launcher,/set "desktop="/);assert.match(launcher,/if not defined USERPROFILE goto missing/);assert.match(launcher,/set "workspace=%USERPROFILE%\\\.claw-pet\\authoring"/);assert(!launcher.includes('%HOME%'));
  assert.match(launcher,/"%desktop%" --petui %\*/);

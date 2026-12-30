@@ -122,8 +122,12 @@ void pet_resources_device_usage(pet_resource_usage_t *out) {
 }
 
 pet_resource_result_t pet_resources_device_realtime_begin(pet_resource_realtime_t *out) {
+  return pet_resources_device_playback_begin(out, NULL);
+}
+pet_resource_result_t pet_resources_device_playback_begin(pet_resource_realtime_t *out,
+    const pet_resource_realtime_t *conversation) {
   portENTER_CRITICAL(&resource_mux);
-  pet_resource_result_t result = pet_resources_realtime_begin(&broker, out);
+  pet_resource_result_t result = pet_resources_playback_begin(&broker, out, conversation);
   portEXIT_CRITICAL(&resource_mux);
   return result;
 }

@@ -22,7 +22,8 @@ fn audible(marks:&mut VecDeque<Mark>,played:u64)->Option<(String,u32)>{
     let fraction=played.saturating_sub(m.start).min(m.end-m.start);
     Some((m.id.clone(),m.offset+(fraction*m.characters as u64/(m.end-m.start).max(1))as u32))
 }
-pub(super) fn play(j:&Arc<Job>,usb:&UsbSerialManager,cfg:crate::doubao_tts::DoubaoTtsConfig,items:Vec<SpeechItem>)->Result<(),String>{
+pub(super) fn play(j:&Arc<Job>,usb:&UsbSerialManager,cfg:crate::doubao_tts::DoubaoTtsConfig,
+    items:Vec<SpeechItem>, permit:&MediaPermit, begun:&mut bool)->Result<(),String>{
     // At most two completed segments plus the currently playing segment.
     let (tx,rx)=mpsc::sync_channel::<Result<Prepared,String>>(2);
     let producer_job=j.clone();let producer_usb=usb.clone();
@@ -55,7 +56,7 @@ pub(super) fn play(j:&Arc<Job>,usb:&UsbSerialManager,cfg:crate::doubao_tts::Doub
         }
         tauri::async_runtime::block_on(client.reset());
     }).map_err(|_|"无法准备连续朗读")?;
-    let mut begun=false;let mut seq=0;let mut sent=0u64;let mut buffered=0u64;let mut marks=VecDeque::new();
+    let mut seq=0;let mut sent=0u64;let mut buffered=0u64;let mut marks=VecDeque::new();
     let mut buffer_at=Instant::now();let mut waiting_since=None;
     let progress=|marks:&mut VecDeque<Mark>,sent:u64,buffered:u64|{
         if let Some((id,offset))=audible(marks,sent.saturating_sub(buffered*48)){
@@ -66,7 +67,7 @@ pub(super) fn play(j:&Arc<Job>,usb:&UsbSerialManager,cfg:crate::doubao_tts::Doub
         let part=match rx.recv_timeout(Duration::from_millis(40)){
             Ok(v)=>v?,Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             Err(mpsc::RecvTimeoutError::Timeout)=>{
-                if begun{
+                if *begun{
                     let remaining=buffered.saturating_sub(buffer_at.elapsed().as_millis()as u64);
                     progress(&mut marks,sent,remaining);
                     if remaining==0{waiting_since.get_or_insert_with(Instant::now);*j.phase.lock().unwrap()="buffering".into();}
@@ -76,9 +77,9 @@ pub(super) fn play(j:&Arc<Job>,usb:&UsbSerialManager,cfg:crate::doubao_tts::Doub
         };
         if let Some(at)=waiting_since.take(){j.speech_gap_ms.fetch_max(at.elapsed().as_millis().min(u32::MAX as u128)as u32,Ordering::AcqRel);}
         if stopped(j,usb){break;}
-        if !begun{
+        if !*begun{
             j.binding.media(usb,"media/begin",json!({"source":format!("app.{}",j.id),"mode":"live","sessionId":j.session,"format":"ima-block-v1","sampleRate":48000,"durationMs":0,"offsetMs":0,"volume":100,"title":"组件连续朗读","artist":"HachimoDock","queue":[],"keys":[]})).map_err(|_|"设备未接受连续朗读")?;
-            begun=true;*j.phase.lock().unwrap()="buffering".into();
+            *begun=true;permit.started();*j.phase.lock().unwrap()="buffering".into();
             super::report(&j.id,"buffering","");
             if j.speech_key.starts_with("news-"){crate::realtime_chat_log::record("","news_playback",json!({"stage":"device_accepted","ok":true}));}
         }
@@ -100,7 +101,7 @@ pub(super) fn play(j:&Arc<Job>,usb:&UsbSerialManager,cfg:crate::doubao_tts::Doub
             progress(&mut marks,sent,buffered);
         }
     }
-    if begun&&!stopped(j,usb){
+    if *begun&&!stopped(j,usb){
         j.binding.media(usb,"media/end",json!({"sessionId":j.session})).map_err(|_|"连续朗读结束回执丢失")?;
         let deadline=Instant::now()+Duration::from_secs(3);
         let mut drained=false;

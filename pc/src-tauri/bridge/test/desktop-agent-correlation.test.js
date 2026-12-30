@@ -8,10 +8,11 @@ const {stateForHook}=require("../hooks/workbuddy-pet-manager-hook");
 
 test("WorkBuddy hook receipts bind each generation without leaking prompts or borrowing other turns",()=>{
   const tracker=new SessionMetricsTracker(); const baseline=tracker.sessionEvents("workbuddy");
+  const snapshots=[];
   const emit=(event,generation,prompt,session="test")=>{
     const payload=stateForHook({hook_event_name:event,session_id:session,generation_id:generation,prompt});
-    tracker.apply({source:"workbuddy",sessionId:session,event:payload.event,state:payload.state,
-      taskCorrelation:payload.task_correlation});
+    snapshots.push(tracker.apply({source:"workbuddy",sessionId:session,event:payload.event,state:payload.state,
+      taskCorrelation:payload.task_correlation}));
   };
   emit("UserPromptSubmit","generation-a","first private task");
   emit("UserPromptSubmit","generation-b","second private task");
@@ -22,6 +23,7 @@ test("WorkBuddy hook receipts bind each generation without leaking prompts or bo
   emit("UserPromptSubmit",undefined,"legacy private task");
   emit("Stop",undefined);
   const events=tracker.sessionEvents("workbuddy",baseline).events;
+  assert.deepEqual(snapshots.map(s=>s.taskCorrelation),events.map(e=>e.taskCorrelation));
   const hash=s=>createHash("sha256").update(s).digest("hex");
   assert.equal(events[2].taskCorrelation.userHash,hash("first private task"));
   assert.equal(events[3].taskCorrelation.userHash,hash("second private task"));
@@ -32,6 +34,28 @@ test("WorkBuddy hook receipts bind each generation without leaking prompts or bo
   assert.ok(!JSON.stringify(events).includes("generation-a"));
   tracker.apply({source:"workbuddy",sessionId:"test",event:"Stop",state:"done"});
   assert.equal(tracker.sessionEvents("workbuddy",baseline).events.at(-1).taskCorrelation,undefined);
+});
+
+test("WorkBuddy progress snapshots are scoped to one open session and generation", () => {
+  const tracker = new SessionMetricsTracker();
+  const baseline = tracker.sessionEvents("workbuddy");
+  const publish = (sessionId, event, turnId, userHash = "") => tracker.apply({
+    source: "workbuddy", sessionId, event, state: event === "SessionEnd" ? "sleeping" : "working",
+    taskCorrelation: { turnId, userHash, untrusted: "never forward" },
+  });
+  const a = "a".repeat(64), b = "b".repeat(64);
+  publish("one", "UserPromptSubmit", "shared", a);
+  publish("two", "UserPromptSubmit", "shared", b);
+  const progress = publish("one", "PreToolUse", "shared");
+  assert.deepEqual(progress.taskCorrelation, { userHash: a, turnId: "shared" });
+  progress.taskCorrelation.userHash = b;
+  assert.equal(tracker.sessionEvents("workbuddy", baseline).events.at(-1).taskCorrelation.userHash, a);
+  assert.equal(publish("one", "PostToolUse", "other", b).taskCorrelation.userHash, "");
+  assert.equal(publish("one", "PreToolUse", "", a).taskCorrelation.userHash, "");
+  assert.equal(publish("one", "SessionEnd", "shared", a).taskCorrelation, undefined);
+  publish("one", "SessionStart", "");
+  assert.equal(publish("one", "PostToolUse", "shared").taskCorrelation.userHash, "");
+  assert.equal(publish("two", "PostToolUse", "shared").taskCorrelation.userHash, b);
 });
 
 test("modern Desktop response_item user messages produce exact receipts and mirrored logs deduplicate",()=>{

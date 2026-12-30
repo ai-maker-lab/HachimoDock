@@ -18,7 +18,7 @@ return <main style={{minHeight:"100vh",boxSizing:"border-box",background:"#eee9e
       <audio controls preload="none" src={`/instruments/wooden-fish/${id}.wav`} aria-label={title} onPlay={e=>{setActive(false);document.querySelectorAll("audio").forEach(a=>{if(a!==e.currentTarget)a.pause();});}} style={{width:270,maxWidth:"100%",height:36}} />
     </div>)}
   </section>
-  <footer style={{maxWidth:800,margin:"22px auto",fontSize:12,color:"#948472",lineHeight:1.9}}>交互预览 · 本地合成木质敲击音与原创轻柔伴奏。<br/>设备中默认短按 SW1 敲击，全局退出和实时对话按键优先。此页面不是已刷入设备的证明。</footer>
+  <footer style={{maxWidth:800,margin:"22px auto",fontSize:12,color:"#948472",lineHeight:1.9}}>交互预览 · 本地合成木质敲击音与原创轻柔伴奏。<br/>设备中默认短按 SW1 敲击，全局退出优先。请回到宠物主页再启动实时对话。此页面不是已刷入设备的证明。</footer>
 </main>;
 }
 createRoot(document.getElementById("root")).render(<Preview />);

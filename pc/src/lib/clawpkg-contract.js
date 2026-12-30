@@ -2,7 +2,14 @@ import {validateDataRows} from '../component-center/data-rows-schema.js';
 import {validateCredentialActions} from '../component-center/credential-vault.js';
 import {validateFormWriters,validateDerivedWriters} from '../component-center/app-writers.js';
 import {validateRuntimeTexts} from '../component-center/texts-schema.js';
-
+/**
+ * [Input] 设备端 fb_speech_overlay.c 的 STATS_DASHBOARD_V1 版式与 br_stats_dashboard_model 字节上限。
+ * [Output] .clawpkg 包结构常量、game/tool 类型、可选 COMPONENT_DASHBOARD_V1 内容与视觉槽位、
+ *          v3/v4 scene、现代轮廓与受控 PNG 精灵动画约束、每组件按钮数量/事件/标签尺寸
+ *          （含四向摇杆和旧旋钮别名）、P4 vars 对象与单条规则 effect 约束，以及清单校验函数。
+ * [Pos] lib node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import {validateBodiesScene} from '../component-center/bodies-schema.js';
 import {validateSceneViewBindings} from '../component-center/graphics-scene-view.js';
@@ -127,6 +134,11 @@ function validateComponentButtons(buttons, errors) {
     }
     const event = typeof binding.event === "string" ? binding.event.trim() : "";
     const action = typeof binding.action === "string" ? binding.action.trim() : "";
+    if (action.startsWith("usb-hid.") && (event !== binding.event || action !== binding.action ||
+        !/^button\.sw[123]\.short_press$/.test(event) ||
+        !/^usb-hid\.(?:(?:page|scroll)-(?:up|down)|(?:move-)?(?:left|right|up|down))$/.test(action))) {
+      errors.push(`buttons.json 第 ${index + 1} 项只允许实体按键短按请求单次 USB 导航`);
+    }
     if (action && usedActions.has(action)) {
       errors.push(`buttons.json 动作 ${action} 重复，无法独立换键`);
     }

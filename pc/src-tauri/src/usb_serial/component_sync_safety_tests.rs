@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 
 const BOARD: &str = "sync-safety-board";
 const WIDGET: &str = "sync-safety-fixture";
+const GUARDED_BOARD: &str = "sync-guard-board";
 #[derive(Clone, Copy)]
 enum Mode {
+    GuardedAudio,
     Audio { playback: bool, state: &'static str },
     MissingChunkAck,
     Resumable { chunk_received: bool, expected_chunks: u64 },
@@ -52,6 +54,22 @@ impl Write for MemoryWriter {
                 trace.requests.push(request.clone());
             }
             match (self.mode, topic) {
+                (Mode::GuardedAudio, "diagnostics/query") => {
+                    assert_eq!(payload["audioOnly"], true);
+                    resolve_device_response(&self.device_waiters, "diagnostics/status", &json!({
+                        "requestId":payload["requestId"],"ok":true,"boardDeviceId":GUARDED_BOARD,
+                        "bootId":"0123456789abcdef","runtime":{"audioPlaybackActive":false,
+                        "audioResources":{"ok":true,"bootId":"0123456789abcdef","state":"buffering",
+                            "displayState":"buffering","sessionId":"","bufferedMs":0,
+                            "audioResourceState":"idle","audioActive":false,"resourceSessionId":"",
+                            "resourceSource":"","preparingOwner":null}}
+                    }));
+                }
+                (Mode::GuardedAudio, "control/command") => {
+                    // Race a new producer at both physical writes.
+                    assert!(component_install_audio::acquire_media(
+                        GUARDED_BOARD,"101","0123456789abcdef","pc.test",77).is_err());
+                }
                 (Mode::Audio { playback, .. }, "diagnostics/query") => {
                     assert!(self.device_waiters.lock().unwrap().iter().any(|w|
                         w.request_id == payload["requestId"].as_str().unwrap()
@@ -61,12 +79,18 @@ impl Write for MemoryWriter {
                         "runtime":{"audioPlaybackActive":playback}
                     }));
                 }
-                (Mode::Audio { state, .. }, "media/query") => {
+                (Mode::Audio { state, playback }, "media/query") => {
                     assert!(self.device_waiters.lock().unwrap().iter().any(|w|
                         w.request_id == payload["requestId"].as_str().unwrap()
                             && w.response_topic == "media/status"));
+                    let music=matches!(state,"playing"|"ended"|"paused");
                     let reply = json!({"requestId":payload["requestId"],"ok":true,
-                        "state":state,"sessionId":if state=="idle" {""} else {"music-test"}});
+                        "bootId":"0123456789abcdef","displayState":state,"state":state,
+                        "sessionId":if music {"music-test"} else {""},"bufferedMs":0,
+                        "resourceSessionId":if music {"music-test"} else {""},
+                        "resourceSource":if music {"pc.demo"} else {""},
+                        "audioActive":music||playback,"preparingOwner":null,
+                        "audioResourceState":if music {"music"} else if playback {"playback"} else {"idle"}});
                     if let Some(deferred) = &self.deferred_media {
                         // A separate local reader changes the connection under its
                         // real mutex before delivering this request-correlated reply.
@@ -175,7 +199,7 @@ fn manager(mode: Mode, deferred_media: Option<mpsc::Sender<Value>>, preserve: bo
             device_waiters:manager.device_response_waiters.clone(),
             widget_waiters:manager.widget_ack_waiters.clone(),deferred_media,mode,
             next_sequence:0,dropped_chunk_ack:false,committed:false }),
-        board_device_id:BOARD.into(),runtime:"esp-p4".into(),device_model:"test-only".into(),
+        board_device_id:if matches!(mode,Mode::GuardedAudio){GUARDED_BOARD.into()}else{BOARD.into()},runtime:"esp-p4".into(),device_model:"test-only".into(),
         firmware:String::new(),build_id:String::new(),git_sha:String::new(),build_dirty:false,
         protocol_schema:7,wire_protocol:"pet-usb-jsonl-v3".into(),
         capabilities:json!({"widgetMedia":"p4-media-v1","widgetDelete":true,"widgetInventory":true,
@@ -188,14 +212,37 @@ manager.activate_memory_test_connection();
 fn topics(trace: &Arc<Mutex<Trace>>) -> Vec<String> {
     trace.lock().unwrap().requests.iter().map(|r|r["topic"].as_str().unwrap().to_owned()).collect()
 }
-fn assert_audio_case(playback: bool, state: &'static str, blocked: bool) {
+fn assert_audio_case(playback: bool, state: &'static str, reason: &str) {
+    let blocked = !matches!(reason,"ready"|"notice");
     let (manager,trace,_) = manager(Mode::Audio { playback,state },None,true);
     let result = manager.component_sync_audio_status(BOARD).expect("real preflight reply");
     assert_eq!(result["blocked"],json!(blocked),"{state}: {result}");
-    assert_eq!(result["reason"],if blocked {"playback"} else {"ready"});
+    assert_eq!(result["reason"],reason);
     assert_eq!(topics(&trace),["diagnostics/query","media/query"]);
     assert!(manager.device_response_waiters.lock().unwrap().is_empty());
 }
+#[test]
+fn production_audio_write_rechecks_after_preview_and_keeps_guard_through_both_dashboard_writes() {
+    let (manager, trace, _) = manager(Mode::GuardedAudio, None, true);
+    let status = manager.link_status();
+    let prepare = || component_install_audio::acquire_media(
+        GUARDED_BOARD, &status.connection_id, &status.boot_id, "pc.demo", 5);
+    let preview = manager.component_sync_audio_status(GUARDED_BOARD).unwrap();
+    assert_eq!(preview["reason"], "notice");
+    let worker = prepare().unwrap();
+    let blocked = manager.begin_component_install(&status).err().unwrap();
+    assert_eq!(blocked["reason"], "preparing");
+    assert_eq!(topics(&trace), ["diagnostics/query"]);
+    drop(worker);
+    let write = manager.begin_component_install(&status).unwrap();
+    assert!(prepare().is_err());
+    write.dashboard("write", "switch").unwrap();
+    drop(write);
+    assert!(prepare().is_ok());
+    assert_eq!(topics(&trace), ["diagnostics/query","diagnostics/query","control/command","control/command"]);
+    assert!(manager.device_response_waiters.lock().unwrap().is_empty());
+}
+
 #[test]
 fn production_audio_capture_blocks_without_queries_or_stopping_voice() {
     let (manager,trace,capture) = manager(Mode::Audio { playback:false,state:"idle" },None,true);
@@ -207,19 +254,23 @@ fn production_audio_capture_blocks_without_queries_or_stopping_voice() {
 }
 #[test]
 fn production_audio_playing_blocks_before_any_widget_mutation() {
-    assert_audio_case(false,"playing",true);
+    assert_audio_case(false,"playing","playback");
 }
 #[test]
 fn production_audio_ended_music_lease_still_blocks() {
-    assert_audio_case(false,"ended",true);
+    assert_audio_case(false,"ended","occupied");
+}
+#[test]
+fn production_audio_empty_buffering_notice_is_not_a_lease() {
+    assert_audio_case(false,"buffering","notice");
 }
 #[test]
 fn production_audio_idle_allows_without_any_widget_mutation() {
-    assert_audio_case(false,"idle",false);
+    assert_audio_case(false,"idle","ready");
 }
 #[test]
 fn production_audio_native_playback_flag_blocks_even_with_idle_media_view() {
-    assert_audio_case(true,"idle",true);
+    assert_audio_case(true,"idle","playback");
 }
 #[test]
 fn production_audio_reply_after_connection_generation_change_is_rejected() {
@@ -463,4 +514,45 @@ fn widget_v2_recovers_missing_chunk_and_commit_ack_using_device_progress() {
         assert_eq!(requests.iter().filter(|r| r["topic"] == "widget/status").count(), 2);
         assert!(manager.widget_resume.lock().unwrap().is_none());
     }
+}
+
+#[test]
+fn queued_deletion_must_still_own_the_same_connection_and_boot() {
+    let (manager, trace, _) = manager(Mode::DeleteAck, None, true);
+    let boot = "0123456789abcdef";
+    for (connection, expected_boot) in [("", boot), ("100", boot), ("101", "0123456789abcdee"), ("101", "")] {
+        let error = manager.remove_widget_on_link(BOARD, WIDGET, false, connection, expected_boot).unwrap_err();
+        assert!(error.contains("设备连接已变化"));
+    }
+    assert!(topics(&trace).is_empty());
+    // Simulate an in-place reboot between the transfer lock and the wire lock.
+    manager.connection.lock().unwrap().as_mut().unwrap().capabilities["debugBootId"] = json!("1123456789abcdef");
+    let refused = manager.send_inner_for_boot("widget/delete", &json!({}), true,
+        Some(BOARD), Some(101), None, None, false, Some(boot));
+    assert!(refused.unwrap_err().contains("设备已重启"));
+    assert!(topics(&trace).is_empty());
+    // Older firmware has no boot ID. Exact generation is still mandatory.
+    manager.connection.lock().unwrap().as_mut().unwrap().capabilities.as_object_mut().unwrap().remove("debugBootId");
+    manager.remove_widget_on_link(BOARD, WIDGET, true, "101", "").unwrap();
+    assert_eq!(topics(&trace), ["widget/delete"]);
+}
+
+#[test]
+fn queued_formal_install_rechecks_selected_revision_before_first_frame() {
+    let source = minimal_widget();
+    let home = tempfile::tempdir().unwrap();
+    let old = crate::component_library::publish_source(home.path(), source.path()).unwrap();
+    let old_path = std::path::Path::new(&old.path);
+    crate::component_library::require_selected_for_install(old_path, WIDGET).unwrap();
+    let manifest = source.path().join("component.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    meta["version"] = json!("2.0.0");
+    std::fs::write(&manifest, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let newer = crate::component_library::publish_source(home.path(), source.path()).unwrap();
+    assert_ne!(old.version_hash, newer.version_hash);
+    let (manager, trace, _) = manager(Mode::DeleteAck, None, true);
+    let result = manager.install_widget_clawpkg_with_title(BOARD, Some("101"), WIDGET, old_path,
+        &HashMap::new(), None, |_, _, _| {});
+    assert!(result.unwrap_err().contains("本机组件已变化"));
+    assert!(topics(&trace).is_empty());
 }

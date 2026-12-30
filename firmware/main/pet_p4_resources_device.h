@@ -39,6 +39,9 @@ void pet_resources_device_usage(pet_resource_usage_t *out);
  * Begin BEFORE publishing requested/active or touching a codec. A stop request
  * alone must not finish a ticket still held by a physical worker. No waits. */
 pet_resource_result_t pet_resources_device_realtime_begin(pet_resource_realtime_t *out);
+/* Caller holds the stream mutex for the entire lifetime of this parent read. */
+pet_resource_result_t pet_resources_device_playback_begin(pet_resource_realtime_t *out,
+  const pet_resource_realtime_t *conversation);
 bool pet_resources_device_realtime_current(pet_resource_realtime_t ticket);
 bool pet_resources_device_realtime_video_ready(pet_resource_realtime_t ticket,bool ready);
 void pet_resources_device_realtime_end(pet_resource_realtime_t *ticket);

@@ -359,7 +359,7 @@ static void test_wifi_edit_and_limits(void) {
   v.wifi.status=PET_WIFI_INIT_RETRY;
   assert(strstr(pet_settings_wifi_status(&v),"自动重试"));
   v.wifi.status=PET_WIFI_UNAVAILABLE;
-  assert(strstr(pet_settings_wifi_status(&v),"重新扫描"));
+  assert(strstr(pet_settings_wifi_status(&v),"自动重试"));
   v.wifi.saved_update_failed=true; v.wifi.status=PET_WIFI_REBOOT_REQUIRED;
   assert(strstr(pet_settings_wifi_status(&v),"重启设备"));
   const unsigned before=requests;

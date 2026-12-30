@@ -21,6 +21,31 @@ installed-version contract pass**. The host requires `sessions`, `agents`, `sess
 services/slots disable the affected feature. There are no guessed APIs, global
 DOM/editor/approval selectors, synthetic keys, delayed send or anonymous fallbacks.
 
+## Optional wallet query
+
+When selected for a balance query, the native dashboard requests
+`GET /account/balance` from this loopback bridge. The bridge calls the optional
+[Harness account service](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/account.md)
+through `getBalance(client)`. The client metadata contains the bridge package
+version, runtime locale and current timezone offset east of UTC. Harness owns
+authentication. The bridge never requests the user's profile, credentials or
+sign-in flow. The query returns recharge and promotional wallet balances
+separately, preserving currencies and decimal strings. The service supplies
+no subscription percentage.
+
+The owner-only v2 descriptor has a separate `wallet` capability. The endpoint
+rejects browser origins, session, approval and voice capabilities, query
+parameters and request bodies. It sends no events and retains no balance.
+One host query may run at a time, at least 15 seconds apart. The local request
+times out after four seconds. A late host response is discarded. Sign-out,
+account changes during a read, a missing service or malformed data make the
+reading unavailable.
+
+Older descriptors remain valid for their existing operations. Selecting
+DeepSeek for follow upgrades a receipt-owned plugin using its package digest.
+The new capability appears when Harness loads the updated plugin. Restart
+Harness if its profile has hot reload disabled.
+
 ## Desktop input and private bridge bootstrap
 
 DeepSeek Desktop voice input uses the same OS accessibility composer adapter as

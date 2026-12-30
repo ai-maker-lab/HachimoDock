@@ -1,4 +1,10 @@
-
+/**
+ * [Input] image Blob, optional style, Ark configuration and a checkpoint hook after local input preparation.
+ * [Output] Ark-edited, alpha-normalized black 4:3 PNG; moderation always stops downstream work, other failures allow only explicitly selected original fallback.
+ *          Reference editing retains rate-rejection retries. Trial images use the separate action-start-frame path.
+ * [Pos] lib node in pc/src/lib/avatar-pipeline
+ * [Sync] If this file changes, update this header, run.js, pipeline-defaults.js, providers/volcano-image.js, and pc/src/.folder.md.
+ */
 
 import { bytesToDataUrl } from "./image.js";
 import {

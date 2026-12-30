@@ -107,7 +107,7 @@ impl UsbHost {
         if diag["runtime"]["audioPlaybackActive"].as_bool()!=Some(false){return Err(CheckFailure::Unavailable);}
         if status.capabilities["widgetMedia"]=="p4-media-v1"{
             let media=self.usb.autostart_request(board,generation,"media/query","media/status",serde_json::json!({})).map_err(unavailable)?;
-            if !media["state"].as_str().is_some_and(|s|matches!(s,"idle"|"stopped")&&!super::component_sync_media_blocks(s)){return Err(CheckFailure::Unavailable);}
+            if !media["state"].as_str().is_some_and(|s|matches!(s,"idle"|"stopped")){return Err(CheckFailure::Unavailable);}
         }
         if policy::component_content_hash(root).map_err(unavailable)?!=hash{return Err(CheckFailure::ContentChanged);}
         if policy::native::admission()!=Some(epoch){return Err(CheckFailure::Unavailable);}

@@ -1,4 +1,10 @@
-
+/**
+ * [Input] Preview media descriptors produced by `lib/appearance-preview.js`.
+ * [Output] Resilient image/video preview element with local-image blob loading, viewport-aware video playback,
+ *          asset URL fallback, source-image fallback, and controlled media cleanup.
+ * [Pos] component node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import React, { useEffect, useRef, useState } from "react";
 import { readAppearanceFileAsBlobUrl } from "./lib/appearance-store.js";

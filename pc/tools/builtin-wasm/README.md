@@ -1,6 +1,8 @@
 # 内置 WASM 组件维护
 
-模拟琴键、2048 和象棋的 C 逻辑和绘图源来自原 virtual-device 工程。此目录是三个内置包的可重建输入。消星星沿用社区作者提供的预编译模块，随包文案、封面和动作回归可单独维护。
+模拟琴键、2048 和象棋的 C 逻辑和绘图源来自原 virtual-device 工程。此目录是三个内置包的可重建输入。消星星和敲敲猫使用预编译模块，各自的 game.trace 存放在此目录的对应子目录下。
+
+敲敲猫沿用 Ethan张宇 的社区作品 ID。更新时将同一版本包的完整内容同步到 `pc/builtin-clawpkgs/qiaoqiao-typing-cat/`，保留音频、封面与字体声明。运行 `petui verify-wasm <组件包> --trace pc/tools/builtin-wasm/qiaoqiao-typing-cat/game.trace` 检查摇杆、触屏试听及敲击联动。固件出厂资源读取同一份包。
 
 使用仓库 PetUI SDK、可编译 wasm32 的 Clang 和 wasm-ld。琴键和象棋原画使用 Pillow 13.0.0。将 LVGL 的 NotoSansSC-Regular.ttf、Montserrat-Bold.ttf、Montserrat-Medium.ttf 放在同一个字体目录，通过 HACHI_ART_FONTS 指定。更新单个模块时运行以下命令。
 

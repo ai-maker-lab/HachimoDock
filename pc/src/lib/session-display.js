@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Ordered Agent lifecycle events plus periodic snapshots.
+ * [Output] Explicit-transition active/terminal device-card visibility that tolerates incomplete snapshots and preserves independent prompts while deduplicating same-state display mirrors.
+ * [Pos] shared dashboard configuration helper in pc/src/lib
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 export const DEVICE_SESSION_TERMINAL_HOLD_MS = 60_000;
 export const DEVICE_SESSION_SNAPSHOT_MISSING_GRACE_MS = 15_000;
@@ -73,13 +78,15 @@ function deviceSessionVisualIdentity(session) {
     || (summary && summary !== title && !summary.startsWith("<recommended_plugins>")
       ? summary
       : normalizedSessionState(session));
-  if (!title) return "";
+  // Each waiting card is independently actionable, even with identical text.
+  const state = normalizedSessionState(session);
+  if (!title || state === "waiting_user") return "";
   // Match the identity the device actually renders. Event and snapshot feeds
   // can temporarily describe one Agent Session with different ids, cwd values,
   // or transcript paths; none of those fields are visible on the board. When
   // there is no body text the renderer falls back to the lifecycle state, so
   // use that same fallback here instead of disabling deduplication.
-  return JSON.stringify([title, content]);
+  return JSON.stringify([state, title, content]);
 }
 
 function deviceSessionSourceFreshness(session) {
@@ -89,7 +96,7 @@ function deviceSessionSourceFreshness(session) {
   );
 }
 
-function dedupeVisuallyIdenticalSessions(sessions) {
+function dedupeVisuallyIdenticalSessions(sessions, pinnedId) {
   const output = [];
   const identityIndexes = new Map();
   for (const session of sessions) {
@@ -101,6 +108,15 @@ function dedupeVisuallyIdenticalSessions(sessions) {
     }
     const index = identityIndexes.get(identity);
     const existing = output[index];
+    // A newer lookalike can belong to a different working directory. Choose
+    // the manual target before ranking slots, regardless of arrival order.
+    if (pinnedId && pinnedId !== "auto") {
+      if (normalizedSessionId(existing) === pinnedId) continue;
+      if (normalizedSessionId(session) === pinnedId) {
+        output[index] = session;
+        continue;
+      }
+    }
     const incomingFreshness = deviceSessionSourceFreshness(session);
     const existingFreshness = deviceSessionSourceFreshness(existing);
     const incomingTransition = deviceSessionTransitionRevision(session);
@@ -184,12 +200,25 @@ function withTransitionMetadata(previous, current, currentTime, terminalUntil = 
   };
 }
 
+// A delayed snapshot has already spent part (or all) of the hold. Only use
+// observation time if the provider did not supply a usable transition time.
+function terminalDeadline(row, now, allowObserved = true) {
+  // File writes after a stop do not move the lifecycle transition. Only
+  // legacy stopped rows with no lifecycle stamp use the file timestamp.
+  const stamp = Number(row.statusUpdatedAt
+    ?? (normalizedSessionState(row) === "stopped" ? row.lastModified : undefined));
+  if (Number.isSafeInteger(stamp) && stamp > 0 && stamp <= now) {
+    return stamp + DEVICE_SESSION_TERMINAL_HOLD_MS;
+  }
+  return allowObserved ? now + DEVICE_SESSION_TERMINAL_HOLD_MS : 0;
+}
+
 export function reconcileDeviceSessionQueue(
   previousSessions,
   incomingSessions,
   nowMs = Date.now(),
   limit = 8,
-  { authoritativeSnapshot = false, restoreRecentTerminal = false } = {},
+  { authoritativeSnapshot = false, restoreRecentTerminal = false, pinnedId, onOverflow } = {},
 ) {
   const now = Number(nowMs);
   const currentTime = Number.isFinite(now) ? now : Date.now();
@@ -223,6 +252,8 @@ export function reconcileDeviceSessionQueue(
     }
 
     if (isActiveDeviceSession(previous) && isTerminalDeviceSession(current)) {
+      const until = terminalDeadline(current, currentTime);
+      if (until <= currentTime) continue;
       append(withTransitionMetadata(
         previous,
         {
@@ -230,7 +261,7 @@ export function reconcileDeviceSessionQueue(
           state: canonicalTerminalState(current),
         },
         currentTime,
-        currentTime + DEVICE_SESSION_TERMINAL_HOLD_MS,
+        until,
       ));
       continue;
     }
@@ -239,6 +270,8 @@ export function reconcileDeviceSessionQueue(
     // durable done event. It is still a real terminal transition when the card
     // was already visible as active, so retain it exactly like explicit done.
     if (isActiveDeviceSession(previous) && isImplicitTerminalDeviceSession(current)) {
+      const until = terminalDeadline(current, currentTime);
+      if (until <= currentTime) continue;
       append(withTransitionMetadata(
         previous,
         {
@@ -247,7 +280,7 @@ export function reconcileDeviceSessionQueue(
           state: "done",
         },
         currentTime,
-        currentTime + DEVICE_SESSION_TERMINAL_HOLD_MS,
+        until,
       ));
       continue;
     }
@@ -286,8 +319,16 @@ export function reconcileDeviceSessionQueue(
       continue;
     }
 
-    const terminalUntil = Number(previous?.[DEVICE_SESSION_TERMINAL_UNTIL_KEY] || 0);
-    if (isTerminalDeviceSession(previous) && terminalUntil > currentTime) {
+    if (isTerminalDeviceSession(previous)) {
+      const priorDeadline = deviceSessionTerminalUntilMs(previous);
+      const terminalUntil = isTerminalDeviceSession(current)
+        ? Math.min(priorDeadline, terminalDeadline(current, currentTime))
+        : priorDeadline;
+      if (terminalUntil <= currentTime) {
+        // Do not readmit an expired card through cold restoration below.
+        addedIds.add(id);
+        continue;
+      }
       const source = isTerminalDeviceSession(current) ? current : previous;
       append(withTransitionMetadata(
         previous,
@@ -310,26 +351,24 @@ export function reconcileDeviceSessionQueue(
     const stopped = normalizedSessionState(session) === "stopped";
     if (stopped || (restoreRecentTerminal && isTerminalDeviceSession(session))) {
       // Reopening a hook-only feed must not start a new completion timer.
-      const endedAt = Number(stopped ? session.lastModified || session.statusUpdatedAt : session.statusUpdatedAt);
-      if (!Number.isFinite(endedAt) || endedAt <= 0 || endedAt > currentTime) continue;
-      const terminalUntil = endedAt + DEVICE_SESSION_TERMINAL_HOLD_MS;
+      const terminalUntil = terminalDeadline(session, currentTime, false);
       if (terminalUntil <= currentTime) continue;
       append(withTransitionMetadata(null, { ...session, state: canonicalTerminalState(session) },
         currentTime, terminalUntil));
     }
   }
 
-  const dedupedCandidates = dedupeVisuallyIdenticalSessions(candidates);
+  const dedupedCandidates = dedupeVisuallyIdenticalSessions(candidates, pinnedId);
   if (dedupedCandidates.length <= queueLimit) return dedupedCandidates;
-  const selectedIds = new Set(
-    dedupedCandidates
-      .filter(isActiveDeviceSession)
-      .slice(0, queueLimit)
-      .map(normalizedSessionId),
-  );
-  for (const session of dedupedCandidates) {
-    if (selectedIds.size >= queueLimit) break;
-    selectedIds.add(normalizedSessionId(session));
-  }
+  onOverflow?.(dedupedCandidates.length - queueLimit);
+  // Mirror hachimi_agent::cards::limit. Change membership, never reorder
+  // the surviving cards or silently evict the manually selected voice target.
+  const rank = session => {
+    if (pinnedId && pinnedId !== "auto" && normalizedSessionId(session) === pinnedId) return 0;
+    if (normalizedSessionState(session) === "waiting_user") return 1;
+    return isActiveDeviceSession(session) ? 2 : 3;
+  };
+  const selectedIds = new Set([...dedupedCandidates].sort((a,b) => rank(a)-rank(b))
+    .slice(0,queueLimit).map(normalizedSessionId));
   return dedupedCandidates.filter((session) => selectedIds.has(normalizedSessionId(session)));
 }

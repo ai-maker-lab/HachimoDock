@@ -1,5 +1,10 @@
 "use strict";
-
+/**
+ * [Input] Local Kiro install markers (`~/.kiro`, Kiro.app / Kiro.exe, kiro-cli).
+ * [Output] A state-only `kiro` adapter: availability for the agent bus, live sessions from the hook status tracker, and an explicit "voice input unsupported" reply.
+ * [Pos] Kiro channel adapter; status arrives through hooks/kiro-hook.js, not through this adapter.
+ * [Sync] Keep the agent id equal to the hook `agent_id` ("kiro").
+ */
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");

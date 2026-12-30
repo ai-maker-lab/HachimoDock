@@ -20,7 +20,7 @@ enum { LAN_RTC_BEGIN=4, LAN_RTC_END=5, LAN_RTC_FLUSH=6, LAN_RTC_TURN_BYTES=4,
        LAN_RTC_BODY_MAX=644, LAN_TAG_SIZE=16 };
 static pet_lan_hud_t rtc_hud;
 static pet_lan_hud_batch_t rtc_hud_batch;
-static pet_p4_runtime_state_t state;
+static pet_p4_runtime_state_t state = {.screen_page = "main"};
 static int rtc_hud_mux;
 static uint32_t rtc_hud_generation;
 static uint64_t now;
@@ -379,11 +379,16 @@ static unsigned rtc_wire_receive_start(int f,mbedtls_gcm_context*g,uint8_t*w,uin
 static bool rtc_hud_offer(const uint8_t*b){offers++;return pet_lan_hud_offer(&rtc_hud,b);}
 static int pet_device_wifi_suspend_power_save(void){return 0;}
 static void pet_device_wifi_restore_power_save(int p){(void)p;}
+static int page_checks, ptt_starts;
+static bool pet_p4_lan_realtime_home(void){
+  page_checks++;
+  return mode!=4 && (mode!=5 || page_checks==1);
+}
 static void rtc_wire_tap(void){}
 static void rtc_wire_ptt(int fd, mbedtls_gcm_context *g, uint8_t *wire, uint8_t *body,
                          uint32_t *rx, uint32_t *tx, uint32_t generation) {
   (void)fd; (void)g; (void)wire; (void)body; (void)rx; (void)tx; (void)generation;
-  assert(!"RTC compatibility test must not enter PTT");
+  assert(mode==6);ptt_starts++;
 }
 static int pet_p4_audio_wifi_start(void(*tap)(void),void*c,pet_p4_audio_wifi_session_t*s){(void)tap;(void)c;starts++;*s=1;if(mode==1)atomic_store(&usb_client_active,true);return 0;}
 static bool pet_p4_audio_wifi_live(pet_p4_audio_wifi_session_t s){return s==1;}
@@ -429,8 +434,18 @@ static int fake_recv(int f,uint8_t*b,size_t n,int flags){(void)f;(void)flags;ass
 #define send fake_send
 #define recv fake_recv
 ''' + enums + trust + task + r'''
-static pet_p4_runtime_state_t state;
+static pet_p4_runtime_state_t state = {.screen_page = "main"};
 int main(void){
+ for(mode=4;mode<=6;mode++){
+  starts=stops=closed=deleted=page_checks=0;
+  atomic_store(&usb_client_active,false);atomic_store(&rtc_wire_busy,true);
+  rtc_wire.fd=3;rtc_wire.generation=1;rtc_wire.ptt=mode==6;
+  rtc_wire_task(NULL);
+  assert(!starts&&!stops&&closed==1&&deleted==1&&!rtc_hud.live);
+  assert(page_checks==(mode==4?1:mode==5?2:0));
+  assert(ptt_starts==(mode==6));
+ }
+ rtc_wire.ptt=false;
  for(mode=0;mode<3;mode++){
   starts=stops=closed=deleted=offers=selects=0;clock_us=0;
   atomic_store(&usb_client_active,false);atomic_store(&rtc_wire_busy,true);

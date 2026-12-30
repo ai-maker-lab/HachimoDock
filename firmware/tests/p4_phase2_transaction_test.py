@@ -65,6 +65,8 @@ static bool pet_p4_audio_active(void){return audio==1;}
 static bool pet_p4_audio_playback_active(void){return audio==2;}
 static bool pet_p4_audio_conversation_active(void){return audio==3;}
 static bool pet_p4_audio_music_active(void){return audio==4;}
+#define PET_P4_WIDGET_COMMIT_AUDIO_BUSY "audio busy"
+static bool pet_p4_media_install_hold(bool committing){assert(!committing);return audio==0;}
 static void pet_cmedia_stage_reset(void){memset(media,0,sizeof(media));media_resets++;}
 """
     fixture=fixture.replace('EXT_VALUE',str(request.param))
@@ -87,6 +89,7 @@ int main(int argc,char **argv){
  if(mode==10)g_catalog_recovery_blocked=true;
  if(mode==11)strcpy(g_builtin_sync_version,"2.7.0");
  if(mode==11)json="{\"transferId\":\"new\",\"widgetId\":\"book\",\"thumbOnly\":true,\"preserveUnchanged\":true}";
+ if(mode>=12)audio=(unsigned)(mode-11);
  cJSON *p=cJSON_Parse(json);assert(p);
  bool ok=pet_p4_miniapp_install_begin(p,error,sizeof(error));
  if(mode!=0&&mode!=11){assert(!ok&&error[0]);assert(!memcmp(old,&g_staging,sizeof(old)));
@@ -101,7 +104,7 @@ int main(int argc,char **argv){
 }
 """
     return compile_c(tmp_path_factory.mktemp('begin'),fixture,'begin')
-@pytest.mark.parametrize('case',range(12))
+@pytest.mark.parametrize('case',range(17))
 def test_real_begin_reject_preserves_accepted_staging(begin_binary,case):execute(begin_binary,case)
 @pytest.fixture(scope='module')
 def close_binary(tmp_path_factory):
@@ -166,11 +169,12 @@ def activation_binary(tmp_path_factory):
 #define pdTRUE 1
 typedef int BaseType_t;typedef void*TaskHandle_t;
 typedef void (*pet_p4_send_line_fn)(const char*,void*);
-typedef struct {char asset_manifest_json[65536];pet_p4_asset_catalog_t asset_catalog;unsigned asset_family_count,asset_revision;bool asset_transfer_active;}pet_p4_runtime_state_t;
+typedef struct {char asset_manifest_json[65536];pet_p4_asset_catalog_t asset_catalog;unsigned asset_family_count,asset_revision;bool asset_transfer_active;char screen_page[16],conversation_state[32];bool approval_active,session_voice_active;unsigned long long last_update_ms;}pet_p4_runtime_state_t;
 static pet_p4_runtime_state_t state;
 static _Atomic int g_asset_active_slot;static pet_appearance_session_t g_appearance_session;
 static pet_resource_broker_t broker;
 static bool held=true,suspended,g_protocol_storage_background,g_protocol_storage_command_entered=true;
+static struct { bool asset_slot_read_only; } g_state;
 static _Atomic bool g_storage_query_window;
 static void *g_state_mutex=(void*)1,*g_protocol_task=(void*)2;
 static int mode;static unsigned borrows,acks,marker_writes,raw_reads,checks;static bool ack_ok;
@@ -221,6 +225,8 @@ static void gend(void*c){storage_command_lock(c);}
 """
     fixture+='\n'.join(function(production('pet_p4_usb_native.c'),n) for n in ['native_route_context','pet_p4_native_usb_route_current'])
     fixture+=function(code,'asset_phase_send_current')
+    fixture+=function(production('pet_p4_conversation.c'),'pet_p4_conversation_active')
+    fixture+=function(code,'appearance_leave_component')
     start=code.index('/* One protocol command owns each activation')
     fixture+=code[start:code.index('static void handle_asset_file(',start)]
     fixture+=r"""
@@ -258,7 +264,10 @@ int main(int argc,char**argv){
  if(mode==7){held=false;g_asset_active_slot=1;assert(pet_p4_asset_catalog_parse(&state.asset_catalog,manifest));strcpy(state.asset_manifest_json,manifest);held=true;}
  char request[200];snprintf(request,sizeof(request),"{\"transferId\":\"tx\",\"slot\":1,\"packId\":\"%s\"}",PACK);
  cJSON*p=cJSON_Parse(request);assert(p);if(mode==12)cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(p,"slot"),1.5);unsigned old_revision=state.asset_revision;
+ strcpy(state.screen_page,"app");
  handle_asset_activate(&state,p,sender,NULL);
+ assert(!strcmp(state.screen_page, mode==0?"main":"app"));
+ assert(state.last_update_ms==(mode==0?1U:0U));
  assert(held&&acks==1&&ack_ok==(mode==0||mode==7));
  if(ack_ok){assert(g_asset_active_slot==1&&state.asset_revision==old_revision+1&&state.asset_catalog.count==1);assert(!strcmp(state.asset_manifest_json,manifest));assert(!g_appearance_session.active);}
  else{assert(g_asset_active_slot==0&&state.asset_family_count==1&&!strcmp(state.asset_manifest_json,"old"));}

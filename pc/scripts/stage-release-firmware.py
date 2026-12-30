@@ -1,4 +1,4 @@
-"""Stage the four desktop OTA inputs from an authenticated-by-digest public release."""
+"""Stage four verified desktop OTA images from a release or an explicit local build."""
 import argparse
 from configparser import ConfigParser
 import hashlib
@@ -9,6 +9,7 @@ import re
 import os
 import sys
 import struct
+import subprocess
 import tempfile
 import urllib.error
 import urllib.request
@@ -165,31 +166,35 @@ def source_versions(root):
     return versions.pop()
 
 
-def stage_candidate(reports, images, expected, destination):
-    identity = None
+def stage_local(build_dir, expected, destination):
+    """Use only images built for the four profiles at the current clean revision."""
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(ROOT), *args]).strip()
+
+    commit = git('rev-parse', '--short=12', 'HEAD')
+    verify(re.fullmatch(rb'[0-9a-f]{12}', commit) and not git('status', '--porcelain'),
+           'Build from a clean checkout before staging local firmware.')
     records = []
-    with tempfile.TemporaryDirectory(prefix='hachimo-candidate-ota-') as directory:
+    with tempfile.TemporaryDirectory(prefix='hachimo-local-ota-') as directory:
         temporary = Path(directory)
         for profile, (name, board, low, high) in PROFILES.items():
-            report = json.loads((reports / profile / 'manifest.json').read_text(encoding='utf-8'))
             family = profile.split('-')[1]
             target = f'esp32_p4_{"wifi6_system_settings" if board == "wifi6" else "pico"}_{family}'
-            verify((report['board'], report['family'], report['target']) == (board, family, target),
-                   f'{profile}: unexpected candidate profile')
-            key = report['sourceFingerprint'], report['commit'], report['dirty']
-            verify(re.fullmatch('[a-f0-9]{64}', key[0]) and re.fullmatch('[a-f0-9]{40}', key[1])
-                   and type(key[2]) is bool and (identity is None or key == identity),
-                   f'{profile}: candidate images must share one source fingerprint and commit')
-            identity = key
-            record = dict(report['files']['firmware.bin'], file=name, boardModel=board,
-                          minChipRevision=low, maxChipRevision=high, version=expected + '-' + board)
-            records.append(record)
-            data = (images / f'{profile}-firmware.bin').read_bytes()
-            build = record['version'] + '+' + key[1][:12] + ('-dirty' if key[2] else '')
-            verify((build + '\0').encode() in data, f'{profile}: candidate build identity mismatch')
+            image = build_dir / target / 'firmware.bin'
+            with image.open('rb') as stream:
+                data = stream.read(0x300001)
+            version = expected + '-' + board
+            record = dict(file=name, boardModel=board, version=version, bytes=len(data),
+                          minChipRevision=low, maxChipRevision=high,
+                          sha256=hashlib.sha256(data).hexdigest())
             stage_image(profile, {'firmware': [record], 'firmwareVersion': expected}, data, temporary)
+            verify(version.encode('ascii') + b'+' + commit + b'\0' in data,
+                   f'{profile}: expected firmware built from this clean checkout')
+            records.append(record)
+        verify(git('rev-parse', '--short=12', 'HEAD') == commit and not git('status', '--porcelain'),
+               'Source changed during firmware staging.')
         publish_batch(destination, {r['file']: temporary / r['file'] for r in records}, records)
-    print(f'Staged four candidate OTA images ({expected}), source fingerprint {identity[0]}')
+    print(f'Staged four locally built OTA images ({expected}).')
 
 
 def main():
@@ -198,20 +203,16 @@ def main():
     parser.add_argument('--manifest', type=Path, help='Use this release index for the batch.')
     parser.add_argument('--expected-firmware-version', help='Pin the full shared version, including its R number.')
     parser.add_argument('--destination', type=Path, default=DESTINATION, help='OTA resource directory.')
-    parser.add_argument('--candidate-reports', type=Path, help='Use the four per-board ./build firmware manifests.')
-    parser.add_argument('--candidate-images', type=Path, help='Use the image directory from the same candidate batch.')
+    parser.add_argument('--local-build-dir', type=Path, help='Use four local PlatformIO build directories.')
     parser.add_argument('--print-manifest', action='store_true', help='Print the selected public index without staging.')
     args = parser.parse_args()
     if args.print_manifest:
         print(args.manifest or default_manifest(ROOT))
         return
-    if args.candidate_reports or args.candidate_images:
-        if not (args.candidate_reports and args.candidate_images) or args.manifest or args.assets_dir:
-            parser.error('Specify both candidate paths or select a published release.')
-        current = source_versions(ROOT)
-        if args.expected_firmware_version and args.expected_firmware_version != current:
-            parser.error('Candidate firmware must match the current source profiles.')
-        return stage_candidate(args.candidate_reports, args.candidate_images, current, args.destination)
+    if args.local_build_dir:
+        if args.manifest or args.assets_dir or args.expected_firmware_version:
+            parser.error('Local firmware builds and published releases are mutually exclusive.')
+        return stage_local(args.local_build_dir, source_versions(ROOT), args.destination)
     manifest = args.manifest or default_manifest(ROOT)
     release = json.loads(manifest.read_text(encoding='utf-8'))
     version = release['desktopVersion']
@@ -224,7 +225,7 @@ def main():
         verify(expected == source_versions(ROOT), 'Specify the exact manifest for a historical firmware regression.')
     verify(release['firmwareVersion'] == expected,
            f'{manifest} specifies {release["firmwareVersion"]}, expected {expected}. '
-           'Select the matching manifest or build the candidate with ./build test-package.')
+           'Use a matching release or stage four local PlatformIO builds with --local-build-dir.')
     with tempfile.TemporaryDirectory(prefix='hachimo-release-ota-') as directory:
         temporary = Path(directory)
         ota = [item for item in release['artifacts'] if item['role'] == 'firmware-ota']

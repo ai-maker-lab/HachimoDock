@@ -1,3 +1,11 @@
+// Keep one setup owner for the whole committed follow interval.
+export function dshFollowTarget(selected, enabled, options) {
+  const id = "deepseek-harness";
+  if (selected === id) return id;
+  return [...(enabled ?? [])].slice(0, 3).includes(id)
+    && options?.some(agent => agent?.id === id && agent.detected === true) ? id : "";
+}
+
 // Configure the local DeepSeek plugin once per selection. The shared Agent
 // event feed handles session activity independently of this setup operation.
 export function createDshConnectionController(invoke) {

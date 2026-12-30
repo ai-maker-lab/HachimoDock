@@ -1,4 +1,12 @@
-
+/**
+ * [Input] Appearance detail source and shared stylesheet.
+ * [Output] Static Node test coverage for detail navigation, guarded deletion,
+ *          task-focused wide preview-first layout with a full-width state rail, configurable state WAV cues,
+ *          direct per-state MP4 replacement, closable background single-state generation
+ *          with centralized API credential readiness, inline progress, cancellable exact-board USB transfer, built-in non-deletable records, generated-only materials, and codex pet source labels.
+ * [Pos] test node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -49,7 +57,7 @@ test("appearance detail guards deletion with progress and error feedback", () =>
 
   assert.match(source, /const \[deleteState, setDeleteState\] = useState\("idle"\);/);
   assert.match(source, /const \[deleteError, setDeleteError\] = useState\(""\);/);
-  assert.match(source, /await deleteAppearance\(record\.id\);/);
+  assert.match(source, /await deleteAppearance\(record\.id, deletion\);/);
   assert.match(source, /setDeleteState\("deleting"\);/);
   assert.match(source, /删除中…/);
   assert.match(source, /删除形象失败/);
@@ -257,4 +265,40 @@ test("MP4 upload shows one success banner and one board-sync button", () => {
   assert.match(source, /\{canSyncSingleState && boardSyncOwner === "upload" && \(/);
   assert.match(source, /\{canSyncSingleState && boardSyncOwner !== "upload" && \(/);
   assert.equal(source.match(/\{canSyncSingleState && /g).length, 2);
+});
+
+test("an old board acknowledgement cannot clear a later background video edit", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const { appearanceMediaVersion } = await import("./lib/appearance-delivery.js");
+  const source = readSource("AppearanceDetail.jsx");
+  const start = source.indexOf("const handleSyncSingleStateToDevice =");
+  const end = source.indexOf("const handleCancelAppearanceSync =", start);
+  const record = { id: "pet", families: [{ family: "welcome", ok: true, videoPath: "first.mp4" }] };
+  const newer = structuredClone(record);
+  newer.families[0].videoPath = "second.mp4";
+  for (const live of [newer, record]) {
+    let pending = true, active = false, status = "", displayed;
+    let release;
+    const transfer = new Promise(resolve => { release = resolve; });
+    const noop = () => {};
+    const handle = runInNewContext(source.slice(start, end) + "\nhandleSyncSingleStateToDevice", {
+      useCallback: fn => fn, appearanceMediaVersion, record, hasTauriRuntime: () => true,
+      canDeliver: true, boardSyncOwner: "upload", singleStateStatus: "idle",
+      deliveryPending: { current: null }, uploadPending: { current: false },
+      singleStateViewRef: { current: { appearanceId: "pet" } },
+      sendAppearance: () => transfer, setRecord: row => { displayed = row; },
+      setDeliveryActive: value => { active = value; }, setHasPendingBoardSync: value => { pending = value; },
+      setSingleStateStatus: value => { status = value; },
+      setSingleStateMessage: noop, setSingleStateProgress: noop, setStateVideoState: noop,
+      setStateVideoMessage: noop, setAppearanceCancelPending: noop,
+    });
+    const done = handle();
+    assert.equal(active, true);
+    release({ notice: "first acknowledged", record: live });
+    await done;
+    assert.equal(active, false);
+    assert.equal(pending, live === newer);
+    assert.equal(status, live === newer ? "idle" : "synced");
+    if (live === newer) assert.equal(displayed, newer);
+  }
 });

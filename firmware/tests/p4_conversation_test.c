@@ -7,7 +7,7 @@
 static pet_p4_runtime_state_t state;
 
 static void status_hints_have_no_trailing_punctuation(void) {
-  pet_p4_runtime_state_t hints = {0};
+  pet_p4_runtime_state_t hints = {.screen_page = "main"};
   pet_p4_view_model_t view;
   const char *phases[] = {"preparing", "listening", "thinking", "speaking"};
   const char *labels[] = {"准备中", "我在听", "想一想", "准备回答"};
@@ -34,7 +34,12 @@ int main(void) {
   strcpy(state.active_agent, "test-agent");
   strcpy(state.screen_page, "app");
   state.session_queue_count = 1;
+  assert(!pet_p4_conversation_update(&state, "rtc-1", "preparing", "", "", false, false, 1));
+  assert(!pet_p4_conversation_update(&state, "rtc-1", "error", "", "", false, false, 1));
+  assert(!pet_p4_conversation_active(&state) && !state.conversation_id[0]);
+  strcpy(state.screen_page, "main");
   assert(pet_p4_conversation_update(&state, "rtc-1", "preparing", "小西", "", false, false, 1));
+  strcpy(state.screen_page, "app"); /* Existing session still owns captions and can exit. */
   assert(!pet_p4_conversation_update(&state, "old", "ended", "", "", false, false, 2));
   /* Final recognition and the thinking phase arrive together from SW2. */
   assert(pet_p4_conversation_update(&state, "rtc-1", "thinking", "小西", "用户的话", true, true, 3));

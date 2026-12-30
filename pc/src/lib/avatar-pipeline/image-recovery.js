@@ -72,14 +72,17 @@ export async function downloadKnownImage(receipt,{signal,onStage,download=downlo
     }
   } finally {clearTimeout(timer);signal?.removeEventListener('abort',relay);}
 }
-export async function recoverableImageEdit({resumeResult,submit,onResult,signal,onStage,download,sleepFn}) {
+export async function recoverableImageEdit({resumeResult,submit,onResult,signal,onStage,download,sleepFn,retryRejected=true}) {
   aborted(signal);
   let receipt;
   if(resumeResult)receipt=validateImageReceipt(resumeResult);
   else {
     const started=performance.now();
     const timer=setInterval(()=>onStage?.('cloud_waiting',`等待图片服务完整响应 ${Math.floor((performance.now()-started)/1000)}秒；可取消，未知请求不会重发`),1000);
-    try {receipt=await submitImageWithKnownRejectionRetries(submit,{signal,onStage,sleepFn});}
+    try {
+      receipt = retryRejected ? await submitImageWithKnownRejectionRetries(submit,{signal,onStage,sleepFn})
+        : await submit(120_000);
+    }
     finally {clearInterval(timer);}
     receipt=validateImageReceipt(receipt);
   }

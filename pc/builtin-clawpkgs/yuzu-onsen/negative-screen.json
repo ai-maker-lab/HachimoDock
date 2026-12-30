@@ -1,0 +1,12 @@
+{
+  "dashboard": {
+    "title": "柚子汤屋",
+    "headline": "冬日温泉",
+    "note": "白色小水獭、熊猫宝宝和橘猫",
+    "footer": "按键1换画风　按键2摸动物　摇杆换景",
+    "visualLayout": "tool",
+    "visualStyle": "clean",
+    "visualPalette": "ocean",
+    "visualSprite": "droplet"
+  }
+}

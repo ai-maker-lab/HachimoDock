@@ -1,9 +1,19 @@
-
+/**
+ * [Input] open/onClose props, expected board identity, current ESP32-P4
+ *         firmware version, native file picker, device_update_firmware command,
+ *         and firmware progress events.
+ * [Output] A/B firmware update dialog with .bin selection, acknowledged upload
+ *          progress, reboot validation stages, and only reconnect-verified
+ *          valid slot/version success. Boards that cannot report their
+ *          hardware model require an explicit WiFi6/Pico choice before retry.
+ * [Pos] component node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import { useDialogFocus } from "../component-center/use-dialog-focus.js";
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { isFirmwareUpdating, runFirmwareUpdate, useFirmwareProgress, useFirmwareUpdating } from "../lib/firmware-progress.js";
+import { directWriteTarget, updateDeviceFirmware, wifiWriteTarget } from "../lib/device-write.js";
+import { isFirmwareUpdating, useFirmwareProgress, useFirmwareUpdating } from "../lib/firmware-progress.js";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, FileUp, LoaderCircle, X } from "lucide-react";
 
@@ -110,18 +120,10 @@ export default function FirmwareUpdateModal({
     setResult(null);
     setError("");
     try {
-      const nextResult = await runFirmwareUpdate(wireless, updateId => wireless ? invoke("lan_update_firmware_file", {
-        firmwarePath,
-        expectedBoardDeviceId,
-        expectedBootId: expectedWifiBootId,
-        updateId,
-      }) : invoke("usb_update_firmware", {
-        firmwarePath,
-        expectedBoardDeviceId,
-        expectedConnectionId: usb.connectionId,
-        updateId,
-        ...(boardModel ? { confirmedBoardModel: boardModel } : {}),
-      }));
+      const target = wireless
+        ? wifiWriteTarget({ boardDeviceId: expectedBoardDeviceId, bootId: expectedWifiBootId })
+        : directWriteTarget(usb);
+      const nextResult = await updateDeviceFirmware(target, { source: "file", path: firmwarePath }, boardModel || undefined);
       if (owner.session !== dialogSession.current) return;
       setResult(nextResult);
     } catch (updateError) {

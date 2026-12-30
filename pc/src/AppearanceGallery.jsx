@@ -1,8 +1,28 @@
-
+/**
+ * [Input] Media runtime readiness and appearances persisted by `lib/appearance-store.js`.
+ * [Output] Card grid with the built-in Terrier first, near-viewport hover-play previews,
+ *          compact source chooser, direct MP4 creation and exit protection for drafts and imports,
+ *          cached local/Codex scans,
+ *          cached initial render, unobstructed previews, gallery-only creation/import/detail management actions,
+ *          and device-aware custom-appearance deletion with device-only or PC-and-device scope,
+ *          Codex/community import flows, a first-visit quick-start modal
+ *          that stays reopenable from the page help action, and per-card 人设与声音
+ *          (persona + Doubao voice) editing that is mandatory right after any creation flow;
+ *          saving explains next-reply application without switching the device appearance;
+ *          generation cards show trial and concurrent action timing, retained warnings and paid recovery.
+ *          Local generation history occupies space only when records are present.
+ *          Gallery refresh rechecks the device. Deletion requires fresh matching pack evidence.
+ *          Deletion reserves the appearance through the device acknowledgement and local removal.
+ * [Pos] component node in pc/src
+ * [Sync] If this file changes, update this header and `pc/src/.folder.md`.
+ */
 
 import { navigateTabs } from "./lib/tab-navigation.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
+import { generationProgress } from "./lib/generation-progress.js";
+import { formatDuration } from "./lib/appearance-transfer-progress.js";
 import { useDialogFocus } from "./component-center/use-dialog-focus.js";
+import { setExitReason, useExitProtection } from "./lib/exit-protection.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   RefreshCw,
@@ -33,7 +53,7 @@ import "./appearance-community.css";
 import AppearanceCommunity, { PublishAppearance } from "./AppearanceCommunity.jsx";
 import AppearancePreview from "./AppearancePreview.jsx";
 import GenerationDiagnostics from "./GenerationDiagnostics.jsx";
-import { assertNoActiveAction } from "./lib/appearance-jobs.js";
+import { assertNoActiveAction, reserveAppearance } from "./lib/appearance-jobs.js";
 import { listGenerationHistory } from "./lib/avatar-pipeline/session.js";
 import { resolveGalleryPreviewMedia } from "./lib/appearance-preview.js";
 import { FAMILIES } from "./lib/avatar-pipeline/families.js";
@@ -72,17 +92,7 @@ import PageOnboardingModal, {
 } from "./shell/PageOnboardingModal.jsx";
 import { ONBOARDING_PAGE_IDS } from "./lib/onboarding-state.js";
 
-// Per-family stage labels surfaced inside the RunningTaskCard so the user can
-// tell whether the slow phase is submission, polling, or download.
-const STAGE_LABELS = {
-  pending: "等待中",
-  submitting: "提交中…",
-  polling: "排队 / 生成中…",
-  downloading: "下载中…",
-  checking: "检查画面与格式…",
-  done: "已完成",
-  failed: "失败",
-};
+const MEDIA_IMPORT_UNAVAILABLE = "视频转换工具或系统 H.264 编码器不可用，暂时无法导入。请检查客户端安装是否完整及系统视频编码支持。";
 
 const COMMUNITY_SOURCES = [
   {
@@ -102,12 +112,23 @@ async function readFileAsBytes(file) {
 
 const GALLERY_TABS = [["local", "我的形象"], ["browse", "社区广场"], ["favorites", "我的收藏"], ["mine", "我的创作"]];
 
+const APPEARANCE_CHECK_HINTS = {
+  busy: "设备正忙，请稍后刷新以核对当前形象。",
+  changed: "设备连接已变化，请刷新以核对当前形象。",
+  unsupported: "当前固件不支持读取设备形象。",
+  unavailable: "设备连接尚未就绪，请稍后刷新。",
+  unmatched: "设备使用的素材包与本地形象未完全匹配。",
+  failed: "暂时无法读取设备形象，请刷新重试。",
+};
+
 export default function AppearanceGallery({ hasWizardDraft = false, binding, onEnterWizard, onOpenDetail, onOpenApiSettings }) {
   const {
     currentDisplay,
     deviceConnected,
     applyDesktopPet,
     refreshAppearances,
+    reconcileAppearanceFromDevice,
+    verifyAppearanceForDeletion,
     wifi,
   } = useDeviceContext();
   const { push } = useToast();
@@ -120,6 +141,18 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
   const [communityRefresh, setCommunityRefresh] = useState(0);
   const [publishTarget, setPublishTarget] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
+  const checkedOnEntry = useRef(false);
+  useEffect(() => {
+    if (galleryTab !== "local") {
+      checkedOnEntry.current = false;
+      return;
+    }
+    if (checkedOnEntry.current) return;
+    checkedOnEntry.current = true;
+    if (["busy", "failed", "changed", "unmatched"].includes(currentDisplay.appearanceStatus)) {
+      void reconcileAppearanceFromDevice();
+    }
+  }, [galleryTab, currentDisplay.appearanceStatus, reconcileAppearanceFromDevice]);
 
   // ── Codex import modal ──
   const [codexModalOpen, setCodexModalOpen] = useState(false);
@@ -136,15 +169,18 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deletePending, setDeletePending] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  useExitProtection(importingId ? "形象正在导入" : deletePending ? "形象正在删除" : "");
   const deleteReturnFocusRef = useRef(null);
   // { appearance, required, afterSave } — required=true right after a creation flow.
   const [personaTarget, setPersonaTarget] = useState(null);
 
-  const reload = useCallback(async ({ force = false } = {}) => {
+  const reload = useCallback(async ({ force = false, checkDevice = false } = {}) => {
     setRefreshing(true);
     setError("");
     try {
-      const records = await listAppearances({ force });
+      const records = checkDevice
+        ? (await Promise.all([refreshAppearances({ throwOnError: true }), reconcileAppearanceFromDevice()]))[0]
+        : await listAppearances({ force });
       setItems(records);
       return records;
     } catch (err) {
@@ -157,7 +193,7 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
     } finally {
       setRefreshing(false);
     }
-  }, []);
+  }, [refreshAppearances, reconcileAppearanceFromDevice]);
 
   useEffect(() => {
     reload();
@@ -218,7 +254,6 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
   const [task, setTask] = useState(null);
   const lastEpochRef = useRef(0);
   useEffect(() => {
-    void initializeGenerationRecovery();
     return subscribeGenerationTask((s) => {
       setTask(s);
       if (s.completionEpoch > lastEpochRef.current) {
@@ -228,19 +263,7 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
     });
   }, [reload]);
   const taskVisible = task?.status && task.status !== "idle";
-  const [generationHistory, setGenerationHistory] = useState(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [historyAttempt, setHistoryAttempt] = useState(0);
-  const [historyError, setHistoryError] = useState("");
-  useEffect(() => {
-    if (!historyOpen) return;
-    let alive = true;
-    setHistoryError("");
-    setGenerationHistory(null);
-    void listGenerationHistory().then(rows => { if (alive) setGenerationHistory(rows); })
-      .catch(error => { if (alive) setHistoryError(error.message); });
-    return () => { alive = false; };
-  }, [historyOpen, historyAttempt, task?.status, task?.completionEpoch]);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
 
   const openCodexImport = useCallback(async () => {
     setCodexError("");
@@ -251,9 +274,7 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
     try {
       const hasFfmpeg = await checkFfmpegAvailable();
       if (!hasFfmpeg) {
-        setCodexError(
-          "未检测到 ffmpeg。请先安装:\n  macOS: brew install ffmpeg\n  Windows: winget install Gyan.FFmpeg\n  Linux: apt install ffmpeg",
-        );
+        setCodexError(MEDIA_IMPORT_UNAVAILABLE);
         return;
       }
       const pets = await listCodexPets();
@@ -324,14 +345,21 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
     [reload, onOpenDetail, openPersonaEditor],
   );
 
-  const activeAppearanceId = currentDisplay.appearance?.id || "";
+  const activeAppearanceId = currentDisplay.appearanceUnverified ? "" : currentDisplay.appearance?.id || "";
+  const checkHint = APPEARANCE_CHECK_HINTS[currentDisplay.appearanceStatus];
 
   const requestAppearanceDelete = useCallback((row) => {
-    if (!row || row.type === "builtin") return;
+    if (!row || row.type === "builtin" || !currentDisplay.appearanceProof) return;
+    try {
+      assertNoActiveAction(row.id);
+    } catch (error) {
+      push({ tone: "warning", title: "暂时无法删除形象", message: error.message });
+      return;
+    }
     deleteReturnFocusRef.current = document.activeElement;
-    setDeleteTarget(row);
+    setDeleteTarget({ ...row, appearanceProof: currentDisplay.appearanceProof });
     setDeleteError("");
-  }, []);
+  }, [push, currentDisplay.appearanceProof]);
 
   const closeAppearanceDelete = useCallback(() => {
     if (deletePending) return;
@@ -361,11 +389,14 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
 
     setDeletePending(true);
     setDeleteError("");
+    let deletion;
     try {
-      if (deleteFromPc) assertNoActiveAction(deleteTarget.id);
+      deletion = reserveAppearance(deleteTarget.id, "delete");
+      const expectedTarget = await verifyAppearanceForDeletion(activeAppearanceId, deleteTarget.appearanceProof);
       if (isActiveOnDevice) {
         const builtinAppearance = listBuiltinAppearances()[0];
         await applyDesktopPet(builtinAppearance, {
+          expectedTarget,
           initialProgress: {
             text: "正在把设备恢复为内置默认形象…",
             percent: 0,
@@ -376,7 +407,7 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
       if (deleteFromPc) {
         // Device reset deliberately happens first. If its ACK/sync fails, the
         // local source remains available for a safe retry.
-        await deleteAppearance(deleteTarget.id);
+        await deleteAppearance(deleteTarget.id, deletion);
         const records = await refreshAppearances();
         setItems(records);
       }
@@ -402,12 +433,13 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
       console.error(deleteFailure);
       setDeleteError(deleteFailure?.message || String(deleteFailure));
     } finally {
+      deletion?.release();
       setDeletePending(false);
     }
   }, [
     activeAppearanceId,
     applyDesktopPet,
-    currentDisplay.agentId,
+    verifyAppearanceForDeletion,
     canResetActiveDevice,
     deletePending,
     deleteTarget,
@@ -420,7 +452,11 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
       key="refresh"
       type="button"
       className="btn-secondary btn-sm"
-      onClick={() => galleryTab==="local" ? reload({ force: true }) : setCommunityRefresh(n=>n+1)}
+      onClick={() => {
+        if (galleryTab !== "local") return setCommunityRefresh(n => n + 1);
+        setHistoryRefresh(n => n + 1);
+        void reload({ force: true, checkDevice: true });
+      }}
       disabled={refreshing}
     >
       <RefreshCw size={14} className={refreshing ? "spin" : undefined} />
@@ -478,7 +514,7 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
         ]}
       />
 
-      <div className="community-toolbar appearance-toolbar">
+      <div className="community-toolbar appearance-toolbar" data-gallery-tab={galleryTab}>
         <div className="community-tabs" role="tablist" aria-label="形象画廊栏目">
           {GALLERY_TABS.map(([id, label]) => (
             <button key={id} type="button" role="tab" aria-selected={galleryTab === id}
@@ -521,22 +557,17 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
         </Card>
       )}
 
-      <Card>
-        <details onToggle={event => setHistoryOpen(event.currentTarget.open)}>
-          <summary>生成历史{generationHistory && historyOpen ? "（" + generationHistory.length + "）" : ""}</summary>
-          <p className="muted small">旧任务已保留。恢复时会复用已有成果，补做检查和生成新内容可能产生费用。提交结果未知的视频不会重复提交。</p>
-          {historyError && <p role="alert">{historyError} <button type="button" onClick={() => setHistoryAttempt(n => n+1)}>重新读取</button></p>}
-          {!historyError && !generationHistory && <p role="status">正在读取生成历史…</p>}
-          {generationHistory?.length === 0 && <p>暂时没有历史任务。</p>}
-          {historyOpen && generationHistory?.map(row => <div key={row.key} className="inline-row">
-            <span>{row.appearanceName || "未命名形象"} · {row.createdAt ? new Date(row.createdAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" }) : "时间未知"} · {row.label} · 已保存 {row.completed}/{row.total} 段 · {String(row.id || row.key).slice(0, 8)}</span>
-            {row.manualNotice && !hasMotionRecovery(row) && <span className="muted small">{row.manualNotice}</span>}
-            {!row.dismissed && !row.finished && <GenerationRecoveryActions job={row} recordKey={row.key} history disabled={task?.status === "running"} onError={setHistoryError}/>}
-            {row.manualNotice && row.appearanceId && <button type="button" onClick={() => onOpenDetail?.(row.appearanceId)}>查看形象</button>}
-          </div>)}
-        </details>
-      </Card>
+      <GenerationHistory
+        refresh={historyRefresh}
+        status={task?.status}
+        completionEpoch={task?.completionEpoch}
+        onOpenDetail={onOpenDetail}
+      />
+      {checkHint && <p className="muted small" role="status">{checkHint} 为保护本地素材，暂不能删除。</p>}
 
+      {currentDisplay.appearanceUnverified && !checkHint && (
+        <p className="muted small" role="status">设备形象尚未核验。可浏览本地形象，核验素材包后才能删除。</p>
+      )}
       {items === null ? (
         <div className="empty-state">
           <Loader size={20} className="spin" />
@@ -563,6 +594,7 @@ export default function AppearanceGallery({ hasWizardDraft = false, binding, onE
               isActive={row.id === activeAppearanceId}
               onOpenDetail={onOpenDetail}
               onRequestDelete={requestAppearanceDelete}
+              deleteDisabled={!currentDisplay.appearanceProof}
               onOpenPersona={openPersonaEditor}
               onPublish={setPublishTarget}
             />
@@ -726,12 +758,15 @@ function isMp4Upload(file) {
 }
 
 function VideoUploadModal({ onClose, onCreated }) {
+  const defaultFamily = FAMILIES[0]?.family || "working";
   const [appearanceName, setAppearanceName] = useState("");
   const [description, setDescription] = useState("");
-  const [family, setFamily] = useState(FAMILIES[0]?.family || "working");
+  const [family, setFamily] = useState(defaultFamily);
   const [videoFile, setVideoFile] = useState(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const dirty = videoFile || appearanceName.trim() || description.trim() || family !== defaultFamily;
+  useExitProtection(!saving && dirty ? "视频形象尚未保存" : "");
 
   const handleVideoFile = useCallback((file) => {
     if (!file) return;
@@ -758,6 +793,8 @@ function VideoUploadModal({ onClose, onCreated }) {
 
   const handleCreate = useCallback(async () => {
     if (!videoFile || saving) return;
+    const task = Symbol();
+    setExitReason(task, "形象视频仍在保存");
     setSaving(true);
     setError("");
     try {
@@ -775,6 +812,7 @@ function VideoUploadModal({ onClose, onCreated }) {
       console.error(err);
       setError(err?.message || String(err));
     } finally {
+      setExitReason(task, "");
       setSaving(false);
     }
   }, [appearanceName, description, family, onClose, onCreated, saving, videoFile]);
@@ -1005,6 +1043,7 @@ function CommunityImportModal({ importingId, importError, onClose, onImport }) {
   const [directInput, setDirectInput] = useState("");
   const [directError, setDirectError] = useState("");
   const [directInstalling, setDirectInstalling] = useState(false);
+  useExitProtection(directInstalling ? "形象正在导入" : directInput.trim() ? "形象导入信息尚未提交" : "");
 
   // Take baseline + ffmpeg check on mount.
   useEffect(() => {
@@ -1070,7 +1109,7 @@ function CommunityImportModal({ importingId, importError, onClose, onImport }) {
       return;
     }
     if (!ffmpegOk) {
-      setDirectError("未检测到 ffmpeg，无法完成导入到 Pet Manager。");
+      setDirectError(MEDIA_IMPORT_UNAVAILABLE);
       return;
     }
 
@@ -1128,8 +1167,7 @@ function CommunityImportModal({ importingId, importError, onClose, onImport }) {
                   className="message-banner message-banner--error"
                   style={{ whiteSpace: "pre-wrap", marginTop: 0 }}
                 >
-                  <AlertCircle size={14} /> 未检测到 ffmpeg，导入到 Pet Manager 时会失败。
-                  {"\n  macOS: brew install ffmpeg\n  Windows: winget install Gyan.FFmpeg\n  Linux: apt install ffmpeg"}
+                  <AlertCircle size={14} /> {MEDIA_IMPORT_UNAVAILABLE}
                 </div>
               )}
               {baselineError && (
@@ -1383,8 +1421,56 @@ function CommunityImportModal({ importingId, importError, onClose, onImport }) {
   );
 }
 
+function confirmAccount(issue) {
+  return window.confirm(issue + "\n请先核对原服务账号。确认将旧任务、参考图和后续请求交给当前账号继续处理吗？检查和生成可能产生费用。");
+}
+
 function confirmUnknownFrames(count) {
   return window.confirm(`补交 ${count} 个结果未知的首帧？原请求可能已计费。每个动作将补交一次图片请求，并按原流程检查及生成未完成的视频。相关费用由服务商收取。`);
+}
+
+function GenerationHistory({ refresh, status, completionEpoch, onOpenDetail }) {
+  const [rows, setRows] = useState([]);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    setError("");
+    void listGenerationHistory().then(history => {
+      if (alive) setRows(history);
+    }).catch(err => {
+      if (!alive) return;
+      setRows([]);
+      setError(err?.message || "读取生成历史失败");
+    });
+    return () => { alive = false; };
+  }, [refresh, status, completionEpoch, attempt]);
+
+  const notice = error && (
+    <div role="alert" className="message-banner message-banner--error">
+      {error}
+      <button type="button" className="btn-secondary btn-sm" onClick={() => setAttempt(n => n + 1)}>重新读取</button>
+    </div>
+  );
+  if (!rows.length) return notice || null;
+
+  return (
+    <details className="region-card appearance-history" onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary>生成历史（{rows.length}）</summary>
+      {open && <div className="appearance-history__body">
+        <p className="muted small">旧任务已保留。恢复时会复用已有成果，补做检查和生成新内容可能产生费用。提交结果未知的视频不会重复提交。</p>
+        {notice}
+        {rows.map(row => <div key={row.key} className="appearance-history__row">
+          <span>{row.appearanceName || "未命名形象"} · {row.createdAt ? new Date(row.createdAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" }) : "时间未知"} · {row.label} · 已保存 {row.completed}/{row.total} 段 · {String(row.id || row.key).slice(0, 8)}</span>
+          {row.manualNotice && !hasMotionRecovery(row) && <span className="muted small">{row.manualNotice}</span>}
+          {!row.dismissed && !row.finished && <GenerationRecoveryActions job={row} recordKey={row.key} history disabled={status === "running"} onError={setError}/>}
+          {row.manualNotice && row.appearanceId && <button type="button" onClick={() => onOpenDetail?.(row.appearanceId)}>查看形象</button>}
+        </div>)}
+      </div>}
+    </details>
+  );
 }
 
 function hasMotionRecovery(job) {
@@ -1395,8 +1481,29 @@ function GenerationRecoveryActions({ job, recordKey = "current", history = false
   const expectedId = job?.sessionId || job?.id;
   const resume = options => {
     onError("");
-    void resumeGenerationTask(recordKey, { expectedId, ...options }).catch(error => onError(error.message));
+    void resumeGenerationTask(recordKey, { expectedId, confirmAccount, ...options }).catch(error => onError(error.message));
   };
+  if (job?.conflictFamily) {
+    const family = job.conflictFamily;
+    const label = appearanceStateLabel(family) || family;
+    return <>
+      <span className="muted small">“{label}”已有新视频。两个版本都已保留，选择后只处理本地素材。</span>
+      <button type="button" className="btn-primary btn-sm" disabled={disabled}
+        onClick={() => resume({ conflictChoice: { family, useGenerated: false } })}>保留当前视频</button>
+      <button type="button" className="btn-secondary btn-sm" disabled={disabled}
+        onClick={() => resume({ conflictChoice: { family, useGenerated: true,
+          confirm: () => window.confirm(`用已生成的视频替换“${label}”当前的本地视频？不会重新生成或发送到设备。`) } })}>使用生成结果</button>
+    </>;
+  }
+  if (job?.conversionPending) {
+    return <button type="button" className="btn-primary btn-sm" disabled={disabled}
+      onClick={() => resume({})}>重新准备设备格式</button>;
+  }
+  if (job?.localWriteback) {
+    return <button type="button" className="btn-primary btn-sm" disabled={disabled}
+      onClick={() => resume({})}>保存已生成的视频到本地</button>;
+  }
+  if (job?.providerNotice) return <span className="muted small">{job.providerNotice}</span>;
   const count = job?.motionRepairs?.length;
   if (count) {
     if (disabled) return null;
@@ -1433,7 +1540,7 @@ function RedrawFramesButton({ job, recordKey = "current", disabled = false, onEr
   return <button type="button" className="btn-secondary btn-sm" disabled={disabled} onClick={() => {
     if (!window.confirm(`重新生成 ${count} 个未通过的首帧？每个动作重画一次，通过检查后继续生成视频。图片、检查和视频按服务商计费。`)) return;
     onError("");
-    void resumeGenerationTask(recordKey, { regenerateRejected: true, expectedId: job.sessionId }).catch(error => onError(error.message));
+    void resumeGenerationTask(recordKey, { regenerateRejected: true, confirmAccount, expectedId: job.sessionId }).catch(error => onError(error.message));
   }}>重做 {count} 个未通过的首帧</button>;
 }
 
@@ -1446,21 +1553,15 @@ function RedrawFramesButton({ job, recordKey = "current", disabled = false, onEr
 export function RunningTaskCard({ task, onAbort, onDismiss, onOpenDetail, onConfirm = confirmGenerationStage }) {
   const [resumeError, setResumeError] = useState("");
   const progress = task?.progress;
-  const completed = progress?.completed ?? 0;
-  const total = progress?.total ?? 0;
-  const families = progress?.families ? Object.entries(progress.families) : [];
-  const currentFamily = families.find(
-    ([, v]) => v.status === "submitting" || v.status === "polling" || v.status === "downloading",
-  );
-  const stageMessage = task?.status !== "running" && progress?.motionRepairs?.length
-    ? `${progress.motionRepairs.length} 个动作未通过检查。已有结果已保留，确认付费后才会重做。`
-    : progress?.message;
-  const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+  const { done, total, summary, active, failed, skipped, deferred, warnings } = generationProgress(task);
   const partialId = task?.appearanceId;
   const isRunning = task?.status === "running";
   const isCompleted = task?.status === "completed";
   const isPaused = task?.status === "paused";
   const referenceBlocked = Boolean(progress?.referenceImageError);
+  const stageMessage = progress?.motionRepairs?.length
+    ? `${progress.motionRepairs.length} 个动作未通过检查。已有结果已保留，确认付费后才会重做。`
+    : progress?.message;
   const title = isRunning
     ? `${task.awaiting ? "等待确认" : "正在生成"}「${task?.appearanceName || "未命名形象"}」`
     : isPaused
@@ -1480,25 +1581,31 @@ export function RunningTaskCard({ task, onAbort, onDismiss, onOpenDetail, onConf
           <AlertCircle size={16} />
         )}
         <div className="running-task-card__title">{title}</div>
-        <span className="muted small">{isPaused || task.recoveryLabel ? "已保存" : "已处理"} {completed}/{total || "?"}</span>
+        {total > 0 && <span className="muted small">
+          {isRunning && !done && !failed.length ? `共 ${total} 个动作` : `${isRunning ? "已完成" : "已保存"} ${done}/${total}`}
+        </span>}
         {!isRunning && (
           <button className="icon-btn" type="button" onClick={onDismiss} aria-label="关闭生成提示">
             <X size={14} />
           </button>
         )}
       </div>
-      <div className="running-task-card__bar">
-        <div className="running-task-card__bar-fill" style={{ width: `${pct}%` }} />
-      </div>
-      <div className="muted small running-task-card__sub">
+      {total > 0 && done > 0 && (
+        <div className="running-task-card__bar" role="progressbar" aria-label="已完成动作"
+          aria-valuenow={done} aria-valuemin={0} aria-valuemax={total}>
+          <div className="running-task-card__bar-fill" style={{ width: `${100 * done / total}%` }} />
+        </div>
+      )}
+      {summary && <TaskActivity summary={summary} active={active} startedAt={task.startedAt} />}
+      {!isRunning && <div className="muted small running-task-card__sub">
         {task?.status === "failed"
           ? task.error || stageMessage || "生成失败，请检查设置后重试。"
-          : referenceBlocked
-            ? stageMessage
-          : currentFamily
-            ? `${currentFamily[0]} · ${STAGE_LABELS[currentFamily[1].status] || ""}`
-            : stageMessage || (isCompleted ? "形象已保存到本地形象库。" : "正在准备…")}
-      </div>
+          : stageMessage || (isCompleted ? "形象已保存到本地形象库。" : "任务已暂停。")}
+      </div>}
+      {warnings.length > 0 && <div className="small">动作有轻微偏差，已保留「{warnings.join("」、「")}」</div>}
+      {deferred.length > 0 && <div className="small">待恢复查询 {deferred.length} 个 · {deferred.join("、")}</div>}
+      {failed.length > 0 && <div className="small">失败 {failed.length} 个 · {failed.join("、")}</div>}
+      {skipped.length > 0 && <div className="muted small">已跳过 {skipped.length} 个 · {skipped.join("、")}</div>}
       <div className="running-task-card__actions">
         {task.awaiting && (
           <div style={{ width: "100%", display: "grid", gap: 12 }}>
@@ -1539,11 +1646,55 @@ export function RunningTaskCard({ task, onAbort, onDismiss, onOpenDetail, onConf
       {!isRunning && <GenerationDiagnostics since={task?.startedAt || 0} />}
       {isRunning && (
         <div className="muted small running-task-card__hint">
-          {task.automatic ? "可切换页面。参考图和试片通过检查后，会继续生成剩余动作。请保持客户端运行，重启后会复用已提交的任务。" : "可切换页面；参考图和试片需确认才继续。重启后可恢复已有云端任务，关闭客户端不会取消云端已提交任务。"}
+          {task.automatic
+            ? "可切换页面，请保持客户端运行。重启后可恢复已提交的任务。"
+            : "可切换页面，参考图和试片需要手动确认。关闭客户端不会取消已提交的云端任务。"}
         </div>
       )}
     </div>
   );
+}
+
+// One clock for the visible card only. Ticks never trigger provider requests
+// or rerender the gallery, and elapsed time catches up after the page is hidden.
+function TaskActivity({ summary, active, startedAt }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    let timer;
+    const tick = () => setNow(Date.now());
+    const update = () => {
+      clearInterval(timer);
+      if (document.hidden) return;
+      tick();
+      timer = setInterval(tick, 1000);
+    };
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
+  const elapsed = (start, fallback) => {
+    const ms = Number.isFinite(start) && start > 0 ? now - start : fallback;
+    return formatDuration(Math.floor(ms / 1000));
+  };
+  const duration = elapsed(startedAt);
+  return <>
+    <div className="small running-task-card__sub">
+      <span role="status">{summary}</span>
+      {duration && <span className="muted">本次已用 {duration}</span>}
+    </div>
+    {active.length > 0 && <ul className="small running-task-card__active" aria-label="正在处理的动作">
+      {active.map(action => (
+        <li key={action.id}>
+          <strong>{action.trial && "试片 · "}{action.name}</strong>
+          <span title={action.queries}>{action.stage}</span>
+          <span className="muted" title="本次动作已用时间">{elapsed(action.startedAt, action.elapsedMs)}</span>
+        </li>
+      ))}
+    </ul>}
+  </>;
 }
 
 const previewObservers = new Map();
@@ -1575,6 +1726,7 @@ function AppearanceCard({
   isActive,
   onOpenDetail,
   onRequestDelete,
+  deleteDisabled,
   onOpenPersona,
   onPublish,
 }) {
@@ -1668,7 +1820,8 @@ function AppearanceCard({
             <button
               type="button"
               className="btn-ghost btn-sm danger"
-              title="删除形象" aria-label={`删除形象 ${row.name}`}
+              disabled={deleteDisabled}
+              title={deleteDisabled ? "核对设备当前形象后可删除" : "删除形象"} aria-label={`删除形象 ${row.name}`}
               onClick={() => onRequestDelete?.(row)}
             >
               <Trash2 size={15} />

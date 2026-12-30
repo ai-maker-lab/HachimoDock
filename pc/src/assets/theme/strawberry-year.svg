@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 40">
+  <defs>
+    <linearGradient id="red" x2="0" y2="1"><stop stop-color="#ff6650"/><stop offset=".55" stop-color="#e42119"/><stop offset="1" stop-color="#fa4232"/></linearGradient>
+    <linearGradient id="sun" x2="0" y2="1"><stop stop-color="#ffe677"/><stop offset="1" stop-color="#ffb10a"/></linearGradient>
+    <path id="glint" d="M0-11C2-2 2-2 10 0 2 2 2 2 0 11-2 2-2 2-10 0-2-2-2-2 0-11" fill="url(#sun)" stroke="#ffc122" stroke-linejoin="round"/>
+    <path id="two" d="M0 13C2 3 17 4 17 13Q17 18 12 22L0 33H17"/>
+  </defs>
+  <g stroke="url(#red)" stroke-width="7" stroke-linejoin="round" stroke-linecap="round" fill="none">
+    <use href="#two" x="57"/><rect x="86" y="7" width="17" height="26" rx="8.5"/>
+    <use href="#two" x="115"/><path d="M143 7H161L149 33"/>
+  </g>
+  <use href="#glint" x="34" y="18"/><use href="#glint" transform="translate(17 30) scale(.46)"/><use href="#glint" transform="translate(179 22) scale(.87)"/><use href="#glint" transform="translate(189 9) scale(.5)"/>
+  <path d="M0 20H17M193 20H210" stroke="#ffc368"/>
+</svg>

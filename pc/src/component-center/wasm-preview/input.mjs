@@ -21,7 +21,7 @@ const physicalControls = [
   ["button.sw1.long_press", null, "1 键长按"],
 ];
 
-export function resolveWasmControls(bindings = [], reservedEvents = []) {
+export function resolvePhysicalControls(bindings = [], reservedEvents = []) {
   return physicalControls.flatMap(([event, code, keyLabel]) => {
     if (reservedEvents.includes(event)) return [];
     const matches = bindings.filter(binding => binding.event === event ||
@@ -29,7 +29,14 @@ export function resolveWasmControls(bindings = [], reservedEvents = []) {
         (event === "knob.rotate_cw" || event === "knob.rotate_ccw")));
     if (matches.length !== 1) return [];
     const [binding] = matches;
-    const key = actionCodes.get(binding.action);
-    return key ? [{ event, code, keyLabel, key, label: binding.label || keyLabel }] : [];
+    if (!binding.action) return [];
+    return [{ event, code, keyLabel, action: binding.action, label: binding.label }];
+  });
+}
+
+export function resolveWasmControls(bindings, reservedEvents) {
+  return resolvePhysicalControls(bindings, reservedEvents).flatMap(({ event, code, keyLabel, action, label }) => {
+    const key = actionCodes.get(action);
+    return key ? [{ event, code, keyLabel, key, label: label || keyLabel }] : [];
   });
 }

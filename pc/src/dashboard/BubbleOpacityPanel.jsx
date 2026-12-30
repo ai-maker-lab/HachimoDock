@@ -1,4 +1,11 @@
-
+/**
+ * [Input] Session-scoped USB / Wi-Fi snapshots. BLE cannot send the opacity command.
+ * [Output] Settings panel for adjusting ESP32-P4 home bubble background opacity
+ *          (default 70% dark frosted glass; 100% solid light card), synced to device NVS
+ *          over USB (`usb_set_bubble_opacity`) or paired Wi-Fi (`setBubbleOpacity`).
+ * [Pos] component node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";

@@ -90,7 +90,11 @@ esp_err_t bsp_nv3049_sleep_for_flash(esp_lcd_panel_io_handle_t io, bool keep_com
 typedef struct {
     bool nv3049;
     bool st7102;
+    unsigned st7102_brightness;  /**< Boot percent, zero selects full brightness. */
 } bsp_display_config_t;
+
+/** Set an awake ST7102 to 10..100 percent in steps of 10 using DSI. */
+esp_err_t bsp_st7102_set_brightness(esp_lcd_panel_handle_t panel, int percent);
 
 /**
  * @brief BSP display return handles

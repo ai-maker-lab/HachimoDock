@@ -1,5 +1,18 @@
 #include "pet_p4_wasm_trial.h"
-
+/*
+ * [Input] Pet lifecycle/session state, decoded assets, bounded mini-app views,
+ *         semantic shapes, and persisted RGB565-alpha sprite frames.
+ * [Output] Logical RGB565 P4 frames with aspect-fit asset scaling and an
+ *          optional direct-to-panel H.264 path for full-size idle playback,
+ *          plus a paginated component card catalog with native icons,
+ *          global-binding-neutral navigation hints, modern clean cards/HUDs, and
+ *          Session-independent recording feedback on the idle main page,
+ *          a lightweight transfer screen that never reads changing assets,
+ *          a modal DSH approval overlay above every page,
+ *          and reusable bounded H.264 decode storage isolated from immutable asset caches.
+ * [Pos] ESP32-P4 display renderer.
+ * [Sync] If this file changes, update `firmware/.folder.md` and renderer tests.
+ */
 
 #include "pet_p4_renderer.h"
 #include "pet_p4_ota.h"
@@ -9,6 +22,7 @@
 #include "pet_p4_logical_retention.h"
 #include "pet_p4_render_trace.h"
 #include "pet_p4_ppa_trace.h"
+#include "sdkconfig.h"
 #include "pet_p4_task_policy.h"
 #include "pet_p4_prefetch_lifetime.h"
 #include "pet_p4_h264_packed.h"
@@ -21,6 +35,10 @@
 #endif
 #include "pet_p4_bubble_pixels.h"
 #include "pet_p4_center_text.h"
+
+static unsigned g_wasm_keyboard_view_revision; /* renderer-owned, reset every frame */
+static bool g_wasm_keyboard_view_tracks;
+static bool g_last_keyboard_view;
 
 #include <limits.h>
 #include <errno.h>
@@ -78,10 +96,12 @@
 #include "../assets/component-center/text_masks.h"
 #include "pet_p4_image.h"
 #include "pet_p4_shared_font.h"
+#include "pet_p4_caption_cache.h"
 #include "pet_p4_app_glyphs.h"
 #include "esp_attr.h"
 #include "pet_p4_media.h"
 #include "pet_p4_audio.h"
+#include "pet_p4_conversation_video.h"
 #include "pet_p4_instrument_core.h"
 #include "pet_p4_behavior.h"
 #include "pet_p4_conversation.h"
@@ -119,6 +139,27 @@ static bool voice_usb_notice_active(unsigned long long now_ms) {
 
 static portMUX_TYPE g_metrics_lock = portMUX_INITIALIZER_UNLOCKED;
 static pet_p4_render_metrics_t g_metrics;
+#if PET_P4_CONVERSATION_VIDEO
+/* The main loop is the only writer. Never nest the DSP and render locks. */
+static pet_rtc_video_t g_rtc_video;
+uint32_t pet_p4_renderer_conversation_tick(bool ready, uint32_t now) {
+  if (ready != g_rtc_video.active || (ready && now - g_rtc_video.sampled >= 200)) {
+    pet_rtc_audio_load_t load = pet_p4_audio_video_load();
+    portENTER_CRITICAL(&g_metrics_lock);
+    pet_rtc_sample(&g_rtc_video, now, ready, load);
+    portEXIT_CRITICAL(&g_metrics_lock);
+  }
+  return ready ? g_rtc_video.interval : 33;
+}
+
+pet_rtc_video_t pet_p4_renderer_conversation_snapshot(void) {
+  portENTER_CRITICAL(&g_metrics_lock);
+  pet_rtc_video_t result = g_rtc_video;
+  portEXIT_CRITICAL(&g_metrics_lock);
+  if (result.active) result.elapsed = (uint32_t)(esp_timer_get_time() / 1000) - result.started;
+  return result;
+}
+#endif
 #if PET_P4_APP_CLEAR_OPAQUE_CENTER
 /* Renderer-serialized numeric counters, copied into the lifetime metrics. */
 static uint32_t g_clear_center_frames,g_clear_full_frames;
@@ -348,6 +389,10 @@ static bool g_main_bubble_underlay_valid;
 static bool g_main_frame_has_clean_pet;
 static int g_main_bubble_underlay_top;
 static int g_main_bubble_underlay_bottom;
+#if PET_P4_RASTER_EXACT && PET_P4_CONVERSATION_VIDEO
+static bool g_live_band_pending;
+static void main_bubble_underlay_capture_band(int top, int bottom, bool live);
+#endif
 /* Only the compact panel ROI is retained, never another full frame. */
 static EXT_RAM_BSS_ATTR pet_compact_underlay_t g_main_compact_underlay;
 static bool g_main_compact_frame_clean;
@@ -367,6 +412,12 @@ static size_t g_h264_stream_offset;
 static uint8_t *g_h264_work_stream;
 static size_t g_h264_work_capacity;
 static size_t g_h264_work_size;
+#if PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PREFETCH && PET_P4_CONVERSATION_VIDEO
+// Only the serial decoder's owner touches this state. A stream lease serial
+// is unique for the lifetime of the device broker, including slot reuse.
+static uint64_t g_h264_work_lease;
+static size_t g_h264_restored_bytes;
+#endif
 #if PET_P4_H264_PANIC_TRACE
 static uint32_t g_h264_stream_crc32;
 #endif
@@ -409,6 +460,9 @@ typedef struct {
   unsigned long long last_used_ms;
   char fs_path[80];
   bool loading, finished, failed, h264, single_slice_valid, raw_source;
+#if PET_P4_H264_PANIC_TRACE
+  uint32_t stream_crc32;  /* Diagnostic fingerprint of this immutable cache entry. */
+#endif
 #if PET_P4_H264_PREFETCH
   uint8_t decoder_readers; /* exact immutable-source pins; mux protected */
 #endif
@@ -1024,6 +1078,9 @@ static void prepare_asset_entry(pet_p4_asset_cache_entry_t *entry) {
   FILE *file = NULL;
   pet_fs_activity_t file_activity __attribute__((cleanup(pet_fs_activity_end)))={0};
   bool ok = asset_prepare_current(&job), valid = !job.h264;
+#if PET_P4_H264_PANIC_TRACE
+  uint32_t stream_crc32 = 0;
+#endif
   int64_t started_us = esp_timer_get_time();
   if (ok) {
 #if PET_P4_RENDER_CACHE_MEMORY
@@ -1047,6 +1104,9 @@ static void prepare_asset_entry(pet_p4_asset_cache_entry_t *entry) {
     ok = job.raw_source
       ? pet_p4_raw_assets_read_range(job.source_slot, job.raw_offset, job.size, offset, bytes + offset, length)
       : fread(bytes + offset, 1, length, file) == length;
+#if PET_P4_H264_PANIC_TRACE
+    if (ok && job.h264) stream_crc32 = esp_rom_crc32_le(stream_crc32, bytes + offset, length);
+#endif
     offset += length;
     vTaskDelay(1);
   }
@@ -1066,6 +1126,9 @@ static void prepare_asset_entry(pet_p4_asset_cache_entry_t *entry) {
   portENTER_CRITICAL(&g_asset_prepare_mux);
   entry->bytes = bytes;
   entry->single_slice_valid = valid;
+#if PET_P4_H264_PANIC_TRACE
+  entry->stream_crc32 = ok ? stream_crc32 : 0;
+#endif
   entry->failed = !ok;
   entry->finished = true;
   g_asset_prepare_slot = -1;
@@ -1158,7 +1221,7 @@ static pet_p4_asset_cache_entry_t *load_asset_stream_cache(
   /* Busy/protected resources are deferred work, never decoder failures. */
   g_asset_cache_pending = true;
   if (suspended || asset_prepare_audio_busy()) return NULL;
-  if (!g_asset_prepare_task && xTaskCreate(asset_prepare_task, "p4-asset-prep",
+  if (!g_asset_prepare_task && pet_p4_asset_worker_create(asset_prepare_task, "p4-asset-prep",
         PET_P4_ASSET_PREPARE_STACK_BYTES, NULL, PET_P4_ASSET_PREPARE_PRIORITY,
         &g_asset_prepare_task) != pdPASS) return NULL;
   unsigned int selected = 0;
@@ -1756,6 +1819,10 @@ static int utf8_text_width(const char *text, int byte_limit, int scale) {
  * exact text assets for the duration of the draw, including paged captions. */
 static const pet_bubble_text_view_t *g_bubble_glyph_view;
 static unsigned g_bubble_glyph_style;
+static EXT_RAM_BSS_ATTR pet_caption_cache_t g_caption;
+static pet_caption_cache_t *g_caption_recording;
+_Static_assert(sizeof(g_caption.title) >= sizeof(((pet_bubble_text_view_t *)0)->title) &&
+    sizeof(g_caption.body) >= sizeof(((pet_bubble_text_view_t *)0)->body), "caption text capacity");
 static bool draw_bubble_cell(uint32_t cp, int x, int y, uint16_t color, bool medium);
 
 /* Keep the existing advance, line wrapping and pagination. All device text
@@ -1764,7 +1831,11 @@ static bool draw_bubble_cell(uint32_t cp, int x, int y, uint16_t color, bool med
  * settings and fallback labels render with one consistent typeface. */
 static bool draw_shared_bubble_glyph(uint32_t cp, int x, int y, uint16_t color, bool medium) {
   pet_shared_glyph_t glyph;
-  if (!pet_shared_font_lookup(cp, &glyph)) return false;
+  if (!pet_shared_font_lookup(cp, &glyph)) {
+    /* LVGL, fallback shapes and peer cells draw directly, outside this cache. */
+    g_caption_recording = NULL;
+    return false;
+  }
   int width = glyph.width, height = glyph.height;
   int left = glyph.left, top = 30 - height - glyph.bottom;
   if (medium) {
@@ -1781,7 +1852,11 @@ static bool draw_shared_bubble_glyph(uint32_t cp, int x, int y, uint16_t color, 
         if (alpha == 85u) alpha = 112u;
         else if (alpha == 170u) alpha = 200u;
       }
-      if (alpha) blend_px(x+left+dx, y+top+dy, r,g,b,alpha);
+      if (alpha) {
+        if (g_caption_recording && !pet_caption_record(g_caption_recording, x+left+dx,
+            y+top+dy, alpha, medium)) g_caption_recording = NULL;
+        blend_px(x+left+dx, y+top+dy, r,g,b,alpha);
+      }
     }
   return true;
 }
@@ -2319,9 +2394,43 @@ static void blend_round_rect(int x, int y, int w, int h, int radius, uint8_t r, 
 #if PET_P4_RASTER_EXACT
   /* Three DISJOINT straight regions; keep the original AA corner formula.
    * Alpha is non-idempotent, so no pixel may be painted by two regions. */
-  blend_rect(x+radius,y,w-2*radius,h,r,g,b,alpha);
-  blend_rect(x,y+radius,radius,h-2*radius,r,g,b,alpha);
-  blend_rect(x+w-radius,y+radius,radius,h-2*radius,r,g,b,alpha);
+#if PET_P4_CONVERSATION_VIDEO
+  // Live captions cover most of the width. Compose each straight row once
+  // without the general raster's three table builds and 16-pixel copies.
+  const bool live = g_last_realtime_conversation && g_framebuffer && !g_app_clip.active &&
+      w == PET_P4_SESSION_CARD_WIDTH - 4 && h == PET_P4_SESSION_CARD_HEIGHT - 4 &&
+      radius == PET_P4_SESSION_CARD_RADIUS - 2 && x >= 0 && y >= 0 &&
+      x <= PET_P4_UI_WIDTH - w && y <= PET_P4_UI_HEIGHT - h;
+  if (g_live_band_pending && (!live || y < g_main_bubble_underlay_top ||
+                              y + h > g_main_bubble_underlay_bottom)) {
+    g_live_band_pending = false;
+    main_bubble_underlay_capture_band(g_main_bubble_underlay_top, g_main_bubble_underlay_bottom, false);
+  }
+  if (live) {
+    pet_rgb565_blend_prepare(&g_blend_lookup, r, g, b, alpha);
+    uint16_t *save = g_live_band_pending ? g_main_bubble_underlay : NULL;
+    if (save) {
+      const size_t row_bytes = PET_P4_UI_WIDTH * sizeof(uint16_t);
+      const int top = g_main_bubble_underlay_top, bottom = g_main_bubble_underlay_bottom;
+      memcpy(save + top * PET_P4_UI_WIDTH, g_framebuffer + top * PET_P4_UI_WIDTH,
+             (y - top) * row_bytes);
+      memcpy(save + (y + h) * PET_P4_UI_WIDTH, g_framebuffer + (y + h) * PET_P4_UI_WIDTH,
+             (bottom - y - h) * row_bytes);
+      save += y * PET_P4_UI_WIDTH;
+    }
+    pet_rgb565_live_panel(g_framebuffer + y * PET_P4_UI_WIDTH + x,
+                          PET_P4_UI_WIDTH, w, h, radius, &g_blend_lookup, save, x);
+    if (save) {
+      g_live_band_pending = false;
+      g_main_bubble_underlay_valid = true;
+    }
+  } else
+#endif
+  {
+    blend_rect(x+radius,y,w-2*radius,h,r,g,b,alpha);
+    blend_rect(x,y+radius,radius,h-2*radius,r,g,b,alpha);
+    blend_rect(x+w-radius,y+radius,radius,h-2*radius,r,g,b,alpha);
+  }
   for(int corner=0;corner<4;corner++){
     int cx=corner&1?x+w-radius:x,cy=corner&2?y+h-radius:y;
     int left=cx<0?0:cx,top=cy<0?0:cy;
@@ -2950,6 +3059,10 @@ static void reset_h264_decoder(void) {
   g_h264_decoder_open = false;
   g_h264_stream_offset = 0;
   g_h264_work_size = 0;
+#if PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PREFETCH && PET_P4_CONVERSATION_VIDEO
+  g_h264_work_lease = 0;
+  g_h264_restored_bytes = 0;
+#endif
   g_h264_decoded_frame = -1;
   g_h264_output = NULL;
   g_h264_output_size = 0;
@@ -3043,6 +3156,16 @@ static bool start_h264_decoder_role(const char *fs_path,const uint8_t *stream,si
   esp_h264_dec_cfg_sw_t config = {
     .pic_type = ESP_H264_RAW_FMT_I420,
   };
+  size_t refresh_from = 0;
+#if PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PREFETCH && PET_P4_CONVERSATION_VIDEO
+  const uint64_t lease = job && job->h264 && job->single_slice_valid &&
+      job->bytes == stream && job->size == stream_size ? job->buffer_lease.serial : 0;
+  if (lease && lease == g_h264_work_lease && stream_size == g_h264_work_size &&
+      g_h264_work_stream && stream_size <= g_h264_work_capacity &&
+      g_h264_restored_bytes <= g_h264_stream_offset && g_h264_stream_offset <= stream_size) {
+    refresh_from = g_h264_restored_bytes;
+  }
+#endif
   reset_h264_decoder_traced(trace);
   if (!stream || stream_size == 0 || stream_size > PET_P4_ASSET_CACHE_MAX_FILE_BYTES) {
     return false;
@@ -3067,10 +3190,10 @@ static bool start_h264_decoder_role(const char *fs_path,const uint8_t *stream,si
     g_h264_work_stream = resized;
     g_h264_work_capacity = stream_size;
   }
-  // Refresh once per playback/seek, not on every frame. Reuse the allocation
-  // across loops and families, but never reuse the decoder-mutated contents.
+  // Every byte must be pristine before the decoder sees frame zero. For
+  // a pinned loop the consumed prefix may already have been restored.
   if(job){
-    for(size_t offset=0;offset<stream_size;){
+    for(size_t offset=refresh_from;offset<stream_size;){
       if(!asset_prepare_current(job))return false;
       size_t length=stream_size-offset;
       if(length>PET_P4_ASSET_PREPARE_CHUNK_BYTES)length=PET_P4_ASSET_PREPARE_CHUNK_BYTES;
@@ -3078,7 +3201,11 @@ static bool start_h264_decoder_role(const char *fs_path,const uint8_t *stream,si
     }
   }else memcpy(g_h264_work_stream, stream, stream_size);
 #if PET_P4_H264_PANIC_TRACE
-  g_h264_stream_crc32 = esp_rom_crc32_le(0, g_h264_work_stream, stream_size);
+  // A loop needs a fresh mutable copy, but its crash fingerprint belongs to
+  // the pinned original. A zero CRC is valid. Uncached callers still scan.
+  g_h264_stream_crc32 = job && job->h264 && job->single_slice_valid &&
+      job->bytes == stream && job->size == stream_size
+    ? job->stream_crc32 : esp_rom_crc32_le(0, g_h264_work_stream, stream_size);
 #endif
   g_h264_work_size = stream_size;
   pet_p4_render_trace_add(&trace->copy_us,
@@ -3101,6 +3228,9 @@ static bool start_h264_decoder_role(const char *fs_path,const uint8_t *stream,si
     return false;
   }
   g_h264_decoder_open = true;
+#if PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PREFETCH && PET_P4_CONVERSATION_VIDEO
+  g_h264_work_lease = lease;
+#endif
   snprintf(g_h264_fs_path, sizeof(g_h264_fs_path), "%s", fs_path ? fs_path : "");
   return true;
 }
@@ -3118,6 +3248,9 @@ static bool decode_next_h264_frame_role(
       || g_h264_work_size == 0 || width <= 0 || height <= 0) {
     return false;
   }
+#if PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PREFETCH && PET_P4_CONVERSATION_VIDEO
+  const size_t prior_end = g_h264_stream_offset;
+#endif
   while (g_h264_stream_offset < g_h264_work_size && steps++ < 64U) {
     if(job&&!asset_prepare_current(job))return false;
     size_t remaining = g_h264_work_size - g_h264_stream_offset;
@@ -3178,6 +3311,19 @@ static bool decode_next_h264_frame_role(
     g_h264_output = output.outbuf;
     g_h264_output_size = output.out_size;
     g_h264_decoded_frame += 1;
+#if PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PREFETCH && PET_P4_CONVERSATION_VIDEO
+    // Only repair bytes consumed BEFORE this frame. All future SDK input
+    // starts past this span. Leave the last AU untouched through close.
+    // Spread the loop copy over ordinary frames, without a second buffer.
+    if (job && g_h264_work_lease && g_h264_work_lease == job->buffer_lease.serial &&
+        prior_end > g_h264_restored_bytes && job->size == g_h264_work_size &&
+        pet_p4_audio_conversation_video_ready() && asset_prepare_current(job)) {
+      size_t bytes = prior_end - g_h264_restored_bytes;
+      if (bytes > PET_P4_ASSET_PREPARE_CHUNK_BYTES) bytes = PET_P4_ASSET_PREPARE_CHUNK_BYTES;
+      memcpy(g_h264_work_stream + g_h264_restored_bytes, job->bytes + g_h264_restored_bytes, bytes);
+      g_h264_restored_bytes += bytes;
+    }
+#endif
     return true;
   }
   return false;
@@ -3346,6 +3492,14 @@ static void h264_pack_worker(void *unused) {
 }
 
 static void h264_pack_rows_joined(pet_p4_h264_pack_job_t primary, bool render_caller) {
+#if PET_P4_SYSTEM_WIFI && PET_P4_CONVERSATION_VIDEO && PET_P4_H264_SERIAL_DECODE && PET_P4_H264_PACK_CORE == 0
+  // Once CPU0 claims rows, CPU1 must wait even when playback preempts
+  // the helper. During duplex replies keep the entire job on the decoder.
+  if (!render_caller && pet_p4_audio_conversation_active() && pet_p4_audio_playback_active()) {
+    pack_h264_i420_rows(&primary);
+    return;
+  }
+#endif
   if (!g_h264_pack_task || !g_h264_pack_done || primary.row_end < 2) {
     pack_h264_i420_rows(&primary);
     return;
@@ -3744,9 +3898,23 @@ static pet_p4_asset_cache_entry_t *conversation_animation_cached(unsigned int re
   return NULL;
 }
 #endif
+#if PET_P4_H264_PREFETCH
+static bool appearance_overlap_allowed(bool selected, const pet_p4_view_model_t *view) {
+  if (!view) return false;
+  if (!view->realtime_conversation) return selected;
+#if PET_P4_CONVERSATION_VIDEO && PET_H264_OVERLAP_APPEARANCE
+  // A pinned fallback clip has the same independent front/back as a selected clip.
+  // The offer still validates audio readiness, owner, pin and storage epochs.
+  return pet_p4_audio_conversation_video_ready();
+#else
+  return false;
+#endif
+}
+#endif
+
 static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtime_state_t *state, const pet_p4_view_model_t *view,
                                    unsigned long long now_ms, int *presented_frame,
-                                   bool *prefetched_tail) {
+                                   int *lcd_h264_frame) {
   char fs_path[80];
   pet_p4_asset_selection_t asset;
   bool track_selected_asset = true;
@@ -3863,11 +4031,11 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
   g_last_decode_us = 0;
   if (asset.codec == PET_P4_ASSET_CODEC_H264) {
 #if PET_P4_H264_PREFETCH
-    const bool overlap = track_selected_asset && view && !view->realtime_conversation;
+    const bool overlap = appearance_overlap_allowed(track_selected_asset, view);
     bool rendered=render_h264_asset_frame_async(&asset,fs_path,stream,playback_duration_ms,overlap);
     int frame = g_h264_presented_frame;
 #else
-    (void)prefetched_tail;
+    (void)lcd_h264_frame;
     int target_frame = pet_p4_behavior_video_target_frame(&g_behavior, asset.frames, playback_duration_ms, now_ms);
     if (!track_selected_asset) {
       const uint64_t elapsed = now_ms >= asset.selection_ms ? now_ms - asset.selection_ms : 0;
@@ -3899,9 +4067,10 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
     }
     note_asset_decode_success();
 
+    // A cached fallback advances its own LCD timeline, never the missing action.
     if (track_selected_asset) *presented_frame = frame;
 #if PET_P4_H264_PREFETCH
-    *prefetched_tail = frame == asset.frames - 1;
+    *lcd_h264_frame = frame;
 #endif
 #if PET_P4_CONVERSATION_VIDEO
     if(state){
@@ -4018,6 +4187,9 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
   }
   note_asset_decode_success();
   *presented_frame = frame_index;
+#if PET_P4_CONVERSATION_VIDEO
+  g_conversation_animation.valid = false; /* JPEG replaced the last H264 pet. */
+#endif
   return true;
 }
 
@@ -4029,6 +4201,45 @@ static void main_compact_underlay_prepare(bool drew_asset, bool compact_requeste
   /* Once another overlay owns this frame, no later pending compact may capture
    * its pixels. Wait for the next clean appearance instead. */
   if (!compact_requested) pet_compact_underlay_forget(&g_main_compact_underlay);
+}
+
+/* Opaque RTC cards share the same four corner centres except for the
+ * translated shadow. Each visible span crosses the card's midline, so the
+ * union already painted by the higher layers is always one interval. */
+static void draw_realtime_opaque_card(int x, int y, uint16_t selection) {
+  enum { w = PET_P4_SESSION_CARD_WIDTH, h = PET_P4_SESSION_CARD_HEIGHT, r = PET_P4_SESSION_CARD_RADIUS };
+  _Static_assert(r >= 4 && w > 2 * r + 4 && h > 2 * r + 5, "RTC card requires a common centre");
+  const struct { int dx, dy, radius; uint16_t color; } layers[] = {
+    { 0, 0, r - 4, rgb565(237, 249, 242) },  // surface
+    { 0, 0, r, selection },
+    { 2, 5, r, rgb565(46, 50, 48) },         // shadow
+    { 0, 0, r + 2, rgb565(170, 205, 250) }
+  };
+  for (int row = -2; row < h + 5; ) {
+    // All four straight sections coincide here. Keep the bulk fill fast path.
+    int rows = row == r + 5 ? h - 2 * r - 5 : 1;
+    int left = x + w / 2, right = left;
+    for (size_t i = 0; i < sizeof(layers) / sizeof(layers[0]); ++i) {
+      int local = row - layers[i].dy;
+      int dy = local < r ? r - local : local - (h - r - 1);
+      int radius = layers[i].radius;
+      if (dy > radius) continue;
+      int dx = radius;
+      // Same inclusive integer circle as fill_ellipse, with no rounding.
+      if (dy > 0) while (dx * dx + dy * dy > radius * radius) --dx;
+      int start = x + layers[i].dx + r - dx;
+      int end = x + layers[i].dx + w - r + dx;
+      if (start < left) {
+        fill_rect(start, y + row, left - start, rows, layers[i].color);
+        left = start;
+      }
+      if (end > right) {
+        fill_rect(right, y + row, end - right, rows, layers[i].color);
+        right = end;
+      }
+    }
+    row += rows;
+  }
 }
 
 static void draw_bubble(const pet_p4_runtime_state_t *state,
@@ -4070,67 +4281,91 @@ static void draw_bubble(const pet_p4_runtime_state_t *state,
     pet_p4_view_status_t status = view ? view->status : PET_P4_VIEW_STATUS_IDLE;
     if (!realtime) draw_session_card_panel(x, y, w, h, PET_P4_SESSION_CARD_RADIUS, true, selection);
     if (realtime) {
+      uint8_t alpha = 255;
+      if (dark_glass) (void)bubble_translucent_alpha(&alpha);
+#if PET_P4_RASTER_EXACT && PET_P4_CONVERSATION_VIDEO
+      // Opacity may have changed between planning the band and painting it.
+      if (g_live_band_pending && (!alpha || alpha == 255)) {
+        g_live_band_pending = false;
+        main_bubble_underlay_capture_band(g_main_bubble_underlay_top, g_main_bubble_underlay_bottom, false);
+      }
+#endif
       if (dark_glass) {
-        uint8_t alpha = 255;
-        (void)bubble_translucent_alpha(&alpha);
         draw_translucent_card_panel(
           x, y, w, h, PET_P4_SESSION_CARD_RADIUS, 2, 14, 26, 46, rgb565(82, 136, 206), alpha
         );
       } else {
-        // Same card geometry, surface and shadow; replace only the selected outline.
-        fill_round_rect(x - 2, y - 2, w + 4, h + 4, PET_P4_SESSION_CARD_RADIUS + 2, rgb565(170, 205, 250));
-        fill_round_rect(x + 2, y + 5, w, h, PET_P4_SESSION_CARD_RADIUS, rgb565(46, 50, 48));
-        fill_round_rect(x, y, w, h, PET_P4_SESSION_CARD_RADIUS, selection);
-        fill_round_rect(x + 4, y + 4, w - 8, h - 8, PET_P4_SESSION_CARD_RADIUS - 4, rgb565(237, 249, 242));
+        draw_realtime_opaque_card(x, y, selection);
       }
     }
     draw_bubble_accent_bar(dark_glass ? x + 12 : x + 10, y + 14, dark_glass ? 4 : 7, h - 28, selection);
-    unsigned host_pages = realtime && text.body_bitmap && !text.glyph_cells
-      ? pet_bubble_pixels_pages(PET_BUBBLE_BODY, body) : 0;
-    uint64_t caption_since = text.since_ms > view->caption_since_ms ? text.since_ms : view->caption_since_ms;
-    unsigned host_page = host_pages ? (unsigned)(((now_ms >= caption_since ? now_ms-caption_since : 0)/2800ULL)%host_pages) : 0;
-    draw_bubble_card_title(&text, x + 30, y + 10, w - 82, ink);
-    /* Negotiated titles draw independently of body readiness. Only an already
-     * ready caption view may switch pages; a later page miss falls back in the
-     * body without repainting that host title or promoting a partial view. */
-    if (realtime && host_pages && text.pixels) pet_bubble_pixels_pin_page(&text,host_page);
-    if (body[0]) {
-      if (realtime && text.body_mask) {
-        if (text.body_exact && text.body_pages > 1) {
-          unsigned page = (unsigned)(((now_ms >= caption_since ? now_ms - caption_since : 0) / 2800ULL) % text.body_pages);
-          pet_bubble_pixels_pin_page(&text, page);
-        }
-        renderer_bubble_draw_pinned(&text, PET_BUBBLE_BODY, text.body_page, g_framebuffer, x + 30, y + 50, w - 60, muted);
-      } else if (realtime) {
-        bool host_drawn = host_pages && renderer_bubble_draw_pinned(&text,
-          PET_BUBBLE_BODY, host_page, g_framebuffer, x + 30, y + 50, w - 60, muted);
-        if (!host_drawn) {
-          // Roll through pairs of wrapped lines without allocating or cutting UTF-8.
-          const char *pages[32];
-          unsigned int count = 0;
-          const char *cursor = body;
-          while (*cursor && count < 32) {
-            pages[count++] = cursor;
-            for (int line = 0; line < 2 && *cursor; line++) {
-              int width = 0;
-              const char *start = cursor;
-              while (*cursor) {
-                const char *next = cursor;
-                uint32_t cp = utf8_next(&next);
-                int advance = medium_glyph_width(cp, utf8_peek(next));
-                advance = advance > 0 ? advance + 1 : 0;
-                if (width + advance > w - 60) break;
-                width += advance;
-                cursor = next;
-              }
-              if (cursor == start) { utf8_next(&cursor); }
-            }
+    /* Select and release on every frame to renew leases. A host mask is
+     * already cached by the receiver and must follow its own page clock. */
+    bool local_caption = realtime && !text.pixels && !text.title_mask && !text.body_mask &&
+      !g_component_font_active && pet_shared_font_ready();
+    if (local_caption && pet_caption_begin(&g_caption, text.title, body, text.owner_key,
+        view->caption_since_ms, now_ms)) {
+      pet_caption_replay(&g_caption, ink, muted, blend_px);
+    } else {
+      if (local_caption) g_caption_recording = &g_caption;
+      unsigned host_pages = realtime && text.body_bitmap && !text.glyph_cells
+        ? pet_bubble_pixels_pages(PET_BUBBLE_BODY, body) : 0;
+      uint64_t caption_since = text.since_ms > view->caption_since_ms ? text.since_ms : view->caption_since_ms;
+      unsigned host_page = host_pages ? (unsigned)(((now_ms >= caption_since ? now_ms-caption_since : 0)/2800ULL)%host_pages) : 0;
+      draw_bubble_card_title(&text, x + 30, y + 10, w - 82, ink);
+      /* Negotiated titles draw independently of body readiness. Only an already
+       * ready caption view may switch pages; a later page miss falls back in the
+       * body without repainting that host title or promoting a partial view. */
+      if (realtime && host_pages && text.pixels) pet_bubble_pixels_pin_page(&text,host_page);
+      if (body[0]) {
+        if (realtime && text.body_mask) {
+          if (text.body_exact && text.body_pages > 1) {
+            unsigned page = (unsigned)(((now_ms >= caption_since ? now_ms - caption_since : 0) / 2800ULL) % text.body_pages);
+            pet_bubble_pixels_pin_page(&text, page);
           }
-          unsigned long long elapsed = now_ms >= view->caption_since_ms ? now_ms - view->caption_since_ms : 0;
-          unsigned int page = count > 0 ? (unsigned int) ((elapsed / 2800ULL) % count) : 0;
-          draw_card_body_lines(count ? pages[page] : body, x + 30, y + 50, w - 60, muted, &text);
-        }
-      } else draw_card_body_lines(body, x + 30, y + 50, w - 60, muted, &text);
+          renderer_bubble_draw_pinned(&text, PET_BUBBLE_BODY, text.body_page, g_framebuffer, x + 30, y + 50, w - 60, muted);
+        } else if (realtime) {
+          bool host_drawn = host_pages && renderer_bubble_draw_pinned(&text,
+            PET_BUBBLE_BODY, host_page, g_framebuffer, x + 30, y + 50, w - 60, muted);
+          if (!host_drawn) {
+            // Roll through pairs of wrapped lines without allocating or cutting UTF-8.
+            static EXT_RAM_BSS_ATTR struct {
+              char body[sizeof(text.body)];
+              uint16_t offsets[32];
+              unsigned count;
+            } layout;
+            if (strcmp(layout.body, body)) {
+              memcpy(layout.body, body, strlen(body) + 1);
+              layout.count = 0;
+              const char *cursor = body;
+              while (*cursor && layout.count < 32) {
+                layout.offsets[layout.count++] = (uint16_t)(cursor - body);
+                for (int line = 0; line < 2 && *cursor; line++) {
+                  int width = 0;
+                  const char *start = cursor;
+                  while (*cursor) {
+                    const char *next = cursor;
+                    uint32_t cp = utf8_next(&next);
+                    int advance = medium_glyph_width(cp, utf8_peek(next));
+                    advance = advance > 0 ? advance + 1 : 0;
+                    if (width + advance > w - 60) break;
+                    width += advance;
+                    cursor = next;
+                  }
+                  if (cursor == start) { utf8_next(&cursor); }
+                }
+              }
+            }
+            unsigned long long elapsed = now_ms >= view->caption_since_ms ? now_ms - view->caption_since_ms : 0;
+            unsigned int page = layout.count > 0 ? (unsigned int) ((elapsed / 2800ULL) % layout.count) : 0;
+            draw_card_body_lines(body + layout.offsets[page], x + 30, y + 50, w - 60, muted, &text);
+          }
+        } else draw_card_body_lines(body, x + 30, y + 50, w - 60, muted, &text);
+      }
+      if (g_caption_recording) {
+        g_caption_recording->valid = true;
+        g_caption_recording = NULL;
+      }
     }
     if (realtime) draw_text_line_vcenter(view->conversation_history ? "回看" : "对话", x + w - 78, y + 14, 30, 64, tag_color, 1, true);
     else draw_status_marker(status, now_ms, x + w - 26, y + 26);
@@ -4581,7 +4816,7 @@ static void draw_common_connection(uint8_t banner, const char *agent) {
   static const struct { const char *id, *name; } names[] = {
     {"codex","Codex"}, {"workbuddy","WorkBuddy"}, {"cursor-agent","Cursor"},
     {"claude-code","Claude"}, {"mimocode","MiMo"}, {"deepseek-harness","DeepSeek"},
-    {"doubao-work","豆包工作"}, {"qianwen-work","千问办公"}, {"trae","TRAE"}, {"qoder","Qoder"}, {"antigravity","Antigravity"}, {"kiro","Kiro"}, {"devin","Devin"}, {"openclaw","OpenClaw"}
+    {"doubao-work","豆包工作"}, {"qianwen-work","千问办公"}, {"minimax","MiniMax Code"}, {"trae","TRAE"}, {"qoder","Qoder"}, {"antigravity","Antigravity"}, {"kiro","Kiro"}, {"devin","Devin"}, {"openclaw","OpenClaw"}
   };
   if (banner == PET_CONNECTION_USB || banner == PET_CONNECTION_WIFI || banner == PET_CONNECTION_BLE) {
     for (size_t i = 0; agent && i < sizeof(names)/sizeof(names[0]); ++i)
@@ -4726,10 +4961,12 @@ static void draw_standalone_voice_overlay(const pet_voice_feedback_t *voice) {
     return;
   }
   int64_t content_started = esp_timer_get_time();
-  const uint16_t accent = voice->phase >= PET_VOICE_ERROR
+  const bool written = voice->phase == PET_VOICE_DRAFT_INSERTED || voice->phase == PET_VOICE_DRAFT_RETAINED;
+  const uint16_t accent = voice->phase >= PET_VOICE_ERROR && !written
     ? (dark_glass ? rgb565(224, 142, 92) : rgb565(188, 92, 32))
     : (dark_glass ? rgb565(88, 186, 148) : rgb565(25, 151, 99));
   const char *label;
+  const char *body = voice->text;
   switch (voice->phase) {
     case PET_VOICE_LISTENING:
     case PET_VOICE_PARTIAL: label = "录音中"; break;
@@ -4737,12 +4974,16 @@ static void draw_standalone_voice_overlay(const pet_voice_feedback_t *voice) {
       label = voice->pending_press_ms ? "发送中" : (voice->released_ms ? "待发送" : "录音结束");
       break;
     case PET_VOICE_DRAFT:
-      label = voice->pending_press_ms ? "发送中" : (voice->inserted ? "已写入 待发送" : "待发送");
+      label = voice->pending_press_ms ? "发送中" : (voice->inserted ? "已写入草稿" : "待发送");
       break;
     case PET_VOICE_SUBMITTING: label = "发送中"; break;
     case PET_VOICE_SUBMITTED: label = "已提交"; break;
     case PET_VOICE_QUEUED: label = "已排队"; break;
     case PET_VOICE_CANCELLED: label = "已取消"; break;
+    case PET_VOICE_DRAFT_INSERTED: label = "已写入草稿"; body = "未发送"; break;
+    case PET_VOICE_DRAFT_RETAINED: label = "草稿已保留"; body = "未发送"; break;
+    case PET_VOICE_DRAFT_POSTED: label = "已尝试粘贴"; body = "请查看电脑，未发送"; break;
+    case PET_VOICE_DRAFT_UNCONFIRMED: label = "请核对电脑草稿"; body = "未发送"; break;
     default: label = voice->confirmed ? "发送失败" : "语音处理失败"; break;
   }
   draw_bubble_accent_bar(dark_glass ? x + 12 : x + 10, y + 14, dark_glass ? 4 : 5, height - 28, accent);
@@ -4757,7 +4998,7 @@ static void draw_standalone_voice_overlay(const pet_voice_feedback_t *voice) {
       draw_text_line_vcenter(voice->released_ms ? "按 1 发送" : "按确认键发送", x + 330, y + 6, 30, 200, accent, 1, true);
     if (voice->phase == PET_VOICE_DRAFT) g_voice_draft_drawn = true;
   }
-  draw_text_line_medium_vcenter(voice->text, x + 25, y + 39, 30, 500,
+  draw_text_line_medium_vcenter(body, x + 25, y + 39, 30, 500,
     dark_glass ? rgb565(238, 244, 252) : rgb565(28, 31, 31), true);
   pet_p4_render_trace_add(&g_render_trace.voice_us,
     elapsed_us_clamped(content_started, esp_timer_get_time()));
@@ -7036,6 +7277,18 @@ static void draw_app_cells(const pet_surface_node_t *n,const pet_cells_t *grid){
   }
 }
 #endif
+static void render_confirmation_panel(const char *prompt) {
+    blend_rect(0,0,640,480,0,0,0,115);
+    fill_round_rect(108,156,424,202,24,rgb565(255,250,242));
+    pet_surface_node_t label={.x=136,.y=180,.w=368,.h=76,.font_size=20,.line_height=28,.align=1,.icon=-1};
+    draw_app_label(&label,prompt,rgb565(77,64,53));
+    fill_round_rect(136,276,176,56,16,rgb565(238,228,216));
+    fill_round_rect(328,276,176,56,16,rgb565(163,102,69));
+    label.x=136;label.y=276;label.w=176;label.h=56;label.valign=1;
+    draw_app_label(&label,"取消",rgb565(77,64,53));
+    label.x=328;draw_app_label(&label,"确认",rgb565(255,255,255));
+}
+
 static bool render_package_app(unsigned long long now_ms,const pet_p4_miniapp_view_t *app) {
   if(!g_miniapp_render_snapshot.surface_active)return false;
 #if PET_P4_APP_CACHE_POPULATION_BUDGET && !PET_P4_APP_CACHE_PROGRESSIVE
@@ -7260,15 +7513,7 @@ app_overlays:;
 #endif
   const char *prompt=g_miniapp_render_snapshot.confirmation_prompt;
   if(g_miniapp_render_snapshot.confirmation_active){
-    blend_rect(0,0,640,480,0,0,0,115);
-    fill_round_rect(108,156,424,202,24,rgb565(255,250,242));
-    pet_surface_node_t label={.x=136,.y=180,.w=368,.h=76,.font_size=20,.line_height=28,.align=1,.icon=-1};
-    draw_app_label(&label,prompt,rgb565(77,64,53));
-    fill_round_rect(136,276,176,56,16,rgb565(238,228,216));
-    fill_round_rect(328,276,176,56,16,rgb565(163,102,69));
-    label.x=136;label.y=276;label.w=176;label.h=56;label.valign=1;
-    draw_app_label(&label,"取消",rgb565(77,64,53));
-    label.x=328;draw_app_label(&label,"确认",rgb565(255,255,255));
+    render_confirmation_panel(prompt);
   }
   return true;
 }
@@ -7473,18 +7718,33 @@ static bool instrument_prepare(void){
   if(!wooden_body||!wooden_mallet){instrument_release();wooden_failed=true;ESP_LOGW(TAG,"Instrument artwork unavailable");return false;}
   return true;
 }
-static void instrument_layer(const uint8_t *data,int x,int y,int height) {
-  int w=data[0]|data[1]<<8,h=data[2]|data[3]<<8;
-  int width=w*height/h;
-  for(int dy=0;dy<height;dy++)for(int dx=0;dx<width;dx++) {
-    int px=x+dx,py=y+dy;if(px<0||px>=640||py<0||py>=480)continue;
-    const uint8_t *p=data+4+((dy*h/height)*w+dx*w/width)*3;
-    unsigned a=p[2];if(!a)continue;
-    uint16_t fg=p[0]|p[1]<<8,bg=g_framebuffer[py*640+px];
-    unsigned r=(((fg>>11)&31)*a+((bg>>11)&31)*(255-a))/255;
-    unsigned g=(((fg>>5)&63)*a+((bg>>5)&63)*(255-a))/255;
-    unsigned b=((fg&31)*a+(bg&31)*(255-a))/255;
-    g_framebuffer[py*640+px]=(r<<11)|(g<<5)|b;
+static void instrument_layer(const uint8_t *data, int x, int y, int height) {
+  const int w = data[0] | (data[1] << 8), h = data[2] | (data[3] << 8);
+  const int width = w * height / h;
+  const int end = x + width < PET_P4_UI_WIDTH ? x + width : PET_P4_UI_WIDTH;
+  for (int dy = 0; dy < height; ++dy) {
+    const int py = y + dy;
+    if (py < 0 || py >= PET_P4_UI_HEIGHT) continue;
+    const uint8_t *src = data + 4 + (dy * h / height) * w * 3;
+    uint16_t *row = g_framebuffer + py * PET_P4_UI_WIDTH;
+    int phase = 0;
+    for (int px = x; px < end; ++px) {
+      const unsigned a = src[2];
+      if (px >= 0 && a) {
+        const uint16_t fg = src[0] | (src[1] << 8), bg = row[px];
+        const unsigned inv = 255 - a;
+        unsigned r = ((fg >> 11) * a + (bg >> 11) * inv) / 255;
+        unsigned g = (((fg >> 5) & 63) * a + ((bg >> 5) & 63) * inv) / 255;
+        unsigned b = ((fg & 31) * a + (bg & 31) * inv) / 255;
+        row[px] = (r << 11) | (g << 5) | b;
+      }
+      /* Exact floor(dx * w / width), including non-integer scale factors. */
+      phase += w;
+      while (phase >= width) {
+        phase -= width;
+        src += 3;
+      }
+    }
   }
 }
 static EXT_RAM_BSS_ATTR pet_fruit_t g_fruit_render;
@@ -7703,13 +7963,16 @@ static void wasm_frame_copy(void *out, const void *in, size_t bytes) {
 static __attribute__((noinline)) bool render_wasm_trial(
     const pet_p4_miniapp_view_t *app, unsigned revision) {
   pet_wasm_draw_state_t result =
-      pet_p4_wasm_trial_draw(app->widget_id, revision, g_framebuffer, draw_wasm_text, wasm_frame_copy);
+      pet_p4_wasm_trial_draw(app->widget_id, revision, g_framebuffer, draw_wasm_text, wasm_frame_copy,
+                            &g_wasm_keyboard_view_tracks);
   if (result == PET_WASM_DRAW_NONE) return false;
   if (result == PET_WASM_DRAW_PENDING) render_component_loading();
   else if (result == PET_WASM_DRAW_FAILED) {
     render_component_unavailable(app->title, "组件运行失败，请退出后重试");
-  } else if (!strcmp(app->widget_id, "wasm-bounce")) {
-    draw_text_line(app->title, 36, 31, 435, rgb565(232,245,246), 1, true);
+  } else {
+    g_wasm_keyboard_view_revision = revision;
+    if (!strcmp(app->widget_id, "wasm-bounce"))
+      draw_text_line(app->title, 36, 31, 435, rgb565(232,245,246), 1, true);
   }
   return true;
 }
@@ -8237,7 +8500,7 @@ esp_err_t pet_p4_renderer_init(void) {
           NULL,
           PET_P4_H264_PACK_TASK_PRIORITY,
           &g_h264_pack_task,
-          CONFIG_ESP_H264_DUAL_TASK_CORE
+          PET_P4_H264_PACK_CORE
         )
       : pdFAIL;
     if (task_result != pdPASS) {
@@ -8366,7 +8629,7 @@ static void main_bubble_underlay_restore(void) {
   }
 }
 
-static void main_bubble_underlay_capture_band(int top, int bottom) {
+static void main_bubble_underlay_capture_band(int top, int bottom, bool live) {
   if (top < 0) top = 0;
   if (bottom > PET_P4_UI_HEIGHT) bottom = PET_P4_UI_HEIGHT;
   if (top >= bottom || !g_main_frame_has_clean_pet) return;
@@ -8382,13 +8645,24 @@ static void main_bubble_underlay_capture_band(int top, int bottom) {
   }
   if (!g_main_bubble_underlay) return;
   if (!g_main_bubble_underlay_valid || g_main_bubble_underlay_top >= g_main_bubble_underlay_bottom) {
+    g_main_bubble_underlay_top = top;
+    g_main_bubble_underlay_bottom = bottom;
+#if PET_P4_RASTER_EXACT && PET_P4_CONVERSATION_VIDEO
+    // Only the standard full-width RTC band is saved during the next panel
+    // draw. Do not publish it until all rows, including the guards, are clean.
+    if (live && !g_app_clip.active && top == PET_P4_SESSION_CARD_BOTTOM - PET_P4_SESSION_CARD_HEIGHT - 4 &&
+        bottom == PET_P4_SESSION_CARD_BOTTOM + 6) {
+      g_live_band_pending = true;
+      return;
+    }
+#else
+    (void)live;
+#endif
     memcpy(
       g_main_bubble_underlay + (size_t)top * PET_P4_UI_WIDTH,
       g_framebuffer + (size_t)top * PET_P4_UI_WIDTH,
       (size_t)(bottom - top) * PET_P4_UI_WIDTH * sizeof(uint16_t)
     );
-    g_main_bubble_underlay_top = top;
-    g_main_bubble_underlay_bottom = bottom;
     g_main_bubble_underlay_valid = true;
     return;
   }
@@ -8580,12 +8854,45 @@ static __attribute__((noinline)) void render_local_alarm_page(void) {
 }
 #endif
 
+#if PET_P4_CONVERSATION_VIDEO
+/* The decoder may retire the old front as soon as the listening clip is
+ * requested. Recompose it once on the render thread BEFORE that request. No
+ * decoder offer, stream access, new full-size buffer or playback advancement. */
+static bool conversation_pet_current(const pet_p4_runtime_state_t *state) {
+  if (!state || state->asset_transfer_active || !g_conversation_animation.valid ||
+      g_conversation_animation.revision != state->asset_revision ||
+      g_conversation_animation.source_slot != pet_p4_asset_active_slot()) return false;
+  portENTER_CRITICAL(&g_asset_prepare_mux);
+  bool current = !g_asset_prepare_suspended &&
+    g_conversation_animation.storage_epoch == g_asset_prepare_storage_epoch &&
+    g_conversation_animation.cancel_epoch == g_asset_prepare_cancel_epoch;
+  portEXIT_CRITICAL(&g_asset_prepare_mux);
+  return current;
+}
+
+static bool restore_conversation_pet(void) {
+  const pet_h264_packed_view_t *front = &g_h264_packed_current;
+  if (!front->data || g_h264_presented_frame < 0 ||
+      strcmp(g_h264_presented_path, g_conversation_animation.fs_path)) return false;
+  const size_t bytes = (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t);
+  if (g_h264_rgb_cached && g_jpeg_output && g_jpeg_output_capacity >= bytes) {
+    copy_appearance_rgb565(g_framebuffer, g_jpeg_output, bytes);
+  } else if (!h264_frame_supports_ppa_yuv420(front->width, front->storage_height) ||
+             !scale_h264_frame_ppa(front->data, front->width, front->height, front->storage_height)) {
+    scale_h264_packed_cpu(front);
+  }
+  return true;
+}
+#endif
+
 esp_err_t pet_p4_renderer_render(
   const pet_p4_runtime_state_t *state,
   const pet_p4_view_model_t *view,
   unsigned long long now_ms
 ) {
   g_voice_draft_drawn = false;
+  g_wasm_keyboard_view_revision = 0;
+  g_wasm_keyboard_view_tracks = false;
   /* Entry reset also covers initialization failures; no lifetime/window reset. */
   pet_p4_render_trace_begin(&g_render_trace, g_render_trace_frame, view && view->page ? view->page : "main");
   const esp_err_t renderer_init_result=pet_p4_renderer_init();
@@ -8626,7 +8933,8 @@ esp_err_t pet_p4_renderer_render(
   int64_t overlay_started_us = render_started_us;
   uint32_t asset_us = 0;
   int presented_video_frame = -1;
-  bool prefetched_tail = false;
+  int lcd_h264_frame = -1;
+  uint32_t hid_ticket = 0;
   g_last_decode_us = 0;
   g_last_h264_pack_us = 0;
   g_last_h264_convert_us = 0;
@@ -8686,16 +8994,35 @@ esp_err_t pet_p4_renderer_render(
   bool realtime_mode = view && view->realtime_conversation;
   bool component_media_idle=true;
   if(strcmp(page,"app"))component_media_idle=renderer_component_media_frame(NULL);
-  if (realtime_mode != g_last_realtime_conversation) {
+  const bool conversation_changed = realtime_mode != g_last_realtime_conversation;
+  bool restored_pet = false;
+  if (conversation_changed) {
 #if PET_P4_APP_RETAIN_LOGICAL
     g_app_may_retain=false;
 #endif
-    // Even a missing/failed appearance must not leave old Agent cards beneath the chat.
-    fill_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, rgb565(0, 0, 0));
+#if PET_P4_CONVERSATION_VIDEO
+    if (g_main_appearance_ready && component_media_idle && !strcmp(page, "main") &&
+        !strcmp(g_last_render_page, "main") && conversation_pet_current(state)) {
+      restored_pet = restore_conversation_pet();
+      /* After a decoder reset only the logical pet may remain. Its captured
+       * band can undo a bubble, never a modal or a full-frame dimming pass. */
+      if (!restored_pet && g_main_frame_has_clean_pet && g_main_bubble_underlay_valid &&
+          !g_last_approval_visible && !g_last_component_card_visible
+#if PET_P4_HAS_BLE
+          && !g_last_voice_notice_visible
+#endif
+      ) {
+        main_bubble_underlay_restore();
+        restored_pet = true;
+      }
+    }
+#endif
+    if (!restored_pet) fill_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, rgb565(0, 0, 0));
     g_session_overlay_cache_valid = false;
-    g_main_appearance_ready = false;
+    g_main_appearance_ready = restored_pet;
     pet_compact_underlay_forget(&g_main_compact_underlay);
     main_bubble_underlay_forget();
+    g_main_frame_has_clean_pet = restored_pet;
     g_last_realtime_conversation = realtime_mode;
 #if PET_P4_PET_CROSSFADE
     pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
@@ -8728,11 +9055,16 @@ esp_err_t pet_p4_renderer_render(
     // The modal dims arbitrary pixels; repaint the page beneath from black so
     // entering/leaving it cannot leave a ghost card on pages (for example a
     // missing appearance frame) that only repaint their own controls.
-    fill_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, rgb565(0, 0, 0));
-    g_session_overlay_cache_valid = false;
-    g_main_appearance_ready = false;
-    pet_compact_underlay_forget(&g_main_compact_underlay);
-    main_bubble_underlay_forget();
+#if PET_P4_CONVERSATION_VIDEO
+    if (!restored_pet)
+#endif
+    {
+      fill_rect(0, 0, PET_P4_UI_WIDTH, PET_P4_UI_HEIGHT, rgb565(0, 0, 0));
+      g_session_overlay_cache_valid = false;
+      g_main_appearance_ready = false;
+      pet_compact_underlay_forget(&g_main_compact_underlay);
+      main_bubble_underlay_forget();
+    }
     g_last_approval_visible = approval_visible;
 #if PET_P4_HAS_BLE
     g_last_voice_notice_visible = voice_notice_visible;
@@ -8751,13 +9083,29 @@ esp_err_t pet_p4_renderer_render(
     render_settings_page(view->settings);
   } else
 #endif
-  if (strcmp(page, "components") == 0) {
+  if (g_rendering_boot && view && view->component_loading) {
+    /* The catalog is still owned by the startup worker. Do not snapshot a
+     * partially restored component or briefly display the pet underneath. */
+    render_component_loading();
+  } else if (strcmp(page, "components") == 0) {
     render_component_center_page(view && view->component_loading);
   } else if (strcmp(page, "touch_test") == 0 && state) {
     render_touch_test_page(state);
   } else if (strcmp(page, "app") == 0) {
     component_font_begin();
-    render_miniapp_page(state, now_ms, view && view->component_loading);
+    char hid_prompt[121];
+    if (card_visible || approval_visible || voice_notice_visible || (view && view->component_loading))
+      pet_p4_miniapp_hid_cancel();
+    else if (state && view && !state->approval_active)
+      hid_ticket = pet_p4_miniapp_hid_modal(hid_prompt,now_ms);
+    if (hid_ticket) {
+      // Draw above every kind of app, independent of its own surface and fonts.
+      g_component_font_active = false;
+      fill_rect(0,0,640,480,rgb565(50,58,72));
+      render_confirmation_panel(hid_prompt);
+    } else {
+      render_miniapp_page(state, now_ms, view && view->component_loading);
+    }
     g_component_font_active = false;
 #if PET_P4_EVENTS
     if (view && !view->component_loading && pet_local_alarm_view(NULL)) {
@@ -8781,16 +9129,7 @@ esp_err_t pet_p4_renderer_render(
     bool show_session_queue = !realtime && state && state->session_queue_count > 0;
     int64_t asset_started_us = esp_timer_get_time();
     bool drew_asset = component_media_idle
-      && render_asset_pet_frame(state, view, now_ms, &presented_video_frame, &prefetched_tail);
-#if PET_H264_OVERLAP_APPEARANCE
-    /* RGB conversion is complete. Decode the next frame into the independent
-     * back buffer while this main-page frame is composited and submitted. */
-    if (drew_asset && !realtime && g_h264_rgb_cached && presented_video_frame >= 0 &&
-        g_h264_frame_offer.pending) {
-      g_h264_appearance_queued_early = true;
-      h264_frame_offer_end(true);
-    }
-#endif
+      && render_asset_pet_frame(state, view, now_ms, &presented_video_frame, &lcd_h264_frame);
     if(drew_asset)g_main_appearance_ready=true;
 #if PET_P4_PET_CROSSFADE
     if (drew_asset && !realtime && g_fade_buf) {
@@ -8828,10 +9167,10 @@ esp_err_t pet_p4_renderer_render(
       g_main_bubble_underlay_top = 0;
       g_main_bubble_underlay_bottom = 0;
       g_main_frame_has_clean_pet = true;
-    } else {
+    } else if (!realtime || bubble_dark_glass_style()) {
       main_bubble_underlay_restore();
     }
-    if (retained_voice_bar && !drew_asset && !g_main_bubble_underlay_valid
+    if (retained_voice_bar && !conversation_changed && !drew_asset && !g_main_bubble_underlay_valid
         && (!view || !view->show_voice_overlay))
       clear_standalone_voice_overlay();
     main_compact_underlay_prepare(drew_asset, compact_requested);
@@ -8862,8 +9201,12 @@ esp_err_t pet_p4_renderer_render(
           if (card_bottom > overlay_bottom) overlay_bottom = card_bottom;
         }
       }
-      if (bubble_dark_glass_style() && overlay_top < overlay_bottom) {
-        main_bubble_underlay_capture_band(overlay_top, overlay_bottom);
+      /* Keep the saved band while a restored frame is waiting for decode.
+       * Opaque cards need it only once, when leaving conversation mode. */
+      if ((bubble_dark_glass_style() || (!drew_asset && (restored_pet || g_main_bubble_underlay_valid)))
+          && overlay_top < overlay_bottom) {
+        main_bubble_underlay_capture_band(overlay_top, overlay_bottom,
+          drew_asset && realtime && view->show_bubble && !view->show_voice_overlay && !compact_requested);
       } else {
         if (overlay_top < overlay_bottom) {
           g_main_frame_has_clean_pet = false;
@@ -8877,11 +9220,23 @@ esp_err_t pet_p4_renderer_render(
         draw_standalone_voice_overlay(&state->voice_feedback);
       } else {
         if (!show_session_queue) draw_bubble(state, view, now_ms);
+#if PET_P4_RASTER_EXACT && PET_P4_CONVERSATION_VIDEO
+        g_live_band_pending = false;
+#endif
         if (!realtime) draw_session_queue(state, now_ms);
         else g_session_overlay_cache_valid = false;
       }
       g_bubble_opacity_allow_blend = true;
-    }else g_session_overlay_cache_valid=false;
+    } else {
+      g_session_overlay_cache_valid = false;
+      /* Realtime captions are live status, including when a first video
+       * frame has never arrived. Do not blend over the previous caption. */
+      if (realtime) {
+        g_bubble_opacity_allow_blend = false;
+        draw_bubble(state, view, now_ms);
+        g_bubble_opacity_allow_blend = true;
+      }
+    }
   }
   const int64_t common_overlay_started_us = esp_timer_get_time();
 #if PET_P4_APP_PHASE_TRACE
@@ -8929,18 +9284,24 @@ esp_err_t pet_p4_renderer_render(
   int64_t rotate_started_us = esp_timer_get_time();
   g_render_trace.common_overlay_us = elapsed_us_clamped(common_overlay_started_us, rotate_started_us);
   uint32_t overlay_us = elapsed_us_clamped(overlay_started_us, rotate_started_us);
+  bool keyboard_view = false;
+  if (g_wasm_keyboard_view_revision && state && !state->approval_active &&
+      !state->asset_transfer_active && !card_visible && !voice_notice_visible &&
+      BSP_LCD_H_RES == PET_DISPLAY_EFFECT_HEIGHT && BSP_LCD_V_RES == PET_DISPLAY_EFFECT_WIDTH) {
+    keyboard_view = pet_p4_wasm_keyboard_view_active(g_wasm_keyboard_view_revision, g_wasm_keyboard_view_tracks);
+  }
   bool new_appearance_frame = false;
 #if PET_H264_OVERLAP_APPEARANCE
   // Every new decoded frame gets its own submission on the paced playback
   // path. Skip the PSRAM comparison for that frame, including the clip tail.
-  new_appearance_frame = presented_video_frame >= 0 &&
-    presented_video_frame != g_h264_playback_last_frame &&
+  new_appearance_frame = lcd_h264_frame >= 0 && (realtime_mode || presented_video_frame >= 0) &&
+    lcd_h264_frame != g_h264_playback_last_frame &&
     (g_h264_packed_current.data == g_h264_worker_packed[0] ||
-     g_h264_packed_current.data == g_h264_worker_packed[1]) &&
-    !realtime_mode;
+     g_h264_packed_current.data == g_h264_worker_packed[1]);
 #endif
 #if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
-  const bool nv3049_direct_eligible = pet_p4_lcd_panel_model() == PET_LCD_PANEL_NV3049 &&
+  const bool nv3049_direct_eligible = !keyboard_view && !g_last_keyboard_view &&
+    pet_p4_lcd_panel_model() == PET_LCD_PANEL_NV3049 &&
     g_nv3049_ppa_direct_ready && g_ppa_srm_client && g_framebuffer_ppa_compatible &&
     BSP_LCD_H_RES == PET_P4_UI_HEIGHT && BSP_LCD_V_RES == PET_P4_UI_WIDTH;
   bool nv3049_used_direct = nv3049_direct_eligible;
@@ -8952,7 +9313,8 @@ esp_err_t pet_p4_renderer_render(
 #if BSP_LCD_PANEL_AUTO && !PET_P4_RENDER_LCD_SPLIT_PROBE
      !nv3049_direct_eligible&&
 #endif
-     g_app_logical_same&&previous_valid&&BSP_LCD_H_RES==PET_P4_UI_HEIGHT&&BSP_LCD_V_RES==PET_P4_UI_WIDTH){
+     !keyboard_view&&!g_last_keyboard_view&&g_app_logical_same&&previous_valid&&
+     BSP_LCD_H_RES==PET_P4_UI_HEIGHT&&BSP_LCD_V_RES==PET_P4_UI_WIDTH){
     logical_unchanged=pet_p4_logical_frame_unchanged(g_framebuffer,previous_native,PET_P4_UI_WIDTH,PET_P4_UI_HEIGHT);
     g_render_trace.logical_compare_us=elapsed_us_clamped(compare_started_us,esp_timer_get_time());
   }
@@ -8978,6 +9340,9 @@ esp_err_t pet_p4_renderer_render(
 #endif
       return rotate_err;
     }
+    if (keyboard_view)
+      pet_p4_wasm_keyboard_view_draw(g_wasm_keyboard_view_revision, g_wasm_keyboard_view_tracks,
+                                    g_native_framebuffer, font5x7);
   }
 #if PET_P4_SYSTEM_WIFI
   pet_p4_lcd_render_phase(PET_LCD_COMPARE);
@@ -9050,6 +9415,7 @@ esp_err_t pet_p4_renderer_render(
   }
 #endif
   g_last_native_valid = lcd_err == ESP_OK;
+  if (lcd_err == ESP_OK) g_last_keyboard_view = keyboard_view;
 #if PET_P4_SYSTEM_WIFI
   if (!unchanged && g_last_native_valid) g_lcd_underruns_at_last_submit = underruns;
   pet_p4_lcd_render_phase(PET_LCD_BETWEEN_FRAMES);
@@ -9074,15 +9440,25 @@ esp_err_t pet_p4_renderer_render(
   if (unchanged) g_lcd_skipped++;
   else if (lcd_err == ESP_OK) g_lcd_submitted++;
   int64_t render_ended_us = esp_timer_get_time();
+  if (hid_ticket && !unchanged && lcd_err == ESP_OK && !card_visible && !approval_visible && !voice_notice_visible)
+    pet_p4_miniapp_hid_presented(hid_ticket, (uint64_t)esp_timer_get_time()/1000);
   if (lcd_err == ESP_OK && presented_video_frame >= 0) {
     pet_p4_behavior_presented_video_frame(&g_behavior, presented_video_frame, (uint64_t)render_ended_us / 1000);
   }
 #if PET_P4_H264_PREFETCH
-  if (lcd_err == ESP_OK && g_h264_first_presented_ms && presented_video_frame >= 0 &&
-      presented_video_frame == g_h264_presented_frame && presented_video_frame != g_h264_playback_last_frame) {
-    g_h264_playback_last_frame = presented_video_frame;
+  const bool lcd_confirmed = lcd_err == ESP_OK && lcd_h264_frame >= 0 &&
+    lcd_h264_frame == g_h264_presented_frame;
+  if (lcd_confirmed && lcd_h264_frame != g_h264_playback_last_frame) {
+    g_h264_playback_last_frame = lcd_h264_frame;
     ++g_h264_playback_presented;
-    if (presented_video_frame == 0 && g_h264_tail_lcd_ms) {
+#if PET_P4_CONVERSATION_VIDEO
+    if (g_rtc_video.active && realtime_mode) {
+      portENTER_CRITICAL(&g_metrics_lock);
+      pet_rtc_frame(&g_rtc_video, (uint32_t)(render_ended_us / 1000));
+      portEXIT_CRITICAL(&g_metrics_lock);
+    }
+#endif
+    if (lcd_h264_frame == 0 && g_h264_tail_lcd_ms) {
       const uint64_t gap_ms = (uint64_t)render_ended_us / 1000 - g_h264_tail_lcd_ms;
       portENTER_CRITICAL(&g_metrics_lock);
       g_metrics.prefetch.last_loop_gap_ms = gap_ms > UINT32_MAX ? UINT32_MAX : (uint32_t)gap_ms;
@@ -9090,7 +9466,7 @@ esp_err_t pet_p4_renderer_render(
       g_h264_tail_lcd_ms = 0;
     }
   }
-  if (lcd_err == ESP_OK && prefetched_tail && !g_h264_tail_confirmed) {
+  if (lcd_confirmed && (uint32_t)lcd_h264_frame + 1U == g_h264_playback_frames && !g_h264_tail_confirmed) {
     g_h264_tail_confirmed = true;
     const uint64_t tail_ms = (uint64_t)render_ended_us / 1000;
     g_h264_tail_lcd_ms = tail_ms;
@@ -9123,8 +9499,8 @@ esp_err_t pet_p4_renderer_render(
     lcd_us
   );
 #if PET_P4_H264_WORKER_PACK
-  /* A new QUEUED decode may start only after the full frame was submitted and
-   * recorded. Its scheduling cost remains in the unmodified next-frame gap. */
+  // Release any remaining staged work. An independent back buffer can already
+  // be decoding, but it cannot replace the front until LCD confirmation above.
   h264_frame_offer_end(lcd_err==ESP_OK);
 #endif
   return lcd_err;

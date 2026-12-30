@@ -25,7 +25,7 @@ def _mutation_source(unchanged):
     install = '\n' + commit_errors + '\ntypedef bool (*widget_commit_live_fn)(void *);\n' + '\n'.join(
         function(code, name) for name in (
             'catalog_id_visible', 'catalog_item_visible', 'catalog_removal_replacement', 'catalog_visible_count', 'catalog_has_room_for',
-            'widget_commit_audio_busy', 'install_commit_fenced', 'pet_p4_miniapp_install_commit',
+            'widget_commit_audio_busy', 'widget_release_media', 'install_commit_fenced', 'pet_p4_miniapp_install_commit',
         )
     )
     remove = function(code, 'remove_component')
@@ -59,7 +59,8 @@ static unsigned held=1,critical,unlocks,locks,io_calls,commits,cleanups,forgets;
 static bool fail_final_capture,audio,fail_load,fail_save,fail_schema,forget_fail,requires_touch;
 static bool realtime_audio;
 static bool work_current=true,revoke_restore,revoke_commit;
-static int fail_io;
+static int fail_io, revoke_io;
+static bool keep_audio;
 static uintptr_t task=1;
 #define hardware_leave_locked() assert(critical) /* retire under the publication lock */
 #define miniapp_runtime_lock() do{assert(held&&!critical);critical=1;}while(0)
@@ -107,6 +108,13 @@ static bool write_center_title(unsigned slot,uint8_t generation,const uint8_t *d
 }
 static void catalog_scratch_free(miniapp_catalog_item_t **p){free(*p);}
 static bool storage_audio_busy(void){return audio;}
+static bool media_pinned;
+static bool pet_p4_media_install_hold(bool committing){
+ assert(!media_pinned);
+ if (!committing) return !audio&&!realtime_audio;
+ return media_pinned=!audio&&!realtime_audio;
+}
+static void pet_p4_media_install_release(void){assert(media_pinned);media_pinned=false;}
 static void pet_resources_device_usage(pet_resource_usage_t *usage){
  *usage=(pet_resource_usage_t){.realtime_reservations=realtime_audio?1:0};
 }
@@ -132,6 +140,9 @@ static bool io(void){
  pet_storage_scope_t competing={0};assert(!pet_storage_scope_begin(&g_storage_lane,&competing));
  /* The main lane can still render/accept input while flash is in progress. */
  g_runtime.counter++;
+ if(revoke_io && (unsigned)revoke_io==io_calls){
+   work_current=false;realtime_audio=keep_audio;return false;
+ }
  return !fail_io||(unsigned)fail_io!=io_calls;
 }
 static bool write_file_atomic(const char *tmp,const char *path,const char *data,size_t size){
@@ -208,7 +219,7 @@ static void reset(void){
  g_staging.active=true;strcpy(g_staging.transfer_id,"transfer");strcpy(g_staging.widget_id,"garden");
  strcpy(g_staging.widget_json,"{}");g_staging.widget_len=2;strcpy(g_staging.buttons_json,"{}");g_staging.buttons_len=2;
  pending_retire=false;syncs=fail_sync=0;wasm_fail=vault_fail=fail_final_capture=false;durable_counter=-1;io_calls=commits=cleanups=forgets=vault_forgets=0;audio=fail_load=fail_save=fail_schema=forget_fail=false;g_catalog_seed_pending=false;fail_io=0;g_catalog_recovery_blocked=false;
- work_current=true;revoke_restore=revoke_commit=false;requires_touch=false;realtime_audio=false;
+ work_current=true;revoke_io=0;keep_audio=false;revoke_restore=revoke_commit=false;requires_touch=false;realtime_audio=false;
 }
 int main(void){
  char error[160];cJSON *p=cJSON_Parse("{\"transferId\":\"transfer\",\"widgetId\":\"garden\"}");assert(p);
@@ -291,10 +302,33 @@ int main(void){
  reset();fail_schema=true;assert(pet_storage_lane_enter(&g_storage_lane));
  assert(!pet_p4_miniapp_install_commit(p,error,sizeof(error))&&!io_calls&&!commits&&g_staging.active&&g_catalog_sequence==20);
  assert(strstr(error,"saved schema")&&pet_storage_lane_leave(&g_storage_lane));
- // Failure of each file, readback or catalog commit never publishes/deletes.
- for(int stage=1;stage<=5;stage++){
-   reset();fail_io=stage;assert(pet_storage_lane_enter(&g_storage_lane));
+ // A realtime reservation can end before the failed write returns.
+ // The old lease stays revoked in both cases. Retain staging until a
+ // separate, matching commit gets a fresh storage scope.
+ for(int active=0;active<2;active++){
+   reset();revoke_io=3;keep_audio=active;error[0]=0;
+   assert(pet_storage_lane_enter(&g_storage_lane));
    assert(!pet_p4_miniapp_install_commit(p,error,sizeof(error)));
+   assert(!strcmp(error,active?PET_P4_WIDGET_COMMIT_AUDIO_BUSY:PET_P4_WIDGET_COMMIT_STORAGE_INTERRUPTED));
+   assert(io_calls==3&&!commits&&g_staging.active&&g_staging.widget_len==2);
+   assert(g_catalog_sequence==20&&g_catalog[0].package_generation==0&&held&&!g_storage_lane.occupied);
+   assert(pet_storage_lane_leave(&g_storage_lane));
+   work_current=true;realtime_audio=false;error[0]=0;
+   assert(pet_storage_lane_enter(&g_storage_lane));
+   assert(pet_p4_miniapp_install_commit(p,error,sizeof(error)));
+   assert(commits==1&&g_catalog_sequence==21&&!g_staging.active);
+   assert(pet_storage_lane_leave(&g_storage_lane));
+ }
+ // Failure of each file, readback or catalog commit never publishes/deletes.
+ const char *const failures[]={"widget","buttons","sprites","readback"};
+ for(int stage=1;stage<=5;stage++){
+   reset();fail_io=stage;error[0]=0;assert(pet_storage_lane_enter(&g_storage_lane));
+   assert(!pet_p4_miniapp_install_commit(p,error,sizeof(error)));
+   if(stage<=4){
+     char expected[128];
+     snprintf(expected,sizeof(expected),"component commit failed: %s failed",failures[stage-1]);
+     assert(!strcmp(error,expected)&&!g_staging.active);
+   }
    assert(held&&!g_storage_lane.occupied&&g_catalog_sequence==20&&commits==0&&g_catalog_count==2);
    assert(pet_storage_lane_leave(&g_storage_lane));
  }

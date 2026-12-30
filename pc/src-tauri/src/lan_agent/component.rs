@@ -622,6 +622,7 @@ pub(crate) async fn lan_component_install(
     center_title: Option<ComponentCenterTitle>,
     usb_manager: tauri::State<'_, UsbSerialManager>,
 ) -> Result<serde_json::Value, String> {
+    let _update_permit = crate::desktop_update::begin_work()?;
     let usb = usb_manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _foreground = super::widget_data::foreground()?;
@@ -633,6 +634,13 @@ pub(crate) async fn lan_component_install(
         {
             return Err("组件内容在预览后变化，请重新选择文件。".into());
         }
+        use crate::usb_serial::component_install_audio as audio;
+        // No producer on any route may start on this board between the
+        // authenticated selector-3 read and completion of the installation.
+        let _audio = match audio::reserve(&expected_board_device_id, &expected_boot_id, None) {
+            Ok(permit) => permit,
+            Err(blocked) => return Ok(audio::blocked_receipt(blocked)),
+        };
         let (peer, status) = read_with_recovery(super::query_component_status, "设备当前不可达，安装请求未发送。")?;
         let pairing = ComponentPairing::for_peer(&peer)?;
         let require_lan = || {
@@ -647,6 +655,12 @@ pub(crate) async fn lan_component_install(
         if snapshot.map(|target| target.association) != expected_association {
             return Err("Wi-Fi 网络连接已变化，请重新选择设备。".into());
         }
+        require_lan()?;
+        let proof = snapshot.map(|s| &s.capabilities["audioResources"]).unwrap_or(&serde_json::Value::Null);
+        let checked = audio::wireless_check(&status.board_device_id, &status.boot_id, proof);
+        if checked["blocked"] != false {
+            return Ok(audio::blocked_receipt(checked));
+        }
         let files = package.files_for_device(&status, &binding_overrides.unwrap_or_default(), center_title.as_ref())?;
         let boot = &status.boot_id;
         let bytes: usize = files.iter().map(|(_, data)| data.len()).sum();
@@ -655,6 +669,9 @@ pub(crate) async fn lan_component_install(
             "manifest": {"name": package.name},
             "transferredBytes": bytes,
         });
+        if expected_version_hash.is_some() {
+            crate::component_library::require_selected_for_install(Path::new(&path), &id)?;
+        }
         if expected_installed_version.is_some() && (!status.component_bundle || !status.panel_control) {
             return Err("当前固件未开放 Wi-Fi 组件更新。".into());
         }

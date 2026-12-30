@@ -153,7 +153,7 @@ impl UsbSerialManager {
         // The durable unknown gate runs BEFORE any probe/query, exactly where
         // the per-connection-branch checks used to sit.
         let pending = journal.pending_for_recovery(board, intent)?;
-        let observed = self.observe_quiescent_state_owned(board, expected, exclusive)?;
+        let (observed, _) = self.observe_quiescent_state_owned(board, expected, exclusive, None, false)?;
         // Linearize the exact connection/boot and durable archive with retirement.
         if crate::ble_transport::is_ble_generation(observed.generation) {
             if self.appearance_sync_cancel_requested.load(Ordering::Acquire) {
@@ -179,10 +179,11 @@ impl UsbSerialManager {
     // every response is still bound to the exact nonce/board/boot.
     fn observe_quiescent_state_owned(
         &self, board: &str, expected: Option<(u64, &str)>, _exclusive: &std::sync::MutexGuard<'_, ()>,
-    ) -> Result<Observation, String> {
+        read_deadline: Option<Instant>, compact: bool,
+    ) -> Result<(Observation, serde_json::Value), String> {
         if self.active_appearance_attempt()?.is_some() { return Err("appearance_recovery_busy".into()); }
         let use_ble = expected.is_some_and(|(gen, _)| crate::ble_transport::is_ble_generation(gen))
-            || !self.status().connected;
+            || ((read_deadline.is_none() || expected.is_none()) && !self.status().connected);
         let (generation, boot) = if use_ble {
             let ble = self.ble_status();
             self.ensure_wire_available("BLE", Some(board))?;
@@ -217,32 +218,67 @@ impl UsbSerialManager {
             (c.connection_id, boot)
         };
         let nonce = format!("observe-{}", uuid::Uuid::new_v4());
-        let receiver = self.register_asset_ack_waiter(&nonce, "slot-query", None, None)?;
-        let payload = serde_json::json!({ "transferId": nonce, "queryNonce": nonce,
+        let mut payload = serde_json::json!({ "transferId": nonce, "queryNonce": nonce,
             "observationSchema": SCHEMA, "expectedBoardDeviceId": board, "expectedBootId": boot });
+        // R374 omits optional video proofs for global queries. The active
+        // slot, pack, boot, nonce and all quiescence checks are unchanged.
+        if compact { payload["scope"] = "global".into(); }
+        let receiver = self.register_asset_ack_waiter(&nonce, "slot-query", None, None)?;
         let read_result = (|| {
             self.recovery_connection(&board, generation, &boot)?;
-            self.send_inner("asset/slot-query", &payload, true, Some(&board), Some(generation), Some(P4_CH343_SERIAL_WRITE_SLICE_BYTES))?;
-            let started = Instant::now();
+            if read_deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err("appearance_recovery_key_expired".into());
+            }
+            self.send_inner_for_boot("asset/slot-query", &payload, true, Some(board), Some(generation),
+                Some(ChunkFrame { binary: None, slice_bytes: P4_CH343_SERIAL_WRITE_SLICE_BYTES,
+                    gap: P4_CH343_SERIAL_WRITE_GAP }), None, false, read_deadline.filter(|_| !use_ble).map(|_| boot.as_str()))?;
+            // Dropping an async task cannot cancel a blocking recv. Expire
+            // here so the waiter and both appearance guards are released.
+            let deadline = read_deadline.unwrap_or_else(|| Instant::now() + ASSET_ACK_TIMEOUT);
             loop {
                 self.recovery_connection(&board, generation, &boot)?;
                 if self.appearance_sync_cancel_requested.load(Ordering::Acquire) { return Err("appearance_recovery_cancelled".into()); }
-                let remaining = ASSET_ACK_TIMEOUT.checked_sub(started.elapsed()).ok_or("appearance_recovery_query_unknown_no_replay")?;
+                let remaining = deadline.checked_duration_since(Instant::now()).ok_or("appearance_recovery_query_unknown_no_replay")?;
                 match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
-                    Ok(ack) => return parse_observation(&ack, &nonce, &board, generation, &boot),
+                    Ok(mut ack) => {
+                        let proof = parse_observation(&ack, &nonce, board, generation, &boot)?;
+                        // Match against this exact response. Video evidence must
+                        // never be persisted to, or trusted by, recovery.
+                        let videos = ack.get_mut("videos").map(serde_json::Value::take).unwrap_or_default();
+                        return Ok((proof, videos));
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {},
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Err("appearance_recovery_query_unknown_no_replay".into()),
                 }
             }
         })();
         self.remove_asset_ack_waiter(&nonce, "slot-query", None, None);
-        let observed = read_result?;
-        Ok(observed)
+        read_result
     }
     /// Read-only "what is active right now" observation for display
     /// reconciliation. No pending requirement, no archival, and it never
     /// acknowledges or replays any earlier mutation.
     pub fn query_active_appearance(&self, board: &str) -> Result<serde_json::Value, String> {
+        self.read_active_appearance(board, None, false)
+    }
+
+    pub(crate) fn query_realtime_appearance(
+        &self, board: &str, connection: u64, boot: &str, deadline: Instant,
+    ) -> Result<serde_json::Value, String> {
+        self.read_bound_appearance(board, connection, boot, deadline, true)
+    }
+
+    pub(crate) fn read_bound_appearance(
+        &self, board: &str, connection: u64, boot: &str, deadline: Instant, compact: bool,
+    ) -> Result<serde_json::Value, String> {
+        if connection == 0 || crate::ble_transport::is_ble_generation(connection) || boot.is_empty() {
+            return Err("appearance_recovery_connection_changed".into());
+        }
+        if Instant::now() >= deadline { return Err("appearance_recovery_key_expired".into()); }
+        self.read_active_appearance(board, Some((connection, boot, deadline)), compact)
+    }
+
+    fn read_active_appearance(&self, board: &str, key: Option<(u64, &str, Instant)>, compact: bool) -> Result<serde_json::Value, String> {
         let board = validate_expected_board_device_id(board)?;
         let _exclusive = self.asset_transfer_guard.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => "appearance_recovery_busy",
@@ -254,8 +290,19 @@ impl UsbSerialManager {
         struct Busy<'a>(&'a UsbSerialManager);
         impl Drop for Busy<'_> { fn drop(&mut self) { self.0.finish_appearance_sync(); } }
         let _busy = Busy(self);
-        let observed = self.observe_quiescent_state_owned(board, None, &_exclusive)?;
-        Ok(serde_json::json!({ "activeSlot": observed.active_slot, "activePackId": observed.active_pack_id }))
+        // A gallery read on connection shares this gate with the voice key.
+        // Bound its lifetime separately from a 45s write timeout.
+        let deadline = key.map_or_else(|| Instant::now() + Duration::from_secs(5), |(_, _, end)| end);
+        let (observed, videos) = self.observe_quiescent_state_owned(board, key.map(|(id, boot, _)| (id, boot)),
+            &_exclusive, Some(deadline), compact)?;
+        // Bind the UI readback to the session that actually answered. Never
+        // reconstruct this identity from a later connection snapshot.
+        Ok(serde_json::json!({
+            "boardDeviceId": observed.board,
+            "bootId": observed.boot,
+            "connectionId": observed.generation.to_string(),
+            "activeSlot": observed.active_slot, "activePackId": observed.active_pack_id, "videos": videos
+        }))
     }
     /// Entry only for a NEW explicit appearance-sync invocation, before its
     /// mutation Attempt exists. Never call from a failed-attempt catch/retry.

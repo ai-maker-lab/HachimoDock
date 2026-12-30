@@ -1,6 +1,19 @@
 "use strict";
 
-
+/**
+ * [Input] Target CLI binary path, argument array, and child environment map.
+ * [Output] Safe child_process.spawn parameters (`{ file, args, options }`) with `shell: false`.
+ * [Pos] Shared Windows `.cmd`/`.bat` spawn hardening in agent-session-bus/src/util.
+ *
+ * Security rationale:
+ * Passing `shell: true` to `child_process.spawn(bin, args)` on Windows concatenates `args`
+ * into a `cmd.exe` command string without escaping `%ENV%`, `&`, `|`, `>`, `<`, or `^`.
+ * 1. If `bin` is an npm `cmd-shim` wrapping a `.js`/`.mjs`/`.cjs` entrypoint, we invoke
+ *    `process.execPath` directly with `shell: false` (zero `cmd.exe` involvement).
+ * 2. Otherwise, for custom `.cmd`/`.bat` scripts on Windows, we invoke `cmd.exe /d /v:on /s /c`
+ *    using delayed variable expansion (`!HACHIMI_CMD_ARG_i!`), which expands *after* `cmd.exe`
+ *    parses shell operators and percent variables, preventing command injection.
+ */
 
 const fs = require("node:fs");
 const path = require("node:path");

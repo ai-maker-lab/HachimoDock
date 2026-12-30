@@ -1,4 +1,12 @@
-
+/**
+ * [Input] component { dashboard, scene?, sceneSprites?, gameType? } from builtins or a validated formal local .clawpkg.
+ * [Output] Renders the shared device preview, including palette/layout-aware
+ *          classic dashboards, palette-keyed pixel tool panels, static pixel
+ *          presets, richer clean-scene silhouettes, safe animated PNG sprites,
+ *          viewport-bounded P4 blocks/snake/flappy previews, and read-only default-stock covers.
+ * [Pos] component node in pc/src/component-center
+ * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
+ */
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {previewOwnedValue} from './preview-lifecycle.js';
@@ -903,7 +911,7 @@ function PixelToolPreview({ component, dashboard, progress }) {
   );
 }
 
-export default function DeviceScreenPreview({ component, className = "", interactive = false, cover = false, active = true, sharedStock, sharedLocal }) {
+export default function DeviceScreenPreview({ component, className = "", interactive = false, reservedEvents, cover = false, active = true, sharedStock, sharedLocal }) {
   const previewRef = useRef(null);
   const animationActive = usePreviewAnimationAllowed(previewRef, Boolean(component) && !cover && active);
   if (!component) return null;
@@ -932,7 +940,7 @@ export default function DeviceScreenPreview({ component, className = "", interac
       data-layout={layout}
       aria-label={`${component.name || ""} 设备屏预览`}
     >
-      {component.mediaSurface?.engine === "p4-app-surface-v1" ? <ComponentAppPreview component={component} active={animationActive} interactive={interactive}/> : component.mediaSurface ? <ComponentMediaPreview component={component} active={animationActive}/> : component.scene?.engine === "p4-touch-slice-v1" ? <FruitSlicePreview scene={component.scene} sprites={component.sceneSprites} active={animationActive} interactive={interactive}/> : component.instrumentSource === "percussion.wooden-fish" ? <WoodenFishPreview active={animationActive} cover={cover} title={component.name} /> : component.mediaSource === "audio.player" || component.id === "music-player" ? <MusicScreenPreview active={animationActive} /> : LOCAL_SOURCES.has(component.dataSource) ? <LocalDataScreenPreview source={component.dataSource} name={component.name} active={animationActive} shared={sharedLocal} /> : isStocks ? <StockScreenPreview active={animationActive} shared={sharedStock} /> : usesCanvasShell ? (
+      {component.mediaSurface?.engine === "p4-app-surface-v1" ? <ComponentAppPreview component={component} active={animationActive} interactive={interactive} reservedEvents={reservedEvents}/> : component.mediaSurface ? <ComponentMediaPreview component={component} active={animationActive}/> : component.scene?.engine === "p4-touch-slice-v1" ? <FruitSlicePreview scene={component.scene} sprites={component.sceneSprites} active={animationActive} interactive={interactive}/> : component.instrumentSource === "percussion.wooden-fish" ? <WoodenFishPreview active={animationActive} cover={cover} title={component.name} /> : component.mediaSource === "audio.player" || component.id === "music-player" ? <MusicScreenPreview active={animationActive} /> : LOCAL_SOURCES.has(component.dataSource) ? <LocalDataScreenPreview source={component.dataSource} name={component.name} active={animationActive} shared={sharedLocal} /> : isStocks ? <StockScreenPreview active={animationActive} shared={sharedStock} /> : usesCanvasShell ? (
         isPixelTool ? (
           <PixelToolPreview component={component} dashboard={dashboard} progress={progress} />
         ) : (

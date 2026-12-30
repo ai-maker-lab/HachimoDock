@@ -1,4 +1,9 @@
-
+/**
+ * [Input] Read DashboardActionsMenu.jsx source.
+ * [Output] Static Node coverage for core and optional P4 menu items, the danger styling on 解绑, and the expected callback prop signature.
+ * [Pos] test node in pc/src/dashboard
+ * [Sync] If this file changes, update `pc/src/dashboard/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -64,4 +69,13 @@ test("Menu exposes macOS keep-awake switch only when boolean prop is provided", 
 test("Menu no longer hosts bubble opacity controls (moved to DeviceSettings)", () => {
   assert.doesNotMatch(source, /onSelectBubbleOpacity/);
   assert.doesNotMatch(source, /气泡背景透明度/);
+});
+
+test("diagnostic export is available offline and cannot be repeated while busy", () => {
+  const dashboard = readFileSync(join(here, "../DeviceDashboard.jsx"), "utf8");
+  assert.match(dashboard, /onExportLogs=\{exportLogs\}/);
+  assert.match(source, /disabled=\{exportingLogs\} onClick=\{dispatch\(onExportLogs\)\}/);
+  assert.ok(source.indexOf("导出诊断日志") < source.indexOf("{onUnbind &&"));
+  assert.match(dashboard, /invoke\("export_diagnostic_logs"/);
+  assert.match(dashboard, /if \(!result\) return; \/\/ User dismissed/);
 });

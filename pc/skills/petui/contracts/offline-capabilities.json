@@ -1,0 +1,41 @@
+{
+  "boards": {
+    "pico-v1": {},
+    "pico-v3": {},
+    "wifi6-v1": {
+      "widgetScopedWrite": "p4-scoped-write-v1",
+      "widgetWifiAudio": "p4-wifi-audio-v1",
+      "widgetWifiAudioHls": "p4-wifi-audio-hls-v1",
+      "widgetWifiData": "p4-wifi-data-v1"
+    },
+    "wifi6-v3": {
+      "widgetScopedWrite": "p4-scoped-write-v1",
+      "widgetWifiAudio": "p4-wifi-audio-v1",
+      "widgetWifiAudioHls": "p4-wifi-audio-hls-v1",
+      "widgetWifiData": "p4-wifi-data-v1"
+    }
+  },
+  "common": {
+    "widgetAppFormV2": "p4-app-form-v2",
+    "widgetAppFormV3": "p4-app-form-v3",
+    "widgetAppShell": "p4-app-shell-v1",
+    "widgetBodies": "p4-bodies-v1",
+    "widgetCanvas": "p4-canvas-v2",
+    "widgetCells": "p4-cells-v1",
+    "widgetDataRows": "p4-data-rows-v1",
+    "widgetGraphicsV2": "p4-graphics-v2",
+    "widgetHostCollection": "p4-host-collection-v1",
+    "widgetLongText": "p4-longtext-v1",
+    "widgetNotify": "p4-notify-v1",
+    "widgetParticles": "p4-particles-v1",
+    "widgetPrivateFeed": "p4-private-feed-v1",
+    "widgetProgram": "p4-component-program-v2",
+    "widgetPublicMqtt": "p4-public-mqtt-v1",
+    "widgetQuota": "p4-quota-v3",
+    "widgetServiceBridge": "p4-service-bridge-v1",
+    "widgetTexts": "p4-texts-v1",
+    "widgetWifiFeed": "p4-wifi-feed-v1",
+    "widgetWifiFeedHttp": "p4-wifi-feed-http-v1",
+    "widgetWifiFeedMap": "p4-wifi-feed-map-v1"
+  }
+}

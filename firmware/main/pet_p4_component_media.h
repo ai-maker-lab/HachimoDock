@@ -1,4 +1,14 @@
-
+/*
+ * [Input] Base64-decoded install chunks for runtime/samples|clips|big files, the parsed
+ *         pet_cext_runtime_t of the staged/active component and catalog slot/generation.
+ * [Output] Per-slot SPIFFS files (/spiffs/p4m<slot>-<gen>-<kind><index>.bin), PSRAM copies of
+ *          the active component's samples and clip, and bounded tile reads for big images.
+ * [Pos] Track C component media store (device only). Budgets: samples <= 256 KiB, clip <= 512 KiB,
+ *       big images <= 1 MiB per package; staging arena and caches live in PSRAM. Three fixed banks and eight generation leases
+ *       retain borrowed sample/clip memory across unload; audio releases use bounded
+ *       lock-free retirement. Store mutex protects IO/publication; no new task.
+ * [Sync] If this file changes, update firmware/protocol.md and firmware/.folder.md.
+ */
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,6 +26,12 @@ void pet_cmedia_stage_reset(void);
 bool pet_cmedia_speech_stage(size_t file_size, size_t offset, const uint8_t *data,
                              size_t len, char *error, size_t error_size);
 bool pet_cmedia_speech_verify_file(size_t slot, uint8_t generation, const char *sha256);
+#if PET_P4_SPARE_EXACT_REUSE
+/* Private storage-owner callback. Only persist_locked supplies this path;
+ * returns PET_FILE_EXACT_* and never publishes, writes, or keeps a pointer. */
+int pet_p4_miniapp_compare_spare_speech(size_t slot, uint8_t generation, const char *path,
+                                        const uint8_t *bytes, size_t length);
+#endif
 #endif
 /* Appends one decoded chunk (index must be sequential per file). */
 bool pet_cmedia_stage_chunk(pet_cext_media_kind_t kind, const char *id, uint32_t index, const uint8_t *data, size_t len, char *error, size_t error_size);

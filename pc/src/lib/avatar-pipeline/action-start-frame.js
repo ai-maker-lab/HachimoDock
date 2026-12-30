@@ -67,28 +67,62 @@ function rejection(message) {
   return Object.assign(new Error(message), { code: "START_FRAME_REJECTED" });
 }
 
-async function generateAndCheckFrame({owner,actions,family,reference,cloudBackground,maxDimension,thinking,signal,commit,retryReview=false,retryUnknownStartFrame=false,generate=editImageBackgroundWithArk,normalize}){
- const identityUrl=reference.master?.bytes?.byteLength?bytesToDataUrl(reference.master.bytes,reference.master.mime):reference.dataUrl;
+function identityImageUrl(reference) {
+  return reference.master?.bytes?.byteLength
+    ? bytesToDataUrl(reference.master.bytes, reference.master.mime) : reference.dataUrl;
+}
+
+// Trial preparation ends after the original image is durable. Normal execution
+// reuses this exact receipt and performs normalization, review and any redraw.
+export async function prepareActionFrameImage({
+  owner, family, reference, cloudBackground, signal, commit, retryUnknownStartFrame = false,
+  generate = editImageBackgroundWithArk, canStart = () => true,
+}) {
+  if (owner.startFrame || owner.startFrameRaw) return true;
+  if (!owner.startFrameResult) {
+    if (owner.startFrameIntent && !retryUnknownStartFrame) {
+      throw Error('该动作首帧上次提交结果未知。请恢复任务并确认是否补交，原请求可能已计费。');
+    }
+    if (!cloudBackground?.apiKey) throw Error('生成独立动作首帧需要已配置的图片处理服务');
+    signal?.throwIfAborted();
+    const previousIntent = owner.startFrameIntent;
+    owner.startFrameIntent = true;
+    try {
+      await commit({});
+    } catch (error) {
+      // A later save of the paused job must not convert a failed local
+      // reservation into an ambiguous paid request.
+      if (!previousIntent) delete owner.startFrameIntent;
+      throw error;
+    }
+    // Only a reservation definitely unused by the provider can be released.
+    if (signal?.aborted || !canStart()) {
+      if (!previousIntent) {
+        delete owner.startFrameIntent;
+        await commit({});
+      }
+      signal?.throwIfAborted();
+      return false;
+    }
+  }
+  const result = await generate({
+    ...cloudBackground, imageDataUrl: identityImageUrl(reference),
+    prompt: buildActionStartPrompt(family) + correctionPrompt(owner.correctionIssues) +
+      ' 保留参考图中已有物件及其原有连接或携带关系；有手持关系时继续持握，无手臂时沿用原有支撑或连接结构，不新增手脚。物件可以随主体整体运动，禁止把原有物件隐藏或丢弃。',
+    signal, resumeResult: owner.startFrameResult,
+    onResult: async receipt => { owner.startFrameResult = receipt; await commit({}); },
+  });
+  owner.startFrameRaw = { bytes: result.bytes, mime: result.mime };
+  await commit({});
+  return true;
+}
+
+async function generateAndCheckFrame(options) {
+ const {owner,actions,family,reference,maxDimension,thinking,signal,commit,retryReview=false,normalize}=options;
+ const identityUrl=identityImageUrl(reference);
  if(owner.startFrameApproved&&owner.startFrame?.bytes?.byteLength)return owner.startFrame;
  if(!owner.startFrame){
-  if(!owner.startFrameRaw){
-   if(owner.startFrameIntent&&!owner.startFrameResult&&!retryUnknownStartFrame)throw Error('该动作首帧上次提交结果未知。请恢复任务并确认是否补交，原请求可能已计费。');
-   if(!cloudBackground?.apiKey&&!owner.startFrameResult)throw Error('生成独立动作首帧需要已配置的图片处理服务');
-   if(!owner.startFrameResult){
-    // Keep the old intent durable until the provider returns a receipt.
-    signal?.throwIfAborted();
-    const previousIntent=owner.startFrameIntent;
-    owner.startFrameIntent=true;
-    await commit({});
-    if(signal?.aborted&&!previousIntent){
-      delete owner.startFrameIntent;
-      await commit({});
-    }
-    signal?.throwIfAborted();
-   }
-   const result=await generate({...cloudBackground,imageDataUrl:identityUrl,prompt:buildActionStartPrompt(family)+correctionPrompt(owner.correctionIssues)+' 保留参考图中已有物件及其原有连接或携带关系；有手持关系时继续持握，无手臂时沿用原有支撑或连接结构，不新增手脚。物件可以随主体整体运动，禁止把原有物件隐藏或丢弃。',signal,resumeResult:owner.startFrameResult,onResult:async result=>{owner.startFrameResult=result;await commit({});}});
-   owner.startFrameRaw={bytes:result.bytes,mime:result.mime};await commit({});
-  }
+  await prepareActionFrameImage(options);
   const raw=owner.startFrameRaw;
   const bytes=normalize?await normalize(raw): (await processImageForPipeline(new Blob([raw.bytes],{type:raw.mime}),{maxDimension,allowOriginalFallback:true,signal})).processedBytes;
   // A provider occasionally returns the input unchanged; never call that a new pose.

@@ -8,5 +8,4 @@ The COM marker change is adapted to the v5.5.1 length variable. The first
 commit's encoder changes are outside this decoder backport.
 
 CMake checks the v1 SDK files and generates the replacement decoder sources
-and private header layout inside the build directory. The v3 SDK continues to
-supply its own JPEG driver. Review the source checks when updating the v1 SDK.
+and private header layout inside the build directory. The v3 SDK uses the [v3 backport](../esp-idf-v3-jpeg/README.md). Review the source checks when updating the v1 SDK.

@@ -187,3 +187,212 @@ def test_actual_adapter_pins_native_readers_cancels_safely_and_never_shows_futur
     # The role helpers use the original measured-reset entry only in the
     # legacy wrapper, which is covered by the unchanged replay/trace tests.
     compile_run(tmp_path,code,'adapter')
+
+
+def test_diagnostics_poll_does_not_force_repeat_of_pending_video(tmp_path):
+    protocol = (ROOT/'main/pet_p4_protocol.c').read_text()
+    update = protocol.split('} else if (pet_p4_diagnostics_handle_topic_with_reply(', 1)[1]
+    update = update.split(')) {', 1)[1].split('} else if (pet_p4_ota_handle_topic(', 1)[0]
+    main = (ROOT/'main/pet_p4_main.c').read_text()
+    schedule = main[main.index('    const bool defer_repeat = main_page'):].split(
+        '    if (lcd_err == ESP_OK && transfer_active', 1)[0]
+    compile_run(tmp_path, r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef struct { uint64_t last_update_ms; } state_t;
+static state_t g_state = {40};
+static void received(state_t *state, const char *topic) {
+    (void) topic;
+''' + update + r'''
+}
+#define pet_p4_renderer_appearance_frame_pending() pending
+#define pet_p4_renderer_appearance_frame_due(now) ready
+#define pet_p4_state_touch_feedback_active(state, now) touch
+static bool due(uint64_t since_render, bool pending, bool ready, bool touch, bool timed_overlay) {
+    const uint64_t last_rendered_update_ms = 40, render_interval = 33;
+    const bool main_page = true;
+''' + schedule + r'''
+    return render_due;
+}
+int main(void) {
+    received(&g_state, "diagnostics/query");
+    assert(!due(50,true,false,false,false));
+    assert(due(51,true,true,false,false));    // completed decode
+    assert(due(51,false,false,false,false));  // cancelled decode
+    assert(due(51,true,false,true,false));    // real touch
+    assert(due(66,true,false,false,true));    // timed overlay
+    assert(due(120,true,false,false,false));  // bounded fallback
+    received(&g_state, "diagnostics/touch-test");
+    assert(!due(32,true,false,false,false));
+    assert(due(33,true,false,false,false));   // mutating diagnostics
+    return 0;
+}
+''','poll')
+
+
+def test_real_conversation_overlap_retains_front_through_retry_and_wrap(tmp_path):
+    from p4_h264_early_offer_test import _program
+    from p4_main_frame_test import CHAIN
+    source = (ROOT/'main/pet_p4_renderer.c').read_text()
+    # Reuse the interleaving seam that runs the next job during conversion,
+    # with the shipping staged-offer path, not the global early-offer switch.
+    harness = _program(True).split('static bool harness_frame(', 1)[0]
+    harness = harness.replace('static bool pet_p4_audio_conversation_active(void){return false;}', r'''
+static bool ready;
+static bool pet_p4_audio_conversation_active(void){return playback_busy;}
+static bool pet_p4_audio_conversation_video_ready(void){return ready;}
+static bool pet_p4_audio_ptt_video_ready(void){return false;}
+#define g_jpeg_output_dma_compatible true
+#define app_frame_copy_ppa(...) assert(!"packed front must not need an RGB cache copy")
+#define pet_p4_lcd_video_worker(active) ((void)(active))
+''')
+    code = harness + r'''
+typedef struct {bool realtime_conversation;} pet_p4_view_model_t;
+''' + function(source,'appearance_overlap_allowed') + r'''
+static const pet_p4_view_model_t conversation={true},normal={false};
+static bool step_overlap(bool overlap){
+  pet_p4_asset_selection_t asset={.width=16,.height=16,.frames=3};
+  h264_frame_offer_begin();
+  bool ok=render_h264_asset_frame_async(&asset,"cached",&g_asset_cache[0],126,overlap);
+  if(!ok && overlap && ready) {
+    // Dispatch the first decode before the compositor and LCD work.
+    assert(g_h264_prefetch_lifetime.phase==PET_PREFETCH_QUEUED);
+    assert(!g_h264_frame_offer.pending && g_asset_cache[0].decoder_readers==1);
+  }
+  h264_frame_offer_end(true);
+  return ok;
+}
+static bool step(bool selected){
+  return step_overlap(appearance_overlap_allowed(selected,&conversation));
+}
+int main(void){
+  g_asset_prepare_task=1;g_h264_pack_task=2;g_h264_pack_done=(void*)&g_h264_pack_done;
+  fresh_source();
+  assert(appearance_overlap_allowed(true,&normal) && !appearance_overlap_allowed(false,&normal));
+  assert(!appearance_overlap_allowed(true,&conversation) && !appearance_overlap_allowed(false,&conversation));
+  pet_resource_realtime_t audio={0};
+  assert(pet_resources_realtime_begin(&broker,&audio)==PET_RESOURCE_OK);
+  ready=playback_busy=true;
+  assert(pet_resources_realtime_video_ready(&broker,audio,true));
+  assert(appearance_overlap_allowed(true,&conversation) && appearance_overlap_allowed(false,&conversation));
+  ready=false;
+  assert(!step_overlap(true) && !pet_p4_renderer_appearance_frame_pending());
+  assert(!g_asset_cache[0].decoder_readers && g_h264_prefetch_lifetime.phase==PET_PREFETCH_EMPTY);
+  ready=true;
+  assert(!step(true) && pet_p4_renderer_appearance_frame_pending());
+  assert(!step(true) && pet_p4_renderer_appearance_frame_pending());
+  assert(h264_prefetch_worker());
+  // No timeline exists yet. Do not defer frame zero until the 120 ms watchdog.
+  assert(!pet_p4_renderer_appearance_frame_pending() && !g_h264_first_presented_ms);
+  assert(step(true) && overlapped_jobs==1 && g_h264_presented_frame==0);
+  assert(queued_during_render && !g_h264_rgb_cached && !g_asset_cache[0].decoder_readers);
+  const uint8_t *front=g_h264_packed_current.data;
+  assert(front!=g_h264_prefetch_job.packed && g_h264_prefetch_job.frame==1);
+  uint64_t start=g_h264_first_presented_ms;
+  now_us=(start+42)*1000;
+  // Frame zero failed scanout. Even if the requested action becomes a fallback,
+  // the ready frame must wait until the old front has been retried successfully.
+  assert(step(false) && g_h264_packed_current.data==front && g_h264_presented_frame==0);
+  assert(overlapped_jobs==1 && !pet_p4_renderer_appearance_frame_due(start+42));
+  g_h264_playback_last_frame=0;
+  assert(pet_p4_renderer_appearance_frame_pending());
+  assert(!pet_p4_renderer_appearance_frame_due(start+41) && pet_p4_renderer_appearance_frame_due(start+42));
+  assert(step(false) && g_h264_presented_frame==1 && g_h264_packed_current.data!=front);
+  g_h264_playback_last_frame=1;
+  now_us=(start+84)*1000;
+  assert(step(false) && g_h264_presented_frame==2 && g_h264_prefetch_job.frame==0);
+  now_us=(start+126)*1000;
+  assert(step(false) && g_h264_presented_frame==2);
+  g_h264_playback_last_frame=2;g_h264_tail_confirmed=true;
+  assert(step(false) && g_h264_presented_frame==0 && !g_h264_tail_confirmed);
+  assert(overlapped_jobs==4 && !g_h264_rgb_cached && !g_asset_cache[0].decoder_readers);
+  // Audio readiness can change between choosing overlap and publishing frame 2.
+  g_h264_playback_last_frame=0;
+  start=g_h264_first_presented_ms;
+  now_us=(start+42)*1000;
+  bool overlap=appearance_overlap_allowed(true,&conversation);
+  ready=false;
+  assert(overlap && step_overlap(overlap) && g_h264_presented_frame==1);
+  g_h264_playback_last_frame=1;
+  assert(g_h264_prefetch_lifetime.phase==PET_PREFETCH_EMPTY && !g_asset_cache[0].decoder_readers);
+  assert(!pet_p4_renderer_appearance_frame_pending() && overlapped_jobs==4);
+  // Retry the same next frame without waiting for the 120 ms repeat timeout.
+  ready=true;
+  now_us=(start+75)*1000;
+  assert(step(true) && g_h264_presented_frame==1 && overlapped_jobs==5);
+  assert(pet_p4_renderer_appearance_frame_pending() && g_h264_prefetch_job.frame==2);
+  assert(!pet_p4_renderer_appearance_frame_due(start+83) && pet_p4_renderer_appearance_frame_due(start+84));
+  pet_p4_renderer_cancel_asset_preparation();
+  assert(!pet_p4_renderer_appearance_frame_pending() && !pet_p4_renderer_appearance_frame_due(start+84));
+  ready=playback_busy=false;
+  assert(pet_resources_realtime_finish(&broker,audio));
+  fresh_source();asset_cache_release(&g_asset_cache[0]);free(g_h264_work_stream);
+  return 0;
+}
+'''
+    flags = [*CHAIN,'PET_P4_H264_PREFETCH','PET_P4_H264_WORKER_PACK','PET_P4_SYSTEM_WIFI',
+             'PET_P4_CONVERSATION_VIDEO','PET_P4_H264_SERIAL_DECODE']
+    compile_run(tmp_path,''.join(f'#define {flag} 1\n' for flag in flags)+code,'adapter')
+
+
+def test_first_ready_call_bypasses_only_the_previous_page_interval(tmp_path):
+    main = (ROOT / 'main/pet_p4_main.c').read_text()
+    start = main.rindex('const bool main_page =', 0, main.index('const uint64_t since_render ='))
+    gate = main[start:main.index('bool test_notice =', start)]
+    compile_run(tmp_path, r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define PET_P4_CONVERSATION_VIDEO 1
+#define PET_P4_MAIN_RENDER_INTERVAL_MS 50
+#define ESP_OK 0
+#define pet_p4_miniapp_slicing_active() false
+#define pet_p4_miniapp_media_surface_animated() false
+#define pet_p4_conversation_active(state) true
+#define pet_p4_renderer_appearance_animating() true
+#define pet_p4_renderer_appearance_frame_pending() pending
+#define pet_p4_renderer_appearance_frame_due(t) false
+#define pet_p4_state_approval_pending(state,t) false
+#define pet_component_card_visible(card,t) false
+#define pet_p4_test_message_visible(state,t) false
+#define pet_p4_state_touch_feedback_active(state,t) false
+#define pet_p4_audio_conversation_video_ready() ready
+#define pet_p4_renderer_conversation_tick(active,t) interval
+#define snapshot_render_state_locked(active) assert(active)
+static bool rtc_render_seen;
+static uint64_t elapsed_in_input;
+#define esp_timer_get_time() ((now_ms + elapsed_in_input) * 1000ULL)
+static bool tick(bool ready, bool pending, unsigned interval, bool transfer_active, uint64_t elapsed) {
+    uint64_t now_ms = 9000 + elapsed;
+    const uint64_t last_render_ms = 9000, last_rendered_update_ms = 0;
+    const struct { const char *screen_page; uint64_t last_update_ms; } g_state = {"main", 0};
+    const int lcd_err = 0;
+    const bool preserve_slot_frame = false;
+    bool render_transfer_frame = false;
+    uint64_t last_transfer_render_ms = 0;
+''' + gate + r'''
+      return true;
+    }
+    assert(render_transfer_frame == transfer_active);
+    return false;
+}
+int main(void) {
+    assert(!tick(false, false, 33, false, 1));
+    assert(!tick(true, false, 33, true, 1));
+    assert(!tick(true, true, 33, false, 1));
+    assert(!tick(true, false, 50, false, 1));
+    assert(tick(true, false, 33, false, 1));
+    assert(!tick(true, false, 33, false, 32));
+    elapsed_in_input = 2;
+    assert(tick(true, false, 33, false, 32));
+    assert(!tick(true, false, 50, false, 32));
+    elapsed_in_input = 0;
+    assert(tick(true, false, 33, false, 33));
+    assert(!tick(true, true, 33, false, 45));
+    assert(!tick(false, false, 33, false, 1));
+    assert(tick(true, false, 33, false, 1));
+}
+''', 'call-start')

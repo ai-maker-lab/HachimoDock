@@ -7,7 +7,7 @@
 - 实际设备 capabilities.widgetScenes 包含 `p4-touch-slice-v1`、widgetPointer 为 `p4-pointer-v1`，touchInput.ready 为 true 才能安装。离线夹具只用于测试，不能当作设备已验收的证明。
 - 顶层 engine 为 `p4-bounded-runtime-v4`，component.json.kind 为 `game`。
 - 包内只有契约 JSON 和 PNG；不得附带 WASM、脚本或外部音频。宿主预览和自测自带的可信 WASM 与固件共用 C 核心，不从组件加载代码。
-- 640×480 单指坐标，DOWN/MOVE/UP/CANCEL。只在前台组件持有本次触摸；多指、失联、过期样本和退出取消当前划线，不把离散触摸连成跨屏刀痕。系统全局退出和实时对话优先，离开或进入实时对话会暂停游戏。
+- 640×480 单指坐标，DOWN/MOVE/UP/CANCEL。只在前台组件持有本次触摸；多指、失联、过期样本和退出取消当前划线，不把离散触摸连成跨屏刀痕。系统全局退出优先，离开游戏会暂停。实时对话仅在设备宠物主页启动。
 
 ## 精确配置
 

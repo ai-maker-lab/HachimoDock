@@ -1,0 +1,56 @@
+clock 1760000000000 480
+frame 20
+text 奶油轴
+text 摇杆
+observe
+desktop-activity 0
+frame 20
+appeared 电脑已连接
+observe
+event 1 500 281
+event 3 500 281
+sample 5
+frame 20
+pixel-changed 592 274 fe0f
+text 最快 --
+frame 70
+frame 70
+observe
+input knob.rotate_cw
+sample 8
+frame 20
+appeared 原味轻敲
+slot-changed 5 1
+text 今天也一起敲吧~
+observe
+event 1 549 282
+event 3 549 282
+sample 8
+frame 20
+pixel-changed 592 274 fe0f
+frame 70
+frame 70
+observe
+input knob.rotate_ccw
+sample 5
+frame 20
+appeared 奶油轴
+slot-changed 5 0
+observe
+desktop-activity 1
+frame 20
+appeared 最快 20 键/分
+input joystick.up
+frame 70
+input joystick.down
+frame 70
+observe
+input button.sw1.short_press
+sample 0
+frame 20
+appeared 好舒服呀~
+observe
+input button.sw2.short_press
+sample 1
+frame 20
+slot-changed 0 1

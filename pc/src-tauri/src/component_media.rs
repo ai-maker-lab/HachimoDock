@@ -3,7 +3,9 @@
 //! Confirmed device-side termination ends the old lease without poisoning re-entry.
 use crate::media_network as network;
 mod owner;
+mod maintenance;
 use crate::usb_serial::{UsbSerialManager, UsbConnectionStatus};
+use crate::usb_serial::component_install_audio::{acquire_media, MediaPermit};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use network::Station;
 use serde::{Deserialize, Serialize};
@@ -184,6 +186,28 @@ fn radio_device_state_for_binding(owner: &owner::Guard, binding: Option<&RadioCo
     state
 }
 
+type RadioView = (u64, u64);
+
+// A catalog fetch alone owns no audio. An admitted entry that will start a
+// station when discovery finishes already owns a preparation, even with no
+// device session ID. Move its lease to the worker without a gap.
+struct RadioPreparation {
+    binding: RadioConnectionBinding,
+    view: Option<RadioView>,
+    permit: MediaPermit,
+}
+
+struct PendingRadio {
+    preparation: RadioPreparation,
+    station: Option<String>,
+    since: Instant,
+}
+
+fn live_view((boot, epoch, visible, seen): (u64, u64, bool, Instant)) -> Option<RadioView> {
+    (visible && boot != 0 && epoch != 0 && seen.elapsed() < Duration::from_secs(6))
+        .then_some((boot, epoch))
+}
+
 struct Service {
     id: String,
     source: String,
@@ -206,8 +230,9 @@ struct Service {
     discovering: AtomicBool,
     discovery_at: Mutex<Instant>,
     visibility: Mutex<(u64, u64, bool, Instant)>,
-    pending_auto: AtomicBool,
-    auto_station: Mutex<Option<String>>,
+    pending_auto: Mutex<Option<PendingRadio>>,
+    playing_view: Mutex<Option<RadioView>>,
+    last_request: Mutex<Instant>,
 }
 struct Host {
     owner: Arc<owner::Guard>,
@@ -220,7 +245,8 @@ struct Host {
 static HOST: OnceLock<Host> = OnceLock::new();
 pub(crate) fn is_playing()->bool{
     HOST.get().is_some_and(|host| host.services.try_lock().map(|services|
-        services.values().any(|service| service.data.try_lock().map(|data|
+        services.values().any(|service| service.pending_auto.try_lock().map(|p| p.is_some()).unwrap_or(true)
+            || service.data.try_lock().map(|data|
             matches!(data.state.as_str(),"playing"|"buffering"|"starting")).unwrap_or(true))).unwrap_or(true))
 }
 // Favorites + catalog + history can contain 50 entries with bounded URLs.
@@ -294,7 +320,10 @@ impl Service {
             return b.status_reconciled(&self.usb,topic,p);
         }
         let generation=connection.parse::<u64>().map_err(|_|"电台连接代次无效")?;
-        self.usb.media_status_for_connection(board,generation,topic,p)
+        let bound = self.binding.lock().map_err(|_| "电台连接状态不可用")?.clone()
+            .filter(|b| b.scope.board == board && b.connection == connection)
+            .ok_or("电台连接已变更")?;
+        self.usb.media_status_for_boot(board,generation,&bound.scope.boot,topic,p)
     }
 
     fn owner_scope(&self) -> Result<(owner::Scope,String),String> {
@@ -319,7 +348,7 @@ impl Service {
     fn retire_for_connection_change(&self) {
         // Local retirement only: a reconnect is not an idle/stop receipt.
         // Retain unresolved old board+boot ownership; never stop via a new handle.
-        self.pending_auto.store(false, Ordering::SeqCst);
+        self.cancel_auto();
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.poison_bound_owner();
     }
@@ -398,7 +427,7 @@ impl Service {
     // Only a new explicit user play may reconcile a prior uncertain session.
     // This sends one read-only query, with ownership held across the observation.
     fn reconcile_for_explicit_play(&self, board: &str) -> Result<(), String> {
-        self.pending_auto.store(false,Ordering::SeqCst);
+        self.cancel_auto();
         self.generation.fetch_add(1,Ordering::SeqCst);
         let _wire=self.transport.lock().map_err(|_|"电台传输状态不可用")?;
         let (scope,connection)=self.owner_scope()?;
@@ -501,6 +530,8 @@ impl Service {
         }
         *last = Instant::now();
         drop(last);
+        let generation = self.generation.load(Ordering::Acquire);
+        let view = self.live_view();
         let s = self.clone();
         std::thread::spawn(move || {
             // Network work never holds the host/operation locks: stop and revoke stay responsive.
@@ -525,7 +556,13 @@ impl Service {
                 Ok(catalog) => {
                     let empty = catalog.stations.is_empty();
                     {let mut data=s.data.lock().unwrap();data.catalog=catalog.stations;data.location=catalog.location;data.catalog_at=unix_now();}
-                    let result = s.save().and_then(|_| s.library());
+                    // Background discovery may populate the PC cache. Only a
+                    // visible device list may replace the device's media view.
+                    let result = s.save().and_then(|_| {
+                        if s.alive(generation) && s.live_view().is_some_and(|v| view.is_none_or(|old| old == v))
+                            && !s.has_pending_auto() { s.library() }
+                        else { Ok(()) }
+                    });
                     result.err().unwrap_or_else(|| {
                         if empty {
                             "暂未找到电台，请稍后重新打开列表".into()
@@ -534,22 +571,28 @@ impl Service {
                         }
                     })
                 }
-                Err(error) => format!("电台列表加载失败：{error}；稍后重新打开列表重试"),
+                Err(error) => {
+                    s.cancel_auto();
+                    format!("电台列表加载失败：{error}；稍后重新打开列表重试")
+                }
             };
             s.discovering.store(false, Ordering::SeqCst);
             s.maybe_auto();
+            // No station was selected by the completed lookup. A later
+            // background refresh is not a new request to start playback.
+            s.cancel_auto();
             let mut data = s.data.lock().unwrap();
-            if data.state == "idle" {
-                data.state = "idle".into();
+            if s.alive(generation) && data.state == "idle" {
                 data.message = notice.clone();
                 drop(data);
-                device_notice(&s.id, "idle", &notice);
+                s.notice(generation, view, "idle", &notice);
             }
         });
     }
     fn stop(&self, state: &str, message: &str) {
-        self.pending_auto.store(false,Ordering::SeqCst);
+        self.cancel_auto();
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.playing_view.lock().unwrap().take();
         let _wire = self.transport.lock().unwrap();
         let id = self.session.lock().unwrap().clone();
         if !id.is_empty() {
@@ -581,21 +624,82 @@ impl Service {
             s.state="error".into();s.message=error.to_string();
         } else { s.state = state.into();s.message = message.into(); }
     }
+    fn live_view(&self) -> Option<RadioView> {
+        live_view(*self.visibility.lock().unwrap())
+    }
+    fn reserve(&self, view: Option<RadioView>) -> Result<RadioPreparation, String> {
+        let (scope, connection) = self.owner_scope()?;
+        let permit = acquire_media(&scope.board, &connection, &scope.boot, &self.source,
+            crate::component_audio::next_media_operation())?;
+        *self.last_request.lock().unwrap() = Instant::now();
+        Ok(RadioPreparation { binding: RadioConnectionBinding { scope, connection }, view, permit })
+    }
+    fn authorized(&self, preparation: &RadioPreparation) -> bool {
+        preparation.view.is_none_or(|view| Some(view) == self.live_view())
+            && current_radio(&self.usb, &self.id).as_ref().ok() == Some(&preparation.binding)
+    }
+    fn arm_auto(&self, station: Option<String>) -> Result<(), String> {
+        let view = self.live_view().ok_or("电台视图已退出")?;
+        let preparation = self.reserve(Some(view))?;
+        *self.pending_auto.lock().unwrap() = Some(PendingRadio {
+            preparation, station, since: Instant::now(),
+        });
+        Ok(())
+    }
+    fn cancel_auto(&self) -> bool {
+        self.pending_auto.lock().unwrap().take().is_some()
+    }
+    fn has_pending_auto(&self) -> bool {
+        self.pending_auto.lock().unwrap().is_some()
+    }
+    fn awaiting_catalog(&self) -> bool {
+        self.discovering.load(Ordering::Acquire)
+    }
+    fn pending_station(&self) -> Option<Option<String>> {
+        let mut pending = self.pending_auto.lock().unwrap();
+        let request = pending.as_ref()?;
+        if request.since.elapsed() >= Duration::from_secs(35) || !self.authorized(&request.preparation) {
+            pending.take();
+            return None;
+        }
+        Some(request.station.clone())
+    }
+    fn cancel_old_view(&self) {
+        if self.has_pending_auto() { let _ = self.pending_station(); }
+        let playing = *self.playing_view.lock().unwrap();
+        if playing.is_some_and(|v| Some(v) != self.live_view()) {
+            self.stop("idle", "已退出电台");
+        }
+    }
+    // Call only under the service operation lock. No unscoped lookup by ID:
+    // a replacement service may already have the same component ID.
+    fn notice(&self, generation: u64, view: Option<RadioView>, state: &str, message: &str) {
+        let Some((boot, epoch)) = view else { return };
+        if !matches!(state, "idle" | "error") || self.device_state.ensure_known().is_err() {
+            return;
+        }
+        let _wire = self.transport.lock().unwrap();
+        if !self.alive(generation) || self.live_view() != view { return; }
+        let Ok((scope, connection)) = self.owner_scope() else { return };
+        if !connection.starts_with("wifi-") && self.usb.status().capabilities["widgetMediaNotice"] != true {
+            return;
+        }
+        let _ = self.status_on(&scope.board, &connection, "media/notice", json!({
+            "source":self.source, "state":state, "message":crate::widget_data::bounded_text(message,120),
+            "boot":boot, "epoch":epoch
+        }));
+    }
     /// Only a current device visibility epoch can authorize delayed automatic playback.
     fn maybe_auto(self:&Arc<Self>) {
-        if !self.pending_auto.load(Ordering::SeqCst){return;}
+        let Some(fallback) = self.pending_station() else { return };
         if self.device_state.ensure_known().is_err(){
-            self.pending_auto.store(false,Ordering::SeqCst);
+            self.cancel_auto();
             crate::realtime_chat_log::record("","radio_lifecycle",json!({"stage":"blocked","reason":"device_unknown"}));
             return;
         }
-        let visible=self.visibility.lock().unwrap();
-        if !visible.2 || visible.3.elapsed()>Duration::from_secs(6) || !radio_board(&self.usb,&self.id).connected {return;}
-        drop(visible);
         let data=self.data.lock().unwrap().clone();
-        if matches!(data.state.as_str(),"playing"|"buffering") {self.pending_auto.store(false,Ordering::SeqCst);return;}
+        if matches!(data.state.as_str(),"playing"|"buffering") {self.cancel_auto();return;}
         let queue=data.queue();
-        let fallback=self.auto_station.lock().unwrap().clone();
         // A device format handoff names the exact selected row. Wait for its
         // verified catalog entry; never silently substitute a stale PC current.
         let selected=match fallback {
@@ -609,17 +713,36 @@ impl Service {
         };
         if let Some(station)=selected {
             crate::realtime_chat_log::record("","radio_auto_play",json!({"stage":"start","count":queue.len()}));
-            self.pending_auto.store(false,Ordering::SeqCst);
             if let Err(e)=self.library().and_then(|_|self.start_with_policy(station,true)){
+                self.cancel_auto();
                 crate::realtime_chat_log::record("","radio_auto_play",json!({"stage":"start","ok":false,"errorKind":crate::realtime_chat_log::error_kind(&e)}));
-                self.data.lock().unwrap().message=e;
+                let mut data = self.data.lock().unwrap();
+                data.state = "error".into();
+                data.message=e;
             }
+        } else if !self.awaiting_catalog() {
+            self.cancel_auto();
         }
     }
     fn start(self: &Arc<Self>, station: Station) -> Result<(), String> {
         self.start_with_policy(station,false)
     }
+    fn accept_station(&self, generation: u64, station: &Station) -> Result<(), String> {
+        // A capture may invalidate this selection while stop waits for the
+        // previous session's ACK. Never publish a station with no live worker.
+        let mut data = self.data.lock().unwrap();
+        if !self.alive(generation) {
+            if data.state == "buffering" {
+                data.state = "interrupted".into();
+                data.message = "语音优先，电台已停止；可手动恢复".into();
+            }
+            return Err("电台切换已被语音打断，请稍后重试".into());
+        }
+        data.current = Some(station.clone());
+        Ok(())
+    }
     fn start_with_policy(self: &Arc<Self>, station: Station, auto_fallback:bool) -> Result<(), String> {
+        let _update_permit = crate::desktop_update::begin_work()?;
         if !self.extension.allows_station(&station) {
             return Err("该电台已不在当前组件目录中，请从当前列表重新选择；原收藏和历史仍保留".into());
         }
@@ -630,28 +753,35 @@ impl Service {
         if board.capabilities["widgetMediaSurface"] != "p4-media-surface-v1" {
             return Err("请先更新支持此媒体组件的固件".into());
         }
-        if crate::realtime_chat::status().active {
-            return Err("请先结束实时对话，再播放电台".into());
+        if crate::component_audio::voice_busy() {
+            return Err("请先结束语音，再播放电台".into());
+        }
+        let preparation = if auto_fallback {
+            self.pending_auto.lock().unwrap().take().ok_or("电台自动播放已取消")?.preparation
+        } else {
+            self.reserve(self.live_view())?
+        };
+        if preparation.binding.scope.board != board.board_device_id || !self.authorized(&preparation) {
+            return Err("电台连接或组件视图已变更".into());
         }
         if !auto_fallback && (self.device_state.ensure_known().is_err() || self.ensure_owner().is_err()) {
             self.reconcile_for_explicit_play(&board.board_device_id)?;
         }
         self.device_state.ensure_known().map_err(|e|e.to_string())?;
         self.ensure_owner()?;
+        let g = self.generation.load(Ordering::SeqCst).wrapping_add(1);
         self.stop("buffering", "正在连接电台");
         self.device_state.ensure_known().map_err(|e|e.to_string())?;
-        device_notice(&self.id, "buffering", "正在连接电台，请稍候");
-        let g = self.generation.load(Ordering::SeqCst);
-        {
-            let mut s = self.data.lock().unwrap();
-            s.current = Some(station.clone());
-        }
+        self.accept_station(g, &station)?;
+        // Keep preparation local until the device has accepted media/begin.
+        // A presentation-only "buffering" notice can outlive its producer.
+        *self.playing_view.lock().unwrap() = preparation.view;
         if let Err(e) = self.save() {
             self.stop("error", &e);
             return Err(e);
         }
         let s = self.clone();
-        std::thread::spawn(move || {
+        std::thread::Builder::new().name("component-radio".into()).spawn(move || {
             // Same dedicated-thread scheduling protection as realtime speech.
             // Without it macOS coalesces every 250 us UART pacing sleep, making
             // an 80 ms audio packet take >100 ms even with decoded PCM ready.
@@ -662,7 +792,7 @@ impl Service {
             let mut tried=std::collections::HashSet::from([station.id.clone()]);
             let mut ever_played=false;
             let result=run_radio_attempts(|attempt| {
-                if !s.alive(g) || crate::realtime_chat::status().active || !radio_board(&s.usb,&s.id).connected {
+                if !s.alive(g) || !s.authorized(&preparation) || crate::component_audio::voice_busy() {
                     return Err(RadioPlaybackError::Stopped("电台播放已取消或连接已变化".into()));
                 }
                 if attempt > 0 {
@@ -690,7 +820,7 @@ impl Service {
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
-                let result=s.play(&station,g,&board.board_device_id, &mut ever_played);
+                let result=s.play(&station,g,&board.board_device_id, &mut ever_played, &preparation);
                 if let Err(error)=&result {
                     crate::realtime_chat_log::record("", "component_media_retry", json!({
                         "retries":attempt,"errorKind":crate::realtime_chat_log::error_kind(error.message()),
@@ -699,7 +829,15 @@ impl Service {
                 }
                 result
             });
+            let view = preparation.view;
+            drop(preparation);
             if s.alive(g) {
+                let Some(host) = HOST.get() else { return };
+                let _host = host.operation.lock().unwrap();
+                let _op = s.operation.lock().unwrap();
+                if !s.alive(g) || host.services.lock().unwrap().get(&s.id)
+                    .is_none_or(|current| !Arc::ptr_eq(current, &s)) { return; }
+                s.playing_view.lock().unwrap().take();
                 let mut state = s.data.lock().unwrap();
                 if !s.alive(g) {
                     return;
@@ -710,12 +848,16 @@ impl Service {
                     .unwrap_or_else(|| "直播已结束，请重新播放".into());
                 let message = state.message.clone();
                 drop(state);
-                if s.device_state.ensure_known().is_ok() { device_notice(&s.id, "error", &message); }
+                s.notice(g, view, "error", &message);
             }
-        });
+        }).map_err(|_| {
+            self.stop("error", "无法启动电台播放任务");
+            "无法启动电台播放任务"
+        })?;
         Ok(())
     }
-    fn play(self: &Arc<Self>, station: &Station, g: u64, board: &str, heard: &mut bool) -> Result<(), RadioPlaybackError> {
+    fn play(self: &Arc<Self>, station: &Station, g: u64, board: &str, heard: &mut bool,
+        preparation: &RadioPreparation) -> Result<(), RadioPlaybackError> {
         self.device_state.ensure_known()?;
         if !self.extension.allows_station(station) {
             return Err("该电台已不在当前组件目录中".into());
@@ -794,6 +936,9 @@ impl Service {
                 if !self.alive(g) {
                     return Ok(());
                 }
+                if !self.authorized(preparation) || crate::component_audio::voice_busy() {
+                    return Err("电台操作已取消或设备已变化".into());
+                }
                 for other in host.services.lock().unwrap().values() {
                     if other.id != self.id
                         && matches!(
@@ -809,11 +954,15 @@ impl Service {
                 if !self.alive(g) {
                     return Ok(());
                 }
+                if !self.authorized(preparation) || crate::component_audio::voice_busy() {
+                    return Err("电台操作已取消或设备已变化".into());
+                }
                 let s = self.data.lock().unwrap().clone();
                 *self.session.lock().unwrap() = id.clone();
                 let queue = s.queue();
                 let begin_ack=self.media_ack(board,"media/begin",json!({"source":self.source,"mode":"live","sessionId":id,"sampleRate":48000,"format":"ima-block-v1","durationMs":0,"offsetMs":0,"volume":s.volume,"title":crate::widget_data::bounded_text(&s.current.as_ref().map(|t|t.name.as_str()).unwrap_or(""),120),"artist":crate::widget_data::bounded_text(&s.current.as_ref().map(|t|t.city.as_str()).unwrap_or(""),90),"queue":queue.iter().map(|t|crate::widget_data::bounded_text(&t.name,90)).collect::<Vec<_>>(),"keys":queue.iter().map(|t|&t.id).collect::<Vec<_>>()}))?;
                 self.device_state.status(&begin_ack)?;
+                preparation.permit.started();
             }
             let mut seq = 0;
             let mut buffered = 0;
@@ -909,8 +1058,12 @@ impl Service {
         }
         let state=if result.is_err(){"error"}else{"idle"};
         let message=result.as_ref().err().map(RadioPlaybackError::message).unwrap_or("").to_owned();
-        self.device_state.finish(result,|| self.media_stop(board,
-            json!({"sessionId":id,"state":state,"message":message})))
+        if *self.session.lock().unwrap() != id { return result; }
+        self.device_state.finish(result,|| {
+            self.media_stop(board, json!({"sessionId":id,"state":state,"message":message}))?;
+            self.session.lock().unwrap().clear();
+            Ok(())
+        })
     }
 }
 fn create_service_with_owner(
@@ -976,8 +1129,9 @@ fn create_service_with_owner(
         discovering: AtomicBool::new(false),
         discovery_at: Mutex::new(Instant::now() - Duration::from_secs(60)),
         visibility: Mutex::new((0,0,false,Instant::now())),
-        pending_auto: AtomicBool::new(false),
-        auto_station: Mutex::new(None),
+        pending_auto: Mutex::new(None),
+        playing_view: Mutex::new(None),
+        last_request: Mutex::new(Instant::now()),
     });
     s
 }
@@ -1004,9 +1158,8 @@ pub fn configure(dir: PathBuf, usb: UsbSerialManager) {
     std::thread::spawn(|| {
         let mut tick = 0u64;
         loop {
-            std::thread::sleep(Duration::from_secs(1));
             let Some(host) = HOST.get() else { return };
-            let services: Vec<_> = host.services.lock().unwrap().values().cloned().collect();
+            let services = maintenance::next_services(host, &mut tick);
             for s in services {
                 if tick % 5 == 0 && resolve(&s.id).map_or(true, |(version, _)| version != s.version)
                 {
@@ -1022,6 +1175,7 @@ pub fn configure(dir: PathBuf, usb: UsbSerialManager) {
                     continue;
                 }
                 let _op = s.operation.lock().unwrap();
+                s.cancel_old_view();
                 if s.sleep_until
                     .lock()
                     .unwrap()
@@ -1031,7 +1185,7 @@ pub fn configure(dir: PathBuf, usb: UsbSerialManager) {
                     *s.sleep_until.lock().unwrap() = None;
                     s.data.lock().unwrap().sleep_minutes = 0;
                 }
-                if !radio_board(&s.usb,&s.id).connected
+                if (s.binding_changed() || !radio_board(&s.usb,&s.id).connected)
                     && matches!(
                         s.data.lock().unwrap().state.as_str(),
                         "playing" | "buffering"
@@ -1057,13 +1211,10 @@ pub fn observe_capture(topic: &str, p: &Value) {
     if !capture_became_active(&CAPTURE_ACTIVE,topic,p){return;}
     if let Some(host) = HOST.get() {
         for s in host.services.lock().unwrap().values() {
-            if s.pending_auto.swap(false,Ordering::SeqCst){crate::realtime_chat_log::record("","radio_auto_play",json!({"stage":"cancel","reason":"capture_started"}));}
-            if matches!(
-                s.data.lock().unwrap().state.as_str(),
-                "playing" | "buffering"
-            ) {
+            if s.cancel_auto(){crate::realtime_chat_log::record("","radio_auto_play",json!({"stage":"cancel","reason":"capture_started"}));}
+            let mut state = s.data.lock().unwrap();
+            if matches!(state.state.as_str(), "playing" | "buffering") {
                 s.generation.fetch_add(1, Ordering::SeqCst);
-                let mut state = s.data.lock().unwrap();
                 state.state = "interrupted".into();
                 state.message = "语音优先，电台已停止；可手动恢复".into();
             }
@@ -1071,11 +1222,18 @@ pub fn observe_capture(topic: &str, p: &Value) {
     }
 }
 pub fn stop_all() {
-    std::thread::spawn(|| {
+    // The USB reader cannot wait for a stop receipt. An asynchronous stop
+    // must not cancel a new selection made while it waited for the operation lock.
+    let requested = Instant::now();
+    std::thread::spawn(move || {
         if let Some(host) = HOST.get() {
             let _owner = host.operation.lock().unwrap();
-            for s in host.services.lock().unwrap().values() {
-                s.stop("idle", "已停止播放");
+            let services: Vec<_> = host.services.lock().unwrap().values().cloned().collect();
+            for s in services {
+                let _op = s.operation.lock().unwrap();
+                if *s.last_request.lock().unwrap() <= requested {
+                    s.stop("idle", "已停止播放");
+                }
             }
         }
     });
@@ -1085,9 +1243,19 @@ pub(crate) fn radio_event(b:&crate::lan_agent::component_av::Binding,p:Value){
         queue_event(&p,Some(RadioConnectionBinding{scope,connection:b.radio_key()}));
     }
 }
+fn usb_event_binding(p: &Value) -> Option<RadioConnectionBinding> {
+    let origin = &p["_nativeUsbScope"];
+    let connection = origin["connectionId"].as_str()?;
+    if origin["runtime"] != "esp-p4" || connection.parse::<u64>().ok()? == 0 { return None; }
+    Some(RadioConnectionBinding {
+        scope: owner::Scope::new(origin["boardDeviceId"].as_str()?, origin["bootId"].as_str()?).ok()?,
+        connection: connection.to_owned(),
+    })
+}
 pub fn device_event(p:&Value){
-    let binding=HOST.get().and_then(|h|radio_connection_binding(&h.usb.status()).ok());
-    queue_event(p,binding)
+    // The reader stamps this value under the dispatch owner. Never rebind a
+    // queued event to whichever device happens to be connected now.
+    queue_event(p, usb_event_binding(p))
 }
 fn queue_event(p:&Value,binding:Option<RadioConnectionBinding>) {
     let Some(id) = p["source"].as_str().and_then(|s| s.strip_prefix("pc.")) else {
@@ -1129,56 +1297,39 @@ fn queue_event(p:&Value,binding:Option<RadioConnectionBinding>) {
     if p["operation"]!="visibility" {
         crate::realtime_chat_log::record("","radio_lifecycle",json!({"stage":"control","reason":p["operation"]}));
     }
-    static EVENTS: OnceLock<mpsc::SyncSender<(String,Value,RadioConnectionBinding)>>=OnceLock::new();
+    static EVENTS: OnceLock<mpsc::SyncSender<(String,Value,RadioConnectionBinding,Instant)>>=OnceLock::new();
     let sender=EVENTS.get_or_init(|| {
-        let (tx,rx)=mpsc::sync_channel::<(String,Value,RadioConnectionBinding)>(128);
-        std::thread::spawn(move || {for (id,p,event_binding) in rx {
+        let (tx,rx)=mpsc::sync_channel::<(String,Value,RadioConnectionBinding,Instant)>(128);
+        std::thread::spawn(move || {for (id,p,event_binding,received) in rx {
+        if received.elapsed() >= Duration::from_secs(6) && !matches!(p["operation"].as_str(), Some("stop"))
+            && p["visible"] != false { continue; }
         if HOST.get().and_then(|host| current_radio(&host.usb,&id).ok()).as_ref() != Some(&event_binding) { continue; }
         let current_service = service(&id).ok().filter(|s| !s.binding_changed());
+        let observed = current_service.as_ref().map(|s| (s.generation.load(Ordering::Acquire), s.live_view()));
         let result=if p["operation"]=="visibility" && current_service.is_some(){execute_for_binding(&id,p,Some(&event_binding))}else{request_for_binding(id.clone(),p,Some(&event_binding))};
-        if HOST.get().and_then(|host| current_radio(&host.usb,&id).ok()).as_ref() != Some(&event_binding) { continue; }
-        match result {
-            Ok(value) if value["queue"].as_array().is_some_and(|a| a.is_empty()) => device_notice(
-                &id,
-                "idle",
-                value["message"].as_str().unwrap_or("打开列表加载电台"),
-            ),
-            Err(error) => {
-                crate::realtime_chat_log::record("","radio_lifecycle",json!({"stage":"request","reason":"rejected",
-                    "errorKind":crate::realtime_chat_log::error_kind(&error)}));
-                if let Ok(s) = service(&id) {
-                    let mut data = s.data.lock().unwrap();
-                    // A failed selection/volume command must not mark an existing
-                    // live stream stopped or change audio ownership.
-                    if !matches!(data.state.as_str(), "playing" | "buffering") {
-                        data.state = "error".into();
-                    }
-                    data.message = error.clone();
-                }
-                device_notice(&id, "error", &error);
-            }
-            _ => {}
+        if let Err(error) = result {
+            crate::realtime_chat_log::record("","radio_lifecycle",json!({"stage":"request","reason":"rejected",
+                "errorKind":crate::realtime_chat_log::error_kind(&error)}));
+            let (Some(s), Some((g, view))) = (current_service, observed) else { continue };
+            let Some(host) = HOST.get() else { continue };
+            let _host = host.operation.lock().unwrap();
+            let _op = s.operation.lock().unwrap();
+            if !s.alive(g) || view.is_none() || s.live_view() != view
+                || service(&id).ok().is_none_or(|current| !Arc::ptr_eq(&s, &current))
+                || current_radio(&s.usb, &id).ok().as_ref() != Some(&event_binding) { continue; }
+            let mut data = s.data.lock().unwrap();
+            if matches!(data.state.as_str(), "playing" | "buffering") { continue; }
+            data.state = "error".into();
+            data.message = error.clone();
+            drop(data);
+            s.notice(g, view, "error", &error);
         }}});
         tx
     });
-    if sender.try_send((id.clone(),p.clone(),event_binding)).is_err() && p["operation"]!="visibility" {
+    if sender.try_send((id.clone(),p.clone(),event_binding,Instant::now())).is_err() && p["operation"]!="visibility" {
         // Never synchronously wait for USB ACK from its reader callback.
         crate::realtime_chat_log::record("","component_media_event_overflow",json!({"ok":false}));
     }
-}
-fn device_notice(id: &str, state: &str, message: &str) {
-    let Some(host) = HOST.get() else { return };
-    if let Some(b)=crate::lan_agent::component_av::radio(id,&host.usb){
-        let _=b.request(&host.usb,"media/notice",json!({"source":b.source,"state":state,"message":crate::widget_data::bounded_text(message,120)}));
-        return;
-    }
-    let board = host.usb.status();
-    if !board.connected || board.capabilities["widgetMediaNotice"] != true {
-        return;
-    }
-    // Firmware only applies this notice to the matching view, never to another
-    // component's active playback; it does not flush or start any audio.
-    let _ = host.usb.media_request(&board.board_device_id,"media/notice",json!({"source":format!("pc.{id}"),"state":state,"message":crate::widget_data::bounded_text(message,120)}));
 }
 #[allow(dead_code)]
 pub fn execute(id: &str, input: Value) -> Result<Value, String> {
@@ -1242,7 +1393,9 @@ fn execute_for_binding(id: &str, input: Value, expected: Option<&RadioConnection
         };
         let device_failed = fallback_kind == Some("device_failed");
         let mut prior=s.visibility.lock().unwrap();
-        if boot==prior.0 && epoch<prior.1 {return Ok(s.snapshot());}
+        if expected.is_none() || boot == 0 || epoch == 0 { return Err("无效媒体生命周期".into()); }
+        if prior.0 != 0 && (boot != prior.0 || epoch < prior.1
+            || (epoch == prior.1 && visible && !prior.2)) { return Ok(s.snapshot()); }
         let entered=visible && (boot!=prior.0 || epoch!=prior.1 || !prior.2);
         *prior=(boot,epoch,visible,Instant::now());drop(prior);
         let device_direct = id == "city-radio" && input["deviceDirect"].as_bool() == Some(true);
@@ -1252,16 +1405,20 @@ fn execute_for_binding(id: &str, input: Value, expected: Option<&RadioConnection
         }
         // The device deliberately keeps deviceDirect=true so older PCs
         // cannot autoplay a stale current station when ignoring fallback/key.
-        if !visible || (device_direct && fallback.is_none() && !device_failed) {s.pending_auto.store(false,Ordering::SeqCst);}
+        s.cancel_old_view();
+        if !visible || (device_direct && fallback.is_none() && !device_failed) {s.cancel_auto();}
         else if entered && s.extension.discovery.as_ref().is_some_and(|d|d.auto_play_on_enter) {
-            *s.auto_station.lock().unwrap()=fallback;
-            s.pending_auto.store(true,Ordering::SeqCst);
+            s.arm_auto(fallback)?;
             crate::realtime_chat_log::record("","radio_auto_play",json!({"stage":"enter","count":s.data.lock().unwrap().queue().len()}));
         }
         s.maybe_auto();
         return Ok(s.snapshot());
     }
-    if matches!(op,"stop"|"toggle"|"next"|"previous"|"select"|"play") {s.pending_auto.store(false,Ordering::SeqCst);}
+    if matches!(op,"stop"|"toggle"|"next"|"previous"|"select"|"play") {s.cancel_auto();}
+    if expected.is_some() && matches!(op, "toggle" | "next" | "previous" | "select")
+        && s.live_view().is_none() && s.visibility.lock().unwrap().0 != 0 {
+        return Err("电台视图已退出，未开始播放".into());
+    }
     // Empty selection is a setup/loading state, not an audio playback failure.
     let empty = {
         let data = s.data.lock().unwrap();
@@ -1278,7 +1435,7 @@ fn execute_for_binding(id: &str, input: Value, expected: Option<&RadioConnection
         data.message = message.into();
         drop(data);
         s.library()?;
-        device_notice(id, "idle", message);
+        s.notice(s.generation.load(Ordering::Acquire), s.live_view(), "idle", message);
         return Ok(s.snapshot());
     }
     match op {
@@ -1481,6 +1638,7 @@ fn request_for_binding(id: String, input: Value, expected: Option<&RadioConnecti
             // Pin physical event admission even if connection changes during resolve/create.
             if let Some(expected) = expected { *s.binding.lock().unwrap() = Some(expected.clone()); }
             services.insert(id.clone(), s.clone());
+            maintenance::SERVICE_ADDED.notify_one();
             created = Some(s);
         }
     }
@@ -1523,6 +1681,22 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn capture_during_station_handoff_cannot_leave_an_unowned_buffering_state() {
+        let root = tempfile::tempdir().unwrap();
+        let ext = crate::component_extension::parse(
+            include_bytes!("../../builtin-clawpkgs/city-radio/pc/extension.json")
+        ).unwrap();
+        let s = create_service("test".into(), "v".into(), ext, root.path().into(), UsbSerialManager::new());
+        let g = s.generation.load(Ordering::SeqCst).wrapping_add(1);
+        s.generation.fetch_add(1, Ordering::SeqCst); // capture wins during handoff
+        s.stop("buffering", "正在连接电台");
+        assert!(s.accept_station(g, &station("new")).is_err());
+        let data = s.data.lock().unwrap();
+        assert_eq!(data.state, "interrupted");
+        assert!(data.current.is_none());
+        assert!(s.playing_view.lock().unwrap().is_none());
+    }
+    #[test]
     fn automatic_cache_migration_and_stop_cancel_pending() {
         let root=tempfile::tempdir().unwrap();
         let ext=crate::component_extension::parse(include_bytes!("../../builtin-clawpkgs/city-radio/pc/extension.json")).unwrap();
@@ -1531,7 +1705,9 @@ mod tests {
         std::fs::write(root.path().join("library.json"),serde_json::to_vec(&old).unwrap()).unwrap();
         let s=create_service("test".into(),"v".into(),ext,root.path().into(),UsbSerialManager::new());
         assert!(s.data.lock().unwrap().catalog.is_empty());
-        s.pending_auto.store(true,Ordering::SeqCst);s.stop("idle","test");assert!(!s.pending_auto.load(Ordering::SeqCst));
+        *s.pending_auto.lock().unwrap() = Some(super::lifecycle_tests::pending_radio("test-auto-migration"));
+        s.stop("idle","test");
+        assert!(!s.has_pending_auto());
         assert_eq!(s.snapshot()["state"],"idle");
     }
     #[test]
@@ -1883,7 +2059,7 @@ mod tests {
                 // No synchronous USB requests on the reader callback (ACK deadlock).
                 // Invalidate the worker immediately, including any reconnect loop.
                 if let Some(s)=callback_service.get().and_then(|s|s.upgrade()) {
-                    s.pending_auto.store(false,Ordering::SeqCst);
+                    s.cancel_auto();
                     s.generation.fetch_add(1,Ordering::SeqCst);
                 }
             }

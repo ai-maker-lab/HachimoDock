@@ -6,13 +6,18 @@ use std::time::{Duration, Instant};
 
 pub(crate) const ENGINE: &str = "p4-voice-feedback-v2";
 pub(crate) const TOPIC: &str = "ui/voice-feedback";
+pub(crate) const INTERRUPTED: &str = "VOICE_RECORDING_INTERRUPTED";
+pub(crate) const RECORDING_FAILED: &str = "VOICE_RECORDING_FAILED";
+pub(crate) const RECOGNITION_FAILED: &str = "VOICE_RECOGNITION_FAILED";
+pub(crate) const DRAFT_UNCONFIRMED: &str = "VISIBLE_COMPOSER_DRAFT_UNCONFIRMED";
 const INTERVAL: Duration = Duration::from_millis(150);
 const TEXT_BYTES: usize = 384;
 
 // The device admits the physical press for 12 seconds after presentation.
 // Allow bounded transport/scanout latency, while rejecting a delayed replay.
+pub(crate) const CONFIRM_WINDOW: Duration = Duration::from_secs(13);
 pub(crate) fn confirm_window_open(since_write: Duration) -> bool {
-    since_write < Duration::from_secs(13)
+    since_write < CONFIRM_WINDOW
 }
 
 pub(crate) fn supported(scope: &Value) -> bool {
@@ -64,14 +69,81 @@ fn phase_rank(phase: &str) -> Option<u8> {
     })
 }
 
+// The desktop retains the original lifecycle and transcript. A v2 board
+// without draftOutcome hides submit_unknown and clears a queued press.
+// New boards can show a specific result without ever enabling confirmation.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DraftOutcome {
+    Inserted,
+    Posted,
+    Retained,
+    Unconfirmed,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct Display<'a> {
+    pub phase: &'a str,
+    pub text: &'a str,
+    pub draft_outcome: Option<DraftOutcome>,
+}
+
+impl<'a> Display<'a> {
+    pub(crate) fn plain(phase: &'a str, text: &'a str) -> Self {
+        Self { phase, text, draft_outcome: None }
+    }
+
+    fn draft(outcome: DraftOutcome) -> Self {
+        let text = match outcome {
+            DraftOutcome::Inserted => "已写入草稿，未发送",
+            DraftOutcome::Posted => "已尝试粘贴，请查看电脑",
+            DraftOutcome::Retained => "草稿已保留，未发送",
+            DraftOutcome::Unconfirmed => "未发送，请核对电脑草稿",
+        };
+        Self { phase: "submit_unknown", text, draft_outcome: Some(outcome) }
+    }
+}
+
+pub(crate) fn display<'a>(phase: &'a str, text: &'a str, code: &str) -> Display<'a> {
+    match (phase, code) {
+        ("draft_inserted", _) => return Display::draft(DraftOutcome::Inserted),
+        ("draft_posted", _) => return Display::draft(DraftOutcome::Posted),
+        ("draft_released", _) => return Display::draft(DraftOutcome::Retained),
+        ("error", DRAFT_UNCONFIRMED) => return Display::draft(DraftOutcome::Unconfirmed),
+        ("error", _) => {}
+        _ => return Display::plain(phase, text),
+    }
+    let message = match code {
+        "VOICE_INPUT_BUSY" => "上一段处理中，请稍后录音",
+        INTERRUPTED => "录音传输中断，请重录",
+        RECORDING_FAILED => "录音失败，请重新录音",
+        RECOGNITION_FAILED => "语音识别失败，请重录",
+        "VOICE_DRAFT_EMPTY" | "VOICE_FINALIZE_UNAVAILABLE" | "VISIBLE_COMPOSER_UNAVAILABLE"
+        | "VISIBLE_COMPOSER_DRAFT_FAILED" | "FOCUSED_TEXT_INPUT_UNAVAILABLE"
+        | "FOCUSED_TEXT_INPUT_FAILED" => "草稿未就绪，未发送",
+        "VISIBLE_COMPOSER_FAILED" | "FOCUSED_TEXT_SUBMIT_FAILED" => "请检查电脑上的对话",
+        _ => "请查看客户端提示",
+    };
+    Display::plain("error", message)
+}
+
+pub(crate) fn relay_failure(topic: &str, error: &str) -> &'static str {
+    match topic {
+        "audio/begin" => "VOICE_SETUP_FAILED",
+        "audio/error" if error.starts_with("USB PTT transport interrupted: ") => INTERRUPTED,
+        "audio/error" => RECORDING_FAILED,
+        _ if error == "device microphone recording exceeds 30 seconds" => RECORDING_FAILED,
+        _ => INTERRUPTED,
+    }
+}
+
 pub(crate) struct Projection<'a> {
     pub board: &'a str,
     pub boot: &'a str,
     pub capture: &'a str,
     pub token: u32,
-    pub phase: &'a str,
+    pub display: Display<'a>,
     pub revision: u64,
-    pub text: &'a str,
     pub inserted: bool,
 }
 
@@ -103,17 +175,26 @@ impl Projection<'_> {
         {
             return None;
         }
-        phase_rank(self.phase)?;
-        Some(json!({
+        phase_rank(self.display.phase)?;
+        let inserted = match self.display.draft_outcome {
+            Some(DraftOutcome::Inserted) => true,
+            Some(DraftOutcome::Posted | DraftOutcome::Unconfirmed) => false,
+            _ => self.inserted,
+        };
+        let mut packet = json!({
             "boardDeviceId": self.board,
             "bootId": self.boot,
             "captureId": self.capture,
             "token": self.token,
             "revision": self.revision,
-            "phase": self.phase,
-            "text": display_text(self.text),
-            "draftInserted": self.inserted,
-        }))
+            "phase": self.display.phase,
+            "text": display_text(self.display.text),
+            "draftInserted": inserted,
+        });
+        if let Some(outcome) = self.display.draft_outcome {
+            packet["draftOutcome"] = json!(outcome);
+        }
+        Some(packet)
     }
 }
 
@@ -199,6 +280,75 @@ impl<T> Mailbox<T> {
 mod tests {
     use super::*;
 
+    fn projected(display: Display<'_>, inserted: bool) -> Value {
+        Projection {
+            board: "board",
+            boot: "boot",
+            capture: "capture",
+            token: 7,
+            revision: 3,
+            display,
+            inserted,
+        }.payload().unwrap()
+    }
+
+    #[test]
+    fn draft_results_are_non_confirmable_and_never_report_cancellation() {
+        for (original, code, outcome, inserted, text) in [
+            ("draft_inserted", "", "inserted", true, "已写入草稿，未发送"),
+            ("draft_posted", "", "posted", false, "已尝试粘贴，请查看电脑"),
+            ("draft_released", "", "retained", true, "草稿已保留，未发送"),
+            ("error", DRAFT_UNCONFIRMED, "unconfirmed", false, "未发送，请核对电脑草稿"),
+        ] {
+            let mailbox = Mailbox::new();
+            let epoch = mailbox.begin();
+            let result = display(original, "private draft", code);
+            let packet = projected(result, true);
+            assert_eq!(packet["phase"], "submit_unknown");
+            assert_eq!(packet["draftOutcome"], outcome);
+            assert_eq!(packet["draftInserted"], inserted);
+            assert_eq!(packet["text"], text);
+            assert!(mailbox.publish(epoch, 3, "finalizing", json!({})));
+            assert!(mailbox.publish(epoch, 3, result.phase, packet));
+            for late in ["partial", "draft_ready", "submitting", "cancelled"] {
+                assert!(!mailbox.publish(epoch, 4, late, json!({})));
+            }
+            assert_eq!(mailbox.receive().unwrap()["draftOutcome"], outcome);
+        }
+        assert_eq!(projected(display("draft_released", "", ""), false)["draftInserted"], false);
+    }
+
+    #[test]
+    fn genuine_submission_uncertainty_and_cancel_keep_the_original_wire_shape() {
+        for phase in ["submit_unknown", "cancelled", "submitted", "queued", "draft_ready"] {
+            for inserted in [true, false] {
+                let packet = projected(display(phase, "原文", ""), inserted);
+                assert!(packet.get("draftOutcome").is_none());
+                assert_eq!(packet["phase"], phase);
+                assert_eq!(packet["text"], "原文");
+                assert_eq!(packet["draftInserted"], inserted);
+            }
+        }
+    }
+
+    #[test]
+    fn device_failure_notices_fit_one_row_and_never_echo_the_transcript() {
+        for (code, keyword) in [
+            (INTERRUPTED, "录音传输中断"),
+            (RECOGNITION_FAILED, "语音识别失败"),
+            ("VISIBLE_COMPOSER_DRAFT_FAILED", "未发送"),
+            ("VISIBLE_COMPOSER_FAILED", "对话"),
+        ] {
+            let Display { phase, text, .. } = display("error", "private draft", code);
+            assert_eq!(phase, "error");
+            assert!(text.contains(keyword) && text.chars().count() <= 14);
+            assert!(!text.contains("private"));
+        }
+        for phase in ["submit_unknown", "submitted", "draft_ready", "partial"] {
+            assert_eq!(display(phase, "text", ""), Display::plain(phase, "text"));
+        }
+    }
+
     #[test]
     fn only_visible_physical_confirm_from_the_exact_peer_and_capture_is_admitted() {
         let valid = json!({
@@ -249,9 +399,8 @@ mod tests {
             boot: "boot",
             capture: "p4-audio-123-4",
             token: 7,
-            phase: "draft_ready",
+            display: display("draft_ready", &format!("台\n{}", "语".repeat(200)), ""),
             revision: 2,
-            text: &format!("台\n{}", "语".repeat(200)),
             inserted: true,
         }
         .payload()
@@ -289,9 +438,8 @@ mod tests {
             boot,
             capture: begin["sessionId"].as_str().unwrap(),
             token: token(&begin["voiceFeedbackToken"]),
-            phase: "partial",
+            display: display("partial", "你好", ""),
             revision: 1,
-            text: "你好",
             inserted: false,
         }
         .payload()

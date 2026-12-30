@@ -1,0 +1,151 @@
+/*
+ * [Input] Desktop palette and shell tokens.
+ * [Output] Settings, setup, smart home, voice, dialogs and notifications.
+ * [Pos] Shared sizing and wrapping, with separate theme colors including body portals.
+ * [Sync] pc/src/.folder.md
+ */
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"], [data-desktop-theme="classic"]) {
+  & .usb-setup-card.region-card { border-radius: var(--radius-xl); }
+  & .smart-home .btn:not(.btn-primary) {
+    min-height: var(--control-height-sm);
+    padding: 4px 12px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+  }
+  & .smart-home :is(.home-filters, .home-control) select { max-width: 100%; }
+  & :is(.home-detail, .home-message, .home-connection-status, .message-banner,
+        .persona-voice-modal__column, .firmware-update-modal__subtitle,
+        .device-diagnostics-modal__subtitle) {
+    overflow-wrap: anywhere;
+  }
+  & fieldset.firmware-board-dialog__options {
+    min-width: 0;
+    border-width: 1px;
+    border-style: solid;
+    border-radius: var(--radius-md);
+  }
+  & .toast { border-left-width: 3px; }
+  & .toast__head > svg { flex: none; }
+}
+
+:root:is([data-desktop-theme="apricot"], [data-desktop-theme="strawberry"], [data-desktop-theme="pine"]) {
+  & .auth-shell { background: var(--hd-bg); }
+  & .usb-setup-card.region-card { border-color: var(--line); }
+  & .page-onboarding-modal__step {
+    background: linear-gradient(145deg, var(--accent-soft), var(--surface-muted) 65%);
+  }
+  & .page-onboarding-modal__number { border-color: var(--accent-ring); }
+  & .device-guide-supporting { border-color: color-mix(in srgb, var(--info) 24%, transparent); }
+
+  /* Keep the selected section distinct from the adjacent hover target. */
+  & .app-shell :is(
+    .settings-surface .keyboard-configuration-tabs > button[aria-selected="true"],
+    .api-settings-page.settings-surface .settings-section-links button[aria-current="true"],
+    .settings-surface .api-settings__preset.is-active,
+    .smart-home .home-tabs button[aria-selected="true"]
+  ) {
+    background: var(--surface);
+    color: var(--accent-strong);
+    box-shadow: 0 0 0 1px var(--line), 0 1px 3px rgb(var(--hd-shadow-rgb) / 8%);
+  }
+  & .settings-surface .api-settings__draft { box-shadow: 0 0 0 1px var(--line); }
+  & .app-shell :is(.llm-network-settings__actions .btn-ghost, .text-model-select > .btn-ghost) {
+    border-color: var(--line-strong);
+    &:hover:not(:disabled) { border-color: var(--accent); }
+  }
+  & .device-volume__message:not([role="alert"]) { background: var(--surface-muted); }
+  & .shared-location__suggestions { box-shadow: var(--dialog-shadow); }
+
+  /* Tint the stage and interactive highlights. The SVG keycaps, dial and
+     enclosure still identify the physical controls by their original colors. */
+  & .board-button-panel { --warning-strong: var(--warning); }
+  & .board-button-panel__device-stage {
+    background:
+      radial-gradient(circle at 82% 18%, var(--accent-soft), transparent 36%),
+      linear-gradient(145deg, var(--surface-muted), var(--surface-sunken));
+  }
+  & .board-button-panel__device-stage::before {
+    background-image:
+      linear-gradient(var(--line-strong) 1px, transparent 1px),
+      linear-gradient(90deg, var(--line-strong) 1px, transparent 1px);
+  }
+  & .board-button-control-group {
+    box-shadow: 0 4px 16px rgb(var(--hd-shadow-rgb) / 9%);
+  }
+  & .board-button-map__callout:not(.is-hovered) {
+    stroke: color-mix(in srgb, var(--accent) 58%, transparent);
+  }
+  & :is(.board-button-map__encoder.is-active,
+        .board-button-control-glyph.is-active .board-button-control-glyph__key,
+        .board-button-control-glyph.is-active .board-button-control-glyph__encoder) {
+    filter: drop-shadow(0 0 7px var(--accent-ring));
+  }
+  & .voice-button-action-value:focus-visible { border-color: var(--accent); }
+  & .voice-config-apply-btn.is-dirty:not(:disabled) { box-shadow: var(--focus-ring); }
+
+  /* Smart home loads its own styles on demand, after the shared dialog CSS. */
+  & .smart-home {
+    & .home-overlay { background: var(--backdrop); }
+    & .home-detail {
+      background: var(--surface-elevated);
+      box-shadow: var(--dialog-shadow);
+    }
+    & .home-message:not(.is-error) {
+      background: var(--accent-soft);
+      color: var(--accent-strong);
+      border-color: var(--accent-ring);
+    }
+    & .home-error-text { color: var(--danger); }
+    & .btn:not(.btn-primary) {
+      border-color: var(--line);
+      color: var(--text);
+      background: var(--surface);
+      &:hover:not(:disabled) { background: var(--accent-soft); }
+    }
+  }
+
+  & .realtime-chat-panel__state.is-thinking {
+    color: var(--warning);
+    background: var(--warning-soft);
+  }
+  & .realtime-chat-panel__state.is-speaking {
+    color: var(--info);
+    background: var(--info-soft);
+  }
+  & .firmware-update-modal__picker:hover:not(:disabled),
+  & .firmware-board-dialog__options label:has(input:checked) {
+    border-color: var(--accent);
+    color: var(--accent-strong);
+    background: var(--accent-soft);
+  }
+  & fieldset.firmware-board-dialog__options { border-color: var(--line); }
+
+  /* Status colors express the result of the operation in either theme. */
+  & :is(.firmware-update-modal__result, .device-diagnostics-modal__message)[data-tone="success"],
+  & .realtime-chat-panel__state.is-listening {
+    background: var(--success-soft);
+    color: var(--success);
+  }
+  & :is(.firmware-update-modal__result, .device-diagnostics-modal__message)[data-tone="error"],
+  & .home-message.is-error {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  & :is(.firmware-update-modal__result, .device-diagnostics-modal__message, .home-message.is-error,
+        .realtime-chat-panel__state:is(.is-listening, .is-speaking, .is-thinking),
+        .message-banner--success, .message-banner--warning, .message-banner--error) {
+    border-color: color-mix(in srgb, currentColor 24%, transparent);
+  }
+  & .app-shell .dashboard-actions-menu__item--danger:not(:disabled) {
+    color: var(--danger);
+    &:hover { background: var(--danger-soft); }
+  }
+  & .toast--success { --toast-tone: var(--success); }
+  & .toast--warning { --toast-tone: var(--warning); }
+  & .toast--error { --toast-tone: var(--danger); }
+  & .toast {
+    border-left-color: var(--toast-tone, var(--info));
+    box-shadow: 0 6px 24px rgb(var(--hd-shadow-rgb) / 14%);
+    & .toast__head > svg { color: var(--toast-tone, var(--info)); }
+  }
+}

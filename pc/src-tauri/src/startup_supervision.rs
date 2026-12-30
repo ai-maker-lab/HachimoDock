@@ -33,6 +33,17 @@ impl Supervisor {
         eprintln!("[startup-native] category={}",if accepted {"ready"} else {"stale_ready"});
         accepted
     }
+    // No renderer is expected while the tray owns the native process.
+    // A subsequent navigation generates a fresh challenge.
+    pub fn park(&self) {
+        if let Ok(mut s)=self.shared.state.lock() {
+            s.policy.navigate(self.now());
+            let generation=s.policy.generation();
+            s.policy.ready(generation);
+            s.token=uuid::Uuid::new_v4().to_string();
+        }
+        self.shared.changed.notify_one();
+    }
     pub fn close(&self) {
         if let Ok(mut s)=self.shared.state.lock(){s.policy.close();}
         self.shared.changed.notify_one();

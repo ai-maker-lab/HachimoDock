@@ -888,6 +888,9 @@ pub(super) fn cli(args: &[OsString]) -> Result<String, String> {
         }
         [command] if command == "tool-info" => Ok(json!({
             "version":env!("CARGO_PKG_VERSION"),"protocol":2,"target":target(),
+            "desktopInput":"hachi-input-v1","desktopWindowKeys":1,"desktopKeyboardView":1,
+            "widgetUsbHid":"p4-confirmed-navigation-v1",
+            "desktopActivity":1,"desktopActivityLifecycle":1,
             "pythonPlugin":"petui-python-v1","scopedWrite":"p4-scoped-write-v1","featureManifest":1,
             "creationSdk":CREATION_HEADERS,"wasmProfile":1,"fieldLinks":1,"vectorArt":1,
             "inspection":["compatibility","first-data","install-rehearsal"]

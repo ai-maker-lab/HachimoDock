@@ -1,10 +1,27 @@
-
+/**
+ * [Input] ComponentCenter.jsx, App.jsx, and fixtures.js component-center source.
+ * [Output] Static Node coverage for the type-filtered library + modal layout.
+ *          Tests assert CandidateCard / ComponentPreviewModal wiring,
+ *          session-scoped device-inventory caching and formal-library file watching, while verifying
+ *          first-visit component onboarding,
+ *          newest-first user components followed by the factory-ordered builtin catalog,
+ *          global SW3 exit plus SW1/joystick gameplay mappings across every builtin,
+ *          per-component buttons.json, editable component bindings, explicit component-scope guidance,
+ *          P4 button-map downlink, semantic enabled state, repeatable card-owned device sync,
+ *          consolidated device/local deletion, exact target identity, focus-safe confirmation,
+ *          concise generated-game descriptions, critical install pipelines, and
+ *          bridge-authoritative live Agent following plus cross-page contracts remain.
+ * [Pos] test node in pc/src
+ * [Sync] If this file changes, update `pc/src/.folder.md`.
+ */
 
 import test from "node:test";
 import assert from "node:assert/strict";
 import {COMPONENT_CONTROL_OPTIONS,componentControlOptionAllowed} from "./component-center/button-config.js";
 import { wifiDeviceControlReady } from "./lib/wifi-device-control.js";
 import { activeComponentTargetKey } from "./lib/active-component-store.js";
+import { directWriteTarget, wifiWriteTarget } from "./lib/device-write.js";
+import { inventoryTargetKey } from "./component-center/device-inventory.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -84,7 +101,7 @@ test("component center keeps the creation workflow in its drawer and hosts commu
 
 test("each component card keeps sync/update repeatable and routes removal through delete", () => {
   const component = readSource("ComponentCenter.jsx");
-  assert.match(component, /invoke\("list_device_widgets"/);
+  assert.match(readSource("component-center/device-inventory.js"), /invoke\("list_device_widgets"/);
   assert.match(component, /setDeviceInventory\(nextInventory\)/);
   assert.match(component, /onDeviceAction=\{\(\) => \{/);
   assert.match(component, /onDeviceAction=\{\(\) => \{\s*openComponent\(item\)/);
@@ -104,7 +121,7 @@ test("direct sync preflights one component and respects board capacity", () => {
   assert.match(syncBody, /localInstallBlockedReason\(component\)/);
   assert.match(syncBody, /componentInstallBlockedReason\(component, usb, wifi, liveInventoryTarget\)/);
   assert.match(syncBody, /deviceInventory\.items\.length >= maxInstalled/);
-  assert.match(syncBody, /await installSelectedComponent\(component, \{freshImport\}\)/);
+  assert.match(syncBody, /await installSelectedComponent\(component\)/);
   assert.match(syncBody, /设备组件已满/);
   assert.match(syncBody, /找到你不再使用的已同步组件，点击卡片右下角的「移除」/);
 });
@@ -138,11 +155,12 @@ test("direct install retains per-component OTA progress and errors", () => {
 
 test("board inventory expires and reconnect revalidates", () => {
   const component = readSource("ComponentCenter.jsx");
-  assert.match(component, /const SESSION_DEVICE_INVENTORY_CACHE = new Map\(\)/);
-  assert.match(component, /const SESSION_DEVICE_INVENTORY_REQUESTS = new Map\(\)/);
-  assert.match(component, /function readSessionDeviceInventory\(target\)/);
-  assert.match(component, /function writeSessionDeviceInventory\(target, inventory\)/);
-  assert.match(component, /function requestSessionDeviceInventory\(target\)/);
+  const inventory = readSource("component-center/device-inventory.js");
+  assert.match(inventory, /const SESSION_DEVICE_INVENTORY_CACHE = new Map\(\)/);
+  assert.match(inventory, /const SESSION_DEVICE_INVENTORY_REQUESTS = new Map\(\)/);
+  assert.match(inventory, /function readSessionDeviceInventory\(target\)/);
+  assert.match(inventory, /function writeSessionDeviceInventory\(target, inventory\)/);
+  assert.match(inventory, /function requestSessionDeviceInventory\(target, invoke\)/);
   assert.match(
     component,
     /useState\(\s*\(\) => readSessionDeviceInventory\(liveInventoryTarget\) \|\| EMPTY_DEVICE_INVENTORY/,
@@ -155,7 +173,7 @@ test("board inventory expires and reconnect revalidates", () => {
     component.indexOf("const cachedInventory = readSessionDeviceInventory"),
     component.indexOf("window.localStorage.setItem", component.indexOf("const cachedInventory")),
   );
-  assert.match(inventoryEffect, /setInterval/); assert.match(component, /Date.now\(\) - cached.checkedAt < 15000/);
+  assert.match(inventoryEffect, /setInterval/); assert.match(inventory, /Date.now\(\) - cached.checkedAt < 15000/);
 });
 
 test("ComponentCenter renders the component library grid using CandidateCard", () => {
@@ -402,7 +420,10 @@ test("component center preserves install, formal-library delete, and device-remo
   assert.match(component, /function installSelectedComponent/);
   assert.match(component, /installBuiltinToDevice/);
   assert.match(component, /installClawpkgFromPath/);
-  assert.match(component, /install_clawpkg_over_usb/);
+  assert.match(component, /installDeviceComponent\(/);
+  assert.match(component, /target: directWriteTarget\(liveStatus\)/);
+  assert.match(component, /target: wifiWriteTarget\(installTarget\)/);
+  assert.doesNotMatch(component, /invoke\("(install_clawpkg_over_usb|lan_component_install)"/);
   assert.match(component, /prepare_petui_authoring/);
   assert.match(component, /delete_component_from_library/);
   assert.match(component, /remove_widget_from_device/);
@@ -573,8 +594,8 @@ test("all builtin components omit exit actions, reserve SW3 globally, and use SW
     "block-combo",
     "snake-turn",
     "tomato-clock",
-    "drink-reminder",
-    "token-usage",
+    "yuzu-onsen",
+    "qiaoqiao-typing-cat",
   ];
   const gameStartActions = {
     "two-key-pong": "start",
@@ -669,6 +690,100 @@ test("losing the approved SSH target during a USB check never writes to the reme
   assert.match(errors[0], /目标已变化/);
 });
 
+test("a submitted direct install cannot enter automatic USB retry, or follow a different session", async () => {
+  const source = readSource("ComponentCenter.jsx");
+  const handler = source.slice(source.indexOf("async function performOtaInstall("), source.indexOf("async function installBuiltinToDevice("));
+  const target = { transport: "usb", boardDeviceId: "board", connectionId: "9007199254740993", bootId: "1234567890abc123" };
+  const live = { ...target, connected: true };
+  const writes = [], phases = [], errors = [];
+  const noop = () => {};
+  const ctx = {
+    targetRef: { current: target }, activeComponentTargetKey, inventoryTargetKey,
+    readConfiguredComponentSshHost: () => "remembered", USB_HANDSHAKE_PENDING_ERROR: "handshake",
+    setOtaError: error => errors.push(error), setOtaProgress: noop, setOtaPhase: phase => phases.push(phase), push: noop,
+    componentCommitOutcomeUnknown: () => false, componentTransferError: String, transferInFlight: { current: false },
+    invoke: async command => { assert.equal(command, "usb_get_status"); return live; },
+    syncAudioPreflight: async () => ({ blocked: false }), setAudioSyncPending: noop,
+    directWriteTarget, wifiWriteTarget,
+    installDeviceComponent: async input => { writes.push(input); throw Error("USB not connected"); },
+  };
+  const run = new Function(...Object.keys(ctx), handler + "\nreturn performOtaInstall;")(...Object.values(ctx));
+  const options = { component: { id: "test", versionHash: "reviewed" }, target, bindingMap: {}, skipFooterOverride: true };
+  assert.equal(await run("test", "package", options), false);
+  assert.equal(phases.at(-1), "error");
+  assert.match(errors.at(-1), /USB not connected/);
+  assert.deepEqual(writes[0].target, target);
+  assert.equal(writes[0].expectedVersionHash, "reviewed");
+  for (const replacement of [
+    { connectionId: "9007199254740992" }, { boardDeviceId: "another" }, { bootId: "0000000000000002" },
+  ]) {
+    Object.assign(live, target, replacement);
+    assert.equal(await run("test", "package", options), false);
+    assert.match(errors.at(-1), /连接已更换|目标设备已变化/);
+  }
+  assert.equal(writes.length, 1);
+  assert.ok(!phases.includes("waiting-usb"));
+});
+
+test("audio recheck stays on the original board, blocks twice without stopping media, then syncs once", async () => {
+  const source = readSource("ComponentCenter.jsx");
+  const handler = source.slice(source.indexOf("async function performOtaInstall("), source.indexOf("async function installBuiltinToDevice("));
+  const target = {transport:"usb",boardDeviceId:"board",connectionId:"45",bootId:"1234567890abc123"};
+  const commands = [], phases = [], pending = [], installed = [];
+  const noop = () => {};
+  const ctx = {
+    targetRef:{current:target}, activeComponentTargetKey, inventoryTargetKey, directWriteTarget,
+    readConfiguredComponentSshHost:()=>"", transferInFlight:{current:false},
+    setOtaError:noop, setOtaProgress:noop, setOtaPhase:p=>phases.push(p), push:noop,
+    componentCommitOutcomeUnknown:()=>false, componentTransferError:String,
+    setAudioSyncPending:p=>pending.push(p), setOtaPendingOptions:noop, setOtaResult:noop,
+    componentInstalls:{record:id=>installed.push(id)}, invalidateSessionDeviceInventory:noop,
+    refreshDeviceInventory:noop, markComponentInstalled:noop, otaTargetName:"test",
+    invoke:async cmd=>{ commands.push(cmd); return {...target,connected:true}; },
+    syncAudioPreflight:async()=>pending.length ? {blocked:false,reason:"notice"} : {blocked:true,message:"正在录音"},
+    installDeviceComponent:async input=>{
+      assert.deepEqual(input.target,target);
+      commands.push("install");
+      return pending.length === 1
+        ? {ok:false,transferredBytes:0,syncAudio:{blocked:true,reason:"preparing",message:"正在准备音频"}}
+        : {ok:true,manifest:{id:"test"}};
+    },
+  };
+  const run = new Function(...Object.keys(ctx), handler + "\nreturn performOtaInstall;")(...Object.values(ctx));
+  const options = {component:{id:"test"}, target, bindingMap:{},skipFooterOverride:true};
+  assert.equal(await run("test","package",options),false);
+  assert.equal(await run("test","package",pending[0].options),false);
+  assert.deepEqual(pending.map(p=>p.message),["正在录音","正在准备音频"]);
+  assert.deepEqual(installed,[]);
+  assert.equal(await run("test","package",pending[1].options),true);
+  assert.deepEqual(installed,["test"]);
+  assert.deepEqual(commands,["usb_get_status","usb_get_status","install","usb_get_status","install"]);
+  assert.equal(phases.filter(p=>p==="audio-blocked").length,2);
+  assert.equal(phases.at(-1),"success");
+});
+
+test("audio confirmation ignores rapid repeat clicks and keeps keyboard controls in the shared dialog", async () => {
+  const source = readSource("ComponentCenter.jsx");
+  const handler = source.slice(source.indexOf("async function retryAudioSync("), source.indexOf("async function startOtaInstall("));
+  const states = [], attempts = [];
+  let release;
+  const ctx = {
+    audioSyncPending:{componentId:"test",clawpkgPath:"pkg",options:{target:{bootId:"origin"}}},
+    transferInFlight:{current:false}, audioRetryInFlight:{current:false}, setAudioChecking:x=>states.push(x),
+    startOtaInstall:(...args)=>new Promise(resolve=>{attempts.push(args);release=resolve;}),
+  };
+  const run = new Function(...Object.keys(ctx),handler+"\nreturn retryAudioSync;")(...Object.values(ctx));
+  const first=run();
+  await run();
+  assert.deepEqual(attempts,[["test","pkg",{target:{bootId:"origin"},retry:true}]]);
+  assert.deepEqual(states,[true]);
+  release(false);
+  await first;
+  assert.deepEqual(states,[true,false]);
+  assert.match(source,/showAudioCheck && \(\s*<WorkflowConfirm[\s\S]*?busy=\{audioChecking\}[\s\S]*?onConfirm=\{retryAudioSync\}/);
+  assert.doesNotMatch(source,/已停止，重新检查并同步|停止播放后同步|请在电台\/播放器中停止播放/);
+});
+
 test("component generation uses the current Agent and the shared PetUI tools", () => {
   const component = readSource("ComponentCenter.jsx");
   assert.match(component, /请使用 PetUI.*\$petui/);
@@ -710,9 +825,9 @@ test("tauri no longer exposes a component-generation terminal launcher", () => {
 test("petui installer updates every supported Agent from one bundled skill", () => {
   const tauri = readFileSync(join(srcDir, "../src-tauri/src/lib.rs"), "utf8");
   assert.match(tauri, /const SKILL_NAME: &str = "petui"/);
-  assert.match(tauri, /const LEGACY_SKILL_NAMES/);
-  assert.match(tauri, /"petAgent-ui-generator"/);
-  assert.match(tauri, /"petui-agent"/);
+  const installer = readFileSync(join(srcDir, "../src-tauri/src/petui_skill.rs"), "utf8");
+  assert.doesNotMatch(installer, /LEGACY_SKILL_NAMES|remove_dir_all\(&legacy/);
+  assert.match(installer, /PetuiSkill::managed\(&backup\)/);
   assert.match(tauri, /agent: "ChatGPT（Codex）"/);
   assert.match(tauri, /agent: "Claude"/);
   assert.match(tauri, /agent: "OpenClaw"/);
@@ -725,7 +840,7 @@ test("petui installer updates every supported Agent from one bundled skill", () 
   assert.match(tauri, /home_dir: "\.agents"/);
   assert.match(tauri, /home_dir: "\.gemini"/);
   assert.match(tauri, /home_dir: "\.cursor"/);
-  assert.match(tauri, /skills_root\.join\(SKILL_NAME\)/);
+  assert.match(installer, /skills_root\.join\(SKILL_NAME\)/);
 });
 
 test("tauri SSH clawpkg install checks host ssh and tar commands up front", () => {
@@ -776,9 +891,9 @@ test("petui routes game/tool requests and publishes only validated formal compon
   assert.match(gameplaySmoke, /restartPath/);
 });
 
-test("authoring launcher is maintained whenever component center is active", () => {
+test("PetUI preparation is lazy and shared across drawer opens", () => {
   const component = readSource("ComponentCenter.jsx");
-  assert.match(component, /if \(!active\) return undefined;[\s\S]*?invoke\("prepare_petui_authoring"\)[\s\S]*?\}, \[active, createDrawerOpen\]\)/);
+  assert.match(component, /if \(!active \|\| !createDrawerOpen\) return undefined;[\s\S]*?authoringRequest\.current \?\?= invoke\("prepare_petui_authoring"\)[\s\S]*?\}, \[active, createDrawerOpen\]\)/);
   assert.match(component, /正在同步 PetUI 创作技能/);
   assert.doesNotMatch(component, /检查创作环境|handleInstallSkill|invoke\("install_widget_skill"\)/);
 });
@@ -833,32 +948,16 @@ test("CreateNewCard calls setCreateDrawerOpen when clicked", () => {
   assert.match(component, /CreateNewCard[\s\S]*?onClick.*setCreateDrawerOpen\(true\)/);
 });
 
-test("fixtures expose stocks first then the existing games and tools", () => {
+test("handwritten preview metadata cannot restore retired builtin packages", () => {
   const data = readSource("fixtures.js");
   assert.match(data, /export const BUILTIN_COMPONENT_CENTER/);
-  const orderedIds = [
-    "stock-watchlist",
-    "two-key-pong",
-    "flappy-bird",
-    "block-combo",
-    "snake-turn",
-    "tomato-clock",
-    "drink-reminder",
-    "token-usage",
-  ];
-  let previousIndex = -1;
-  for (const id of orderedIds) {
-    const currentIndex = data.indexOf(`id: "${id}"`);
-    assert.ok(currentIndex > previousIndex, `${id} must keep the requested default order`);
-    previousIndex = currentIndex;
-  }
+  assert.doesNotMatch(data, /drink-reminder|token-usage|hope-train/);
+  assert.match(data, /completeBuiltinCatalog\(BUILTIN_COMPONENT_CENTER.components\)/);
   assert.match(data, /two-key-pong/);
   assert.match(data, /block-combo/);
   assert.match(data, /snake-turn/);
   assert.match(data, /flappy-bird/);
-  assert.match(data, /token-usage/);
   assert.match(data, /tomato-clock/);
-  assert.match(data, /drink-reminder/);
   assert.match(data, /像素方块/);
   assert.match(data, /像素贪吃蛇/);
   assert.match(data, /Flappy Bird/);
@@ -866,25 +965,23 @@ test("fixtures expose stocks first then the existing games and tools", () => {
   assert.doesNotMatch(data, /蛙蛙养成/);
   assert.doesNotMatch(data, /falling-catch|接住星星|catch\.left|catch\.right|catch\.start/);
   assert.doesNotMatch(data, /ten-second-tap|5秒连点|10秒连点/);
-  assert.equal((data.match(/createdAt:/g) || []).length, 7);
+  assert.equal((data.match(/createdAt:/g) || []).length, 5);
   assert.doesNotMatch(data, /mediaSource: musicWidget.media.source/); // retired package is not bundled
   assert.match(data, /gameType: "blocks"/);
   assert.match(data, /gameType: "snake"/);
   assert.match(data, /gameType: "flappy"/);
-  assert.match(data, /Token 仪表盘/);
   assert.match(data, /番茄钟/);
-  assert.match(data, /喝水提醒/);
   assert.doesNotMatch(data, /slack-off-countdown/);
   assert.doesNotMatch(data, /摸鱼倒计时/);
   assert.equal((data.match(/kind: "game"/g) || []).length, 4);
   // The catalog discovers 想法与待办 from its bundle. Wooden-fish is a native instrument.
-  assert.equal((data.match(/kind: "tool"/g) || []).length, 6); // Retired packages are excluded.
+  assert.equal((data.match(/kind: "tool"/g) || []).length, 4); // Retired packages are excluded.
   assert.match(data, /instrumentSource: woodenFishWidget.instrument.source/);
   assert.match(data, /computerManifest, computerWidget, computerBindings/);
   assert.doesNotMatch(data, /builtin-clawpkgs\/upcoming-todos/);
   assert.ok(data.indexOf("...localDataComponents[0]") > data.indexOf('id: "stock-watchlist"'));
-  assert.equal((data.match(/visualStyle: "pixel"/g) || []).length, 7);
-  assert.equal((data.match(/visualLayout: "tool"/g) || []).length, 3);
+  assert.equal((data.match(/visualStyle: "pixel"/g) || []).length, 5);
+  assert.equal((data.match(/visualLayout: "tool"/g) || []).length, 1);
   assert.match(data, /event: "button\.sw1\.short_press"/);
   assert.match(data, /button\.sw2\.short_press/);
   assert.doesNotMatch(data, /event: "button\.sw3\.short_press"/);
@@ -894,8 +991,6 @@ test("fixtures expose stocks first then the existing games and tools", () => {
   assert.match(data, /shift_right/);
   assert.match(data, /flappy\.flap/);
   assert.match(data, /tomato\.start_pause/);
-  assert.match(data, /reminder\.acknowledge/);
-  assert.match(data, /stats\.show_total/);
   assert.match(data, /knob\.rotate_ccw/);
   assert.match(data, /P4 通用组件运行时/);
   assert.doesNotMatch(data, /promptBuilder|componentGenerator|replacementPreview/);

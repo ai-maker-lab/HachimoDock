@@ -1,4 +1,9 @@
-
+/*
+ * [Input] Structured USB appearance and firmware transfer lifecycle/ack events.
+ * [Output] Bounded JSONL diagnostics persisted under the current app-data directory.
+ * [Pos] Release-safe USB transfer observability helper for usb_serial.
+ * [Sync] If this file changes, update `pc/.folder.md`.
+ */
 
 use serde_json::Value;
 use sha2::{Digest,Sha256};
@@ -142,7 +147,7 @@ fn append_record(path: &Path, scope: &str, event: &str, details: Value) -> Resul
 // Diagnostic output is a separate, deliberately smaller schema than the wire
 // protocol. Never serialize a peer response, free-form error, path, content
 // digest or stable device/user identifier verbatim, even inside a nested ACK.
-fn diagnostic_details(details: &Value, depth: usize) -> Value {
+pub(crate) fn diagnostic_details(details: &Value, depth: usize) -> Value {
     let mut clean = serde_json::Map::new();
     let Some(fields) = details.as_object() else { return Value::Object(clean); };
     for (key, value) in fields {
@@ -159,14 +164,16 @@ fn diagnostic_details(details: &Value, depth: usize) -> Value {
             "chunks" | "attempt" | "attempts" | "transactionAttempt" | "generation" |
             "baud" | "timeoutMs" | "elapsedMs" | "transactionElapsedMs" |
             "readyElapsedMs" | "rawWriteElapsedMs" | "effectiveBytesPerSecond" |
+            "rawBlocks" | "rawIntentUs" | "rawHeaderUs" | "rawReadyWaitUs" |
+            "rawBodyUs" | "rawTerminalWaitUs" | "rawConfirmedUs" |
             "expectedBytes" | "actualBytes" | "occurrences" | "totalLines" |
-            "decodedBytes" | "decodedSize" | "fileIndex" | "chunkIndex" | "nulChars" | "replacementChars" | "core" |
+            "decodedBytes" | "lineBytes" | "decodedSize" | "fileIndex" | "chunkIndex" | "nulChars" | "replacementChars" | "core" |
             "lastAckNextSequence" | "lastAckReceivedBytes" | "protocolSchema" |
             "bootCountDelta" | "resetReasonCode" | "writtenBytes" | "retries" | "osError" |
             "bootStorageMs" | "bootFirstFrameMs" | "bootCatalogMs" | "bootBuiltinsMs" |
             "bootRxMs" | "bootReadyMs" | "lookupMissCount" | "lookupMissUs" |
             "binaryFrames" | "jsonFrames" | "writeMs" | "ackWaitMs" | "maxSliceBytes" |
-            "eraseWindowAttempts" | "eraseWindowAckMs");
+            "deviceElapsedMs" | "erasePercent" | "eraseWindowAttempts" | "eraseWindowAckMs");
         let permitted_bool = matches!(key.as_str(),
             "ok" | "authenticated" | "resetProven" | "framed" | "rawBoundaryProven" |
             "rawBodyWritten" | "intentPersisted" | "automaticCleanup" | "automaticRetry" |
@@ -186,10 +193,30 @@ fn diagnostic_details(details: &Value, depth: usize) -> Value {
     Value::Object(clean)
 }
 
-fn safe_label(label: &str) -> &str {
+// Diagnostic only. Peer text must never authorize a retry or enter the log.
+// R373 and older can omit errorCode even on an explicit negative commit ACK.
+pub(super) fn widget_commit_log_code<'a>(code: &'a str, ack: Option<&Value>) -> &'a str {
+    if code != "none" {
+        return code;
+    }
+    let Some(ack) = ack.filter(|ack| ack["ok"] == false) else { return "none" };
+    match ack["msg"].as_str().and_then(|msg| msg.strip_prefix("component commit failed: ")) {
+        Some("catalog allocation/validation") => "commit_staging_failed",
+        Some("widget failed") => "commit_widget_failed",
+        Some("buttons failed") => "commit_buttons_failed",
+        Some("thumbnail failed") => "commit_thumbnail_failed",
+        Some("title failed") => "commit_title_failed",
+        Some("sprites failed") => "commit_sprites_failed",
+        Some("media failed") => "commit_media_failed",
+        Some("readback failed") => "commit_readback_failed",
+        _ => "none",
+    }
+}
+
+pub(crate) fn safe_label(label: &str) -> &str {
     match label {
         "logger" | "connection" | "appearance" | "firmware" | "widget" |
-        "upload_timing" | "commit_receipt" | "configured" | "probe" | "failed" | "verified" | "stage" |
+        "inventory_read" | "upload_timing" | "commit_receipt" | "configured" | "probe" | "failed" | "verified" | "stage" |
         "failure_metadata" | "transaction_started" | "transaction_failed" |
         "transaction_committed" | "native_transaction_started" | "native_transaction_committed" |
         "native_file_started" | "file_started" | "file_committed" | "builtin_activated" |
@@ -206,6 +233,7 @@ fn safe_label(label: &str) -> &str {
         "raw_chunk_ack" | "device_numeric_trace" | "unparsed_line" | "device_fault_hint" |
         "device_abort_site" | "control_integrity_rejected" | "diagnostic_failed_frame_capture" |
         "serial_read_ended" | "serial_write_failed" | "result_unknown_no_replay" |
+        "heartbeat" | "bulk" | "app_snapshot" | "control" | "diagnostics_query" |
         "live_write_failed" | "live_write_recovered" | "audio_chunk" |
         "audio_partial_line_discarded" | "zero_progress_transient" | "hard_or_partial_or_unknown_write" |
         "would_block" | "interrupted" | "broken_pipe" | "not_connected" | "write_progress_unknown" |
@@ -213,9 +241,13 @@ fn safe_label(label: &str) -> &str {
         "slot_query_snapshot_changed" | "slot_query_other" | "checking_cache" |
         "slot_decision" | "custom_absent" | "different_pack" | "already_active" | "activate_cached" |
         "comparing_assets" | "preparing_slot" | "waiting_storage" |
+        "clearing_slot" | "erasing_raw" | "reclaiming_storage" | "verifying_assets" |
         "phase_started" | "phase_ack" | "phase_timed_out" | "phase_wait_disconnected" |
         "phase_send_failed" | "phase_ack_invalid" | "transaction_completed" | "status" |
         "commit_storage_deferred" | "commit_audio_busy" | "commit_storage_interrupted" |
+        "commit_staging_failed" | "commit_widget_failed" | "commit_buttons_failed" |
+        "commit_thumbnail_failed" | "commit_title_failed" | "commit_sprites_failed" |
+        "commit_media_failed" | "commit_readback_failed" |
         "begin" | "chunk" | "raw-chunk" | "raw-ready" | "commit" | "abort" | "file" | "activate" | "slot-query" |
         "idle" | "unknown" | "pending" | "accepted" | "rejected" | "timeout" |
         "read" | "write" | "probe_hello" | "live" | "preparing_storage" | "transferring" |
@@ -258,6 +290,21 @@ fn rotate_if_needed(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_timing_diagnostics_retain_only_bounded_numeric_fields() {
+        let details = serde_json::json!({"metadata": {
+            "rawBlocks":344, "rawIntentUs":19, "rawHeaderUs":4, "rawReadyWaitUs":8,
+            "rawBodyUs":55, "rawTerminalWaitUs":10, "rawConfirmedUs":12,
+            "rawPath":"private", "inputText":"private"
+        }});
+        let clean = diagnostic_details(&details, 0);
+        assert_eq!(clean["metadata"].as_object().unwrap().len(), 7);
+        assert_eq!(clean["metadata"]["rawBlocks"], 344);
+        assert!(!clean.to_string().contains("private"));
+        let bad = diagnostic_details(&serde_json::json!({"rawBlocks":"secret", "rawBodyUs":-1}), 0);
+        assert!(bad.as_object().unwrap().is_empty());
+    }
 
     #[test]
     fn validation_timing_is_numeric_and_stage_scoped() {
@@ -351,6 +398,26 @@ mod tests {
         }), 0);
         assert_eq!(clean, serde_json::json!({"stage":"ack","errorKind":"ack_timeout",
             "ack":"not_observed","writeCompleted":true,"response":{"ok":false}}));
+    }
+
+    #[test]
+    fn widget_commit_log_only_classifies_negative_receipts_and_never_copies_peer_text() {
+        for (reason, expected) in [
+            ("catalog allocation/validation", "commit_staging_failed"),
+            ("sprites failed", "commit_sprites_failed"),
+            ("readback failed", "commit_readback_failed"),
+            ("sprites failed /private/data", "none"),
+            ("commit_storage_deferred", "none"),
+        ] {
+            let mut ack = serde_json::json!({"ok":false,"msg":format!("component commit failed: {reason}")});
+            let code = widget_commit_log_code("none", Some(&ack));
+            assert_eq!(code, expected);
+            assert_eq!(safe_label(code), expected);
+            assert_eq!(widget_commit_log_code("commit_storage_interrupted", Some(&ack)), "commit_storage_interrupted");
+            ack["ok"] = true.into();
+            assert_eq!(widget_commit_log_code("none", Some(&ack)), "none");
+        }
+        assert_eq!(widget_commit_log_code("none", None), "none");
     }
 
     #[test]

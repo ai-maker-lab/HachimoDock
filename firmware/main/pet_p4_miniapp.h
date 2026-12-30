@@ -1,4 +1,9 @@
-
+/*
+ * [Input] Persisted/embedded component packages, bounded sprite packs, and runtime input actions.
+ * [Output] Bounded component catalog, builtin synchronization, active views, and sprite snapshots.
+ * [Pos] Public contract for the ESP32-P4 component runtime.
+ * [Sync] If this file changes, update `firmware/.folder.md` and `protocol.md`.
+ */
 
 #pragma once
 #include "pet_p4_component_metadata.h"
@@ -209,7 +214,7 @@ typedef struct {
   uint8_t image_count;
 } pet_p4_miniapp_catalog_entry_t;
 
-esp_err_t pet_p4_miniapp_init(void);
+esp_err_t pet_p4_miniapp_init(bool open_boot_target);
 esp_err_t pet_p4_miniapp_sync_builtins(void);
 bool pet_p4_miniapp_active(void);
 bool pet_p4_miniapp_media_active(void);
@@ -313,6 +318,8 @@ bool pet_p4_miniapp_catalog_select_durable(size_t index);
 cJSON *pet_p4_miniapp_catalog_inspect(void);
 const char *pet_p4_miniapp_catalog_reconcile(const cJSON *request,char *error,size_t error_size);
 bool pet_p4_miniapp_catalog_select(size_t index);
+/* open=true is restricted to startup, before command processing begins. */
+bool pet_p4_miniapp_boot_component(const char *id, bool open);
 bool pet_p4_miniapp_catalog_activate_selected(void);
 bool pet_p4_miniapp_catalog_activate_id(const char *widget_id);
 /* UI requests enqueue one immutable token, never perform filesystem work on
@@ -351,6 +358,11 @@ bool pet_p4_miniapp_input_policy(const char *event_name,bool press);
 bool pet_p4_miniapp_hold_input(const char *event_name);
 bool pet_p4_miniapp_hold_event(const char *action,int phase,unsigned owner,uint64_t now_ms);
 uint64_t pet_p4_miniapp_input_context(void);
+void pet_p4_miniapp_hid_cancel(void);
+bool pet_p4_miniapp_hid_edge(bool first, bool down, bool tap, uint64_t now);
+uint32_t pet_p4_miniapp_hid_modal(char prompt[121], uint64_t now);
+void pet_p4_miniapp_hid_presented(uint32_t ticket, uint64_t now);
+bool pet_p4_miniapp_hid_button(const char *event, uint64_t now);
 bool pet_p4_miniapp_confirmation(char prompt[121],uint64_t now_ms);
 bool pet_p4_miniapp_resolve_input(
   const char *event_name,

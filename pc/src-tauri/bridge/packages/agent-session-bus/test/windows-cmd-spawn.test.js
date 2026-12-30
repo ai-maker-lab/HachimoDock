@@ -55,7 +55,7 @@ test("resolveSpawnCommand uses delayed-expansion env vars with shell:false for c
   }
 });
 
-test("createDefaultAdapters registers all 17 production agents including qoder, devin, qianwen-work, antigravity, and hermes", () => {
+test("createDefaultAdapters registers all 20 production agents including Orca", () => {
   const adapters = createDefaultAdapters();
   const ids = adapters.map((a) => a.agentId);
   for (const expected of [
@@ -71,10 +71,13 @@ test("createDefaultAdapters registers all 17 production agents including qoder, 
     "mico",
     "opencode",
     "hermes",
+    "pi",
     "trae",
     "qoder",
     "doubao-work",
     "qianwen-work",
+    "minimax",
+    "orca",
     "antigravity",
   ]) {
     assert.ok(ids.includes(expected), `missing default adapter: ${expected}`);
@@ -85,7 +88,10 @@ test("createDefaultAdapters registers all 17 production agents including qoder, 
   assert.equal(byId.get("qianwen-work").supportsDirectInject, false);
   assert.equal(byId.get("antigravity").supportsDirectInject, false);
   assert.equal(byId.get("hermes").supportsDirectInject, false);
+  assert.equal(byId.get("minimax").supportsDirectInject, false);
   assert.equal(byId.get("mico").supportsDirectInject, false);
+  assert.equal(byId.get("orca").supportsDirectInject, false);
+  assert.equal(byId.get("pi").supportsDirectInject, false);
   assert.equal(byId.get("claude-code").supportsDirectInject, true);
   assert.equal(byId.get("codex").supportsDirectInject, true);
 });

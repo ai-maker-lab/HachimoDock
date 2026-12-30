@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         OnceLock,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
 
@@ -725,7 +725,42 @@ impl Home {
                 return Err("设备或场景已变化，未发出本步骤，请重新核对".into());
             }
         }
+        #[cfg(test)]
+        if let Some(reply) = tests::control_reply(path) {
+            return Ok(reply);
+        }
         cloud::post_checked(&token, path, data, || check_generation(generation)).await
+    }
+    async fn property_value(&mut self, generation: u64, step: &Value) -> Result<Value, String> {
+        let target = json!({"did":step["did"],"siid":step["siid"],"piid":step["piid"]});
+        let rows = self.control_post(generation, step, "/app/v2/miotspec/prop/get",
+            json!({"datasource":1,"params":[target]})).await?;
+        check_generation(generation)?;
+        cloud::check_result(&rows)?;
+        let row = &rows[0];
+        // Never verify against another property or let a missing value pass a "ne" condition.
+        if rows.as_array().map(Vec::len) != Some(1) || row["value"].is_null()
+            || ["did", "siid", "piid"].iter().any(|key| row.get(*key).is_some_and(|v| v != &target[*key]))
+        {
+            return Err("设备未返回所请求的属性值，状态尚未确认".into());
+        }
+        Ok(row["value"].clone())
+    }
+    // Only repeat a read for an asynchronous write whose first value is stale.
+    // Both reads share a short budget. Never retry the write or block later steps
+    // on a slow cloud response. A cancelled read cannot undo the observed receipt.
+    async fn verify_write(&mut self, generation: u64, step: &Value, receipt: cloud::WriteReceipt) -> bool {
+        let verify = async {
+            let Ok(first) = self.property_value(generation, step).await else { return false; };
+            if first == step["value"] { return true; }
+            if receipt != cloud::WriteReceipt::Pending { return false; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            self.property_value(generation, step).await.is_ok_and(|value| value == step["value"])
+        };
+        tokio::select! {
+            _ = wait_or_cancel(generation, 2) => false,
+            verified = verify => verified,
+        }
     }
     async fn execute_step(&mut self, step: &Value, generation: u64) -> Result<Value, String> {
         check_generation(generation)?;
@@ -738,16 +773,15 @@ impl Home {
                 Ok(json!({"status":"completed"}))
             }
             "check" => {
-                let rows=self.control_post(generation, step, "/app/v2/miotspec/prop/get",json!({"datasource":1,"params":[{"did":did,"siid":step["siid"],"piid":step["piid"]}]})).await?;
-                cloud::check_result(&rows)?;
+                let value = self.property_value(generation, step).await?;
                 if !compare(
-                    &rows[0]["value"],
+                    &value,
                     &step["value"],
                     step["comparison"].as_str().unwrap_or(""),
                 )? {
                     return Err("设备当前状态不满足条件，已停止后续步骤".into());
                 }
-                Ok(json!({"status":"verified","value":rows[0]["value"]}))
+                Ok(json!({"status":"verified","value":value}))
             }
             "scene" => {
                 let s = self
@@ -777,7 +811,7 @@ impl Home {
                     })
                     .collect();
                 let result = self.control_post(generation, step, "/app/v2/miotspec/action",json!({"params":{"did":did,"siid":step["siid"],"aiid":step["aiid"],"in":args}})).await?;
-                cloud::check_result(&result)?;
+                cloud::check_write_result(&result)?;
                 Ok(json!({"status":"accepted","message":"动作已受理，完成状态尚未核验"}))
             }
             "set" => {
@@ -785,18 +819,13 @@ impl Home {
                 let result = self
                     .control_post(generation, step, "/app/v2/miotspec/prop/set", json!({"params":[param]}))
                     .await?;
-                cloud::check_result(&result)?;
+                let receipt = cloud::check_write_result(&result)?;
                 let spec = self.describe(did).await?;
                 let readable = spec["properties"].as_array().unwrap().iter().any(|p| {
                     p["siid"] == step["siid"] && p["piid"] == step["piid"] && has_access(p, "read")
                 });
-                if readable {
-                    let result = self.post("/app/v2/miotspec/prop/get",json!({"datasource":1,"params":[{"did":did,"siid":step["siid"],"piid":step["piid"]}]})).await;
-                    if let Ok(rows) = result {
-                        if cloud::check_result(&rows).is_ok() && rows[0]["value"] == step["value"] {
-                            return Ok(json!({"status":"verified"}));
-                        }
-                    }
+                if readable && self.verify_write(generation, step, receipt).await {
+                    return Ok(json!({"status":"verified"}));
                 }
                 Ok(json!({"status":"accepted","message":"命令已受理，设备状态尚未确认"}))
             }
@@ -1013,6 +1042,12 @@ async fn execute_plan(p: Value, generation: u64, approved_targets: Saved) -> Res
                 status = "stopped";
                 break;
             }
+        }
+        // A stop during readback must keep the receipt, including for the final
+        // step, but must never advance to another device or report completion.
+        if cancellation_generation() != generation {
+            status = "cancelled";
+            break;
         }
         let results = json!(rows);
         update_record(&p["id"], started, |r| {
@@ -1521,6 +1556,93 @@ async fn authorize_account(input: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Serialize tests that use the single in-process execution history. The
+    // scripted transport is scoped to this task, after target validation.
+    static PLAN_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    tokio::task_local! {
+        static REPLIES: std::cell::RefCell<std::collections::VecDeque<(&'static str, Option<Value>)>>;
+    }
+    pub(super) fn control_reply(path: &str) -> Option<Value> {
+        REPLIES.try_with(|queue| {
+            let (expected, result) = queue.borrow_mut().pop_front().expect("unexpected MIoT request");
+            assert_eq!(path, expected);
+            result.unwrap_or_else(|| {
+                cancel_pc();
+                json!([{"code":0, "value":true}])
+            })
+        }).ok()
+    }
+
+    #[test]
+    fn async_writes_verify_or_keep_the_receipt_without_resending() {
+        const SET: &str = "/app/v2/miotspec/prop/set";
+        const GET: &str = "/app/v2/miotspec/prop/get";
+        const ACT: &str = "/app/v2/miotspec/action";
+        let _guard = PLAN_TEST.lock().unwrap();
+        let _ = ROOT.set(std::env::temp_dir().join(format!("hachimo-smart-home-test-{}", std::process::id())));
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+            let mut home = Home {
+                loaded: true, auth: Some(json!({"access_token":"fixture","expires_at":now()+600})),
+                ..Default::default()
+            };
+            home.saved.devices.push(json!({"did":"light"}));
+            home.specs.insert("light".into(), json!({
+                "properties":[
+                    {"siid":2,"piid":1,"format":"bool","access":["read","write"]},
+                    {"siid":2,"piid":2,"format":"bool","access":["write"]}
+                ],
+                "actions":[{"siid":2,"aiid":3,"in":[]}]
+            }));
+            let previous = std::mem::replace(&mut *state().lock().await, home);
+            let run = async |steps: Value, replies: Vec<(&'static str, Option<Value>)>| {
+                let plan = json!({"id":id(),"steps":steps,"expiresAt":now()+60});
+                let generation = PC_CANCEL.load(Ordering::SeqCst);
+                let targets = state().lock().await.saved.clone();
+                REPLIES.scope(std::cell::RefCell::new(replies.into()), async {
+                    let result = PC_START.scope(generation, execute_plan(plan, generation, targets)).await.unwrap();
+                    REPLIES.with(|q| assert!(q.borrow().is_empty(), "missing MIoT request"));
+                    result
+                }).await
+            };
+            let set = json!({"kind":"set","did":"light","siid":2,"piid":1,"value":true});
+            let blind = json!({"kind":"set","did":"light","siid":2,"piid":2,"value":true});
+            let action = json!({"kind":"action","did":"light","siid":2,"aiid":3,"args":[]});
+            let check = json!({"kind":"check","did":"light","siid":2,"piid":1,"comparison":"ne","value":false});
+            let pending = || (SET, Some(json!([{"code":1}])));
+            let get = |value: bool| (GET, Some(json!([{"code":0,"value":value}])));
+
+            let record = run(json!([set, blind, action]), vec![
+                pending(), get(false), get(true), pending(), (ACT, Some(json!({"code":1}))),
+            ]).await;
+            assert_eq!(record["status"], "completed");
+            assert_eq!(record["results"][0]["result"]["status"], "verified");
+            assert_eq!(record["results"][1]["result"]["status"], "accepted");
+            assert_eq!(record["results"][2]["result"]["status"], "accepted");
+
+            let stale = run(json!([set, set]), vec![
+                pending(), get(false), get(false), (SET, Some(json!([{"code":0}]))), get(true),
+            ]).await;
+            assert_eq!(stale["results"][0]["result"]["status"], "accepted");
+            assert_eq!(stale["results"][1]["result"]["status"], "verified");
+            for bad in [json!([{"code":1,"value":true}]), json!([{"code":0}]),
+                        json!([{"code":0,"did":"other","value":true}])] {
+                let record = run(json!([set, check, action]), vec![
+                    pending(), (GET, Some(bad.clone())), (GET, Some(bad)),
+                ]).await;
+                assert_eq!(record["results"][0]["result"]["status"], "accepted");
+                assert_eq!(record["status"], "stopped");
+                assert!(record["results"][1]["error"].is_string());
+            }
+            let failed = run(json!([set, action]), vec![(SET, Some(json!([{"code":-704042011}])))]).await;
+            assert_eq!(failed["status"], "stopped");
+            assert_eq!(failed["results"][0]["error"], cloud::OFFLINE_RECEIPT);
+            let cancelled = run(json!([set, action]), vec![pending(), (GET, None)]).await;
+            assert_eq!(cancelled["status"], "cancelled");
+            assert_eq!(cancelled["results"][0]["result"]["status"], "accepted");
+            *state().lock().await = previous;
+        });
+    }
     #[test]
     fn action_arguments_keep_service_order_and_native_types_without_defaults() {
         let props=vec![json!({"siid":99,"piid":1,"format":"int32"}),
@@ -1585,6 +1707,7 @@ mod tests {
     }
     #[test]
     fn plan_waits_do_not_hold_the_shared_home_lock() {
+        let _guard = PLAN_TEST.lock().unwrap();
         let root = std::env::temp_dir().join(format!("hachimo-smart-home-test-{}", std::process::id()));
         let _ = ROOT.set(root);
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {

@@ -7,8 +7,9 @@ import { ChevronDown, Radio, RefreshCw, Wifi } from "lucide-react";
 import "./wifi-pairing.css";
 import { boundedLanRead, matchesUsbPeer, publishLanAgentPairing } from "./lanAgentPairing.js";
 import { useExitProtection } from "../lib/exit-protection.js";
-import { firmwareUpdateDisposition } from "../lib/firmware-version.js";
-import { runFirmwareUpdate, useFirmwareProgress, useFirmwareUpdating } from "../lib/firmware-progress.js";
+import { componentInstalls } from "../component-center/install-history.js";
+import { useFirmwareProgress, useFirmwareUpdating } from "../lib/firmware-progress.js";
+import { installDeviceComponent, updateDeviceFirmware, wifiWriteTarget } from "../lib/device-write.js";
 import { firmwareAlreadyLatest, firmwareRollback, firmwareUpdateFailureMessage } from "../lib/firmware-update-error.js";
 
 const SCAN_VALID_MS = 150_000; // Native discovery entries expire after 180 seconds.
@@ -26,7 +27,8 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
   const usbConnected = Boolean(usb?.connected);
   const deviceStatus = address && pairedStatus?.address === address ? pairedStatus : null;
   const scope = JSON.stringify([usbConnected, usb?.connectionId, usb?.boardDeviceId, usb?.bootId,
-    address, deviceStatus?.boardDeviceId, deviceStatus?.bootId, deviceStatus?.controlTrusted]);
+    address, deviceStatus?.boardDeviceId, deviceStatus?.bootId, deviceStatus?.controlTrusted,
+    deviceStatus?.componentTarget?.association]);
   const generation = useRef(0);
   // A reboot or OTA can take the same peer offline and change its boot ID.
   // Keep its completion message across that transition, scoped to the actual peer.
@@ -57,11 +59,11 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
     maintenance.current.querySelector("summary")?.focus({ preventScroll: true });
     maintenance.current.scrollIntoView({ block: "center" });
   }, [active, address, maintenanceRequest]);
-  const firmwareDisposition = firmwareUpdateDisposition(deviceStatus?.firmware, deviceStatus?.bundledFirmwareVersion);
+  const firmwareDisposition = deviceStatus?.firmwareDisposition || "unknown";
   const rollbackBlocked = firmwareDisposition !== "latest" && Boolean(deviceStatus &&
-    (deviceStatus.bundledFirmwareRollbackBlocked || rollbackBoardId === deviceStatus.boardDeviceId));
+    (firmwareDisposition === "blocked" || deviceStatus.bundledFirmwareRollbackBlocked || rollbackBoardId === deviceStatus.boardDeviceId));
   const canMutateOverLan = !usbConnected && Boolean(deviceStatus?.controlTrusted);
-  const canUpdateFirmware = canMutateOverLan && deviceStatus?.wirelessOta &&
+  const canUpdateFirmware = canMutateOverLan && deviceStatus?.wirelessOta && !deviceStatus.usbActive &&
     firmwareDisposition === "update" && !rollbackBlocked;
   const savedPeerUnpaired = address && !deviceStatus && devices.some(device =>
     device.ip === address && device.ready && device.paired === false);
@@ -175,9 +177,12 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
       if (typeof path !== "string" || owner !== generation.current) return;
       const preview = await invoke("lan_component_preview", {path});
       if (owner !== generation.current) return;
-      await invoke("lan_component_install", { path, ...preview,
-        expectedBoardDeviceId: deviceStatus.boardDeviceId, expectedBootId: deviceStatus.bootId,
-        expectedAssociation: deviceStatus.componentTarget?.association });
+      const result = await installDeviceComponent({
+        target: wifiWriteTarget(deviceStatus), clawpkgPath: path,
+        preview: { id: preview.id, digest: preview.digest, expectedAssociation: deviceStatus.componentTarget?.association },
+      });
+      if (result?.ok !== true) throw new Error("设备尚未确认组件安装。");
+      componentInstalls.record(preview.id);
       if (owner === generation.current) setDeliveryMessage("设备已提交安装。");
     } catch (e) {
       if (owner === generation.current) setError(e?.message || String(e));
@@ -218,8 +223,9 @@ export default function LanAgentPairingPanel({ usb, active = true, maintenanceRe
     setError("");
     setOtaMessage("");
     try {
-      const { version, fontSyncPending } = await runFirmwareUpdate(true, updateId =>
-        invoke("lan_update_bundled_firmware", { expectedBoardDeviceId, expectedBootId, updateId }));
+      const { version, fontSyncPending } = await updateDeviceFirmware(
+        wifiWriteTarget(deviceStatus), { source: "bundled" },
+      );
       if (owner === feedbackGeneration.current) setOtaMessage(`已通过 Wi-Fi 升级至 ${version}。${fontSyncPending ? "气泡字库仍待同步。" : ""}`);
     } catch (e) {
       if (owner !== feedbackGeneration.current) return;

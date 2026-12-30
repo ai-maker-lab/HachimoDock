@@ -1,6 +1,10 @@
 "use strict";
 
-
+/*
+ * [Input] Agent adapters, session-status providers, and HTTP inject/list requests.
+ * [Output] Loopback/Host/origin-validated Session snapshots, cursor events and streamed Agent injections with cleanup.
+ * [Pos] HTTP boundary for Agent Session Bus.
+ */
 
 const crypto = require("crypto");
 const { createCapability } = require("./local-capability");
@@ -25,8 +29,15 @@ const ACTIVE_SESSION_STATES = new Set([
 ]);
 const ACTIVE_ONLY_DISPLAY_CONTENT = /^(正在处理|正在思考|正在执行|正在回复)/;
 
-function normalizeSessionDisplayContent(state, value) {
+function normalizeSessionDisplayContent(agentId, state, status) {
+  const value = status.displayContent;
   const content = typeof value === "string" ? value.trim() : "";
+  // MiniMax and Orca write a fresh, turn-bound display for every lifecycle event.
+  if ((agentId === "minimax" || agentId === "orca") && state === "done") return content;
+  // MiCo GUI always supplies a fresh final reply or a terminal fallback.
+  if (agentId === "mico" && state === "done" && /^gui-[a-f0-9]{24}$/.test(status.id)) return content;
+  // A final MiMo Desktop answer can legitimately start with 正在处理….
+  if (agentId === "mimocode" && state === "done" && status.mimoDesktopReply === true) return content;
   if (!content || ACTIVE_SESSION_STATES.has(state) || !ACTIVE_ONLY_DISPLAY_CONTENT.test(content)) {
     return content;
   }
@@ -117,6 +128,7 @@ class AgentSessionBus {
    * @param {number} [opts.port]
    * @param {string} [opts.host]
    * @param {import("./registry").AdapterRegistry} opts.registry
+   * @param {() => object} [opts.followHealthProvider]
    * @param {(agentId: string) => Array<object>|Promise<Array<object>>} [opts.sessionStatusProvider]
    * @param {(agentId: string, options: object) => object|Promise<object>} [opts.sessionEventProvider]
    * @param {(level: string, msg: string, details?: object) => void} [opts.log]
@@ -126,6 +138,7 @@ class AgentSessionBus {
     host = "127.0.0.1",
     registry,
     capability = createCapability(),
+    followHealthProvider,
     sessionStatusProvider,
     sessionEventProvider,
     log,
@@ -136,6 +149,7 @@ class AgentSessionBus {
     this.host = host;
     this.registry = registry;
     this.capability = capability;
+    this.followHealthProvider = followHealthProvider;
     this.sessionStatusProvider = typeof sessionStatusProvider === "function"
       ? sessionStatusProvider
       : null;
@@ -147,14 +161,22 @@ class AgentSessionBus {
     this._actualPort = null;
     /** @type {Map<string, {abort: () => void, agentId: string, sessionId: string, startedAt: number}>} */
     this._activeRuns = new Map();
+    this._stateRevision = 0;
+    this._stateChanges = [];
+    this._stateWaiters = new Set();
   }
 
-  start() {
-    if (this._server) {
+  start(transport) {
+    if (this._server || this.managed) {
       throw new Error("AgentSessionBus already started");
     }
+    if (transport) {
+      this._actualPort = this.port;
+      this.managed = transport;
+      return Promise.resolve(this.port);
+    }
     return new Promise((resolve, reject) => {
-      const server = http.createServer((req, res) => this._handle(req, res));
+      const server = http.createServer((req, res) => this.handleRequest(req, res));
       const onError = (err) => {
         server.removeListener("listening", onListening);
         reject(err);
@@ -174,10 +196,12 @@ class AgentSessionBus {
   }
 
   async stop() {
+    this.managed = null;
     for (const [, run] of this._activeRuns) {
       try { run.abort(); } catch { /* ignore */ }
     }
     this._activeRuns.clear();
+    for (const wake of this._stateWaiters) wake();
     for (const id of this.registry.ids()) this.registry.get(id)?.dispose?.();
     if (!this._server) return;
     const server = this._server;
@@ -193,7 +217,7 @@ class AgentSessionBus {
 
   authorizationHeaders(role) { return this.capability.headers(role); }
 
-  async _handle(req, res) {
+  async handleRequest(req, res) {
     const boundaryError = validateLocalRequest(req, { allowAppOrigin: true });
     if (boundaryError) {
       sendJson(req, res, 403, { ok: false, error: boundaryError, code: "UNTRUSTED_ORIGIN" });
@@ -220,6 +244,9 @@ class AgentSessionBus {
       switch (route) {
         case "GET /agent/health":
           sendJson(req, res, 200, { ok: true, service: "agent-session-bus" });
+          return;
+        case "GET /agent/state-revision":
+          this._handleStateRevision(req, res, url);
           return;
         case "GET /agent/status":
           await this._handleStatus(req, res, url);
@@ -254,9 +281,55 @@ class AgentSessionBus {
     }
   }
 
-  async _handleStatus(req, res, _url) {
-    const adapters = await this.registry.statusAll({ fresh: false });
-    sendJson(req, res, 200, { ok: true, adapters });
+  // The native monitor can request the bounded list of changed snapshot
+  // keys. Never send paths, raw session IDs or message text.
+  stateChanged(kind, keys) {
+    this._stateRevision++;
+    const valid = (kind === "state" || kind === "speech") &&
+      Array.isArray(keys) && keys.length >= 1 && keys.length <= 2 &&
+      keys.every(key => typeof key === "string" && key.length <= 100 &&
+        /^[a-z0-9_-]{1,64}(?:--session-[a-f0-9]{24})?$/.test(key));
+    this._stateChanges.push(valid ? {kind, keys: [...keys]} : null);
+    if (this._stateChanges.length > 64) this._stateChanges.shift();
+    this.managed?.revision(kind, valid ? keys : []);
+    for (const wake of [...this._stateWaiters]) wake();
+  }
+
+  _stateWindow(url) {
+    const revision = this._stateRevision;
+    if (url.searchParams.get("keys") !== "1") return { revision };
+    const prior = url.searchParams.get("after");
+    const pending = revision - Number(prior);
+    if (prior === null || !/^(0|[1-9][0-9]*)$/.test(prior) ||
+        !Number.isSafeInteger(pending) || pending < 0 || pending > this._stateChanges.length)
+      return { revision, changes: null };
+    const changes = this._stateChanges.slice(this._stateChanges.length - pending);
+    return { revision, changes: changes.includes(null) ? null : changes };
+  }
+
+  _handleStateRevision(req, res, url) {
+    const send = () => sendJson(req, res, 200, this._stateWindow(url));
+    if (url.searchParams.get("after") !== String(this._stateRevision)) return send();
+    if (this._stateWaiters.size >= 8) return sendJson(req, res, 429, { ok: false });
+    const close = () => {
+      this._stateWaiters.delete(wake);
+      clearTimeout(timer);
+      res.off("close", close);
+    };
+    const wake = () => {
+      close();
+      if (!res.destroyed) send();
+    };
+    const timer = setTimeout(wake, 15000);
+    this._stateWaiters.add(wake);
+    res.once("close", close);
+  }
+
+  async _handleStatus(req, res, url) {
+    const id = url.searchParams.get("agentId");
+    const adapters = await this.registry.statusAll({ fresh: false, agentId: id });
+    const followHealth = this.followHealthProvider?.();
+    sendJson(req, res, 200, { ok: true, adapters, ...(followHealth ? { followHealth } : {}) });
   }
 
   async _handleSessions(req, res, url) {
@@ -311,7 +384,7 @@ class AgentSessionBus {
           const status = byId.get(rawId) || byId.get(id);
           if (status) {
             const state = status.state || "idle";
-            const displayContent = normalizeSessionDisplayContent(state, status.displayContent);
+            const displayContent = normalizeSessionDisplayContent(agentId, state, status);
             return {
               ...session,
               state,
@@ -330,7 +403,7 @@ class AgentSessionBus {
           }
           return session;
         });
-        if (agentId === "claude-code" || agentId === "codex" || agentId === "mimocode" || agentId === "workbuddy" || agentId === "devin" || agentId === "cursor-agent" || agentId === "kiro" || agentId === "mico" || agentId === "opencode" || agentId === "trae" || agentId === "qoder" || agentId === "doubao-work" || agentId === "qianwen-work" || agentId === "antigravity" || agentId === "hermes") {
+        if (agentId === "claude-code" || agentId === "codex" || agentId === "mimocode" || agentId === "workbuddy" || agentId === "devin" || agentId === "cursor-agent" || agentId === "kiro" || agentId === "mico" || agentId === "opencode" || agentId === "trae" || agentId === "qoder" || agentId === "doubao-work" || agentId === "qianwen-work" || agentId === "minimax" || agentId === "orca" || agentId === "antigravity" || agentId === "hermes" || agentId === "pi") {
           for (const status of Array.isArray(statuses) ? statuses : []) {
             const id = normalizeStatusId(status?.id);
             if (!id || seen.has(id)) continue;
@@ -341,11 +414,11 @@ class AgentSessionBus {
               : "";
             const title = agentId === "codex"
               ? [statusTitle, displayTitle].find((value) => value && value !== "Codex 会话") || ""
-              : statusTitle || displayTitle || (agentId === "devin" ? "Devin 会话" : agentId === "workbuddy" ? "WorkBuddy 会话" : agentId === "mimocode" ? "MiMoCode 会话" : agentId === "cursor-agent" ? "Cursor 会话" : agentId === "kiro" ? "Kiro 会话" : agentId === "mico" ? "MiCO 任务" : agentId === "opencode" ? "OpenCode 会话" : agentId === "trae" ? "TRAE 会话" : agentId === "qoder" ? "Qoder 会话" : agentId === "doubao-work" ? "豆包工作会话" : agentId === "qianwen-work" ? "千问办公会话" : agentId === "antigravity" ? "Antigravity 会话" : agentId === "hermes" ? "Hermes 会话" : "Claude 会话");
+              : statusTitle || displayTitle || (agentId === "devin" ? "Devin 会话" : agentId === "workbuddy" ? "WorkBuddy 会话" : agentId === "mimocode" ? "MiMoCode 会话" : agentId === "cursor-agent" ? "Cursor 会话" : agentId === "kiro" ? "Kiro 会话" : agentId === "mico" ? "MiCO 任务" : agentId === "opencode" ? "OpenCode 会话" : agentId === "trae" ? "TRAE 会话" : agentId === "qoder" ? "Qoder 会话" : agentId === "doubao-work" ? "豆包工作会话" : agentId === "qianwen-work" ? "千问办公会话" : agentId === "minimax" ? "MiniMax Code 会话" : agentId === "orca" ? "Orca 会话" : agentId === "antigravity" ? "Antigravity 会话" : agentId === "hermes" ? "Hermes 会话" : agentId === "pi" ? "Pi" : "Claude 会话");
             const resolvedDisplayTitle = agentId === "codex" && displayTitle === "Codex 会话"
               ? title
               : displayTitle || title;
-            const displayContent = normalizeSessionDisplayContent(state, status.displayContent);
+            const displayContent = normalizeSessionDisplayContent(agentId, state, status);
             // Codex's durable session scan can briefly omit a live Desktop
             // thread. Keep only titled active tracker records as the bridge;
             // unseen terminal records may be internal turns or old history.
@@ -495,6 +568,7 @@ class AgentSessionBus {
       return;
     }
 
+    if (res.destroyed) return;
     const agentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
     const text = typeof body.text === "string" ? body.text : "";
     const sessionIdRaw = typeof body.sessionId === "string" && body.sessionId.trim() !== "" ? body.sessionId.trim() : "auto";
@@ -516,6 +590,7 @@ class AgentSessionBus {
     }
 
     const probe = await this.registry.statusOne(agentId, { fresh: true });
+    if (res.destroyed) return;
     if (!probe.ready) {
       sendJson(req, res, 503, { ok: false, error: probe.reason || "agent unavailable", code: "AGENT_UNAVAILABLE" });
       return;
@@ -550,6 +625,7 @@ class AgentSessionBus {
         let active = null;
         if (sessionIdRaw === "auto") {
           active = await adapter.resolveActive();
+          if (res.destroyed) return;
         }
         if (active && active.id) {
           resolvedSessionId = active.id;
@@ -597,8 +673,12 @@ class AgentSessionBus {
       }
     }
 
+    // A client can disconnect during an asynchronous readiness/session lookup,
+    // before a stream close listener exists. Never start a late injection.
+    if (res.destroyed) return;
     openSseStream(res, corsHeaders(req));
     writeSseEvent(res, "ready", { runId, agentId, sessionId: resolvedSessionId, opened });
+    if (res.destroyed) return;
     const stopHeartbeat = startSseHeartbeat(res);
     this._activeRuns.set(runId, {
       abort: () => ac.abort(),
@@ -628,6 +708,7 @@ class AgentSessionBus {
       });
 
       for await (const evt of stream) {
+        if (res.destroyed) break;
         if (!evt || typeof evt !== "object" || typeof evt.kind !== "string") continue;
         if (terminalSent) continue;
         switch (evt.kind) {
@@ -688,6 +769,7 @@ class AgentSessionBus {
       sendJson(req, res, error?.statusCode || 400, { ok: false, error: error?.message || "bad request" });
       return;
     }
+    if (res.destroyed) return;
     const runId = typeof body.runId === "string" ? body.runId.trim() : "";
     if (!runId) {
       sendJson(req, res, 400, { ok: false, error: "runId is required" });

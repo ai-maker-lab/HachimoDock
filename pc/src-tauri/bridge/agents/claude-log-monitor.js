@@ -1,6 +1,11 @@
 "use strict";
 
-
+/*
+ * [Input] Claude Code/Desktop transcript JSONL plus process availability.
+ * [Output] Per-session lifecycle cards with restart-safe, deduplicated cumulative token usage, current-day Agent totals, and latest-turn context fields.
+ * [Pos] Claude transcript monitor worker used by the managed status bridge.
+ * [Sync] If Claude transcript or token aggregation semantics change, update `pc/.folder.md`.
+ */
 
 const sessionTail = require("./session-tail");
 const { execFile } = require("child_process");
@@ -249,6 +254,15 @@ class ClaudeLogMonitor {
 
   start() {
     if (this.timer) return;
+    this.watchProjects();
+    this.baselineExistingSessions();
+    this.pollProcessState();
+    this.timer = setInterval(() => this.poll(), this.config.POLL_INTERVAL_MS);
+    this.timer.unref?.();
+  }
+
+  watchProjects() {
+    if (this.watcher) return;
     try {
       this.watcher = fs.watch(this.projectsRoot(), { recursive: true, persistent: false }, (event, name) => {
         if (event === "rename" || !name || !this.tracked.has(path.join(this.projectsRoot(), String(name)))) {
@@ -261,14 +275,9 @@ class ClaudeLogMonitor {
         this.discovery = null;
       });
     } catch { /* platforms without recursive notifications use polling */ }
-    this.baselineExistingSessions();
-    this.pollProcessState();
-    this.timer = setInterval(() => this.poll(), this.config.POLL_INTERVAL_MS);
-    this.timer.unref?.();
   }
 
   stop() {
-    if (!this.timer) return;
     this.watcher?.close();
     this.watcher = null;
     this.discovery = null;
@@ -535,8 +544,11 @@ class ClaudeLogMonitor {
     } catch {
       return;
     }
-    if (!obj || typeof obj !== "object") return;
+    this.processRecord(obj, entry);
+  }
 
+  processRecord(obj, entry) {
+    if (!obj || typeof obj !== "object") return;
     entry.sessionId = extractSessionId(obj, entry.sessionId);
     if (typeof obj.cwd === "string" && obj.cwd) entry.cwd = obj.cwd;
 
@@ -621,6 +633,10 @@ class ClaudeLogMonitor {
     } catch {
       return;
     }
+    this.seedUsageRecord(obj, entry);
+  }
+
+  seedUsageRecord(obj, entry) {
     if (!obj || typeof obj !== "object") return;
     entry.sessionId = extractSessionId(obj, entry.sessionId);
     const usage = extractTokenUsage(obj);

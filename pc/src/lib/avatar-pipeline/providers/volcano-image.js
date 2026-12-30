@@ -1,5 +1,10 @@
 import {SUBJECT_MOTION_POLICY_ZH} from '../motion-semantics.js';
-
+/**
+ * [Input] prepared source image data URL or a saved response, and Volcengine Ark config.
+ * [Output] Seedream-edited image bytes or stage-specific errors. Only confirmed rate rejections can retry. Trial preparation opts out.
+ * [Pos] image-edit provider node in pc/src/lib/avatar-pipeline/providers
+ * [Sync] If this file changes, update image-processing.js, run.js, provider-config.js, and pc/src/.folder.md.
+ */
 
 import { pipelineFetch, readJsonOrThrow } from "../http.js";
 import { safeRequestId } from "../diagnostics.js";
@@ -118,8 +123,8 @@ export function extractVolcanoImageResult(json) {
   return { base64, url };
 }
 
-async function requestImageEdit({ apiKey, baseUrl, model, imageDataUrl, signal, styleDescription, prompt, resumeResult, onResult, onStage }) {
-  const result = await recoverableImageEdit({resumeResult,signal,onResult,onStage,submit:async(timeoutMs)=>{
+async function requestImageEdit({ apiKey, baseUrl, model, imageDataUrl, signal, styleDescription, prompt, resumeResult, onResult, onStage, retryRejected }) {
+  const result = await recoverableImageEdit({resumeResult,signal,onResult,onStage,retryRejected,submit:async(timeoutMs)=>{
     const apiUrl=joinUrl(baseUrl,VOLCANO_IMAGE_GENERATION_PATH);
     const payload=buildVolcanoImageEditPayload({model,imageDataUrl,prompt:prompt || buildReferenceEditPrompt(styleDescription)});
     const response=await pipelineFetch(apiUrl,{diagnosticStage:'image_edit',method:'POST',signal,timeoutMs,
@@ -144,7 +149,7 @@ export async function editImageBackgroundWithArk({
   signal,
   styleDescription = '',
   prompt,
-  resumeResult, onResult, onStage,
+  resumeResult, onResult, onStage, retryRejected,
 }) {
   if (!apiKey && !resumeResult) throw new Error("Ark API key is required for cloud background editing");
   const candidates = [model].filter(
@@ -161,7 +166,7 @@ export async function editImageBackgroundWithArk({
         signal,
         styleDescription,
         prompt,
-        resumeResult, onResult, onStage,
+        resumeResult, onResult, onStage, retryRejected,
       });
     } catch (error) {
       if (!isUnavailableModelError(error)) throw error;

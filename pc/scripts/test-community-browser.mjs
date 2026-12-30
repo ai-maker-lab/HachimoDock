@@ -62,7 +62,7 @@ try {
     function Test(){const [local,setLocal]=React.useState(items);return React.createElement(Community,{localItems:local,inventory:{freshness:'live',items:[]},onOpenLocal:()=>{window.openedLocal=true;},onCreate:()=>{window.created=true;},onImported:entry=>setLocal(old=>[...old,entry])},React.createElement('div',null,'原有本地组件与按键配置保留'));}
     (dom.createRoot||dom.default.createRoot)(document.getElementById('root')).render(React.createElement(Test));
   });
-  // Community browsing now lives in the embedded site, covered by test-community-web.mjs.
+  // Community browsing now lives in the embedded site.
   await page.getByRole('tab', {name:'我的组件', exact:true}).waitFor();
   const toolbar = page.locator('.community-toolbar');
   assert.equal(await toolbar.getByRole('button', {name:'发布作品'}).count(), 1);

@@ -1,0 +1,43 @@
+Recovered memory and serial diagnostics — 2026-11-17
+
+Source: the original HachimoDock working tree, firmware/tools and
+pc/tools/serial-probe. These utilities were absent from the 0.1.232 release
+snapshot. They are manual development tools, not desktop startup services.
+
+runtime_memory_probe.py records bounded, sanitized diagnostics. Missing
+protocolMemory, bootMemory or renderCache fields remain missing; they do not
+mean zero allocations, zero faults or successful historical optimizations.
+summarize_memory_probe.py and memory_realtime_smoke.py retain those distinctions.
+
+preserving_ota.py checks image and board identity and preserves the existing
+OTA acknowledgement/correlation protocol. It is not invoked by the build.
+Use --board for the device ID. When hardwareBoardModel is unavailable, verify
+the physical marking and supply --board-model wifi6 or --board-model pico for
+this connection. A conflicting record, an unmarked image, or an unverified
+inactive slot with less than 128 KiB of confirmed reserve stops the operation.
+duplex_memory_probe.py requires explicit audio opt-in and exclusive device
+ownership. The Python serial adapter can optionally use pc/tools/serial-probe,
+which compiles the current production serial implementation by relative path.
+
+The unified branch ports protocol byte admission (queued and executing),
+boot-stage heap samples, indexed builtin parsing and a fixed DSP latency window.
+Allocation failure fails closed rather than taking scarce internal RAM. Native
+USB tokens remain uncharged; retired JSON routes release their admission budget.
+Host tests exercise real C parsing and enqueue code, including allocation failure.
+
+The old renderer cache patch is superseded by the current asynchronous resource
+worker and generation leases. The current sparse kerning and packed cue system
+supersede the older font/cue prototypes. The unconnected network-policy prototype
+is not activated over the production resource ownership system. Hermes prototype
+changes are excluded: reproduced cross-session event mixing and HTTP-failure
+watermark loss make the existing monitor the sounder implementation.
+Historical measurements are not acceptance evidence for the current firmware.
+
+Validation: the five recovered Python test modules use in-memory transport
+fixtures and temporary reports; they do not open a physical serial port.
+
+R279 closes the renderCache observation gap without restoring the old cache algorithm.
+The current worker and retained H264 buffer record allocation/free/reallocation events,
+including worker-private allocations. Sampling returns streamBytes/workStreamBytes,
+streamSlots and generation; stableDuringMemorySample requires no overlapping mutation.
+This is partial cache normalization, not an allocation census or hardware leak verdict.

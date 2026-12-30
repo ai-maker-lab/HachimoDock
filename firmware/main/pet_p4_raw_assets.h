@@ -1,4 +1,9 @@
-
+/*
+ * [Input] P4 MJPEG/H.264 logical paths and transaction chunks for the dedicated raw flash partition.
+ * [Output] Bounded append-only slot-1 writes, commit-last index headers, and direct reads.
+ * [Pos] High-throughput appearance storage backend for ESP32-P4.
+ * [Sync] If this file changes, update protocol.md and firmware/.folder.md.
+ */
 
 #pragma once
 
@@ -24,6 +29,13 @@ bool pet_p4_raw_assets_supports_path(const char *logical_path);
  * SPIFFS, never in the appearance partitions; this classifier keeps the two asset
  * directions from ever sharing a path. */
 bool pet_p4_raw_assets_component_media_path(const char *logical_path);
+/* Storage worker only. Synchronous observation outside critical sections,
+ * never permission to write. The final receipt remains authoritative. */
+typedef void (*pet_p4_raw_erase_progress_fn)(void *ctx, uint32_t done, uint32_t total);
+bool pet_p4_raw_assets_prepare_progress(
+  unsigned long long total_bytes, char *error, size_t error_size,
+  pet_p4_raw_erase_progress_fn progress, void *ctx
+);
 bool pet_p4_raw_assets_prepare(
   unsigned long long total_bytes,
   char *error,

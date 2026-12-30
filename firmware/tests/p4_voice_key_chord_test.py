@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_native_usb_voice_key_presets_and_custom_chords(tmp_path):
     native = (ROOT / "main/pet_p4_usb_native.c").read_text()
     start = native.index("enum { VOICE_KEY_NONE = 0 };")
-    end = native.index("uint16_t tud_hid_get_report_cb(", start)
+    end = native.index('#include "pet_p4_component_hid_transport.inc"', start)
     prod = native[start:end]
 
     code = r'''

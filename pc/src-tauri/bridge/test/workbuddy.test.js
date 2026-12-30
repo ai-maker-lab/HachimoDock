@@ -28,6 +28,84 @@ test("WorkBuddy lifecycle reaches the device with bounded current-turn prose onl
   }
 });
 
+test("WorkBuddy emits the thinking bubble before the state and does not replay stale progress", () => {
+  const calls = [];
+  const config = { metricsTracker: new SessionMetricsTracker(), publisher: {
+    publishSource: () => calls.push("state"),
+    publishSpeech: (agent, value) => calls.push([agent, value.status, value.displayContent]),
+  } };
+  const hook = event => publishClawdState(config,
+    stateForHook({ hook_event_name: event, session_id: "test", generation_id: "one" }));
+  hook("UserPromptSubmit");
+  hook("Stop");
+  hook("PostToolUse");
+  publishClawdState(config, { agent_id: "workbuddy", state: "working", event: "PreToolUse" });
+  assert.deepEqual(calls, [
+    ["workbuddy", "working", "正在思考"], "state",
+    ["workbuddy", "done", "已完成"], "state", "state", "state",
+  ]);
+});
+
+test("WorkBuddy tool retries count errors without ending the turn or overwriting a real failure", () => {
+  const published = [], speech = [];
+  const metricsTracker = new SessionMetricsTracker();
+  const config = { metricsTracker, publisher: {
+    publishSource: value => published.push(value),
+    publishSpeech: (_, value) => speech.push(value),
+  } };
+  const hook = (event, override = {}) => publishClawdState(config, { ...stateForHook({
+    hook_event_name: event, session_id: "retry", generation_id: "one", prompt: "整理文档",
+  }), ...override });
+  hook("UserPromptSubmit");
+  hook("PreToolUse");
+  hook("PostToolUseFailure", { state: "error" }); // older installed hook
+  assert.equal(published.at(-1).metrics.toolErrors, 1);
+  assert.equal(published.at(-1).taskCorrelation.turnActive, true);
+  hook("PermissionRequest");
+  hook("PreToolUse");
+  hook("PostToolUse");
+  hook("Stop");
+  assert.deepEqual(published.map(v => v.state),
+    ["working", "working", "working", "waiting_user", "working", "working", "done"]);
+  assert.equal(published.at(-1).metrics.toolErrors, 1);
+  assert.equal(speech[2].displayContent, "整理文档");
+  assert.equal(speech.at(-1).status, "done");
+  hook("UserPromptSubmit");
+  hook("StopFailure");
+  hook("PostToolUseFailure");
+  assert.equal(speech.at(-1).event, "StopFailure");
+  assert.equal(metricsTracker.sessionStatuses("workbuddy")[0].state, "error");
+});
+
+test("WorkBuddy reopens only on a fresh start or submission and ignores a late idle during work", () => {
+  for (const close of ["SessionEnd", "DesktopExited"]) {
+    const states = [];
+    const metricsTracker = new SessionMetricsTracker();
+    const config = { metricsTracker, publisher: { publishSource: value => states.push(value) } };
+    const hook = (event, generation = "prior") => publishClawdState(config, stateForHook({
+      hook_event_name: event, session_id: "restored", generation_id: generation, prompt: generation,
+    }));
+    hook("UserPromptSubmit");
+    if (close === "SessionEnd") hook(close);
+    else reconcileWorkBuddyDesktopExit(config, false, Date.now() + 1);
+    for (const late of ["PostToolUseFailure", "Stop", "PermissionRequest", "PreToolUse"]) hook(late);
+    assert.deepEqual(states.map(v => v.state), ["working", "sleeping"]);
+    hook("UserPromptSubmit", "current");
+    hook("SessionStart");
+    hook("PreToolUse", "current");
+    hook("PermissionRequest", "current");
+    hook("SessionStart");
+    assert.deepEqual(states.slice(2).map(v => v.state), ["working", "working", "waiting_user"]);
+    assert.equal(states[3].display.content, "current");
+    assert.notEqual(states[3].taskCorrelation.userHash, states[0].taskCorrelation.userHash);
+    const [status] = metricsTracker.sessionStatuses("workbuddy");
+    assert.equal(status.state, "waiting_user");
+    assert.equal(status.sessionClosed, false);
+    hook("Stop", "current");
+    assert.equal(metricsTracker.sessionEvents("workbuddy", { cursor: 0 }).events.at(-1).state, "done");
+  }
+});
+
 test("WorkBuddy login broadcasts leave historical sessions alone and approval prompts still reach the device", () => {
   for (const session_id of [undefined, "old-1", "old-2", "old-3", "old-4"]) {
     const event = { hook_event_name: "Notification", session_id, notification_type: "auth_success",
@@ -49,11 +127,39 @@ function fixture(t) {
 test("WorkBuddy config remains isolated from CodeBuddy and Windows paths are discovered", () => {
   assert.equal(workbuddyPaths({ home: "/fixture", env: { CODEBUDDY_CONFIG_DIR: "/other" } }).root, path.join("/fixture", ".workbuddy"));
   assert.equal(workbuddyPaths({ home: "/fixture", env: { WORKBUDDY_CONFIG_DIR: "/custom" } }).root, "/custom");
-  const win = workbuddyPaths({ home: "/fixture", platform: "win32", env: { LOCALAPPDATA: "/local", ProgramFiles: "/programs" } });
+  const env = { WORKBUDDY_INSTALL_DIR: "/custom", LOCALAPPDATA: "/local", ProgramFiles: "/programs" };
+  const win = workbuddyPaths({ home: "/fixture", platform: "win32", env });
   assert.deepEqual(win.apps, [
+    path.join("/custom", "WorkBuddy.exe"),
+    path.join("/custom", "WorkBuddy-app.exe"),
     path.join("/local", "Programs", "WorkBuddy", "WorkBuddy.exe"),
+    path.join("/local", "Programs", "WorkBuddy", "WorkBuddy-app.exe"),
     path.join("/programs", "WorkBuddy", "WorkBuddy.exe"),
+    path.join("/programs", "WorkBuddy", "WorkBuddy-app.exe"),
   ]);
+  assert.deepEqual(workbuddyPaths({ home: "/fixture", platform: "linux", env }).apps, [path.join("/custom", "WorkBuddy")]);
+});
+test("macOS WorkBuddy discovery covers each bundle in both Applications folders and custom installs", () => {
+  const home = "/fixture";
+  const defaults = [
+    path.join("/Applications", "WorkBuddy.app"), path.join(home, "Applications", "WorkBuddy.app"),
+    path.join("/Applications", "WorkBuddy-app.app"), path.join(home, "Applications", "WorkBuddy-app.app"),
+  ];
+  assert.deepEqual(workbuddyPaths({ home, platform: "darwin", env: {} }).apps, defaults);
+  const env = { WORKBUDDY_INSTALL_DIR: "/custom folder" };
+  assert.deepEqual(workbuddyPaths({ home, platform: "darwin", env }).apps, [
+    path.join("/custom folder", "WorkBuddy"), path.join("/custom folder", "WorkBuddy-app"),
+    path.join("/custom folder", "WorkBuddy.app"), path.join("/custom folder", "WorkBuddy-app.app"),
+    ...defaults,
+  ]);
+});
+test("WorkBuddy-app installed without a profile is available on Windows", async t => {
+  const { home } = fixture(t);
+  const adapter = new WorkBuddyAdapter({ home, platform: "win32", env: { WORKBUDDY_INSTALL_DIR: home } });
+  fs.writeFileSync(path.join(home, "WorkBuddy-app-helper.exe"), "");
+  assert.equal((await adapter.isAvailable()).ready, false);
+  fs.writeFileSync(path.join(home, "WorkBuddy-app.exe"), "");
+  assert.equal((await adapter.isAvailable()).ready, true);
 });
 test("WorkBuddy hooks preserve user config, back up, update paths and are idempotent", t => {
   const f = fixture(t); fs.mkdirSync(f.root);
@@ -257,6 +363,7 @@ test("WorkBuddy explicit title reaches the shared USB and LAN session card paylo
   const metricsTracker = new SessionMetricsTracker();
   const localStateDir = path.join(f.home, "bridge-state");
   const publisher = new LocalStatePublisher({ localStateDir });
+  publisher._localSpeechDir = fs.mkdtempSync(path.join(f.home, "speech-"));
   const publish = fields => publishClawdState({ publisher, metricsTracker },
     stateForHook({ hook_event_name: "PreToolUse", ...fields }, f.options));
   publish({ session_id: "session-b" });
@@ -305,10 +412,17 @@ test("WorkBuddy explicit title reaches the shared USB and LAN session card paylo
 test("WorkBuddy raw state display uses only a sanitized explicit current-session title", () => {
   const payload = { agent_id: "workbuddy", session_id: "session-a", event: "PreToolUse", state: "working" };
   const rawTitle = fields => {
-    let state;
-    publishClawdState({ publisher: { publishSource(value) { state = value; } } }, {
+    let state, speech;
+    publishClawdState({ publisher: {
+      publishSource(value) { state = value; },
+      publishSpeech(_, value) { speech = value; },
+    } }, {
       ...payload, session_title: "合成标题 <think>HIDDEN_THOUGHT</think> password=\"HIDDEN FIRST SECOND\"", ...fields,
     });
+    if (state.sessionId) {
+      assert.equal(speech.sessionTitle, state.display.title);
+      assert.doesNotMatch(JSON.stringify(speech), /HIDDEN/);
+    }
     return state.display.title;
   };
   assert.equal(rawTitle({ session_title_explicit: true }), "合成标题 password=[已隐藏]");
@@ -355,14 +469,14 @@ test("returning from Codex restores the live WorkBuddy card including updates wh
   };
   const { ensureFollowQueueRuntime, updateFollowQueue } = await import("../../../src/lib/follow-queue.js");
   const publisher = new LocalStatePublisher({ localStateDir: path.join(f.home, "states") });
-  publisher._localSpeechDir = path.join(f.home, "speech");
+  publisher._localSpeechDir = fs.mkdtempSync(path.join(f.home, "speech-"));
   const publish = (event, prompt) => publishClawdState({ publisher, metricsTracker: metrics }, stateForHook({
     session_id: "round-trip", session_title: "行程讨论", hook_event_name: event, prompt,
   }, f.options));
   let queue = { activeAgentId: "workbuddy", enabledAgents: new Set(["codex", "workbuddy"]) };
   const select = async id => {
     queue = updateFollowQueue(queue, "select", id);
-    await ensureFollowQueueRuntime("select", () => read("status"), () => assert.fail("restarted live bridge"));
+    await ensureFollowQueueRuntime(() => read("status"), () => assert.fail("restarted live bridge"));
     assert.equal(queue.activeAgentId, id);
   };
   publish("UserPromptSubmit", "先看周末行程");
@@ -384,10 +498,41 @@ test("returning from Codex restores the live WorkBuddy card including updates wh
   assert.equal((await cards())[0].state, "done");
 });
 
-test("WorkBuddy exit closes the device session and late progress cannot republish it", () => {
+test("Windows WorkBuddy exit checks keep either exact image in the bridge login session", () => {
+  const row = (name, pid, session = 1) => `"${name}","${pid}","Console","${session}","128 K"`;
+  const own = row("node.exe", 123);
+  const check = (...images) => workBuddyInWindowsSession([own, ...images].join("\r\n"), 123);
   const metricsTracker = new SessionMetricsTracker();
   const published = [];
   const config = { metricsTracker, publisher: { publishSource: value => published.push(value) } };
+  publishClawdState(config, stateForHook({ hook_event_name: "UserPromptSubmit", session_id: "fixture-app" }));
+  const checkedAt = metricsTracker.sessionStatuses("workbuddy")[0].updatedAt + 1;
+  for (const name of ["WorkBuddy.exe", "WorkBuddy-app.exe", "WORKBUDDY.EXE", "workbuddy-APP.Exe"]) {
+    const running = check(row(name, 456));
+    assert.equal(running, true, name);
+    reconcileWorkBuddyDesktopExit(config, running, checkedAt);
+    assert.equal(check(row(name, 456, 2)), false, name);
+  }
+  assert.equal(check(row("WorkBuddy.exe", 456), row("WorkBuddy-app.exe", 457)), true);
+  assert.equal(check(row("WorkBuddy.exe", 456, 2), row("WorkBuddy-app.exe", 457)), true);
+  for (const name of ["WorkBuddy-app-helper.exe", "NotWorkBuddy.exe", "WorkBuddy-app.exe.bak", "WorkBuddy-app"]) {
+    assert.equal(check(row(name, 456)), false, name);
+  }
+  const unknown = workBuddyInWindowsSession(row("WorkBuddy-app.exe", 456), 123);
+  assert.equal(unknown, null);
+  reconcileWorkBuddyDesktopExit(config, unknown, checkedAt);
+  assert.deepEqual(published.map(entry => entry.state), ["working"]);
+  assert.equal(metricsTracker.sessionStatuses("workbuddy")[0].sessionClosed, false);
+});
+
+test("WorkBuddy exit closes the device session and late progress cannot republish it", () => {
+  const metricsTracker = new SessionMetricsTracker();
+  const published = [];
+  const speech = [];
+  const config = { metricsTracker, publisher: {
+    publishSource: value => published.push(value),
+    publishSpeech: (_, value) => speech.push(value.event),
+  } };
   const hook = (event, session = "fixture-a") => publishClawdState(config, stateForHook({
     hook_event_name: event,
     session_id: session,
@@ -397,6 +542,8 @@ test("WorkBuddy exit closes the device session and late progress cannot republis
   hook("SessionEnd");
   hook("PostToolUse");
   assert.deepEqual(published.map(row => row.state), ["working", "sleeping"]);
+  assert.equal(published.at(-1).taskCorrelation, undefined);
+  assert.deepEqual(speech, ["UserPromptSubmit"]);
   let statuses = metricsTracker.sessionStatuses("workbuddy");
   assert.equal(statuses[0].sessionClosed, true);
   assert.equal(statuses[0].displayContent, undefined);
@@ -431,8 +578,11 @@ test("WorkBuddy exit closes the device session and late progress cannot republis
   assert.equal(published.at(-1).event, "DesktopExited");
   hook("PostToolUse");
   assert.equal(published.at(-1).event, "DesktopExited");
+  assert.equal(published.at(-1).taskCorrelation, undefined);
+  assert.deepEqual(speech, ["UserPromptSubmit", "UserPromptSubmit", "UserPromptSubmit"]);
   hook("SessionStart");
   hook("UserPromptSubmit");
+  assert.equal(speech.length, 4);
   assert.equal(published.at(-1).state, "working");
   assert.equal(metricsTracker.sessionStatuses("workbuddy").find(row => row.id === "fixture-a").sessionClosed, false);
 });

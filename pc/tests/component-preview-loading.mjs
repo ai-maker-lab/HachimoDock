@@ -25,7 +25,7 @@ try {
  await page.getByText('正在加载组件预览…',{exact:true}).waitFor({state:'hidden'});
  assert.ok((await dialog.innerText()).includes('回归测试组件'));
  await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
- const mutations=await page.evaluate(()=>window.__reviewCalls.filter(c=>['install_clawpkg_over_usb','delete_component_from_library','remove_widget_from_device'].includes(c.command)));
+ const mutations=await page.evaluate(()=>window.__reviewCalls.filter(c=>['device_install_component','delete_component_from_library','remove_widget_from_device'].includes(c.command)));
  assert.deepEqual(mutations,[]);assert.deepEqual(errors,[]);
  console.log('PASS: deferred preview import; loading/Escape cancellation; reopen/render; no device mutations or page errors.');
 }finally{release();await browser.close();}

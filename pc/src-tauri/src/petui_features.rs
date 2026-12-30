@@ -248,8 +248,11 @@ fn live_authoring_distribution_refreshes_existing_skill_in_isolated_home() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills/petui");
     let target = tempfile::tempdir().unwrap();
     let installed = target.path().join(".agents/skills/petui");
-    std::fs::create_dir_all(&installed).unwrap();
-    std::fs::write(installed.join("SKILL.md"), "previous revision").unwrap();
+    // Only a previous managed installation is eligible for an automatic update.
+    let previous = tempfile::tempdir().unwrap();
+    std::fs::write(previous.path().join("SKILL.md"), "previous revision").unwrap();
+    crate::sync_widget_skills(previous.path(), target.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(installed.join("SKILL.md")).unwrap(), "previous revision");
     crate::sync_widget_skills(&src, target.path()).unwrap();
     for file in [
         "SKILL.md",
@@ -279,6 +282,10 @@ fn live_authoring_distribution_refreshes_existing_skill_in_isolated_home() {
         );
     }
     let info: Value = serde_json::from_str(&super::cli(&["tool-info".into()]).unwrap()).unwrap();
+    assert_eq!(info["desktopInput"], "hachi-input-v1");
+    assert_eq!(info["desktopWindowKeys"], 1);
+    assert_eq!(info["widgetUsbHid"], "p4-confirmed-navigation-v1");
+    assert_eq!(info["desktopKeyboardView"], 1);
     assert_eq!(info["featureManifest"], 1);
     assert_eq!(info["wasmProfile"], 1);
     assert_eq!(info["fieldLinks"], 1);

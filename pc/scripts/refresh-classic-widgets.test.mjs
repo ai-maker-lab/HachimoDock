@@ -4,8 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import {initialApp,appAction,appAdvance,appDashboard,appHit,appPage} from "../src/component-center/app-runtime.js";
 import {fileURLToPath} from "node:url";
-const root=process.env.PET_APP_PACKAGE_DIR||fileURLToPath(new URL("../builtin-clawpkgs",import.meta.url));
-const load=id=>JSON.parse(fs.readFileSync(path.join(root,id,"runtime/widget.json"),"utf8"));
+import {desktopComponentIds} from "./desktop-component-catalog.mjs";
+const pc=fileURLToPath(new URL("../",import.meta.url));
+const builtins=desktopComponentIds(path.join(pc,".."));
+function load(id, file="runtime/widget.json") {
+  const root=process.env.PET_APP_PACKAGE_DIR||path.join(pc,builtins.includes(id)?"builtin-clawpkgs":"optional-clawpkgs");
+  return JSON.parse(fs.readFileSync(path.join(root,id,file),"utf8"));
+}
 test("hydration records only acknowledgements; page cycling and pause remain real",()=>{
   const r=load("drink-reminder");
   let s=initialApp(r);
@@ -41,7 +46,7 @@ test("token pages preserve bridge variables and honest empty state",()=>{
   for(const [action,expected] of [["stats.show_total","120"],["stats.show_input","80"],["stats.show_output","40"]]){
     s=appAction(r,s,action);assert.equal(appDashboard(r,s).metricValue,expected);
   }
-  const buttons=JSON.parse(fs.readFileSync(path.join(root,"token-usage/buttons.json"),"utf8"));
+  const buttons=load("token-usage","buttons.json");
   s=appAction(r,s,buttons.find(b=>b.event==="knob.rotate_cw").action);
   assert.equal(s.page,"total");assert.equal(appDashboard(r,s).metricValue,"120");
   s=appAction(r,s,r.input.swipe.right);assert.equal(s.page,"output");

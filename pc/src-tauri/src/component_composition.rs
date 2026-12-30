@@ -89,7 +89,13 @@ enum Source {
     },
     Clock {},
     SharedField { component: String, field: String, unit: String },
-    LocalTelemetry { source: String },
+    LocalTelemetry {
+        source: String,
+        #[serde(default, deserialize_with="present_value", skip_serializing_if="Option::is_none")]
+        lifecycle: Option<Value>,
+        #[serde(default, deserialize_with="present_value", skip_serializing_if="Option::is_none")]
+        metrics: Option<Value>,
+    },
     Counter {
         initial: i32,
         min: i32,
@@ -222,6 +228,27 @@ fn plan(d: &Declaration) -> Result<Plan, String> {
     serde_json::from_value(d.content[0].clone())
         .map_err(|_| "组合声明包含未知字段或无效类型".into())
 }
+impl Plan {
+    fn activity(&self) -> Result<Option<crate::activity_lifecycle::Demand>,String> {
+        let mut claim = None;
+        for item in self.sources.values() {
+            let Source::LocalTelemetry { source, lifecycle, metrics } = item else { continue };
+            if source == "desktop.activity" {
+                if claim.is_some() { return Err("一个组件只能声明一个本机活动统计源".into()); }
+                claim = Some(crate::activity_lifecycle::Demand::parse(lifecycle.as_ref(),metrics.as_ref())?);
+            } else if lifecycle.is_some() || metrics.is_some() {
+                return Err("此数据源不支持活动统计参数".into());
+            }
+        }
+        Ok(claim)
+    }
+}
+
+pub(crate) fn activity_demand(d: &Declaration) -> Result<Option<crate::activity_lifecycle::Demand>,String> {
+    if !is_engine(&d.engine) { return Ok(None); }
+    plan(d)?.activity()
+}
+
 pub(crate) fn python_spec(d: &Declaration) -> Option<crate::component_python::Spec> {
     if !is_engine(&d.engine) { return None; }
     plan(d).ok()?.sources.into_values().find_map(|source| match source {
@@ -235,7 +262,7 @@ fn operations(source: &Source) -> &'static [&'static str] {
         Source::Timer { .. } => &["start", "pause", "reset"],
         Source::Ledger { .. } => &["append", "remove_latest", "previous", "next"],
         Source::JsonGet { .. } | Source::Python { .. } => &["refresh"],
-        Source::LocalTelemetry { source } => crate::local_telemetry::operations(source),
+        Source::LocalTelemetry { source, .. } => crate::local_telemetry::operations(source),
         Source::Document { .. } => &["set", "append", "remove"],
         Source::Collection { .. } => crate::component_collection::OPERATIONS,
         Source::Workflow { .. } => &["start", "resume", "cancel"],
@@ -269,6 +296,7 @@ pub fn validate(d: &Declaration, r: &Value) -> Result<(), String> {
         return Err(bad());
     }
     let p = plan(d)?;
+    p.activity()?;
     let v2 = d.engine != ENGINE;
     let v3 = d.engine == ENGINE_V3;
     if writers.mixed&&!v2{return Err("宿主与设备字段混用需要组合 v2 的精确动作上下文".into());}
@@ -395,7 +423,7 @@ pub fn validate(d: &Declaration, r: &Value) -> Result<(), String> {
                     return Err(bad());
                 }
             }
-            Source::LocalTelemetry { source } => {
+            Source::LocalTelemetry { source, .. } => {
                 if !crate::local_telemetry::registered(source) { return Err("未注册的本机遥测源".into()); }
             }
             Source::Python { entry, input, refresh_sec } => {
@@ -825,7 +853,7 @@ pub fn permissions(d: &Declaration) -> Value {
         })
         .unwrap_or_default();
     let local_telemetry = plan(d).is_ok_and(|p| p.sources.values().any(|s| matches!(s, Source::LocalTelemetry { .. })));
-    if plan(d).is_ok_and(|p|p.sources.values().any(|s|matches!(s,Source::LocalTelemetry{source} if source=="codex.accounts"))) {
+    if plan(d).is_ok_and(|p|p.sources.values().any(|s|matches!(s,Source::LocalTelemetry{source,..} if source=="codex.accounts"))) {
         hosts.extend(["auth.openai.com".to_string(),"chatgpt.com".to_string()]);hosts.sort();hosts.dedup();
     }
     json!({"storage":true,"networkHosts":hosts,"localTelemetry":local_telemetry,"microphone":false,"deviceAudio":false,"speechProvider":false,"composition":true,"durableWorkflows":d.engine==ENGINE_V3,"authenticatedWrites":false})
@@ -1003,7 +1031,7 @@ pub(crate) fn resolution_scope()->ResolutionScope{
     let revision=LIBRARY_REVISION.load(Ordering::Acquire);
     ResolutionScope(RESOLVED_REVISION.with(|r|r.replace(Some(revision))))
 }
-fn ensure_library_revision()->Result<(),String>{
+pub(crate) fn ensure_library_revision()->Result<(),String>{
     if RESOLVED_REVISION.with(|r|r.get().is_some_and(|v|v!=LIBRARY_REVISION.load(Ordering::Acquire))){
         return Err("组件库已变化，请刷新后重新操作；旧动作未执行".into());
     }
@@ -1039,6 +1067,7 @@ pub(crate) fn library_mutation<T>(id:&str,rename:impl FnOnce()->Result<T,String>
     let result=rename()?;
     sharing::forget(id);
     LIBRARY_REVISION.fetch_add(1,Ordering::AcqRel);
+    crate::activity_lifecycle::forget(id,None);
     crate::component_python::disable(id);
     checkpoint_retired(revoke_component_jobs(id));
     Ok(result)
@@ -1585,7 +1614,7 @@ fn source_value(
             }
             Ok(value.clone())
         }
-        Source::LocalTelemetry { source } => {
+        Source::LocalTelemetry { source, .. } => {
             let model = s.models.entry(alias.into()).or_insert_with(|| Model::TelemetryView {
                 source: source.clone(), slot: 1,
             });
@@ -1785,7 +1814,10 @@ fn snapshot_sources(
             status.insert(alias, phase);
             continue;
         }
-        let mut value = if matches!(source,Source::Collection{..}){
+        let mut value = if matches!(source,Source::LocalTelemetry{source,..} if source=="desktop.activity") {
+            let claim = p.activity()?.ok_or("缺少统计声明")?;
+            crate::activity_lifecycle::snapshot(id,live_hash,claim.mask)
+        } else if matches!(source,Source::Collection{..}){
             collection_value(&alias,source,state,&values,event,op)
         } else if let Source::Computed { expression } = source {
             crate::component_expr::eval(
@@ -1796,7 +1828,7 @@ fn snapshot_sources(
         } else {
             source_value(&alias, source, state, now, op)
         };
-        if matches!(source,Source::LocalTelemetry{source} if source=="codex.accounts") {
+        if matches!(source,Source::LocalTelemetry{source,..} if source=="codex.accounts") {
             if let Ok(snapshot)=&value {
                 // An email must identify the displayed quota. Do not send an
                 // unreadable new identity through an older package's glyph bank.
@@ -1871,6 +1903,11 @@ fn request_live(
     } else {
         return Err("不支持的组合操作".into());
     };
+    if let (Some(hash),Some(generation))=(live_hash,input["_deviceEpoch"].as_u64()) {
+        if let Some(claim) = p.activity()? {
+            crate::activity_lifecycle::observe(id, hash, claim, generation);
+        }
+    }
     let path = dir.join(if v3 {
         "composition-v3-state.json"
     } else if v2 {
@@ -2431,6 +2468,38 @@ mod tests {
             assert!(observer.try_acquire(Resource::PublicNetwork).is_ok());retire_workflow(&job);
         }
     }
+    #[test]
+    fn reselecting_a_cached_package_retires_only_the_previous_version_workflow() {
+        use crate::component_library::publish_source;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let source = root.path().join("source");
+        let id = "workflow-version-swap";
+        phase2_package(&source, id, "1.0.0");
+        let original = publish_source(&home, &source).unwrap();
+        phase2_package(&source, id, "2.0.0");
+        publish_source(&home, &source).unwrap();
+
+        let (declaration, runtime) = v3_contract();
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Mutex::new(Vec::new());
+        let dispatch = |job| capture_job(&queue, job);
+        let request = |value: Value| request_with_dispatch(id, dir.path(), &declaration, &runtime, &value, &dispatch).unwrap();
+        let first = request(json!({"operation":"status"}));
+        request(json!({"operation":"action","action":"host.start","eventId":"swap-v2","context":first["ui"]["context"]}));
+        let job = queue.lock().unwrap().remove(0);
+        publish_source(&home, &source).unwrap();
+        assert!(active(&job), "same package is idempotent");
+        phase2_package(&source, id, "1.0.0");
+        let _resolution = resolution_scope();
+        assert_eq!(publish_source(&home, &source).unwrap().version_hash, original.version_hash);
+        assert!(ensure_library_revision().is_err());
+        assert!(!active(&job));
+        let state = load(&job.path(), 131072).unwrap();
+        assert_eq!(state.runs["fetch"].phase, "cancelled");
+        assert!(state.runs["fetch"].results.is_empty());
+    }
+
     #[test]
     fn phase2_library_revision_rejects_stale_resolved_request_and_failed_mutation_keeps_owner(){
         let (d,r)=v3_contract();let dir=tempfile::tempdir().unwrap();let queue=Mutex::new(Vec::new());let dispatch=|job|capture_job(&queue,job);
@@ -3287,6 +3356,32 @@ mod tests {
     }
     fn declaration(value: &Value) -> Declaration {
         serde_json::from_value(value.clone()).unwrap()
+    }
+    #[test]
+    fn activity_sources_follow_the_shared_authoring_contract() {
+        let suite=contract();
+        for (group,valid) in [("valid",true),("invalid",false)] {
+            let cases=suite["desktopActivity"][group].as_array().unwrap();
+            assert!(!cases.is_empty());
+            for source in cases {
+                let mut value=suite["declaration"].clone();
+                value["content"][0]["sources"]["labels"]=source.clone();
+                let parsed=declaration(&value);
+                let result=validate(&parsed,&suite["runtime"]);
+                assert_eq!(result.is_ok(),valid,"source {source} => {result:?}");
+                if valid {
+                    assert!(activity_demand(&parsed).unwrap().is_some());
+                    value["content"][0]["sources"]["extra"]=source.clone();
+                    assert!(activity_demand(&declaration(&value)).is_err());
+                }
+            }
+        }
+        assert!(activity_demand(&declaration(&suite["declaration"])).unwrap().is_none());
+        for source in ["agent.usage", "codex.accounts", "codex.history"] {
+            let mut value=suite["declaration"].clone();
+            value["content"][0]["sources"]["labels"]=json!({"kind":"local-telemetry","source":source});
+            assert!(activity_demand(&declaration(&value)).unwrap().is_none());
+        }
     }
     #[test]
     fn codex_accounts_requires_a_registered_source_and_bounded_operations() {
