@@ -2,10 +2,11 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { once } = require("node:events");
+const { EventEmitter, once } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { createInterface } = require("node:readline");
 const { PassThrough } = require("node:stream");
 const { setImmediate: tick } = require("node:timers/promises");
 const { test } = require("node:test");
@@ -245,9 +246,47 @@ test("abandoned log requests expire and a late reply cannot satisfy the next one
   assert.equal(channel.logs.size, 0);
 });
 
+function waitForManagedReplies(child) {
+  const lines = createInterface({ input: child.stdout });
+  const messages = [];
+  const pending = new Set([1, 2]);
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.stdin.once("error", reject);
+    child.once("exit", (code, signal) => reject(new Error("managed child exited early: " + (signal ?? code))));
+    lines.once("error", reject);
+    lines.on("line", raw => {
+      try {
+        const frame = JSON.parse(raw);
+        messages.push(frame);
+        if (frame.type === "end" && pending.delete(frame.id) && !pending.size) resolve(messages);
+      } catch (error) { reject(error); }
+    });
+  }).finally(() => {
+    lines.close();
+    child.stdout.resume(); // Keep draining output for the leak checks through close.
+  });
+}
+
+test("managed replies wait for both complete lines and fail on signal exit", async () => {
+  const child = () => Object.assign(new EventEmitter(), { stdout: new PassThrough(), stdin: new PassThrough() });
+  const first = child();
+  const replies = waitForManagedReplies(first);
+  first.stdout.write('{"type":"end","id":2');
+  await tick();
+  first.stdout.write('}\n');
+  await tick();
+  first.stdout.write('{"type":"end","id":1}\n');
+  assert.deepEqual((await replies).map(frame => frame.id), [2, 1]);
+  const second = child();
+  const interrupted = waitForManagedReplies(second);
+  second.emit("exit", null, "SIGTERM");
+  await assert.rejects(interrupted, /SIGTERM/);
+  assert.equal(second.stdout.listenerCount("data"), 0);
+});
+
 test("real managed entry publishes parent ports without a listener and exits on EOF", { timeout: 12000 }, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "managed-pipe-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const guard = path.join(home, "guard.cjs");
   fs.writeFileSync(guard, [
     'const net = require("node:net");',
@@ -256,7 +295,7 @@ test("real managed entry publishes parent ports without a listener and exits on 
   const entry = require.resolve("../../clawd-backend-service/src/headless-mqtt");
   const caps = path.join(home, "caps");
   const child = spawn(process.execPath, ["--require", guard, entry, "--managed-stdio-capability", "--managed-http-stdio"], {
-    cwd: home, stdio: ["pipe", "pipe", "pipe"],
+    cwd: home, stdio: ["pipe", "pipe", "pipe"], timeout: 10000, killSignal: "SIGKILL",
     env: {
       HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home, CFFIXED_USER_HOME: home,
       SystemRoot: process.env.SystemRoot, PATH: process.env.PATH,
@@ -267,24 +306,26 @@ test("real managed entry publishes parent ports without a listener and exits on 
       CLAWD_ENABLE_CLAUDE_LOG_MONITOR: "0", CLAWD_ENABLE_MIMOCODE: "0",
     },
   });
-  const exited = once(child, "exit");
-  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const closed = new Promise(resolve => child.once("close", (code, signal) => resolve([code, signal])));
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
   let stdout = "", stderr = "";
   child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const replies = waitForManagedReplies(child);
   // A request in the same pipe write as bootstrap cannot be swallowed.
   child.stdin.write(line(bootstrap) + line(request(1, "/agent/health")) +
     line(request(2, "/state", "hook", { agent_id: "opencode", state: "working", session_id: "hidden-session" })));
-  while (!stdout.includes('"type":"end","id":2') && child.exitCode === null) {
-    await Promise.race([once(child.stdout, "data"), exited]);
-  }
+  const messages = await replies;
   assert.equal(child.exitCode, null);
-  const messages = stdout.trim().split("\n").map(s => JSON.parse(s));
+  assert.equal(child.signalCode, null);
   assert.deepEqual(messages[0], { type: "ready" });
   assert.equal(response(messages, 1).status, 200);
   assert.equal(response(messages, 2).status, 200);
   assert.equal(messages.find(f => f.type === "revision").keys[0], "opencode");
-  assert.doesNotMatch(stdout, /hidden-session/);
   if (process.platform !== "win32") {
     const client = JSON.parse(fs.readFileSync(path.join(caps, "client.json"), "utf8"));
     assert.equal(client.busPort, 8181);
@@ -293,7 +334,8 @@ test("real managed entry publishes parent ports without a listener and exits on 
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(caps, "hook.json"), "utf8")).tokens), ["hook"]);
   }
   child.stdin.end();
-  assert.equal((await exited)[0], 0);
+  assert.deepEqual(await closed, [0, null]);
+  assert.doesNotMatch(stdout, /hidden-session/);
   assert.ok(Object.values(bootstrap.tokens).every(token => !(stdout + stderr).includes(token)));
   assert.equal(fs.existsSync(path.join(caps, "client.json")), false);
 });
