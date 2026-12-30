@@ -92,6 +92,8 @@ def fixture():
     }
     '''
     head+=f'#[path="{root}/component_service_settings.rs"] mod component_service_settings;\n#[path="{root}/component_media/owner.rs"] mod real_owner;\n'
+    # Compile the production wakeup and its tick-phase tests with request admission.
+    head+=f'#[path="{root}/component_media/maintenance.rs"] mod maintenance;\n'
     head+=between('fn request_for_binding(', '#[tauri::command]\npub async fn component_extension_request')
     # Frozen R280 visibility branch: unknown metadata must not start stale current.
     head+='fn legacy_visibility(s:Arc<Service>,input:Value)->Result<Value,String>{\nlet id="city-radio";let op="visibility";\n    if op=="visibility" {\n        let boot=input["boot"].as_u64().ok_or("无效媒体生命周期")?;\n        let epoch=input["epoch"].as_u64().ok_or("无效媒体生命周期")?;\n        let visible=input["visible"].as_bool().ok_or("无效媒体生命周期")?;\n        let mut prior=s.visibility.lock().unwrap();\n        if boot==prior.0 && epoch<prior.1 {return Ok(s.snapshot());}\n        let entered=visible && (boot!=prior.0 || epoch!=prior.1 || !prior.2);\n        *prior=(boot,epoch,visible,Instant::now());drop(prior);\n        let device_direct = id == "city-radio" && input["deviceDirect"].as_bool() == Some(true);\n        if !visible || device_direct {s.cancel_auto();}\n        else if entered && s.extension.discovery.as_ref().is_some_and(|d|d.auto_play_on_enter) {\n            s.arm_auto(None)?;\n            crate::realtime_chat_log::record("","radio_auto_play",json!({"stage":"enter","count":s.data.lock().unwrap().queue().len()}));\n        }\n        s.maybe_auto();\n        return Ok(s.snapshot());\n    }\nErr("unsupported legacy operation".into())\n}\n'

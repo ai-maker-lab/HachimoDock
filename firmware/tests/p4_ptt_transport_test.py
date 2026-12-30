@@ -114,7 +114,8 @@ int main(void){
     c = tmp_path / 'ptt_transport.c'
     c.write_text(source)
     exe = tmp_path / 'ptt_transport'
-    cc = ['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+    # Expose the real strnlen declaration when glibc is in strict C11 mode.
+    cc = ['cc', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
           '-I', str(main), '-I', str(ROOT / 'tests/vendor/cjson')]
     vendor = tmp_path / 'cjson.o'
     subprocess.run([*cc, '-Wno-deprecated-declarations', '-c', str(ROOT / 'tests/vendor/cjson/cJSON.c'),

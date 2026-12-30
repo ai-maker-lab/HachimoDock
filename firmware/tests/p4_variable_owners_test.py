@@ -181,12 +181,19 @@ int main(void){
 @pytest.mark.parametrize('enabled',[0,1])
 def test_actual_confirmation_latches_host_publication_without_blocking_native_context(tmp_path,enabled):
     source=(ROOT/'main/pet_p4_miniapp.c').read_text()
+    consent=(ROOT/'main/pet_p4_component_hid_consent.inc').read_text()
+    guards='\n'.join(function(consent,n) for n in ('hid_pending','hid_context','hid_current'))
     code=r'''
 #include "pet_p4_variable_owners.h"
 #include "pet_p4_host_observation.h"
 #include <assert.h>
 #include <stdio.h>
-static struct {int current_state,current_page;char widget_id[48];pet_variable_owners_t variable_owners;}g_runtime;
+static struct {bool active;int current_state,current_page;char widget_id[48];pet_variable_owners_t variable_owners;}g_runtime;
+static bool g_input_visible,g_hid_foreground;
+static uint8_t g_input_epoch,g_hid_input_epoch;
+static uint64_t g_hid_proposed_at;
+static uint32_t g_hid_connection,connection;
+static uint32_t pet_component_hid_connection(void){return connection;}
 static uint32_t g_image_revision=7;
 static char g_confirm_action[48],g_confirm_prompt[121];
 static uint64_t g_confirm_until=1000,g_confirm_context;
@@ -198,7 +205,7 @@ static bool pet_app_host_owned_observation_current(const char *id,const pet_host
 }
 #endif
 static void copy_utf8(char *out,size_t size,const char *in){snprintf(out,size,"%s",in);}
-'''+function(source,'confirmation_locked')+r'''
+'''+guards+'\n'+function(source,'confirmation_locked')+r'''
 int main(void){
  strcpy(g_runtime.widget_id,"owned-case");strcpy(g_confirm_action,"add");strcpy(g_confirm_prompt,"Confirm");
  g_confirm_context=(uint64_t)7<<16;char prompt[121];
@@ -212,7 +219,19 @@ int main(void){
 #endif
  g_image_revision++;assert(!confirmation_locked(NULL,300)&&!g_confirm_action[0]);
  g_confirm_context=(uint64_t)g_image_revision<<16;strcpy(g_confirm_action,"add");
- assert(!confirmation_locked(NULL,1000)&&!g_confirm_action[0]);return 0;
+ assert(!confirmation_locked(NULL,1000)&&!g_confirm_action[0]);
+ /* Only a live proposal for the same connection and input epoch is valid. */
+ g_runtime.active=g_hid_foreground=g_input_visible=true;
+ g_input_epoch=g_hid_input_epoch=1;g_hid_proposed_at=1100;g_confirm_until=2000;
+ connection=g_hid_connection=7;strcpy(g_confirm_action,"!");
+ assert(confirmation_locked(prompt,1200)&&!strcmp(prompt,"Confirm"));
+ connection++;assert(!confirmation_locked(NULL,1201)&&!g_confirm_action[0]);
+ g_hid_connection=connection;strcpy(g_confirm_action,"!");
+ assert(confirmation_locked(NULL,1202));g_input_epoch++;
+ assert(!confirmation_locked(NULL,1203)&&!g_confirm_action[0]);
+ /* An ordinary action is independent of a stale USB identity. */
+ strcpy(g_confirm_action,"subtract");assert(confirmation_locked(NULL,1204));
+ return 0;
 }
 '''
     subprocess.run([str(compile_c(tmp_path,code,enabled))],check=True)

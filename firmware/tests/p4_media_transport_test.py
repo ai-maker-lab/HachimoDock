@@ -23,6 +23,7 @@ def test_real_transport_queues_logs_behind_complete_frames(tmp_path):
 #include <assert.h>
 #include <stdbool.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
@@ -70,6 +71,7 @@ int main(void) {
   transport_send_audio_line(frame,NULL);log_line("I playback started\n");
   assert(!strcmp(usb_queue,"{\"topic\":\"media/status\",\"payload\":{\"ok\":true}}\nI playback started\n"));
   assert(!strcmp(usb_queue,uart_queue));assert(drains==0&&console_writes==1);
+  assert(pet_p4_audio_uart_failures()==0);
   usb_used=uart_used=0;memset(usb_queue,0,sizeof(usb_queue));memset(uart_queue,0,sizeof(uart_queue));
   pthread_t a,b;assert(!pthread_create(&a,NULL,frames,NULL));assert(!pthread_create(&b,NULL,logs,NULL));
   pthread_join(a,NULL);pthread_join(b,NULL);assert(!strcmp(usb_queue,uart_queue));
@@ -85,6 +87,7 @@ int main(void) {
   transport_send_line(frame,NULL);assert(!strcmp(usb_queue+1023,"{\"topic\":\"media/status\",\"payload\":{\"ok\":true}}\n"));
   usb_seen=false;size_t prior=usb_used;log_line("uart only");assert(usb_used==prior);
   assert(drains==0&&console_writes==1);
+  assert(pet_p4_audio_uart_failures()==0);
   puts("PASS actual TX: partial writes, 500 concurrent frames/logs, bounded diagnostics, no console bypass/drain");
 }
 ''')

@@ -7,6 +7,38 @@ ROOT=Path(__file__).resolve().parents[1]
 FLAGS=['-DPET_P4_GAP_PEAK_CONTEXT=1','-DPET_P4_FRAME_IO_OVERLAP=1','-DPET_P4_RETAIN_PEAK_PHASES=1','-DPET_P4_APP_PHASE_TRACE=1','-DPET_P4_APP_NODE_TRACE=1']
 
 
+def checked_gap_loop(main, flags):
+    start = main.rindex('  while (true) {', 0, main.index('    bool render_frame = false;'))
+    end = main.index('#endif', main.index('pet_p4_renderer_note_loop(', start))
+    loop = main[start:end + len('#endif')] + '\n'
+    # Input and audio can run past a frame deadline. Only an initialized
+    # conversation on the pet page refreshes the clock before scheduling.
+    model = 'unsigned long long now_ms = (unsigned long long) (esp_timer_get_time() / 1000ULL);'
+    ready = 'const bool rtc_ready = main_page && conversation && pet_p4_audio_conversation_video_ready();'
+    refresh = 'if (rtc_ready) now_ms = (uint64_t)esp_timer_get_time() / 1000ULL;'
+    tick = 'pet_p4_renderer_conversation_tick(rtc_ready, (uint32_t)now_ms)'
+    def samples(code):
+        return [line.strip() for line in code.splitlines() if 'esp_timer_get_time' in line]
+
+    assert samples(loop) == [model, refresh]
+    assert loop.index('xSemaphoreTake(g_state_mutex, portMAX_DELAY);') < loop.index(model) < loop.index('pet_p4_diagnostics_process(')
+    assert loop.index('pet_p4_audio_process(') < loop.index(ready) < loop.index(refresh) < loop.index(tick) < loop.index('const uint64_t since_render')
+    # Check the compiled paths for both video settings, including diagnostic
+    # reads before the lock and after unlock. Disabled instrumentation is free.
+    for video in (0, 1):
+        for diagnostics in (False, True):
+            options = flags if diagnostics else []
+            code = subprocess.run(['cc', '-E', '-P', '-x', 'c', *options,
+                                   f'-DPET_P4_CONVERSATION_VIDEO={video}', '-'],
+                                  input=loop, text=True, capture_output=True, check=True).stdout
+            expected = [model, refresh] if video else [model]
+            assert [s.split() for s in samples(code)] == [s.split() for s in expected]
+            assert code.count('pet_p4_gap_clock_us') == (7 if diagnostics else 0)
+            holds = diagnostics and '-DPET_P4_GAP_PEAK_HOLDER=1' in flags
+            assert code.count('xSemaphoreGetMutexHolder') == int(holds)
+    return loop
+
+
 def test_gap_peak_context_follows_the_lifetime_gap_maximum_only(tmp_path):
     code=r'''
 #include <assert.h>
@@ -32,7 +64,7 @@ int main(void){
 
 def test_main_loop_instrumentation_is_flag_gated_and_env_adds_nothing_else(tmp_path):
     main=(ROOT/'main/pet_p4_main.c').read_text();renderer=(ROOT/'main/pet_p4_renderer.c').read_text()
-    loop=main[main.rindex('  while (true) {', 0, main.index('    bool render_frame = false;')):main.index('pet_p4_renderer_note_loop(')]
+    loop=checked_gap_loop(main, FLAGS)
     # The checkpoint exits before normal input, without retaining the mutex.
     checkpoint = loop.split('if(restart_step(now_ms)){', 1)[1].split('    }', 1)[0]
     assert checkpoint.count('xSemaphoreGive(g_state_mutex);') == 1
@@ -46,7 +78,6 @@ def test_main_loop_instrumentation_is_flag_gated_and_env_adds_nothing_else(tmp_p
     assert loop.index('pet_p4_input_process(') < loop.index(start) < loop.index('pet_p4_miniapp_host_process(') < loop.index(end)
     assert f'#if PET_P4_GAP_PEAK_CONTEXT\n    int64_t {start}\n#endif' in loop
     assert f'#if PET_P4_GAP_PEAK_CONTEXT\n    {end}\n#endif' in loop
-    assert loop.count('esp_timer_get_time()')==1
     assert loop.index('xSemaphoreGive(g_state_mutex);')<main.index('pet_p4_renderer_note_loop(loop_wait_us,')<main.index('pet_p4_renderer_render(g_render_state, &render_view, now_ms)')
     assert main.count('#if PET_P4_GAP_PEAK_CONTEXT')==8
     assert renderer.count('pet_render_gap_context_record(&g_metrics.lifetime,g_render_trace.gap_us,&context);')==1

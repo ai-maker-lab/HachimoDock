@@ -193,7 +193,8 @@ def _exercise_production_app_cache(tmp_path,node_trace=False,cells=False,bridge=
     draft/commit semantics use the actual C editor; no viewport is declared.
     """
     text=(ROOT/'main/pet_p4_renderer.c').read_text()
-    render=text[text.index('static bool render_package_app('):text.index('static bool render_package_media(')]
+    from p4_render_trace_test import function
+    render='\n'.join(function(text,name) for name in ('render_confirmation_panel','render_package_app'))
     # Keep the real compile-time drawing adapter (default-off here), rather
     # than inventing a test stub that could hide an active candidate path.
     canvas_adapter=text[text.index('#if PET_CANVAS_ENABLED',text.index('#include "pet_p4_app_cache.h"')):text.index('static EXT_RAM_BSS_ATTR pet_app_frame_key_t g_app_frame_key;')]

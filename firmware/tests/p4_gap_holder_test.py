@@ -3,6 +3,7 @@ from pathlib import Path
 import configparser
 import subprocess
 from p4_render_trace_test import function
+from p4_gap_context_test import checked_gap_loop
 
 ROOT=Path(__file__).resolve().parents[1]
 FLAGS=['-DPET_P4_GAP_PEAK_HOLDER=1','-DPET_P4_GAP_PEAK_CONTEXT=1','-DPET_P4_FRAME_IO_OVERLAP=1','-DPET_P4_RETAIN_PEAK_PHASES=1','-DPET_P4_APP_PHASE_TRACE=1','-DPET_P4_APP_NODE_TRACE=1']
@@ -43,11 +44,11 @@ int main(void){
 
 def test_holder_instrumentation_is_flag_gated_and_placed_around_the_existing_locks(tmp_path):
     main=(ROOT/'main/pet_p4_main.c').read_text();renderer=(ROOT/'main/pet_p4_renderer.c').read_text();diag=(ROOT/'main/pet_p4_diagnostics.c').read_text()
-    loop=main[main.rindex('  while (true) {', 0, main.index('    bool render_frame = false;')):main.index('pet_p4_renderer_note_loop(')]
+    loop=checked_gap_loop(main, FLAGS)
     # Holder class and topic are sampled before the main loop's own take; attribution precedes note_loop.
     assert loop.index('loop_holder = xSemaphoreGetMutexHolder(g_state_mutex);')<loop.index('xSemaphoreTake(g_state_mutex, portMAX_DELAY);')
     assert loop.index('loop_wait_us = (uint32_t)')<loop.index('pet_p4_renderer_note_wait_holder(loop_wait_us, loop_holder_class, loop_holder_topic);')
-    assert 'pcTaskGetName(' not in loop and loop.count('xSemaphoreTake(g_state_mutex, portMAX_DELAY);')==1 and loop.count('esp_timer_get_time()')==1
+    assert 'pcTaskGetName(' not in loop and loop.count('xSemaphoreTake(g_state_mutex, portMAX_DELAY);')==1
     # Worker: topic hash published and span begun right after the take, span ended right before the give, hash cleared after.
     # The retired-ingress free/continue precedes all ordinary lock ownership.
     worker=function(main,'protocol_worker_task')

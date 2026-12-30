@@ -10,7 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture(scope="module")
 def order_binary(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("order")
-    production = function((ROOT / "main/pet_p4_renderer.c").read_text(), "render_package_app")
+    renderer = (ROOT / "main/pet_p4_renderer.c").read_text()
+    production = "\n".join(function(renderer, name) for name in
+                           ("render_confirmation_panel", "render_package_app"))
     code = r'''
 #include <assert.h>
 #include <math.h>
@@ -18,7 +20,7 @@ def order_binary(tmp_path_factory):
 #include <stdlib.h>
 #include <string.h>
 #include "pet_p4_surface.h"
-/* Only the dispatcher is compiled here: these enable its branches, without
+/* Compile the dispatcher and confirmation overlay, enabling branches without
  * importing native decoder/PPA owners. No SDK/driver implementation is run. */
 #undef PET_P4_CLIP
 #define PET_P4_CLIP 1
@@ -58,7 +60,12 @@ const pet_surface_viewport_t*pet_surface_node_viewport(const pet_surface_t*s,con
 bool pet_surface_project(const pet_surface_viewport_t*v,const pet_surface_node_t*n,int32_t o,pet_surface_node_t*out){(void)v;(void)o;*out=*n;return true;}
 #define draw_app_panel(...) ((void)0)
 #define draw_app_icon(...) ((void)0)
-#define draw_app_label(n,t,c) ((void)(t))
+static void draw_app_label(const pet_surface_node_t*n,const char*t,uint16_t color){
+ (void)n;(void)color;
+ if(!strcmp(t,"Confirm now"))mark('P');
+ else if(!strcmp(t,"取消"))mark('X');
+ else {assert(!strcmp(t,"确认"));mark('A');}
+}
 #define blend_round_rect(...) ((void)0)
 #define blend_rect(...) ((void)0)
 #define fill_round_rect(...) ((void)0)
@@ -76,10 +83,15 @@ int main(int argc,char**argv){
  /* A stale prefix exists, so removing the dynamic-media reuse guard really
   * changes observed pixels/copies rather than merely a source assertion. */
  g_surface_background_valid=true;background[0]=background[1]=9;g_app_frame_key.valid=true;
- for(int frame=0;frame<2;frame++){
+ for(int frame=0;frame<4;frame++){
+  /* The panel must follow live media and disappear on the next frame. */
+  g_miniapp_render_snapshot.confirmation_active=frame==2;
+  g_miniapp_render_snapshot.confirmation_prompt=frame==2?"Confirm now":"";
   draw_count=0;draws[0]=0;framebuffer[0]=framebuffer[1]=0;
   assert(render_package_app(1000+frame*100,&app));
-  assert(!strcmp(draws,big?(canvas_enabled?"BVI":"BI"):(canvas_enabled?"BVC":"BC")));
+  const char*media=big?(canvas_enabled?"BVI":"BI"):(canvas_enabled?"BVC":"BC");
+  assert(!strncmp(draws,media,strlen(media)));
+  assert(!strcmp(draws+strlen(media),frame==2?"PXA":""));
   assert(framebuffer[0]==(canvas_enabled?4:1));assert(framebuffer[1]==(big?3:2));
   assert(!copies&&!eligible_calls&&!match_calls&&!g_app_clip.active);
  }
