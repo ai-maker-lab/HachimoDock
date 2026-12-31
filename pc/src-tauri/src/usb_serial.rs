@@ -987,8 +987,66 @@ fn flush_serial_writer<W: Write + ?Sized>(writer: &mut W) -> std::io::Result<()>
     { writer.flush() }
 }
 
-// Platform-neutral slice pacing so CI on macOS/Windows also exercises the
-// slicing boundary shared by the Linux branch.
+fn write_serial_bytes_paced(
+    writer: &mut dyn Write,
+    bytes: &[u8],
+    slice_bytes: usize,
+    gap: Duration,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let slice_bytes = slice_bytes.max(1);
+        let chunks = bytes.chunks(slice_bytes);
+        let chunk_count = chunks.len();
+        for (index, chunk) in chunks.enumerate() {
+            writer.write_all(chunk)?;
+            // TTYPort::flush calls tcdrain on macOS. WCH drivers can block
+            // there indefinitely, ignoring the configured write timeout and
+            // wedging the port even after disconnect. Pace bounded writes;
+            // protocol acknowledgements, not a kernel drain, confirm delivery.
+            if index + 1 < chunk_count && !gap.is_zero() {
+                thread::sleep(gap);
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    {
+        // WriteFile boundaries are enough to keep the CH343 stream packetized
+        // on Windows. FlushFileBuffers after every physical write takes hundreds
+        // of milliseconds on some WCH drivers, so drain only once per logical
+        // protocol frame or raw chunk.
+        let chunks = bytes.chunks(slice_bytes.max(1));
+        let chunk_count = chunks.len();
+        for (index, chunk) in chunks.enumerate() {
+            writer.write_all(chunk)?;
+            if index + 1 < chunk_count && !gap.is_zero() {
+                live_audio_pacing::wait_windows_serial_gap(gap);
+            }
+        }
+        writer.flush()?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // The CH343 has no hardware flow control. Pace the physical writes
+        // within a raw body, then drain once per logical frame or body.
+        write_serial_bytes_in_slices(writer, bytes, slice_bytes, gap, thread::sleep)?;
+        writer.flush()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (slice_bytes, gap);
+        writer.write_all(bytes)?;
+        writer.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn write_serial_bytes_in_slices(
     writer: &mut dyn Write,
     bytes: &[u8],
@@ -1006,45 +1064,6 @@ fn write_serial_bytes_in_slices(
         }
     }
     Ok(())
-}
-
-fn write_serial_bytes_paced(
-    writer: &mut dyn Write,
-    bytes: &[u8],
-    slice_bytes: usize,
-    gap: Duration,
-) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        write_serial_bytes_in_slices(writer, bytes, slice_bytes, gap, thread::sleep)?;
-        // TTYPort::flush calls tcdrain on macOS. WCH drivers can block
-        // there indefinitely, ignoring the configured write timeout and
-        // wedging the port even after disconnect. Pace bounded writes;
-        // protocol acknowledgements, not a kernel drain, confirm delivery.
-        return Ok(());
-    }
-
-    #[cfg(windows)]
-    {
-        // WriteFile boundaries are enough to keep the CH343 stream packetized
-        // on Windows. FlushFileBuffers after every physical write takes hundreds
-        // of milliseconds on some WCH drivers, so drain only once per logical
-        // protocol frame or raw chunk.
-        write_serial_bytes_in_slices(writer, bytes, slice_bytes, gap, live_audio_pacing::wait_windows_serial_gap)?;
-        writer.flush()?;
-        return Ok(());
-    }
-
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
-        // Same flow-control-less CH343 constraint as macOS/Windows: queueing a
-        // full 8 KiB raw body at once overflows the USB-UART bridge and silently
-        // drops bytes, after which the board never completes the fixed-size raw
-        // frame. Pace slices the same way and drain once after the body.
-        write_serial_bytes_in_slices(writer, bytes, slice_bytes, gap, thread::sleep)?;
-        writer.flush()?;
-        Ok(())
-    }
 }
 
 fn observe_serial_capture(
