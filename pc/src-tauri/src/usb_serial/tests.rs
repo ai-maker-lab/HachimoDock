@@ -306,6 +306,74 @@ fn paced_macos_serial_writes_do_not_drain_driver() {
     assert_eq!(writer.1, vec![3, 3, 1]);
 }
 #[test]
+#[cfg(target_os = "linux")]
+fn paced_linux_serial_slices_preserve_bytes_and_sleep_only_between_slices() {
+    struct Recorder(Vec<u8>, Vec<usize>);
+    impl std::io::Write for Recorder {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(bytes);
+            self.1.push(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let gap = std::time::Duration::from_micros(250);
+    let mut writer = Recorder(Vec::new(), Vec::new());
+    let mut sleeps = Vec::new();
+    super::write_serial_bytes_in_slices(&mut writer, b"abcdefghij", 3, gap, |d| sleeps.push(d)).unwrap();
+    assert_eq!(writer.0, b"abcdefghij");
+    assert_eq!(writer.1, vec![3, 3, 3, 1]);
+    assert_eq!(sleeps, vec![gap; 3]);
+
+    // Check the production raw block size and pacing constants without a real delay.
+    let raw = [0x5a; 8192];
+    let mut block = Recorder(Vec::new(), Vec::new());
+    sleeps.clear();
+    super::write_serial_bytes_in_slices(
+        &mut block, &raw, super::P4_CH343_RAW_WRITE_SLICE_BYTES,
+        super::P4_CH343_RAW_WRITE_GAP, |d| sleeps.push(d),
+    ).unwrap();
+    assert_eq!(block.0, raw);
+    assert_eq!(block.1, vec![64; 128]);
+    assert_eq!(sleeps, vec![gap; 127]);
+
+    // Trailing single chunk and empty input never sleep; zero gap never sleeps.
+    sleeps.clear();
+    super::write_serial_bytes_in_slices(&mut writer, b"xy", 8, gap, |d| sleeps.push(d)).unwrap();
+    assert!(sleeps.is_empty());
+    super::write_serial_bytes_in_slices(&mut writer, b"", 4, gap, |d| sleeps.push(d)).unwrap();
+    assert!(sleeps.is_empty());
+    let mut tiny = Recorder(Vec::new(), Vec::new());
+    super::write_serial_bytes_in_slices(&mut tiny, b"ab", 0, std::time::Duration::ZERO, |_| {
+        panic!("zero gap must not sleep")
+    }).unwrap();
+    assert_eq!(tiny.0, b"ab");
+    assert_eq!(tiny.1, vec![1, 1]);
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn paced_linux_serial_writes_split_slices_and_flush_once_after_body() {
+    struct Writer(Vec<u8>, Vec<usize>, usize);
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(bytes);
+            self.1.push(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.2 += 1;
+            Ok(())
+        }
+    }
+    let mut writer = Writer(Vec::new(), Vec::new(), 0);
+    super::write_serial_bytes_paced(
+        &mut writer, b"abcdefg", 3, std::time::Duration::from_micros(250),
+    ).unwrap();
+    assert_eq!(writer.0, b"abcdefg");
+    assert_eq!(writer.1, vec![3, 3, 1]);
+    assert_eq!(writer.2, 1);
+}
+#[test]
 fn protected_builtin_selection_ignores_desktop_hash_but_never_uses_custom_slot() {
     use super::*;
     let state = P4AppearanceSlotState {
@@ -2555,7 +2623,7 @@ fn raw_asset_chunk_writes_json_header_then_unencoded_bytes() {
 
     let recorded = recorded.lock().unwrap();
     assert!(recorded.writes.len() >= 2);
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     {
         let mut header_complete = false;
         for write in &recorded.writes {
@@ -2573,12 +2641,12 @@ fn raw_asset_chunk_writes_json_header_then_unencoded_bytes() {
     }
     #[cfg(target_os = "macos")]
     assert_eq!(recorded.flushes, 0);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         assert!(recorded.writes.len() > 2);
         assert_eq!(recorded.flushes, 2);
     }
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         assert_eq!(recorded.writes.len(), 2);
         assert_eq!(recorded.flushes, 2);
@@ -3999,19 +4067,19 @@ fn high_speed_p4_control_frames_use_the_platform_serial_slice_size() {
 
     let recorded = recorded.lock().unwrap();
     assert!(!recorded.writes.is_empty());
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     assert!(recorded
         .writes
         .iter()
         .all(|write| write.len() <= P4_CH343_SERIAL_WRITE_SLICE_BYTES));
     #[cfg(target_os = "macos")]
     assert_eq!(recorded.flushes, 0);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         assert!(recorded.writes.len() > 1);
         assert_eq!(recorded.flushes, 1);
     }
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         assert_eq!(recorded.writes.len(), 1);
         assert_eq!(recorded.flushes, 1);
@@ -4290,19 +4358,19 @@ fn firmware_commands_use_the_platform_serial_slice_size() {
 
     let recorded = recorded.lock().unwrap();
     assert!(!recorded.writes.is_empty());
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     assert!(recorded
         .writes
         .iter()
         .all(|write| write.len() <= P4_CH343_SERIAL_WRITE_SLICE_BYTES));
     #[cfg(target_os = "macos")]
     assert_eq!(recorded.flushes, 0);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         assert!(recorded.writes.len() > 1);
         assert_eq!(recorded.flushes, 1);
     }
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         assert_eq!(recorded.writes.len(), 1);
         assert_eq!(recorded.flushes, 1);

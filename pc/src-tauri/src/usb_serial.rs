@@ -1029,13 +1029,41 @@ fn write_serial_bytes_paced(
         return Ok(());
     }
 
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        // The CH343 has no hardware flow control. Pace the physical writes
+        // within a raw body, then drain once per logical frame or body.
+        write_serial_bytes_in_slices(writer, bytes, slice_bytes, gap, thread::sleep)?;
+        writer.flush()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (slice_bytes, gap);
         writer.write_all(bytes)?;
         writer.flush()?;
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn write_serial_bytes_in_slices(
+    writer: &mut dyn Write,
+    bytes: &[u8],
+    slice_bytes: usize,
+    gap: Duration,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    let slice_bytes = slice_bytes.max(1);
+    let chunks = bytes.chunks(slice_bytes);
+    let chunk_count = chunks.len();
+    for (index, chunk) in chunks.enumerate() {
+        writer.write_all(chunk)?;
+        if index + 1 < chunk_count && !gap.is_zero() {
+            sleep(gap);
+        }
+    }
+    Ok(())
 }
 
 fn observe_serial_capture(
