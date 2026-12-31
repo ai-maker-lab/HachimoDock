@@ -88,7 +88,7 @@ tempfile = "3.27.0"
 tauri-runtime-wry = { version = "=2.11.4", default-features = false }
 keyring = { version = "3.6.3", features = ["windows-native"] }
 winreg = "0.52"
-windows = { version = "=0.61.3", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole"] }
+windows = { version = "=0.61.3", features = ["Foundation", "Foundation_Collections", "Media_Control", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_StationsAndDesktops", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Devices_Communication", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

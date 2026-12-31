@@ -138,6 +138,7 @@ mod media_network;
 mod media_catalog;
 mod media_dns;
 mod media_codec;
+mod media_now_playing;
 mod local_widget_data;
 mod hotkeys;
 mod keep_awake;
@@ -13924,6 +13925,8 @@ fn run_host(standalone: bool, show: bool) {
             component_voice::component_speech_set_pet_voice,
             music_player::music_player_import,
             local_widget_data::local_widget_snapshot,
+            media_now_playing::media_now_playing_enabled,
+            media_now_playing::media_now_playing_set_enabled,
             shared_location::shared_location_status,
             shared_location::shared_location_suggest,
             shared_location::shared_location_configure,

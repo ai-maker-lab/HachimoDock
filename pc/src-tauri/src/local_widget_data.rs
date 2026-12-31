@@ -51,6 +51,7 @@ pub fn local_widget_snapshot(source: String) -> Result<DataSnapshot, String> {
     match source.as_str() {
         "computer.status" => Ok(computer_status()),
         "agent.usage" => Ok(agent_usage()),
+        "media.now_playing" => Ok(crate::media_now_playing::snapshot()),
         "stocks.watchlist" => crate::stock_quotes::preview_snapshot(),
         "location.current" => Ok(crate::shared_location::snapshot()),
         "todos.upcoming" => Ok(crate::todos::snapshot()),
@@ -282,6 +283,7 @@ fn todo_due(last: Option<&(Route, Instant, serde_json::Value)>, route: &Route,
 }
 
 pub fn start(usb: crate::usb_serial::UsbSerialManager, data_dir: PathBuf) {
+    crate::media_now_playing::configure(data_dir.clone());
     let providers_usb = usb.clone();
     // Provider HTTP deadlines must not stall the local sampler or expiry updates.
     std::thread::Builder::new()
@@ -332,6 +334,10 @@ pub fn start(usb: crate::usb_serial::UsbSerialManager, data_dir: PathBuf) {
                     usage_sent = None;
                     continue;
                 };
+                let media = crate::media_now_playing::snapshot();
+                if let Ok(payload) = serde_json::to_value(media) {
+                    let _ = target.publish(&usb, &payload);
+                }
                 if let Ok(mut payload) = serde_json::to_value(sample) {
                     payload["weatherProbe"] = true.into();
                     if weather_active(&target.route) {
