@@ -3344,6 +3344,7 @@ static bool wasm_declaration_valid(const cJSON *root, const pet_p4_miniapp_sprit
   size_t bytes=pack?pack->wasm_size:0;
   const cJSON *canvas=cJSON_GetObjectItemCaseSensitive(root,"hachiCanvas");
   const cJSON *host=cJSON_GetObjectItemCaseSensitive(root,"hachiHost");
+  const cJSON *data=cJSON_GetObjectItemCaseSensitive(root,"hachiData");
   const cJSON *audio=cJSON_GetObjectItemCaseSensitive(root,"hachiAudio");
   const cJSON *audio_hash=cJSON_GetObjectItemCaseSensitive(root,"hachiAudioSha256");
   const cJSON *network=cJSON_GetObjectItemCaseSensitive(root,"hachiNetwork");
@@ -3365,7 +3366,7 @@ static bool wasm_declaration_valid(const cJSON *root, const pet_p4_miniapp_sprit
 #endif
   }
   if(!decl){
-    return !canvas && !host && !audio && !audio_hash && !network && !stack && !terrain && !world && !scene && bytes==0;
+    return !canvas && !host && !data && !audio && !audio_hash && !network && !stack && !terrain && !world && !scene && bytes==0;
   }
   if(!cJSON_IsString(decl)||strlen(decl->valuestring)!=64||!bytes||bytes>HACHI_MAX_MODULE
       ||pack->data_length>sizeof(pack->pixels)-bytes)return false;
@@ -3373,8 +3374,11 @@ static bool wasm_declaration_valid(const cJSON *root, const pet_p4_miniapp_sprit
   unsigned char hash[32];
   bool uses_credentials;
   if (!hachi_module_credentials_profile(module,bytes,&uses_credentials) || uses_credentials != (credentials != NULL)) return false;
-  bool native, services, uses_audio;
+  bool native, services, uses_audio, uses_data;
   if (!hachi_module_host_profile(module, bytes, &native, &services, &uses_audio)) return false;
+  if (!hachi_module_data_profile(module, bytes, &uses_data) ||
+      (uses_data ? !cJSON_IsString(data) || strcmp(data->valuestring, HACHI_DATA_PROFILE) : data != NULL))
+    return false;
   bool net=false;if(!hachi_module_network_profile(module,bytes,&net)||net!=(network!=NULL))return false;
   bool uses_stack, uses_terrain, uses_world, uses_scene;
   if (!hachi_module_stack_profile(module, bytes, &uses_stack, &uses_terrain, &uses_world, &uses_scene) ||
@@ -3412,7 +3416,7 @@ static bool __attribute__((optimize("Oz"))) parse_runtime_impl(
 ) {
   PET_WIDGET_TRACE_SCOPE(trace_parse, PET_WTRACE_PARSE);
   static const char *const allowed[] = {
-    "accessory", "hardware", "schema_version", "vars", "states", "initial_state", "pages", "initial_page", "offlineReading", "hachiWasm", "hachiCanvas", "hachiHost", "hachiCredentials", "hachiNetwork", "hachiStack", "hachiTerrain", "hachiWorld", "hachiScene",
+    "accessory", "hardware", "schema_version", "vars", "states", "initial_state", "pages", "initial_page", "offlineReading", "hachiWasm", "hachiCanvas", "hachiHost", "hachiData", "hachiCredentials", "hachiNetwork", "hachiStack", "hachiTerrain", "hachiWorld", "hachiScene",
 #if PET_P4_WASM_AUDIO
     "hachiAudio", "hachiAudioSha256",
 #endif
@@ -5484,6 +5488,16 @@ bool pet_p4_miniapp_active_id(char *out, size_t out_size) {
   copy_utf8(out, out_size, active ? g_runtime.widget_id : "");
   miniapp_runtime_unlock();
   return active && out[0];
+}
+
+bool pet_p4_miniapp_data_source(char *out, size_t size) {
+  bool declared;
+  if (!out || size == 0) return false;
+  miniapp_runtime_lock();
+  declared = g_runtime.active && g_runtime.data_source[0];
+  copy_utf8(out, size, declared ? g_runtime.data_source : "");
+  miniapp_runtime_unlock();
+  return declared && out[0];
 }
 
 bool pet_p4_miniapp_get_view(pet_p4_miniapp_view_t *out) {

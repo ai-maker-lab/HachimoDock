@@ -83,6 +83,7 @@ impl ComponentSyncRequirements {
             result.usb_capabilities.insert("widgetWasmAudio", crate::wasm_audio::PROFILE);
         }
         if runtime["hachiHost"] == HACHI_HOST_PROFILE {result.usb_capabilities.insert("widgetWasmHost",HACHI_HOST_PROFILE);}
+        if runtime["hachiData"] == HACHI_DATA_PROFILE {result.usb_capabilities.insert("widgetWasmData",HACHI_DATA_PROFILE);}
         if runtime["data"]["source"] == "wifi.feed" {
             result.usb_capabilities.insert("widgetWifiFeed", "p4-wifi-feed-v1");
             if runtime["data"].get("connection").is_some() {
@@ -2526,6 +2527,7 @@ pub(crate) const HACHI_NATIVE_CANVAS: &str = "640x480-v1";
 pub(crate) const HACHI_CREDENTIAL_STORE: &str = "component-vault-v1";
 const VAULT_IMPORTS: [&[u8]; 3] = [b"credential_write", b"credential_read", b"credential_erase"];
 pub(crate) const HACHI_HOST_PROFILE: &str = "hachi-host-v1";
+pub(crate) const HACHI_DATA_PROFILE: &str = "p4-wasm-data-v1";
 #[derive(Clone, Copy)]
 pub(crate) struct WasmRenderProfile {
     import: &'static [u8],
@@ -2566,6 +2568,10 @@ fn wasm_name<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
     let name = bytes.get(..length)?;
     *bytes = &bytes[length..];
     Some(name)
+}
+
+pub(crate) fn wasm_data_profile(bytes: &[u8]) -> bool {
+    wasm_imports(bytes).is_some_and(|(_, names)| names.contains(b"data_read".as_slice()))
 }
 
 pub(crate) fn wasm_profile(bytes: &[u8]) -> Option<(bool, bool, u8)> {
@@ -2635,13 +2641,13 @@ fn wasm_sections(bytes: &[u8]) -> Option<(u8, std::collections::HashSet<&[u8]>, 
             8 => return None,
             2 => {
                 let count = wasm_u32(&mut section)?;
-                if saw_imports || count > 21 + VAULT_IMPORTS.len() as u32 { return None; }
+                if saw_imports || count > 22 + VAULT_IMPORTS.len() as u32 { return None; }
                 saw_imports = true;
                 for _ in 0..count {
                     if wasm_name(&mut section)? != b"hachi" { return None; }
                     let name = wasm_name(&mut section)?;
                     if !matches!(name, b"canvas640" | b"text" | b"rect" | b"blit" | b"sprite" |
-                        b"tone" | b"load" | b"save" | b"media_cmd" | b"clock_read" | b"uv_read" | b"random_u32" | b"sample" | b"service_submit" | b"service_poll" | b"service_read" | b"service_release")
+                        b"tone" | b"load" | b"save" | b"media_cmd" | b"clock_read" | b"uv_read" | b"random_u32" | b"sample" | b"data_read" | b"service_submit" | b"service_poll" | b"service_read" | b"service_release")
                         && !VAULT_IMPORTS.contains(&name)
                         && !HACHI_RENDER_PROFILES.iter().any(|profile| profile.import == name)
                     {
@@ -2709,6 +2715,12 @@ pub(crate) fn validate_component_services(widget: &serde_json::Value, module: Op
     }
     let used = [b"service_submit".as_slice(), b"service_poll", b"service_read", b"service_release"]
         .iter().any(|name| imports.contains(name));
+    let uses_data = imports.contains(b"data_read".as_slice());
+    match (uses_data, widget.get("hachiData")) {
+        (false, None) => {}
+        (true, Some(value)) if value == HACHI_DATA_PROFILE => {}
+        _ => return Err("WASM 数据读取声明与模块不匹配".into()),
+    }
     match (used, widget.get("hachiNetwork")) {
         (false, None) => Ok(()),
         (true, Some(policy)) => crate::component_network::validate(policy),
@@ -2880,6 +2892,22 @@ fn credential_vault_requires_exact_declaration_and_independent_capability() {
         module[8 + 9 + usize::from(argc)] = 0x7e; // wrong result type
         assert!(wasm_profile(&module).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_data_read_requires_its_own_capability() {
+    use serde_json::json;
+    let module = wasm_profile_fixture(&[b"canvas640", b"data_read"], 2);
+    assert!(wasm_profile(&module).is_some());
+    assert!(wasm_profile(&wasm_profile_fixture(&[b"canvas640", b"quote_read"], 2)).is_none());
+    assert!(validate_component_services(&json!({}), Some(&module)).is_err());
+    let declared = json!({"hachiData": HACHI_DATA_PROFILE});
+    validate_component_services(&declared, Some(&module)).unwrap();
+    assert!(validate_component_services(&declared, Some(&wasm_profile_fixture(&[b"canvas640"], 2))).is_err());
+    let requirements = ComponentSyncRequirements::from_runtime(&declared);
+    assert!(requirements.check_usb(&json!({"widgetWasmHost": HACHI_HOST_PROFILE})).is_err());
+    requirements.check_usb(&json!({"widgetWasmData": HACHI_DATA_PROFILE})).unwrap();
 }
 
 #[cfg(test)]

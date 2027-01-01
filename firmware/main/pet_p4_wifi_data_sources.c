@@ -155,7 +155,22 @@ static bool quote_time(const char *input, char out[20]) {
   return true;
 }
 
-typedef struct { const char *price, *change; char time[20]; } quote_fields_t;
+typedef struct {
+  const char *price, *change, *open_price, *high, *low, *volume, *turnover;
+  char time[20];
+} quote_fields_t;
+
+static const char *optional_decimal(char **fields, unsigned count, unsigned index, bool sign, size_t limit) {
+  if (index >= count || !fields[index] || !fields[index][0]) return NULL;
+  return decimal(fields[index], sign, limit) ? fields[index] : NULL;
+}
+
+static bool add_quote_field(cJSON *root, const char *key, const char *value) {
+  if (!value || !value[0]) return true;
+  cJSON *rows = cJSON_GetObjectItemCaseSensitive(root, "rows");
+  cJSON *row = cJSON_GetArrayItem(rows, cJSON_GetArraySize(rows) - 1);
+  return row && cJSON_AddStringToObject(row, key, value);
+}
 
 cJSON *pet_wifi_stock_snapshot(char *body, const pet_wifi_watchlist_t *list, uint64_t utc_ms) {
   quote_fields_t quotes[PET_P4_DATA_MAX_ROWS] = {0};
@@ -173,18 +188,23 @@ cJSON *pet_wifi_stock_snapshot(char *body, const pet_wifi_watchlist_t *list, uin
     char *end = strrchr(equal + 2, '"');
     if (!end || end[1]) continue;
     *end = 0;
-    char *fields[33], *field = equal + 2;
+    char *fields[40], *field = equal + 2;
     unsigned n = 0;
-    for (; n < 33 && field; n++) {
+    for (; n < 40 && field; n++) {
       fields[n] = field;
       field = strchr(field, '~');
       if (field) *field++ = 0;
     }
-    if (n != 33 || !decimal(fields[3], false, 24)
+    if (n < 33 || !decimal(fields[3], false, 24)
         || (fields[32][0] && !decimal(fields[32], true, 22))
         || !quote_time(fields[30], quotes[i].time)) continue;
     quotes[i].price = fields[3];
     quotes[i].change = fields[32];
+    quotes[i].open_price = optional_decimal(fields, n, 5, false, 15);
+    quotes[i].high = optional_decimal(fields, n, 33, false, 15);
+    quotes[i].low = optional_decimal(fields, n, 34, false, 15);
+    quotes[i].volume = optional_decimal(fields, n, 36, false, 23);
+    quotes[i].turnover = optional_decimal(fields, n, 37, false, 23);
     found++;
   }
   if (list->count && !found) return NULL;
@@ -207,7 +227,12 @@ cJSON *pet_wifi_stock_snapshot(char *body, const pet_wifi_watchlist_t *list, uin
       else if (delta < 0.0) tone = -1;
     }
     /* Tencent names are GBK; widget_data overlays cached or default UTF-8 names. */
-    if (!append_row(root, symbol, symbol, q->price ? q->price : "--", detail, meta, tone)) {
+    if (!append_row(root, symbol, symbol, q->price ? q->price : "--", detail, meta, tone)
+        || !add_quote_field(root, "open", q->open_price)
+        || !add_quote_field(root, "high", q->high)
+        || !add_quote_field(root, "low", q->low)
+        || !add_quote_field(root, "volume", q->volume)
+        || !add_quote_field(root, "turnover", q->turnover)) {
       cJSON_Delete(root);
       return NULL;
     }

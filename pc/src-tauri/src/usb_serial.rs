@@ -7857,6 +7857,11 @@ impl UsbSerialManager {
             {
                 return Err("该组件需要支持 WASM 时钟、UV 与随机数接口的固件".into());
             }
+            if widget_definition["hachiData"] == crate::clawpkg::HACHI_DATA_PROFILE
+                && capabilities["widgetWasmData"] != crate::clawpkg::HACHI_DATA_PROFILE
+            {
+                return Err("该组件需要支持 WASM 读取已声明数据源的固件".into());
+            }
             crate::component_extension::app_form::require_capability(&widget_definition, capabilities)?;
             // This is a proven legacy memory boundary, not an optional feature:
             // old peers advertised 24/64 items while their draw buffer held only16.

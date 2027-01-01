@@ -3404,6 +3404,7 @@ __attribute__((optimize("Oz"))) void pet_p4_add_bundle_capabilities(cJSON *capab
   cJSON_AddStringToObject(capabilities, "widgetWasmScene", HACHI_SCENE_PROFILE);
 #endif
   cJSON_AddStringToObject(capabilities, "widgetWasmHost", HACHI_HOST_PROFILE);
+  cJSON_AddStringToObject(capabilities, "widgetWasmData", HACHI_DATA_PROFILE);
   cJSON_AddStringToObject(capabilities, "widgetAgentUsage", "agent-usage-v1");
 #if PET_COMPONENT_NETWORK_ENABLED
   cJSON_AddStringToObject(capabilities, "widgetBackgroundInbox", "component-inbox-v1");

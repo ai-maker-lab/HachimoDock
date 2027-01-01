@@ -507,7 +507,69 @@ static void feed_offline_cache(void) {
   cJSON_Delete(b);
 }
 
+static const char *field_value(const pet_p4_data_record_t *row, const char *key) {
+  for (uint8_t i = 0; i < row->field_count; i++) {
+    if (!strcmp(row->fields[i].key, key)) return row->fields[i].value;
+  }
+  return "";
+}
+
+static void quote_detail_fields(void) {
+  pet_wifi_watchlist_t list = {.count = 1};
+  strcpy(list.symbols[0], "sh000001");
+  char body[1400];
+  /* Fields 0..37. Open is 5, high 33, low 34, volume 36, turnover 37. */
+  strcpy(body, "v_sh000001=\"1~name~000001~3610.97~3583.57~3578.37");
+  for (int field = 6; field <= 37; field++) {
+    const char *value = "";
+    if (field == 30) value = "20261231161427";
+    else if (field == 32) value = "0.76";
+    else if (field == 33) value = "3616.71";
+    else if (field == 34) value = "3577.32";
+    else if (field == 36) value = "449202503";
+    else if (field == 37) value = "60412151";
+    strcat(body, "~");
+    strcat(body, value);
+  }
+  strcat(body, "\";");
+  cJSON *snapshot = pet_wifi_stock_snapshot(body, &list, 1794384000000ULL);
+  assert(snapshot);
+  cJSON *row = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(snapshot, "rows"), 0);
+  assert(row && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "open")), "3578.37"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "high")), "3616.71"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "low")), "3577.32"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "volume")), "449202503"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "turnover")), "60412151"));
+  assert(pet_p4_widget_data_apply_local(snapshot, 1000, 0));
+  cJSON_Delete(snapshot);
+  pet_p4_data_record_t record;
+  assert(pet_p4_widget_data_row_at("stocks.watchlist", 0, 1000, &record) == 1);
+  assert(!strcmp(record.value, "3610.97") && !strcmp(field_value(&record, "open"), "3578.37"));
+  assert(!strcmp(field_value(&record, "high"), "3616.71") && !strcmp(field_value(&record, "low"), "3577.32"));
+  assert(!strcmp(field_value(&record, "volume"), "449202503") && !strcmp(field_value(&record, "turnover"), "60412151"));
+  assert(record.field_count == 5 && record.tone == 1 && !record.stale);
+  assert(pet_p4_widget_data_row_at("stocks.watchlist", 1, 1000, &record) == 0);
+  assert(pet_p4_widget_data_row_at("stocks.watchlist", 0, 40000, &record) == 1 && record.stale);
+  assert(pet_p4_widget_data_row_at("missing.source", 0, 1000, &record) == -1);
+}
+
+static void generic_data_fields(void) {
+  const char *json =
+      "{\"schema\":1,\"ttlMs\":30000,\"source\":\"room.sensor\",\"status\":\"ok\",\"message\":\"\","
+      "\"rows\":[{\"id\":\"room\",\"label\":\"客厅\",\"value\":\"21.5\",\"detail\":\"C\",\"meta\":\"\","
+      "\"tone\":0,\"humidity\":\"40\"}]}";
+  cJSON *snapshot = cJSON_Parse(json);
+  pet_p4_data_record_t record;
+  assert(snapshot && pet_p4_widget_data_apply(snapshot, 2000));
+  cJSON_Delete(snapshot);
+  assert(pet_p4_widget_data_row_at("room.sensor", 0, 2000, &record) == 1);
+  assert(!strcmp(record.value, "21.5") && record.field_count == 1);
+  assert(!strcmp(record.fields[0].key, "humidity") && !strcmp(record.fields[0].value, "40"));
+}
+
 int main(void) {
+  quote_detail_fields();
+  generic_data_fields();
   symbols_and_quote_parser();
   fallback_and_settings();
   news_parser();

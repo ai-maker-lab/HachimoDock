@@ -27,6 +27,15 @@
 #include "pet_p4_audio.h"
 #include "pet_p4_component_media.h"
 #endif
+
+static int read_data(void *unused, unsigned index, void *buffer, size_t size) {
+  char source[48];
+  (void)unused;
+  if (!buffer || size != sizeof(pet_p4_data_record_t)) return -2;
+  if (!pet_p4_miniapp_data_source(source, sizeof(source))) return -1;
+  return pet_p4_widget_data_row_at(source, index,
+      (uint64_t)(esp_timer_get_time() / 1000), buffer);
+}
 static const char radio_source[] = "pc.city-radio";
 typedef struct { unsigned session; int type, a, b; } input_t;
 typedef struct { unsigned session; int action; } command_t;
@@ -729,6 +738,7 @@ static void *worker(void *arg) {
           char error[128]="module or service unavailable";
           if (ready && module && hachi_open_bound(&active->runtime,module,bytes,drawing,FRAME_PIXELS,
               &active->saves,read_host,esp_random,service,&active->lease,guest_credential,active,error,sizeof error)) {
+            hachi_set_data_reader(&active->runtime, read_data, NULL, sizeof(pet_p4_data_record_t));
             atomic_store(&failed_session,0);
             active->initialized=true;
             active->runtime.media_allowed=radio;
