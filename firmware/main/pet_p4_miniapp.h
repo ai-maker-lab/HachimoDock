@@ -259,6 +259,8 @@ bool pet_p4_miniapp_alarm_notification(char title[64], char text[41]);
 void pet_p4_miniapp_pointer(const pet_p4_pointer_event_t *event);
 bool pet_p4_miniapp_pointer_active(void);
 bool pet_p4_miniapp_active_id(char *out, size_t out_size);
+/* Declared data.source of the active component. False when none is declared. */
+bool pet_p4_miniapp_data_source(char *out, size_t size);
 bool pet_p4_miniapp_get_view(pet_p4_miniapp_view_t *out);
 /* Bounded read-only evidence. Digests exclude instance/revision so an explicit
  * reboot readback can compare content; none of these fields prove durability. */

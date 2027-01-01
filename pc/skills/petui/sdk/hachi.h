@@ -216,6 +216,34 @@ HACHI_IMPORT(uv_read) int hachi_uv_read(hachi_snapshot_t *out);
 /* A fresh unsigned value from the host, for games and visual effects. */
 HACHI_IMPORT(random_u32) uint32_t hachi_random_u32(void);
 
+/* p4-wasm-data-v1. One row of the host snapshot for the data source this
+ * component declares. Extra fields are opaque key/value strings from that
+ * source; stock detail is not part of this interface. Returns 1 for a row,
+ * 0 past the end, -1 when this component has no snapshot, and -3 for a bad
+ * pointer. A stale row is still returned. 404 bytes; keep identical to
+ * pet_p4_data_record_t. */
+#define HACHI_DATA_FIELD_COUNT 6
+#define HACHI_DATA_KEY_SIZE 16
+#define HACHI_DATA_VALUE_SIZE 24
+typedef struct __attribute__((packed)) {
+    char key[HACHI_DATA_KEY_SIZE];
+    char value[HACHI_DATA_VALUE_SIZE];
+} hachi_data_field_t;
+typedef struct __attribute__((packed)) {
+    char id[24];
+    char label[36];
+    char value[24];
+    char detail[24];
+    char meta[48];
+    int8_t tone;
+    uint8_t stale;
+    uint16_t age_s;
+    uint8_t field_count;
+    uint8_t reserved[3];
+    hachi_data_field_t fields[HACHI_DATA_FIELD_COUNT];
+} hachi_data_row_t;
+HACHI_IMPORT(data_read) int hachi_data_read(unsigned index, hachi_data_row_t *row);
+
 /* Component-private binary slots. Successful reads return the number of bytes copied.
  * Write and erase return zero on success. Errors: -1 absent, -2 invalid, -3 unavailable. */
 #define HACHI_CREDENTIAL_SLOTS 8

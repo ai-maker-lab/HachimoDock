@@ -729,6 +729,11 @@ fn pack_with_trace(
                 widget.remove(key);
             }
         }
+        if clawpkg::wasm_data_profile(&module) {
+            widget.insert("hachiData".into(), json!(clawpkg::HACHI_DATA_PROFILE));
+        } else {
+            widget.remove("hachiData");
+        }
         if audio {
             let bank = files.get(crate::wasm_audio::ASSET).ok_or("缺少 WASM 语音资源 assets/speech.hab")?;
             crate::wasm_audio::validate(bank)?;

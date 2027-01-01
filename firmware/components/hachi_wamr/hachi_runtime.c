@@ -55,7 +55,7 @@ static const uint8_t *read_name(const uint8_t **p, const uint8_t *end, uint32_t 
 }
 
 static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canvas,
-    bool *host_services, bool *audio, bool *network, bool *frame_continuation, bool *sprite_stack, bool *terrain, bool *world, bool *half_resolution_world, bool *scene, bool *credentials, uint8_t *desktop) {
+    bool *host_services, bool *audio, bool *network, bool *frame_continuation, bool *sprite_stack, bool *terrain, bool *world, bool *half_resolution_world, bool *scene, bool *credentials, uint8_t *desktop, bool *data_rows) {
     static const uint8_t header[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
     if (size < sizeof(header) || size > HACHI_MAX_MODULE ||
         memcmp(bytes, header, sizeof(header)) != 0) return false;
@@ -65,6 +65,7 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
     bool has_memory = false, has_imports = false, continuation = false, stack = false, field = false, canvas = false;
     bool half_resolution = false, expanded_scene = false;
     unsigned imports_seen = 0;
+    bool saw_data = false;
     static const char *const names[] = {
         "canvas640", "text", "rect", "blit", "sprite", "tone", "load", "save", "media_cmd",
         "clock_read", "uv_read", "random_u32",
@@ -73,6 +74,7 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
 #if HACHI_NETWORK_ENABLED
         "service_submit", "service_poll", "service_read", "service_release",
 #endif
+        "data_read",
 #if HACHI_STACK_ENABLED
         "stack_draw", "terrain_draw", "world_draw", "scene_draw",
 #endif
@@ -120,6 +122,7 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
                     if (length != strlen(names[j]) || memcmp(name, names[j], length)) continue;
                     if (imports_seen & (1u << j)) return false;
                     imports_seen |= 1u << j;
+                    if (!strcmp(names[j], "data_read")) saw_data = true;
 #if HACHI_STACK_ENABLED
                     if (j == sizeof(names) / sizeof(names[0]) - 4) stack = true;
                     if (j == sizeof(names) / sizeof(names[0]) - 3) field = true;
@@ -161,16 +164,20 @@ static bool module_profiles(const uint8_t *bytes, size_t size, bool *native_canv
     if (world) *world = canvas;
     if (scene) *scene = expanded_scene;
     if (half_resolution_world) *half_resolution_world = half_resolution;
+    if (data_rows) *data_rows = saw_data;
     return true;
 }
 
-bool hachi_module_host_profile(const uint8_t *bytes,size_t size,bool *native,bool *host,bool *audio){return module_profiles(bytes,size,native,host,audio,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL);}
-bool hachi_module_network_profile(const uint8_t *bytes,size_t size,bool *network){return module_profiles(bytes,size,NULL,NULL,NULL,network,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL);}
+bool hachi_module_host_profile(const uint8_t *bytes,size_t size,bool *native,bool *host,bool *audio){return module_profiles(bytes,size,native,host,audio,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL, NULL);}
+bool hachi_module_network_profile(const uint8_t *bytes,size_t size,bool *network){return module_profiles(bytes,size,NULL,NULL,NULL,network,NULL,NULL,NULL,NULL,NULL,NULL,NULL, NULL, NULL);}
 bool hachi_module_credentials_profile(const uint8_t *module, size_t size, bool *uses) {
-    return module_profiles(module, size, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, uses, NULL);
+    return module_profiles(module, size, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, uses, NULL, NULL);
+}
+bool hachi_module_data_profile(const uint8_t *bytes, size_t size, bool *uses) {
+    return module_profiles(bytes, size, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, uses);
 }
 bool hachi_module_stack_profile(const uint8_t *bytes, size_t size, bool *stack, bool *terrain, bool *world, bool *scene) {
-    return module_profiles(bytes, size, NULL, NULL, NULL, NULL, NULL, stack, terrain, world, NULL, scene, NULL, NULL);
+    return module_profiles(bytes, size, NULL, NULL, NULL, NULL, NULL, stack, terrain, world, NULL, scene, NULL, NULL, NULL);
 }
 bool hachi_module_profile(const uint8_t *bytes, size_t size, bool *native_canvas) {
     return hachi_module_host_profile(bytes, size, native_canvas, NULL, NULL);
@@ -594,6 +601,15 @@ static bool guest_range(wasm_exec_env_t env, uint32_t offset, uint32_t size) {
     wasm_runtime_clear_exception(instance);
     return false;
 }
+
+static int32_t data_read(wasm_exec_env_t env, uint32_t index, uint32_t offset) {
+    hachi_runtime_t *rt = wasm_runtime_get_user_data(env);
+    if (!rt->data_read || !rt->data_bytes) return -1;
+    if (!guest_range(env, offset, rt->data_bytes)) return -3;
+    return rt->data_read(rt->data_context, index,
+                         wasm_runtime_addr_app_to_native(rt->instance, offset), rt->data_bytes);
+}
+
 #if HACHI_NETWORK_ENABLED
 static int32_t service_submit(wasm_exec_env_t env,uint32_t offset,uint32_t n){
  hachi_runtime_t *rt=wasm_runtime_get_user_data(env);if(n>8192||!guest_range(env,offset,n)||++rt->service_calls>8)return -3;
@@ -683,6 +699,7 @@ static NativeSymbol imports[] = {
     {"clock_read", (void *)clock_read, "(ii)i", NULL},
     {"uv_read", (void *)uv_read, "(i)i", NULL},
     {"random_u32", (void *)random_u32, "()i", NULL},
+    {"data_read", (void *)data_read, "(ii)i", NULL},
 #if HACHI_NETWORK_ENABLED
     {"service_submit",(void *)service_submit,"(ii)i",NULL},
     {"service_poll",(void *)service_poll,"(ii)i",NULL},
@@ -700,6 +717,15 @@ static NativeSymbol imports[] = {
     {"scene_draw", (void *)scene_draw, "(iii)i", NULL},
 #endif
 };
+
+void hachi_set_data_reader(hachi_runtime_t *runtime,
+                           int (*read)(void *context, unsigned index, void *buffer, size_t size),
+                           void *context, uint32_t bytes) {
+    if (!runtime) return;
+    runtime->data_read = read;
+    runtime->data_context = context;
+    runtime->data_bytes = bytes;
+}
 
 bool hachi_runtime_init(void *pool, uint32_t size) {
     RuntimeInitArgs args = {0};
@@ -803,7 +829,7 @@ bool hachi_open_bound(hachi_runtime_t *rt, uint8_t *wasm, uint32_t size, uint16_
                       char *error, size_t error_size) {
     *rt = (hachi_runtime_t){.credential=credential,.credential_context=credential_context,.service=service,.service_context=context,.host_read = read, .host_random = random, .screen = screen, .saves = saves};
     if (!module_profiles(wasm, size, NULL, NULL, NULL, NULL, &rt->frame_continuation, NULL, NULL, NULL,
-                         NULL, NULL, NULL, &rt->desktop_input)) {
+                         NULL, NULL, NULL, &rt->desktop_input, NULL)) {
         snprintf(error, error_size, "invalid module profile");
         return false;
     }

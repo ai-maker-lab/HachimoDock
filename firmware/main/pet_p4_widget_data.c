@@ -26,6 +26,7 @@ typedef struct {
   uint32_t usb_count, wifi_count;
   uint8_t count;
   pet_p4_data_row_t rows[PET_P4_DATA_MAX_ROWS];
+  pet_p4_data_extra_t extras[PET_P4_DATA_MAX_ROWS];
 } data_snapshot_t;
 /* Telemetry must not displace component-owned data sources. */
 enum { USAGE_SLOT = PET_P4_DATA_MAX_SOURCES, TOTAL_SLOTS };
@@ -155,6 +156,50 @@ bool pet_p4_widget_data_select(const char *source,int32_t select,uint64_t now_ms
   portEXIT_CRITICAL(&g_lock);return ok;
 }
 #endif
+static void copy_cap(char *out, size_t size, const char *value) {
+  size_t n = 0;
+  if (!size) return;
+  while (n + 1 < size && value[n]) {
+    out[n] = value[n];
+    n++;
+  }
+  out[n] = 0;
+}
+static bool reserved_column(const char *key) {
+  return !strcmp(key, "id") || !strcmp(key, "label") || !strcmp(key, "value")
+      || !strcmp(key, "detail") || !strcmp(key, "meta") || !strcmp(key, "tone");
+}
+static bool field_key(const char *key) {
+  size_t n = 0;
+  if (!key || !key[0]) return false;
+  for (; key[n]; n++) {
+    char c = key[n];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+      return false;
+  }
+  return n < PET_P4_DATA_KEY_SIZE;
+}
+static void copy_extra_fields(const cJSON *row, pet_p4_data_extra_t *extra) {
+  const cJSON *field;
+  extra->count = 0;
+  cJSON_ArrayForEach(field, row) {
+    bool printable = true;
+    const unsigned char *p;
+    pet_p4_data_field_t *slot;
+    if (extra->count >= PET_P4_DATA_FIELD_COUNT) break;
+    if (!field_key(field->string) || reserved_column(field->string)) continue;
+    if (!cJSON_IsString(field) || !field->valuestring || strlen(field->valuestring) >= PET_P4_DATA_VALUE_SIZE)
+      continue;
+    for (p = (const unsigned char *)field->valuestring; *p; p++) {
+      if (*p < 32 || *p == 127) { printable = false; break; }
+    }
+    if (!printable) continue;
+    slot = &extra->fields[extra->count];
+    copy_cap(slot->key, sizeof(slot->key), field->string);
+    copy_cap(slot->value, sizeof(slot->value), field->valuestring);
+    extra->count++;
+  }
+}
 static bool text(const cJSON *obj, const char *key, char *out, size_t size) {
   const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
   if (!cJSON_IsString(v) || !v->valuestring || strlen(v->valuestring) >= size) return false;
@@ -243,6 +288,7 @@ static bool apply(const cJSON *payload, uint64_t now_ms, bool local, uint64_t wa
         || !integer(row, "tone", -1, 1, &tone)) goto done;
     for (int j = 0; j < i; j++) if (!strcmp(next->rows[j].id, r->id)) goto done;
     r->tone = tone;
+    copy_extra_fields(row, &next->extras[i]);
   }
   bool token_source = strcmp(next->source, "agent.usage") == 0;
   uint64_t today = 0, recent = 0;
@@ -408,6 +454,35 @@ pet_p4_data_paging_t pet_p4_widget_data_paging(const char *source,int32_t page){
 #endif
   if (s) out = snapshot_paging(s, page);
   portEXIT_CRITICAL(&g_lock);return out;
+}
+int pet_p4_widget_data_row_at(const char *source, unsigned index, uint64_t now_ms,
+                              pet_p4_data_record_t *out) {
+  _Static_assert(sizeof(pet_p4_data_record_t) == 404, "guest data row layout drifted");
+  if (!source || !source[0] || !out) return -2;
+  int rc = -1;
+  portENTER_CRITICAL(&g_lock);
+  const data_snapshot_t *s = snapshot_for(source, now_ms);
+  if (s && s->used) {
+    if (index >= s->count) rc = 0;
+    else {
+      const pet_p4_data_row_t *row = &s->rows[index];
+      memset(out, 0, sizeof(*out));
+      copy_cap(out->id, sizeof(out->id), row->id);
+      copy_cap(out->label, sizeof(out->label), row->label);
+      copy_cap(out->value, sizeof(out->value), row->value);
+      copy_cap(out->detail, sizeof(out->detail), row->detail);
+      copy_cap(out->meta, sizeof(out->meta), row->meta);
+      out->tone = row->tone;
+      out->stale = snapshot_stale(s, now_ms);
+      uint64_t age = now_ms >= s->received_ms ? now_ms - s->received_ms : 0;
+      out->age_s = age > 65535 ? 65535 : (uint16_t)(age / 1000);
+      out->field_count = s->extras[index].count;
+      memcpy(out->fields, s->extras[index].fields, sizeof(out->fields));
+      rc = 1;
+    }
+  }
+  portEXIT_CRITICAL(&g_lock);
+  return rc;
 }
 void pet_p4_widget_data_view(const char *source, int32_t page, uint64_t now_ms, pet_p4_data_view_t *out) {
   memset(out, 0, sizeof(*out));
